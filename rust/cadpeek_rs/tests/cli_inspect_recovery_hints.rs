@@ -1,0 +1,250 @@
+#![cfg(feature = "cli")]
+//! Regression tests for inspect recovery hints (#1536, #1550, #1573, #1582).
+
+use acadrust::{
+    entities::{Text, Wipeout},
+    types::{Vector2, Vector3},
+    CadDocument, DxfWriter, EntityType,
+};
+use serde_json::Value;
+use std::path::Path;
+use std::process::Command;
+
+const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
+
+fn hermetic_tempdir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join(".git")).expect("context discovery boundary");
+    dir
+}
+
+fn path_str(p: &Path) -> &str {
+    p.to_str().expect("utf-8 path")
+}
+
+fn run_in_dir(cwd: &Path, args: &[String]) -> Value {
+    let mut cmd = Command::new(BIN);
+    for (key, _) in std::env::vars_os() {
+        let k = key.to_string_lossy();
+        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
+            cmd.env_remove(&key);
+        }
+    }
+    let out = cmd.current_dir(cwd).args(args).output().expect("spawn maiyulao-cad");
+    assert!(
+        out.status.success(),
+        "args={args:?} exit={:?} stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("valid JSON stdout")
+}
+
+/// Minimal POSIX-like splitter handling double-quoted arguments in emitted recovery hints.
+fn split_hint_argv(hint: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = hint.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            '\\' if in_quotes => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    if args.first().map(String::as_str) == Some("maiyulao-cad") {
+        args.remove(0);
+    }
+    args
+}
+
+fn add_texts(doc: &mut CadDocument, layout: Option<&str>, prefix: &str, count: usize) {
+    for i in 0..count {
+        let mut t = Text::with_value(&format!("{prefix}_{i:03}"), Vector3::new(20.0, i as f64 * 5.0, 0.0));
+        t.height = 0.75;
+        if let Some(name) = layout {
+            doc.add_entity_to_layout(EntityType::Text(t), name).unwrap();
+        } else {
+            doc.add_entity(EntityType::Text(t)).unwrap();
+        }
+    }
+}
+
+fn pick_recovery_hint(inspect: &Value) -> &str {
+    inspect["retrieval_hints"]["texts"]
+        .as_str()
+        .or_else(|| inspect["retrieval_hints"]["reload"].as_str())
+        .unwrap_or_else(|| panic!("missing recovery hint in {inspect}"))
+}
+
+fn extracted_texts(val: &Value) -> Vec<String> {
+    let rows = val
+        .get("entities")
+        .or_else(|| val.get("inspect").and_then(|i| i.get("texts")))
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("missing entities/texts array in {val}"));
+    rows.iter()
+        .filter_map(|r| r["text"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn fields_texts_budget_keeps_explicit_layout_for_recovery() {
+    let tmp = hermetic_tempdir();
+    let dxf = tmp.path().join("drawing.dxf");
+    let mut doc = CadDocument::new();
+    doc.header.show_model_space = false;
+    add_texts(&mut doc, None, "MODEL", 120);
+    doc.add_layout("Room's Schedule").unwrap();
+    add_texts(&mut doc, Some("Room's Schedule"), "PAPER", 95);
+    DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+
+    let args = vec![
+        "inspect", path_str(&dxf), "--layout", "Model",
+        "--fields", "texts", "--max-texts", "40", "--budget-tokens", "300", "--json",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    let resp = run_in_dir(tmp.path(), &args);
+    let hint = pick_recovery_hint(&resp["inspect"]);
+    assert!(hint.contains("--layout \"Model\""), "{hint}");
+
+    let recovered = run_in_dir(tmp.path(), &split_hint_argv(hint));
+    let texts = extracted_texts(&recovered);
+    assert_eq!(texts.len(), 120, "{hint}");
+    assert!(texts.iter().all(|t| t.starts_with("MODEL_")), "{texts:?}");
+}
+
+#[test]
+fn compact_reload_hint_preserves_directory_and_doc_id() {
+    let tmp = hermetic_tempdir();
+    let sub = tmp.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    for (path, prefix) in [(sub.join("plan.dxf"), "SOURCE"), (tmp.path().join("plan.dxf"), "SIBLING")] {
+        let mut doc = CadDocument::new();
+        add_texts(&mut doc, None, prefix, 120);
+        DxfWriter::new(&doc).write_to_file(&path).unwrap();
+    }
+
+    for input in ["sub/plan.dxf".to_owned(), path_str(&sub.join("plan.dxf")).to_owned()] {
+        let args = vec![
+            "inspect".to_owned(), input.clone(), "--layout".to_owned(), "Model".to_owned(),
+            "--max-texts".to_owned(), "40".to_owned(), "--budget-tokens".to_owned(), "300".to_owned(),
+            "--json".to_owned(),
+        ];
+        let resp = run_in_dir(tmp.path(), &args);
+        let orig_doc_id = resp["doc_id"].as_str().expect("doc_id");
+        let hint = pick_recovery_hint(&resp["inspect"]);
+        assert!(hint.contains(&format!("\"{input}\"")), "{hint}");
+
+        let recovered = run_in_dir(tmp.path(), &split_hint_argv(hint));
+        assert_eq!(recovered["doc_id"].as_str(), Some(orig_doc_id), "{hint}");
+        let texts = extracted_texts(&recovered);
+        assert_eq!(texts.len(), 120, "{hint}");
+        assert!(texts.iter().all(|t| t.starts_with("SOURCE_")), "{texts:?}");
+    }
+}
+
+#[test]
+fn recovery_hints_preserve_include_occluded_flag() {
+    let tmp = hermetic_tempdir();
+    let dxf = tmp.path().join("mask.dxf");
+    let mut doc = CadDocument::new();
+    for i in 0..30 {
+        let mut t = Text::with_value(&format!("T{i:02}"), Vector3::new(10.0, i as f64 * 10.0, 0.0));
+        t.height = 2.0;
+        doc.add_entity(EntityType::Text(t)).unwrap();
+    }
+    let mask = Wipeout::polygonal(
+        &[
+            Vector2::new(0.0, -5.0),
+            Vector2::new(50.0, -5.0),
+            Vector2::new(50.0, 195.0),
+            Vector2::new(0.0, 195.0),
+        ],
+        0.0,
+    );
+    doc.add_entity(EntityType::Wipeout(mask)).unwrap();
+    DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+
+    for extra_fields in [None, Some("texts")] {
+        let mut args = vec![
+            "inspect".to_owned(), path_str(&dxf).to_owned(),
+            "--include-occluded".to_owned(), "--budget-tokens".to_owned(), "300".to_owned(),
+            "--json".to_owned(),
+        ];
+        if let Some(f) = extra_fields {
+            args.push("--fields".to_owned());
+            args.push(f.to_owned());
+        }
+        let resp = run_in_dir(tmp.path(), &args);
+        assert_eq!(resp["inspect"]["texts_total"], 30);
+        let hint = pick_recovery_hint(&resp["inspect"]);
+        assert!(hint.contains("--include-occluded"), "{hint}");
+        let recovered = run_in_dir(tmp.path(), &split_hint_argv(hint));
+        assert_eq!(recovered["doc_id"], resp["doc_id"], "{hint}");
+        assert_eq!(extracted_texts(&recovered).len(), 30, "{hint}");
+    }
+
+    // Without `--include-occluded`, hints omit the flag and recover only the 10 visible texts.
+    let vis_args = vec![
+        "inspect", path_str(&dxf), "--budget-tokens", "300", "--json",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    let vis_resp = run_in_dir(tmp.path(), &vis_args);
+    let vis_hint = pick_recovery_hint(&vis_resp["inspect"]);
+    assert!(!vis_hint.contains("--include-occluded"), "{vis_hint}");
+    assert_eq!(extracted_texts(&run_in_dir(tmp.path(), &split_hint_argv(vis_hint))).len(), 10);
+}
+
+#[test]
+fn dash_prefixed_layout_hint_uses_equals_syntax() {
+    let tmp = hermetic_tempdir();
+    let dxf = tmp.path().join("sheet.dxf");
+    let mut doc = CadDocument::new();
+    doc.add_layout("-A").unwrap();
+    for i in 0..30 {
+        let mut t = Text::with_value(&format!("P{i:02}"), Vector3::new(10.0, i as f64 * 10.0, 0.0));
+        t.height = 2.0;
+        doc.add_entity_to_layout(EntityType::Text(t), "-A").unwrap();
+    }
+    DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+
+    for budget in ["300", "800"] {
+        let args = vec![
+            "inspect", path_str(&dxf), "--layout=-A", "--budget-tokens", budget, "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        let resp = run_in_dir(tmp.path(), &args);
+        assert_eq!(resp["inspect"]["active_layout"], "-A");
+        let hint = pick_recovery_hint(&resp["inspect"]);
+        assert!(
+            hint.contains("--layout=\"REPLACE WITH EXACT LAYOUT NAME\""),
+            "budget={budget}: {hint}"
+        );
+        let filled = hint.replace("REPLACE WITH EXACT LAYOUT NAME", "-A");
+        let recovered = run_in_dir(tmp.path(), &split_hint_argv(&filled));
+        assert_eq!(recovered["doc_id"], resp["doc_id"], "{filled}");
+        let texts = extracted_texts(&recovered);
+        assert_eq!(texts.len(), 30, "{filled}");
+        assert!(texts.iter().all(|t| t.starts_with('P')), "{texts:?}");
+    }
+}

@@ -651,6 +651,8 @@ fn point_in_loop_and_loops_share_the_frame_of_texts_and_inserts() {
         return {
             summary_layout: auto.summary().layout,
             sheet_texts: sheetTexts.length,
+            sheet_insert_rows: sheetInserts.map(i => [i.active_layout, i.space, typeof i.viewport_space]),
+            sheet_insert_viewports: sheetInserts.map(i => i.viewport_space),
             view_reason: r.layout_selection_reason,
             loop_rows: auto.loops({ layer: "ROOM" }).map(l => [l.active_layout, l.space]),
             from_texts: probe(auto, sheetTexts),
@@ -676,6 +678,22 @@ fn point_in_loop_and_loops_share_the_frame_of_texts_and_inserts() {
     assert_eq!(got["summary_layout"], json!("Sheet"), "{got}");
     // One label, projected once per viewport.
     assert_eq!(got["sheet_texts"], json!(2), "{got}");
+    // The sheet lists the model insert once per viewport that shows it (#1334), each row a paper
+    // placement naming its own viewport.
+    assert_eq!(
+        got["sheet_insert_rows"],
+        json!([["Sheet", "paper", "string"], ["Sheet", "paper", "string"]]),
+        "{got}"
+    );
+    let vps: Vec<&str> = got["sheet_insert_viewports"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{got}"))
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(vps.len(), 2, "{got}");
+    assert_ne!(vps[0], vps[1], "{got}");
+    assert!(vps.iter().all(|v| v.contains(":VP")), "{got}");
     let reason = got["view_reason"].as_str().unwrap_or_else(|| panic!("{got}"));
     assert!(reason.starts_with("tilemode_0_"), "{reason}");
     // Every row names the handle's view, so a caller never reads sheet vertices as model ones.
@@ -690,13 +708,20 @@ fn point_in_loop_and_loops_share_the_frame_of_texts_and_inserts() {
     assert_eq!(got["from_texts_sheet_handle"], json!([sheet_hit(), sheet_hit()]));
     // The same sheet points read against Model by name miss: Model has no room there.
     assert_eq!(got["texts_against_model"], json!([miss("Model", "model"), miss("Model", "model")]));
-    // An insert's bbox is in the handle's view, so its centre lands in the projected room ...
-    assert_eq!(got["from_insert_bbox"], json!([sheet_hit()]));
-    assert_eq!(got["insert_bbox_against_model"], json!([miss("Model", "model")]));
+    // An insert row's bbox is in the handle's view, so each viewport row's centre lands in the room
+    // that viewport projects ...
+    assert_eq!(got["from_insert_bbox"], json!([sheet_hit(), sheet_hit()]));
+    assert_eq!(
+        got["insert_bbox_against_model"],
+        json!([miss("Model", "model"), miss("Model", "model")])
+    );
     // ... while its `x`/`y` is the stored insertion point: a Model point, outside every sheet room,
     // inside the room once the call names Model.
-    assert_eq!(got["insert_xy_on_sheet"], json!([miss("Sheet", "paper")]));
-    assert_eq!(got["insert_xy_as_model"], json!([model_hit()]));
+    assert_eq!(
+        got["insert_xy_on_sheet"],
+        json!([miss("Sheet", "paper"), miss("Sheet", "paper")])
+    );
+    assert_eq!(got["insert_xy_as_model"], json!([model_hit(), model_hit()]));
     // Model points (from a Model handle or typed in) are sheet points on the Sheet handle and miss.
     assert_eq!(got["model_texts_on_sheet"], json!([miss("Sheet", "paper")]));
     assert_eq!(got["model_point_on_sheet"], json!([miss("Sheet", "paper")]));
