@@ -207,13 +207,26 @@ struct RoomText {
 }
 
 impl RoomText {
+    fn new(
+        text: &str,
+        rules: Option<&cad_plugin_api::RoomLabelRules>,
+        xy: [f64; 2],
+    ) -> Self {
+        let (name, name_score) = room_label_candidate(text, LabelUse::Name(rules));
+        // A name spanning lines of a CRLF source keeps plain line feeds, like MTEXT.
+        let name = name.replace("\r\n", "\n");
+        let name_line = (name != text).then(|| name.into_boxed_str());
+        Self { text: text.to_string(), name_line, name_score, xy }
+    }
+
     fn name(&self) -> &str {
         self.name_line.as_deref().unwrap_or(&self.text)
     }
 }
 
 // `inside` is sorted best first. Compare whole annotations, not the line chosen
-// as a name: MASTER / BEDROOM and GUEST / BEDROOM share a name but not a room.
+// as a name: BEDROOM / HRWD FLOOR and BEDROOM / CARPET name the same kind of
+// room, but they are two annotations competing for one face.
 fn has_competing_annotation(inside: &[(&RoomText, i32, f64)]) -> bool {
     inside.first().is_some_and(|best| {
         inside.iter().any(|other| other.1 == best.1 && other.0.text.trim() != best.0.text.trim())
@@ -327,6 +340,37 @@ fn is_room_head_line(line: &str) -> bool {
     }) && words.next().is_none()
 }
 
+// Words that make a line an instruction or a location note rather than a name:
+// PROVIDE GRAB BARS AT EVERY TOILET ends in a room word but names no room.
+const NOTE_WORDS: &[&str] = &[
+    "AT", "ON", "IN", "TO", "BY", "FOR", "FROM", "WITH", "ALL", "EVERY", "EACH", "ANY",
+    "PROVIDE", "PROVIDED", "INSTALL", "INSTALLED", "REQUIRED", "VERIFY", "SHALL", "MUST",
+    "TYP", "NOTE", "NOTES",
+];
+
+// Whitespace words with surrounding punctuation removed, so WALK-IN stays one
+// word and TYP. reads as TYP.
+fn reads_as_note(line: &str) -> bool {
+    line.split_whitespace()
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+        .any(|word| NOTE_WORDS.iter().any(|note| word.eq_ignore_ascii_case(note)))
+}
+
+// A line wrapped above a room word that only qualifies it, such as MASTER or
+// WALK-IN: it has letters, is neither a name by itself nor a number, an area,
+// an attribute or a note.
+fn is_name_qualifier(line: &str, usage: LabelUse<'_>) -> bool {
+    line.chars().any(char::is_alphabetic)
+        && line.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '&' | '/'))
+        && !reads_as_note(line)
+        && (1..100).contains(&score_room_text(line, usage, true))
+}
+
+// Names keep the 24-character limit of single-line labels; CR is not counted.
+fn fits_room_name(name: &str) -> bool {
+    name.chars().filter(|&c| c != '\r').count() <= 24
+}
+
 // The lines are trimmed slices of `text`; return the text that spans both.
 fn span_lines<'a>(text: &'a str, first: &str, last: &str) -> &'a str {
     let start = first.as_ptr() as usize - text.as_ptr() as usize;
@@ -396,17 +440,24 @@ fn room_label_candidate<'a>(s: &'a str, usage: LabelUse<'_>) -> (&'a str, i32) {
                     return (line, score);
                 }
                 if first.is_none() {
-                    let mut name = line;
+                    let (mut start, mut end) = (line, line);
                     if use_lexicon && is_room_head_line(line) {
                         if let Some(before) = previous.filter(|l| l.chars().any(char::is_alphabetic)) {
-                            name = span_lines(text, before, line);
+                            start = before;
                         }
                     } else if use_lexicon {
                         if let Some(&after) = lines.get(index + 1).filter(|l| is_room_head_line(l)) {
-                            name = span_lines(text, line, after);
+                            end = after;
+                        }
+                        // MASTER / BEDROOM and GUEST / BEDROOM are two rooms, not two
+                        // called BEDROOM: keep the qualifier wrapped onto the line above.
+                        if let Some(before) = previous.filter(|l| is_name_qualifier(l, usage)) {
+                            if fits_room_name(span_lines(text, before, end)) {
+                                start = before;
+                            }
                         }
                     }
-                    first = Some((name, score));
+                    first = Some((span_lines(text, start, end), score));
                 }
             }
             previous = Some(line);
@@ -440,18 +491,21 @@ fn score_room_text(s: &str, usage: LabelUse<'_>, split_line: bool) -> i32 {
         return -10;
     }
     if t.chars().count() > 24 {
-        // Long labels need a complete terminal room word, not a substring
-        // such as ROOM in MUSHROOM or a keyword inside a sentence.
-        // A drawing reference that happens to end in a room word is not a label:
-        // SEE ENLARGED PLAN FOR TOILET names neither the room nor wall evidence.
-        let terminal = t.split_whitespace().next_back().unwrap_or_default();
+        // Only a short noun phrase ending in a complete room word may name a room,
+        // never a substring such as ROOM in MUSHROOM or a keyword in a sentence:
+        // SEE ENLARGED PLAN FOR TOILET and PROVIDE GRAB BARS AT EVERY TOILET are notes.
+        // Long text is never wall evidence, so the geometric gate stays as it was.
+        let mut words = t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+        let terminal = words.next_back().unwrap_or_default();
+        let word_count = t.split_whitespace().filter(|w| w.chars().any(char::is_alphabetic)).count();
         let cites_reference = || {
             starts_room_reference(t)
                 || t.split(|c: char| !c.is_alphanumeric())
                     .any(|w| w.eq_ignore_ascii_case("SEE") || w.eq_ignore_ascii_case("REFER"))
         };
         if t.contains('\n') || crate::domain_lexicons_disabled()
-            || !is_room_word(terminal) || cites_reference()
+            || matches!(usage, LabelUse::PlanEvidence)
+            || word_count > 5 || !is_room_word(terminal) || reads_as_note(t) || cites_reference()
         {
             return -10;
         }
@@ -480,6 +534,11 @@ fn score_room_text(s: &str, usage: LabelUse<'_>, split_line: bool) -> i32 {
     // Ablatable architectural room keyword boost (Tier 4)
     if !crate::domain_lexicons_disabled() {
         if ROOM_ATTRIBUTE_SUFFIXES.iter().any(|sf| t.ends_with(sf)) {
+            return -5;
+        }
+        // A line taken out of a longer annotation must not be a sentence fragment
+        // such as GRAB BARS AT / EVERY TOILET.
+        if split_line && reads_as_note(t) {
             return -5;
         }
         let cn_specific = [
@@ -2332,9 +2391,7 @@ fn extract_rooms_on_layers_with_budget(
                 };
                 if !is_segment_in_excluded_box(xy, xy, excluded_table_bboxes) {
                     let rules = pack.and_then(|p| p.takeoff.room_labels.as_ref());
-                    let (name, name_score) = room_label_candidate(txt, LabelUse::Name(rules));
-                    let name_line = (name != txt).then(|| Box::from(name));
-                    room_texts.push(RoomText { text: txt.to_string(), name_line, name_score, xy });
+                    room_texts.push(RoomText::new(txt, rules, xy));
                 }
             }
             continue;
@@ -5721,7 +5778,7 @@ mod tests {
             &doc, "labels.dxf", "Model", false, None, None,
         ).unwrap().virtual_rooms;
         assert_eq!(rooms.len(), 1);
-        assert_eq!(rooms[0].name.as_deref(), Some("BEDROOM"));
+        assert_eq!(rooms[0].name.as_deref(), Some("MASTER\nBEDROOM"));
         assert_eq!(rooms[0].labels, ["MASTER\nBEDROOM\nHRWD FLOOR"]);
         assert_eq!(rooms[0].area_m2, Some(30.));
     }
@@ -5757,15 +5814,74 @@ mod tests {
             name_score: 100,
             xy: [0., 0.],
         };
-        let master = annotation("MASTER\nBEDROOM", Some("BEDROOM"));
-        let guest = annotation("GUEST\nBEDROOM", Some("BEDROOM"));
-        let copy = annotation(" MASTER\nBEDROOM ", Some("BEDROOM"));
+        let wood = annotation("BEDROOM\nHRWD FLOOR", Some("BEDROOM"));
+        let carpet = annotation("BEDROOM\nCARPET", Some("BEDROOM"));
+        let copy = annotation(" BEDROOM\nHRWD FLOOR ", Some("BEDROOM"));
         let note = annotation("NOTE", None);
-        assert_eq!(master.name(), guest.name());
-        assert!(has_competing_annotation(&[(&master, 100, 1.), (&guest, 100, 2.)]));
-        assert!(!has_competing_annotation(&[(&master, 100, 1.), (&copy, 100, 2.)]));
-        assert!(!has_competing_annotation(&[(&master, 100, 1.), (&note, -5, 0.5)]));
+        assert_eq!(wood.name(), carpet.name());
+        assert!(has_competing_annotation(&[(&wood, 100, 1.), (&carpet, 100, 2.)]));
+        assert!(!has_competing_annotation(&[(&wood, 100, 1.), (&copy, 100, 2.)]));
+        assert!(!has_competing_annotation(&[(&wood, 100, 1.), (&note, -5, 0.5)]));
         assert!(!has_competing_annotation(&[]));
+    }
+
+    #[test]
+    fn wrapped_qualifiers_keep_neighbouring_rooms_apart() {
+        use acadrust::entities::MText;
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let rect = |x0, y0, x1, y1| [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        add_poly(&mut doc, &rect(-240., -240., 8240., 3240.), true, "WALL");
+        let names = [r"MASTER\PBEDROOM\PHRWD FLOOR", r"GUEST\PBEDROOM"];
+        for ((left, right), value) in [(0., 4000.), (4200., 8000.)].into_iter().zip(names) {
+            add_poly(&mut doc, &rect(left, 0., right, 3000.), true, "WALL");
+            let at = Vector3::new((left + right) / 2., 1500., 0.);
+            let note = MText::with_value(value, at).with_height(200.);
+            doc.add_entity(EntityType::MText(Box::new(note))).unwrap();
+        }
+        let rooms = extract_virtual_rooms_from_doc_with_pack(
+            &doc, "bedrooms.dxf", "Model", false, None, None,
+        ).unwrap().virtual_rooms;
+        assert_eq!(rooms.len(), 2, "rooms={rooms:?}");
+        let mut names: Vec<_> = rooms.iter().map(|room| room.name.as_deref()).collect();
+        names.sort();
+        assert_eq!(names, [Some("GUEST\nBEDROOM"), Some("MASTER\nBEDROOM")]);
+    }
+
+    #[test]
+    fn long_instructions_do_not_take_the_room_name() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let rect = |l, b, r, t| [(l, b), (r, b), (r, t), (l, t)];
+        add_poly(&mut doc, &rect(0., 0., 6000., 5000.), true, "WALL");
+        add_poly(&mut doc, &rect(-200., -200., 6200., 5200.), true, "WALL");
+        for (value, at) in [
+            ("OFFICE", Vector3::new(800., 800., 0.)),
+            ("PROVIDE GRAB BARS AT EVERY TOILET", Vector3::new(3000., 2500., 0.)),
+        ] {
+            let text = Text::with_value(value.to_owned(), at).with_height(200.);
+            doc.add_entity(EntityType::Text(text)).unwrap();
+        }
+        let rooms = extract_virtual_rooms_from_doc(&doc, "notes.dxf", "Model", false, None)
+            .unwrap().virtual_rooms;
+        assert_eq!(rooms.len(), 1, "rooms={rooms:?}");
+        assert_eq!(rooms[0].name.as_deref(), Some("OFFICE"));
+    }
+
+    #[test]
+    fn crlf_annotations_name_rooms_with_line_feeds() {
+        for (text, name) in [
+            ("MASTER\r\nBEDROOM", "MASTER\nBEDROOM"),
+            ("CONFERENCE\r\nROOM\r\nHRWD FLOOR", "CONFERENCE\nROOM"),
+            ("MASTER\r\nBEDROOM\r\n", "MASTER\nBEDROOM"),
+            ("OFFICE\r\n", "OFFICE"),
+        ] {
+            let room = RoomText::new(text, None, [0., 0.]);
+            assert_eq!(room.name(), name, "{text:?}");
+            assert_eq!(room.name_score, 100, "{text:?}");
+            assert_eq!(room.text, text);
+        }
+        assert!(RoomText::new("OFFICE", None, [0., 0.]).name_line.is_none());
     }
 
     #[test]

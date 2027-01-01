@@ -7,13 +7,13 @@ mod tests {
     #[test]
     fn room_label_lines_use_strong_matches_without_promoting_notes() -> Result<(), String> {
         use super::super::room_label_candidate;
-        for label in ["WALK-IN\nCLOSET\nHRWD FLOOR", "CLOSET\n10.0 m²", "CLOSET\nOFFICE"] {
+        for label in ["CLOSET\nHRWD FLOOR", "CLOSET\n10.0 m²", "CLOSET\nOFFICE"] {
             for usage in [LabelUse::Name(None), LabelUse::PlanEvidence] {
                 assert_eq!(room_label_candidate(label, usage), ("CLOSET", 100));
             }
         }
+        assert_eq!(room_label_candidate("MECHANICAL EQUIPMENT ROOM", LabelUse::Name(None)).1, 100);
         for usage in [LabelUse::Name(None), LabelUse::PlanEvidence] {
-            assert_eq!(room_label_candidate("MECHANICAL EQUIPMENT ROOM", usage).1, 100);
             for label in ["厨房\n12.5 m²", "厨房\n水泥地面做法"] {
                 assert_eq!(room_label_candidate(label, usage), ("厨房", 100));
             }
@@ -75,7 +75,6 @@ mod tests {
                 ("ELEVATOR\nHRWD FLOOR", "ELEVATOR"),
                 ("CONF.\nHRWD FLOOR", "CONF."),
                 ("STAIRS\nHRWD FLOOR", "STAIRS"),
-                ("MASTER\nBEDROOM\nHRWD FLOOR", "BEDROOM"),
                 ("ROOM\n101", "ROOM"),
             ] {
                 assert_eq!(room_label_candidate(label, usage), (name, 100), "{label}");
@@ -104,10 +103,72 @@ mod tests {
                 assert!(note.chars().count() > 24, "{note}");
                 assert!(room_label_candidate(note, usage).1 < 0, "{note}");
             }
-            for label in ["MECHANICAL EQUIPMENT ROOM", "MECHANICAL EQUIPMENT ROOMS"] {
-                assert_eq!(room_label_candidate(label, usage), (label, 100));
+        }
+        // A long noun phrase can name a room, but never counts as wall evidence.
+        for label in [
+            "MECHANICAL EQUIPMENT ROOM",
+            "MECHANICAL EQUIPMENT ROOMS",
+            "MECHANICAL EQUIPMENT ROOM.",
+            "MEN'S AND WOMEN'S TOILETS",
+        ] {
+            assert!(label.chars().count() > 24, "{label}");
+            assert_eq!(room_label_candidate(label, LabelUse::Name(None)), (label, 100));
+            assert!(room_label_candidate(label, LabelUse::PlanEvidence).1 < 0, "{label}");
+            assert!(room_label_score(label, LabelUse::PlanEvidence) < 0, "{label}");
+        }
+    }
+
+    #[test]
+    fn long_instructions_ending_in_room_words_are_not_room_names_or_wall_evidence() {
+        use super::super::room_label_candidate;
+        for usage in [LabelUse::Name(None), LabelUse::PlanEvidence] {
+            for note in [
+                "PROVIDE GRAB BARS AT EVERY TOILET",
+                "WATERPROOFING REQUIRED AT ALL TOILETS",
+                "Install exhaust fan in each bathroom",
+                "MECHANICAL EQUIPMENT ROOM (TYP.)",
+                "ACOUSTIC CEILING PANELS THROUGHOUT THE OFFICE",
+                "NOTE:\nPROVIDE GRAB BARS AT EVERY TOILET",
+                "GRAB BARS AT\nEVERY TOILET",
+            ] {
+                assert!(room_label_candidate(note, usage).1 < 0, "{note}");
+            }
+            // A note on its own line neither names the room nor joins its name.
+            for (label, name) in [
+                ("OFFICE\nPROVIDE GRAB BARS AT EVERY TOILET", "OFFICE"),
+                ("TYP.\nTOILET", "TOILET"),
+                ("NOTE\nTOILET", "TOILET"),
+            ] {
+                assert_eq!(room_label_candidate(label, usage), (name, 100), "{label}");
             }
         }
+    }
+
+    #[test]
+    fn wrapped_qualifiers_stay_in_the_room_name() {
+        use super::super::room_label_candidate;
+        for usage in [LabelUse::Name(None), LabelUse::PlanEvidence] {
+            for (label, name) in [
+                ("MASTER\nBEDROOM", "MASTER\nBEDROOM"),
+                ("GUEST\nBEDROOM", "GUEST\nBEDROOM"),
+                ("MASTER\nBEDROOM\nHRWD FLOOR", "MASTER\nBEDROOM"),
+                ("WALK-IN\nCLOSET\nHRWD FLOOR", "WALK-IN\nCLOSET"),
+                ("MASTER\nBATH\nROOM", "MASTER\nBATH\nROOM"),
+                ("101\nMASTER\nBEDROOM", "MASTER\nBEDROOM"),
+                // Numbers, areas and attributes are not qualifiers.
+                ("101\nBEDROOM", "BEDROOM"),
+                ("12.5 m²\nBEDROOM", "BEDROOM"),
+                ("面积\n卧室", "卧室"),
+                // The joined name keeps the 24-character limit of a label.
+                ("EXECUTIVE LEADERSHIP\nOFFICE", "OFFICE"),
+            ] {
+                assert_eq!(room_label_candidate(label, usage), (name, 100), "{label}");
+            }
+        }
+        let pack = RulePack::from_toml_str("[takeoff.room_labels]\nexclude_regex = '^MASTER$'")
+            .expect("room label rules");
+        let name = LabelUse::Name(pack.takeoff.room_labels.as_ref());
+        assert_eq!(room_label_candidate("MASTER\nBEDROOM", name), ("BEDROOM", 100));
     }
 
     #[test]
