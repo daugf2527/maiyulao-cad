@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { applyTo, flip, grow, shift, turn } from '../../../../shared/matrix.ts'
-import { carryView, fitRect, fromScreen, matrixOnScreen, pinchView, sheetToWorld, toScreen, worldToSheet, zoomAt } from './view.ts'
+import { carryView, fitRect, fromScreen, matrixOnScreen, MIN_PINCH_GAP, pinchView, sheetToWorld, toScreen, worldToSheet, zoomAt } from './view.ts'
 
 const sheet = { bbox: [100, -50, 300, 50] as [number, number, number, number], width: 1200, height: 600 }
 const close = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-6, `${a} is not ${b}`)
@@ -39,6 +39,28 @@ test('what was between two fingers stays between them', () => {
   close(followed.y, 5)
   // Fingers less than a pixel apart still zoom by how much their distance changed.
   close(pinchView(view, [{ x: 5, y: 5 }, { x: 5.5, y: 5 }], [{ x: 5, y: 5 }, { x: 6, y: 5 }], [0.1, 100]).k, 4)
+})
+
+test('touches that nearly meet do not zoom by a huge step, and a pinch through them comes back', () => {
+  const view = { x: 10, y: 20, k: 2 }
+  const wide: [number, number] = [1e-6, 1e6]
+  const apart = (d: number): [{ x: number; y: number }, { x: number; y: number }] => [{ x: 50, y: 50 }, { x: 50 + d, y: 50 }]
+  assert.equal(MIN_PINCH_GAP, 0.5)
+  // Closing to a tenth of a pixel zooms out only as far as the floor, not to a five-hundredth.
+  close(pinchView(view, apart(100), apart(0.1), wide).k, (2 * 0.5) / 100)
+  // Opening from a tenth of a pixel zooms in by at most the distance over the floor, not by a thousand.
+  close(pinchView(view, apart(0.1), apart(100), wide).k, (2 * 100) / 0.5)
+  // Below the floor the distance no longer counts, but the place between the touches still follows them.
+  const inside = pinchView(view, apart(0.1), [{ x: 80, y: 60 }, { x: 80.3, y: 60 }], wide)
+  assert.equal(inside.k, 2)
+  const followed = toScreen(inside, fromScreen(view, { x: 50.05, y: 50 }))
+  close(followed.x, 80.15)
+  close(followed.y, 60)
+  // Frame by frame, a pinch that passes through nearly meeting touches ends at the zoom its ends give.
+  const frames = [100, 3, 0.4, 0.05, 0.2, 7, 100, 250].map(apart)
+  let through = view
+  for (let i = 1; i < frames.length; i++) through = pinchView(through, frames[i - 1], frames[i], wide)
+  close(through.k, (2 * 250) / 100)
 })
 
 test('fit centres the drawing', () => {
