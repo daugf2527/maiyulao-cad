@@ -228,8 +228,9 @@ pub(super) fn dimension(
                 return Err("angular requires non-collinear rays".into());
             }
             // The arc point (DXF group 10) picks the sector, the reflex one
-            // included; without one the arc sits `offset` out on the bisector
-            // of the smaller sector.
+            // included, and `offset` is then ignored as for linear and
+            // aligned dimensions; without one the arc sits `offset` out on
+            // the bisector of the smaller sector.
             let minor_bisector = (u + w).normalize();
             let arc = dim_line_point.map_or(v + minor_bisector * offset, point);
             let radius = (arc - v).length();
@@ -344,12 +345,20 @@ pub(super) fn dimension(
 /// more than half a turn when `arc` lies outside the smaller sector. This is
 /// the sector the native exploder draws the arc in (`AngularFrame::of_points`),
 /// so the stored measurement and the drawn arc agree.
+///
+/// An arc point on either ray belongs to the sector counter-clockwise from
+/// `a` to `b`, as in `AngularFrame::of_points` and in acadrust's
+/// `DimensionAngular3Pt::measurement_radians` reading the file back, so a
+/// decompiled angle whose arc point was snapped onto a line replays as the
+/// same sector. The rays are normalized before `atan2` exactly as
+/// `of_points` does, so the choice near a ray rounds the way the drawn arc
+/// does.
 fn angular_sector(v: Vector3, a: Vector3, b: Vector3, arc: Vector3) -> (Vector3, Vector3, f64) {
     use std::f64::consts::TAU;
-    let angle = |p: Vector3| (p.y - v.y).atan2(p.x - v.x);
-    let start = angle(a);
-    let between = (angle(b) - start).rem_euclid(TAU);
-    if (angle(arc) - start).rem_euclid(TAU) <= between {
+    let angle = |p: Vector3| p.y.atan2(p.x);
+    let start = angle((a - v).normalize());
+    let between = (angle((b - v).normalize()) - start).rem_euclid(TAU);
+    if (angle(arc - v) - start).rem_euclid(TAU) <= between {
         (a, b, between)
     } else {
         (b, a, TAU - between)
@@ -1315,6 +1324,14 @@ mod tests {
             ("reflex across +X", at(350.0), at(20.0), at(180.0), 330f64.to_radians()),
             ("minor across +X", at(350.0), at(20.0), at(5.0), 30f64.to_radians()),
             ("near a full turn", at(0.0), at(1.0), at(180.0), 359f64.to_radians()),
+            // An arc point on a ray: the sector counter-clockwise from
+            // `from` to `to`, whichever ray it is on and however wide.
+            ("on from, minor", [100.0, 0.0], [0.0, 100.0], [50.0, 0.0], 0.5 * PI),
+            ("on to, minor", [100.0, 0.0], [0.0, 100.0], [0.0, 50.0], 0.5 * PI),
+            ("on from, reflex", [0.0, 100.0], [100.0, 0.0], [0.0, 50.0], 1.5 * PI),
+            ("on to, reflex", [0.0, 100.0], [100.0, 0.0], [50.0, 0.0], 1.5 * PI),
+            ("on from, diagonal", [100.0, 100.0], [-100.0, 100.0], [30.0, 30.0], 0.5 * PI),
+            ("on to, diagonal reflex", [-100.0, 100.0], [100.0, 100.0], [30.0, 30.0], 1.5 * PI),
         ];
         for (case, from, to, arc, sweep) in cases {
             let mut doc = scaled_doc(1.0);

@@ -174,7 +174,7 @@ fn build(
     check(r)?;
     if r.rotation_deg.is_some() || r.dim_line_point.is_some() || r.ext_line_rotation_deg.is_some() {
         return Err(CadError::invalid_args(
-            "rotation_deg, dim_line_point and ext_line_rotation_deg are for linear and aligned dimensions",
+            "rotation_deg and ext_line_rotation_deg are for linear dimensions, dim_line_point for linear, aligned and angular dimensions",
         ));
     }
     // Both classes are new in AutoCAD 2004.
