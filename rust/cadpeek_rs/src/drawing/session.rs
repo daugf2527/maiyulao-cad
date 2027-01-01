@@ -1031,9 +1031,12 @@ impl NativeDrawingBuilder {
 
     pub(crate) fn push_ops(
         &mut self,
-        ops: Vec<Value>,
+        mut ops: Vec<Value>,
         lines: Option<&Value>,
     ) -> Result<usize, String> {
+        // Rename aliases now, like `push_chunk_from`: the default dimension height reads the raw
+        // fields of the `add` operations before `save` runs them.
+        ops.iter_mut().for_each(super::field_aliases::normalize);
         // A script adds an object as an operation when it reads the result of an edit written
         // before it (#1349). Such an object is bounded like the objects of `push_chunk_from`.
         let (mut edits, mut objects) = (0usize, 0usize);
@@ -1145,9 +1148,12 @@ impl NativeDrawingBuilder {
 
     fn init_standard_dim_style(&mut self) -> Result<(), String> {
         let explicit = self.dimension_height.is_some();
-        let h = self
-            .dimension_height
-            .unwrap_or_else(|| settings::infer_dimension_height(&self.deferred));
+        // A dimension written after an edit is an `add` operation, not a deferred item (#1349).
+        let h = self.dimension_height.unwrap_or_else(|| {
+            settings::infer_dimension_height(
+                self.deferred.iter().chain(settings::add_operations(&self.operations)),
+            )
+        });
         if crate::cad_trace::is_enabled() {
             crate::cad_trace::emit(
                 "draw.session.dim_style",
@@ -1681,7 +1687,41 @@ mod tests {
         .unwrap();
         // The line is written at once; the dimension is deferred and sets the default height.
         assert_eq!((b.immediate_count, b.deferred.len()), (1, 1));
-        assert_eq!(settings::infer_dimension_height(&b.deferred), 10.0);
+        assert_eq!(settings::infer_dimension_height(b.deferred.iter()), 10.0);
+    }
+
+    /// #1349: a dimension written after an edit is an `add` operation. It sizes the default
+    /// label like a deferred dimension, with its aliases renamed, and edits are not read.
+    #[test]
+    fn add_operations_size_the_default_dimension_height() {
+        let dimtxt = |deferred: Vec<Value>, ops: Vec<Value>| {
+            let mut opts = Map::new();
+            opts.insert("units".into(), json!("mm"));
+            let mut b = NativeDrawingBuilder::new(&opts).unwrap();
+            b.push_chunk(
+                std::iter::once(json!({"type": "line", "id": "wall", "from": [0.0, 0.0], "to": [5000.0, 0.0]}))
+                    .chain(deferred)
+                    .collect(),
+            )
+            .unwrap();
+            b.push_ops(ops, None).unwrap();
+            b.init_standard_dim_style().unwrap();
+            let style = b.doc.dim_styles.get("Standard").unwrap();
+            (style.dimtxt, style.dimcen)
+        };
+        let edit = json!({"op": "offset", "target": "wall", "distance": 5.0, "side": "left"});
+        let after = |span: f64| {
+            json!({"op": "add", "type": "dimension", "axis": "x", "start": [0.0, 0.0], "end": [span, 0.0]})
+        };
+        let before = |span: f64| json!({"type": "dimension", "axis": "x", "from": [0.0, 0.0], "to": [span, 0.0]});
+        let h = 4800.0 / 24.0;
+        assert_eq!(dimtxt(vec![], vec![edit.clone(), after(4800.0)]), (h, h * settings::CENTER_MARK_PER_HEIGHT));
+        assert_eq!(dimtxt(vec![before(4800.0)], vec![]), dimtxt(vec![], vec![edit.clone(), after(4800.0)]));
+        // The shortest span wins whichever side of the edit it is written on.
+        assert_eq!(dimtxt(vec![before(4800.0)], vec![edit.clone(), after(2400.0)]).0, 100.0);
+        assert_eq!(dimtxt(vec![before(2400.0)], vec![edit.clone(), after(4800.0)]).0, 100.0);
+        // Only edits: nothing to size from, so the default stays.
+        assert_eq!(dimtxt(vec![], vec![edit]).0, 2.5);
     }
 
     #[test]

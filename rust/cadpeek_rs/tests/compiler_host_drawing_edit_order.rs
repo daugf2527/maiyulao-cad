@@ -293,3 +293,48 @@ return { refused: refused, c: blocks.filter((b) => b.name === "C").map((b) => b.
     assert_eq!(got["c"], json!([["line", "dimension"]]));
 }
 
+/// DIMTXT and DIMCEN of the Standard style of a saved DXF.
+fn standard_sizes(path: &Path) -> (f64, f64) {
+    let doc = acadrust::DxfReader::from_file(path).expect("open dxf").read().expect("read dxf");
+    let style = doc.dim_styles.get("Standard").expect("Standard");
+    (style.dimtxt, style.dimcen)
+}
+
+#[test]
+fn a_dimension_after_an_edit_sizes_the_default_label_like_one_without_the_edit() {
+    // No dimension_height: the label is 1/24 of the shortest numeric span. A dimension written
+    // after an edit is an `add` operation and must count, in the session and in the spec.
+    let ws = workspace();
+    run(
+        ws.path(),
+        r#"
+const build = (edit, before) => {
+  const d = wall();
+  d.addLine([50, -10], [50, 10], { id: "cut" });
+  if (before) d.linearDim([0, 0], [4800, 0], { axis: "x", offset: -10 });
+  if (edit) d.trim("wall", "cut", [80, 0]);
+  if (before) d.add({ type: "dimension", axis: "x", start: [0, 0], end: [2400, 0], offset: -20 });
+  else d.linearDim([0, 0], [4800, 0], { axis: "x", offset: -10 });
+  return d;
+};
+for (const before of [false, true]) {
+  for (const edit of [false, true]) {
+    const name = (before ? "before" : "after") + (edit ? "-edit" : "-plain") + ".dxf";
+    build(edit, before).save("session-" + name);
+    cad.create(build(edit, before).toSpec(), "spec-" + name);
+  }
+}
+return true;
+"#,
+    );
+    // Only a dimension after the edit: 4800 / 24. One before (4800) and a shorter one after (2400,
+    // given as `start`/`end`): 2400 / 24. DIMCEN follows DIMTXT.
+    for (case, h) in [("after", 200.0), ("before", 100.0)] {
+        for path in ["session", "spec"] {
+            for mode in ["plain", "edit"] {
+                let file = format!("{path}-{case}-{mode}.dxf");
+                assert_eq!(standard_sizes(&ws.path().join(&file)), (h, h * 0.5), "{file}");
+            }
+        }
+    }
+}
