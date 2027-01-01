@@ -1786,6 +1786,7 @@ mod tests {
                 raw_name: "Model".to_string(),
                 entities: 100,
                 annotations: 10,
+                direct_texts: 4,
                 direct_native_tables: 0,
                 block_handle: Handle::NULL,
             },
@@ -1794,6 +1795,7 @@ mod tests {
                 raw_name: "Sheet1".to_string(),
                 entities: 25,
                 annotations: 8,
+                direct_texts: 3,
                 direct_native_tables: 1,
                 block_handle: Handle::NULL,
             },
@@ -1802,6 +1804,7 @@ mod tests {
                 raw_name: "Empty".to_string(),
                 entities: 0,
                 annotations: 0,
+                direct_texts: 0,
                 direct_native_tables: 0,
                 block_handle: Handle::NULL,
             },
@@ -1811,6 +1814,7 @@ mod tests {
         assert_eq!(rich[0].name, "Sheet1");
         assert_eq!(other.len(), 1);
         assert_eq!(other[0].name, "Sheet1");
+        assert_eq!(other[0].texts, 3);
         assert_eq!(other[0].hint, "Re-run with --layout \"Sheet1\"");
     }
 }
