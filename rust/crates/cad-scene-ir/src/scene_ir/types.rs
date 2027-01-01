@@ -1387,6 +1387,7 @@ pub struct NormalizedScene {
     pub missing_xrefs_count: usize,
     pub missing_xref_blocks: Vec<String>,
     pub unresolved_blocks: cad_kernel::expander::UnresolvedBlocks,
+    pub(super) view_inputs: model_vp_cache::ViewInputGates,
     pub(super) xref_issues: Vec<XrefIssue>,
     pub occluded_entities_count: usize,
     pub include_hidden_layers: bool,
