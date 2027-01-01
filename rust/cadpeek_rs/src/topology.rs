@@ -828,7 +828,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     }
 
     // Multi-scale dimension clustering (shared deterministic consensus, fixes #1626 & precision).
-    let clusters = crate::scale_consensus::cluster_scale_ratios(&dim_ratios, 0.03);
+    let clusters = crate::scale_consensus::cluster_scale_ratios(&dim_ratios);
     let inferred_scale = clusters.first().map(|c| c.0);
     let inferred_scale_unavailable_reason = if inferred_scale.is_some() {
         None

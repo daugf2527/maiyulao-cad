@@ -1540,7 +1540,7 @@ fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
             ratios.push(r);
         }
     }
-    crate::scale_consensus::cluster_scale_ratios(&ratios, 0.02)
+    crate::scale_consensus::cluster_scale_ratios(&ratios)
         .first()
         .map(|(s, _)| *s)
 }
