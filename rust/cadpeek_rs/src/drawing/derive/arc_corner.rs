@@ -234,7 +234,11 @@ impl Pair {
                 m.max(center.x.abs()).max(center.y.abs()).max(*radius)
             }
         });
-        let resolution = EPS * local_max;
+        // Local solver tolerance plus the tight 2-ULP IEEE-754 input-quantization bound for
+        // world coordinates shifted to `origin` (64x tighter than `EPS * world_max`), so sub-ULP
+        // rotated tangencies at `[1e5, -3e4]` stay recognized without swallowing `1e-7` gaps at `1e7`.
+        let input_quant = 2. * f64::EPSILON * origin.x.abs().max(origin.y.abs());
+        let resolution = (EPS * local_max).max(input_quant);
         let mut pair = Self { supports, picks, resolution, meets: vec![] };
         pair.meets = pair.find_meets()?;
         Ok((pair, origin))
