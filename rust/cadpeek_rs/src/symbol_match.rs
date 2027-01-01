@@ -702,6 +702,18 @@ fn ranked_matches(
     )
 }
 
+pub(crate) enum MatchRequest<'a> {
+    Example(MatchOptions<'a>),
+    Takeoff(MatchOptions<'a>),
+}
+
+// Explicit geometry callers still use sampled envelopes for cross-template suppression.
+impl<'a> From<MatchOptions<'a>> for MatchRequest<'a> {
+    fn from(opts: MatchOptions<'a>) -> Self {
+        Self::Takeoff(opts)
+    }
+}
+
 /// Match a template specified by `sample_bbox` directly against a pre-indexed [`SceneGeomIndex`].
 pub(crate) fn match_bbox_in_index(
     index: &SceneGeomIndex,
@@ -736,19 +748,24 @@ pub(crate) fn match_bbox_in_index(
         .filter(|c| circ_inside_bbox(c, sb, pad))
         .collect();
     let budget = MatchWorkBudget::default();
-    match_template_from_geoms_with_budget(index, sb, tpl_segs, tpl_circs, opts, &budget)
+    let request = MatchRequest::Example(opts);
+    match_template_from_geoms_with_budget(index, sb, tpl_segs, tpl_circs, request, &budget)
 }
 
 /// Core geometric template matcher operating on explicit template geometry `(tpl_segs, tpl_circs)`
 /// against a pre-indexed [`SceneGeomIndex`] with an explicit shared lock-free [`MatchWorkBudget`].
-pub(crate) fn match_template_from_geoms_with_budget(
+pub(crate) fn match_template_from_geoms_with_budget<'a>(
     index: &SceneGeomIndex,
     sample_bbox: [f64; 4],
     mut tpl_segs: Vec<Seg2>,
     mut tpl_circs: Vec<Circ2>,
-    opts: MatchOptions<'_>,
+    request: impl Into<MatchRequest<'a>>,
     budget: &MatchWorkBudget,
 ) -> Result<SymbolMatchOutcome, CadError> {
+    let (opts, report_geometry) = match request.into() {
+        MatchRequest::Example(opts) => (opts, true),
+        MatchRequest::Takeoff(opts) => (opts, false),
+    };
     let sb = [
         sample_bbox[0].min(sample_bbox[2]),
         sample_bbox[1].min(sample_bbox[3]),
@@ -1006,7 +1023,7 @@ pub(crate) fn match_template_from_geoms_with_budget(
     false
     };
     // Score every hypothesis via symmetric nearest-neighbor verification
-    let mut raw_matches: Vec<SymbolMatchItem> = Vec::new();
+    let mut raw_matches = Vec::new();
     for sim in hypotheses {
         if !budget.try_consume(8) {
             capped = true;
@@ -1015,7 +1032,7 @@ pub(crate) fn match_template_from_geoms_with_budget(
         let tol = (tpl_diag * sim.scale * 0.055).max(1e-3);
         let tol_sq = tol * tol;
 
-        // Compute transformed tight bounding box
+        // Sample envelope for scoring and suppression only.
         let mut bx0 = f64::INFINITY;
         let mut by0 = f64::INFINITY;
         let mut bx1 = f64::NEG_INFINITY;
@@ -1226,7 +1243,7 @@ pub(crate) fn match_template_from_geoms_with_budget(
         }
 
         let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
-        raw_matches.push(SymbolMatchItem {
+        let item = SymbolMatchItem {
             index: 0,
             center: [r3(center[0]), r3(center[1])],
             bbox: [r3(bx0), r3(by0), r3(bx1), r3(by1)],
@@ -1240,38 +1257,21 @@ pub(crate) fn match_template_from_geoms_with_budget(
             in_legend,
             source_handles: handle_set.into_iter().collect(),
             source_layers: layer_set.into_iter().collect(),
-        });
+        };
+        // Sampling may miss circle extrema or skip a segment endpoint. Use the
+        // unrounded transform, not the rounded scale and angle in the response.
+        let reported = if report_geometry {
+            compute_geom_bbox(&mapped_segs, &mapped_circs)
+                .map(|bbox| bbox.map(r3))
+                .filter(|bbox| bbox.iter().all(|v| v.is_finite()))
+                .unwrap_or(item.bbox)
+        } else {
+            item.bbox
+        };
+        raw_matches.push((item, reported));
     }
 
-    // Sort highest score first (tie-break: non-mirrored & closest to 0° rotation)
-    raw_matches.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.mirrored.cmp(&b.mirrored))
-            .then_with(|| a.rotation_deg.total_cmp(&b.rotation_deg))
-    });
-
-    // Non-Maximum Suppression (NMS)
-    let mut kept: Vec<SymbolMatchItem> = Vec::new();
-    for m in raw_matches {
-        let diag_m = (m.bbox[2] - m.bbox[0]).hypot(m.bbox[3] - m.bbox[1]).max(1e-6);
-        let suppressed = kept.iter().any(|k| {
-            let d = (m.center[0] - k.center[0]).hypot(m.center[1] - k.center[1]);
-            d < diag_m * 0.45 || bbox_iou(m.bbox, k.bbox) > 0.35
-        });
-        if !suppressed {
-            kept.push(m);
-        }
-    }
-
-    // Deterministic ordering after NMS: score desc, center_x asc, center_y asc (#5.20).
-    kept.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.center[0].total_cmp(&b.center[0]))
-            .then_with(|| a.center[1].total_cmp(&b.center[1]))
-    });
-
+    let kept = suppress_overlapping_matches(raw_matches);
     let total_matches = kept.len();
     let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
     Ok(SymbolMatchOutcome {
@@ -1294,6 +1294,44 @@ pub(crate) fn match_template_from_geoms_with_budget(
         degraded_reasons: if capped { vec!["hypothesis_cap_reached"] } else { Vec::new() },
         matches: kept,
     })
+}
+
+fn suppress_overlapping_matches(
+    mut raw_matches: Vec<(SymbolMatchItem, [f64; 4])>,
+) -> Vec<SymbolMatchItem> {
+    // Sort highest score first (tie-break: non-mirrored & closest to 0° rotation)
+    raw_matches.sort_by(|(a, _), (b, _)| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.mirrored.cmp(&b.mirrored))
+            .then_with(|| a.rotation_deg.total_cmp(&b.rotation_deg))
+    });
+
+    // Non-Maximum Suppression (NMS)
+    let mut kept: Vec<(SymbolMatchItem, [f64; 4])> = Vec::new();
+    for (m, reported) in raw_matches {
+        let diag_m = (m.bbox[2] - m.bbox[0]).hypot(m.bbox[3] - m.bbox[1]).max(1e-6);
+        let suppressed = kept.iter().any(|(k, _)| {
+            let d = (m.center[0] - k.center[0]).hypot(m.center[1] - k.center[1]);
+            d < diag_m * 0.45 || bbox_iou(m.bbox, k.bbox) > 0.35
+        });
+        if !suppressed {
+            kept.push((m, reported));
+        }
+    }
+    let mut kept: Vec<_> = kept.into_iter().map(|(mut item, reported)| {
+        item.bbox = reported;
+        item
+    }).collect();
+
+    // Deterministic ordering after NMS: score desc, center_x asc, center_y asc (#5.20).
+    kept.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.center[0].total_cmp(&b.center[0]))
+            .then_with(|| a.center[1].total_cmp(&b.center[1]))
+    });
+    kept
 }
 
 /// Top-level file entrypoint for geometric template matching (`match-symbol` / `query --like-bbox`).
@@ -1525,6 +1563,30 @@ mod tests {
         assert_eq!(last.next_offset, None);
         assert!(last.outcome.truncated);
         assert_eq!(last.outcome.degraded_reasons, ["hypothesis_cap_reached"]);
+    }
+
+    #[test]
+    fn example_bounds_cover_circle_extrema_without_changing_suppression() {
+        let mut doc = CadDocument::new();
+        for i in 0..6 {
+            let x = f64::from(i) * 30.;
+            // The second row lies just outside the sampled suppression distance.
+            for (cx, cy) in [(x, 0.), (x, 77.025), (800., x)] {
+                let circle = Circle::from_coords(cx, cy, 0., 10.);
+                doc.add_entity(EntityType::Circle(circle)).unwrap();
+            }
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let hits = match_symbol_in_ir(
+            &ir, [-11., -11., 161., 11.], 0.99, false, false, &[], 0,
+        ).unwrap();
+        assert_eq!(hits.total_matches, 3);
+        assert!(hits.matches.iter().all(|m| m.score == 1. && m.scale == 1.));
+        // Thirty samples per circle miss the two extrema perpendicular to the row.
+        assert_eq!(hits.matches[0].bbox, [-10., -10., 160., 10.]);
+        assert_eq!(hits.matches[1].bbox, [-10., 67.025, 160., 87.025]);
+        assert_eq!(hits.matches[2].bbox, [790., -10., 810., 160.]);
     }
 
     #[test]
