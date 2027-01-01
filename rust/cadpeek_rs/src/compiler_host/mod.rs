@@ -4895,13 +4895,17 @@ d.save("nested_replay.dwg");
 const rd = cad.open("nested_replay.dwg", {{ layout: "Model", auto_rotate: false }});
 const ins = rd.inserts();
 const parentIns = ins.find(i => i.block === "PARENT");
+const childKept = rd.decompile().code.includes('b.insert("CHILD"');
 rd.close();
-return {{ count: ins.length, attrs: parentIns ? parentIns.attrs : null }};"#
+return {{ count: ins.length, attrs: parentIns ? parentIns.attrs : null, childKept }};"#
             ),
             &opts,
         )
         .unwrap_or_else(|e| panic!("nested replay failed: {e}\nCODE:\n{ncode}"));
-        assert_eq!(nested_rep["result"]["count"], json!(2), "{nested_rep}");
+        // `inserts()` lists the top-level PARENT only; the CHILD nested in its definition
+        // survives the round trip inside the block, not as a reference of the layout (#1334).
+        assert_eq!(nested_rep["result"]["count"], json!(1), "{nested_rep}");
+        assert_eq!(nested_rep["result"]["childKept"], json!(true), "{nested_rep}");
         assert_eq!(nested_rep["result"]["attrs"]["TAG1"], json!("HELLO"), "{nested_rep}");
         let _ = std::fs::remove_dir_all(&dir);
     }

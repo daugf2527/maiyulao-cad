@@ -131,7 +131,7 @@ pub fn extrusion_thickness(e: &EntityType) -> f64 {
 
 pub use cad_kernel::dxftype_name;
 
-pub(crate) fn model_block_handle(doc: &CadDocument) -> Option<Handle> {
+pub fn model_block_handle(doc: &CadDocument) -> Option<Handle> {
     doc.block_records.get("*Model_Space").map(|br| br.handle)
 }
 
