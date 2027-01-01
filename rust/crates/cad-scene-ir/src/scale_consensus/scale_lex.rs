@@ -197,7 +197,7 @@ pub(super) fn printed_ratios(s: &str) -> impl Iterator<Item = PrintedRatio<'_>> 
             || numerator.len() > 5
             || denominator.len() > 5
             || chained
-            || (!comma_listed && decimal_or_grouped_numerator(before))
+            || decimal_or_grouped_numerator(before)
             || signed(before)
             || fraction_numerator(before)
             || after.starts_with(SLASHES)
@@ -261,10 +261,14 @@ fn decimal_or_grouped_tail(after: &str) -> bool {
 }
 
 /// Reject decimal or locale-grouped numerators (`1,2:1`, `1.2:1`, `1,000:1`, `.5:1`, `,5:1`,
-/// `1:50.20:10`) without discarding abbreviations/labels (`No.1:50`, `SCALE,1:50`). This also
-/// returns true for the second ratio of a comma list (`1:50,1:50`); [`printed_ratios`] exempts
-/// that case through [`after_comma_ratio`] before using this result.
+/// `1:50.20:10`) without discarding abbreviations/labels (`No.1:50`, `SCALE,1:50`) or the next
+/// item of a ratio list (`1:50,1:50`, `1:50 , 20:10`, `1：50，20：10`): a comma right after a
+/// complete ratio is a list separator, never a decimal or thousands mark, so this function
+/// settles that case itself and callers need no separate exemption.
 fn decimal_or_grouped_numerator(before: &str) -> bool {
+    if after_comma_ratio(before) {
+        return false;
+    }
     if let Some(head) = before.strip_suffix('.') {
         let prev_digits = head.trim_end_matches(is_digit);
         return prev_digits.len() < head.len()
@@ -486,4 +490,36 @@ fn imperial_at(s: &str, start: usize) -> Option<(ImperialCaps<'_>, usize)> {
     let span = |(a, b): (usize, usize)| &s[a..b];
     let caps = (whole.get().map(span), span(num.get()), den.get().map(span), span(feet.get()));
     Some((caps, end.get()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimal_or_grouped_numerator_exempts_ratio_list_items_on_its_own() {
+        // The slice before the next list item: a comma (ASCII or full-width, spaced or not)
+        // right after a complete ratio separates the list.
+        let listed = ["1:50,", "1:50 ,", "1:50, ", "SCALE 1:50,", "1\u{ff1a}50\u{ff0c}", "1:50 \u{ff0c} "];
+        for before in listed {
+            assert!(!decimal_or_grouped_numerator(before), "{before:?}");
+        }
+        // Decimal or locale-grouped numerators still reject (`1,2:1`, `,5:1`, `1.2:1`, `.5:1`,
+        // `1:50.20:10`).
+        for before in ["SCALE 1,", "SCALE ,", "1.", "SCALE .", "1:50."] {
+            assert!(decimal_or_grouped_numerator(before), "{before:?}");
+        }
+        // Labels and abbreviations are not numbers (`No.1:50`, `SCALE,1:50`).
+        for before in ["No.", "SCALE,", "SCALE ", ""] {
+            assert!(!decimal_or_grouped_numerator(before), "{before:?}");
+        }
+    }
+
+    #[test]
+    fn printed_ratios_mark_list_items_listed_and_votable() {
+        let flags = |s: &str| printed_ratios(s).map(|r| (r.fragment, r.comma_listed)).collect::<Vec<_>>();
+        assert_eq!(flags("SCALE 1:50,1:50"), vec![(false, false), (false, true)]);
+        assert_eq!(flags("SCALE 1:50 \u{ff0c} 20:10"), vec![(false, false), (false, true)]);
+        assert_eq!(flags("SCALE 1,2:1"), vec![(true, false)]);
+    }
 }

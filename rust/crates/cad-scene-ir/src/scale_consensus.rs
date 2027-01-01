@@ -2030,6 +2030,18 @@ mod tests {
             assert_eq!(resolve(label), (None, "uncalibrated"), "{label}");
         }
         assert_eq!(resolve("比例 1:50   日期，12:30"), (Some(50.0), "printed_scale"));
+        // A time listed after the scale with a comma joins the tagged list, so the PDF path
+        // abstains instead of calibrating. Full-width `，` behaves like the ASCII `, ` that main
+        // already treated this way (on main `比例 1:50，12:30` still calibrated to 1:50); only a
+        // plain space keeps the time out of the list.
+        for text in ["比例 1:50，12:30", "比例 1:50 ， 12:30", "比例 1:50, 12:30", "比例 1:50,12:30"] {
+            assert_eq!(resolve(text), (None, "multi_scale_pdf_uncalibrated"), "{text}");
+        }
+        assert_eq!(resolve("比例 1:50 12:30"), (Some(50.0), "printed_scale"));
+        // Drawing-text evidence never reads enlargements, so the listed time stays out there.
+        let mut ratios = Vec::new();
+        extract_printed_scale_ratios("比例 1:50，12:30", &mut ratios);
+        assert_eq!(ratios, vec![50.0]);
     }
 
     #[test]
