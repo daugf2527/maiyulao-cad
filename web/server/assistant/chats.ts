@@ -216,7 +216,7 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { turn: id, after, questio
   const begin: Begin = (about) => {
     const id = ++steps
     send({ type: 'step', step: { id, ...about } })
-    return (failed) => send({ type: 'step-end', id, failed })
+    return (failed, shown) => send({ type: 'step-end', id, failed, ...(shown && { shown }) })
   }
   const over = new AbortController()
   const person = personFor(chat, search, AbortSignal.any([signal, over.signal]), send)
