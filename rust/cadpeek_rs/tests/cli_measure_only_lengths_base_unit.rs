@@ -7,6 +7,8 @@
 //! claims "no calibrated dimensions" while recommending a unit that inflates the 24 m² room.
 //! A truly uncalibrated unitless sheet (`06_nts_uncalibrated_trap.dxf`) must still be asked,
 //! and `--only blocks` / `--only layer-areas` resolve no scale and stay as they were.
+//! The default `measure`, `--loops` and `--layout all` report the same calibrated scale, so
+//! they must not ask either (#1312).
 use serde_json::Value;
 
 pub mod support;
@@ -122,16 +124,52 @@ fn blocks_and_layer_areas_only_modes_carry_no_calibration_hint() {
     }
 }
 
+/// Full-measure modes that resolve a scale and finalize with the `base_unit` question.
+const FULL_MODES: [&[&str]; 3] = [&[], &["--loops"], &["--layout", "all"]];
+
+/// The single-layout body, or the first layout of a `--layout all` response.
+fn scale_body(out: &Value) -> &Value {
+    out["layouts_data"].get(0).unwrap_or(out)
+}
+
 #[test]
-fn full_measure_scale_and_area_are_unchanged_by_the_elicitation_hint() {
-    let out = measure(CALIBRATED, &[]);
-    assert_eq!(out["scale_source"], "dimlfac×area_label_corroborated", "{out}");
-    assert!(
-        (out["meters_per_scaled_unit"].as_f64().expect("scale") - 0.01).abs() <= 1e-12,
-        "{out}"
-    );
-    assert!(
-        (out["total_net_area_m2"].as_f64().expect("area") - 24.0).abs() <= 1e-9,
-        "{out}"
-    );
+fn full_measure_of_a_calibrated_unitless_drawing_is_not_asked_for_base_unit() {
+    for args in FULL_MODES {
+        let out = measure(CALIBRATED, args);
+        let body = scale_body(&out);
+        // The hint changes no reported figure: same scale, same source, same 24 m².
+        assert_eq!(body["scale_source"], "dimlfac×area_label_corroborated", "{args:?}: {out}");
+        assert!(
+            (body["meters_per_scaled_unit"].as_f64().expect("scale") - 0.01).abs() <= 1e-12,
+            "{args:?}: {out}"
+        );
+        assert!(
+            (body["total_net_area_m2"].as_f64().expect("area") - 24.0).abs() <= 1e-9,
+            "{args:?}: {out}"
+        );
+        assert!(
+            !question_ids(&out).iter().any(|id| id == "base_unit"),
+            "{args:?}: a response that reports a calibrated scale must not ask for the base unit: {out}"
+        );
+        assert!(out.get("calibrated_m_per_unit").is_none(), "{args:?}: {out}");
+    }
+}
+
+#[test]
+fn full_measure_of_an_uncalibrated_unitless_drawing_is_still_asked_for_base_unit() {
+    for args in FULL_MODES {
+        let out = measure(UNCALIBRATED, args);
+        assert!(scale_body(&out)["meters_per_scaled_unit"].is_null(), "{args:?}: {out}");
+        assert!(
+            question_ids(&out).iter().any(|id| id == "base_unit"),
+            "{args:?}: an uncalibrated $INSUNITS=0 drawing still needs its base unit: {out}"
+        );
+    }
+}
+
+#[test]
+fn a_manual_unit_on_full_measure_is_not_drawing_evidence() {
+    let out = measure(CALIBRATED, &["--unit", "mm"]);
+    assert_eq!(out["scale_source"], "explicit_override", "{out}");
+    assert!(question_ids(&out).iter().any(|id| id == "base_unit"), "{out}");
 }

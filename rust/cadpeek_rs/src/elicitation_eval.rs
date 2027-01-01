@@ -170,7 +170,7 @@ impl SceneSummarySignals {
             file_path,
             Some(&res.active_layout),
             Some(&res.units.name),
-            None,
+            res.calibrated_m_per_unit(),
         )
     }
 
@@ -180,7 +180,10 @@ impl SceneSummarySignals {
             file_path,
             Some(&res.active_layout),
             Some(&res.units.name),
-            None,
+            crate::measure_search::drawing_calibrated_m_per_unit(
+                res.meters_per_scaled_unit,
+                &res.scale_source,
+            ),
         )
     }
 

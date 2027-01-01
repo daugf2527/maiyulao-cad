@@ -115,21 +115,39 @@ pub struct MeasureOnlyOutput {
     pub detail: MeasureOnlyDetail,
 }
 
+/// Metres per CAD unit a measure resolved from *drawing evidence*, given the
+/// `meters_per_scaled_unit` / `scale_source` pair every measure projection reports.
+///
+/// Drawing evidence is the header unit or a `DIMLFAC` corroborated by a unit note, an area
+/// label or a graphic scale bar. A manual `--unit`/`--scale` override (`explicit_override`)
+/// is the caller's guess, and an uncalibrated sheet (or PaperSpace, which reports no scale)
+/// has none, so neither answers the `base_unit` question (#1312/#1320).
+pub fn drawing_calibrated_m_per_unit(
+    meters_per_scaled_unit: Option<f64>,
+    scale_source: &str,
+) -> Option<f64> {
+    meters_per_scaled_unit
+        .filter(|m| m.is_finite() && *m > 0.0)
+        .filter(|_| scale_source != "explicit_override")
+}
+
 impl MeasureOnlyOutput {
-    /// Metres per CAD unit this projection calibrated from *drawing evidence*, if any.
-    ///
-    /// Only `--only lengths` resolves a scale, and only when it came from the drawing — a
-    /// `DIMLFAC` corroborated by a unit note, an area label or a graphic scale bar. A manual
-    /// `--unit`/`--scale` override (`explicit_override`) or an uncalibrated sheet is not the
-    /// drawing's own base unit, so neither answers the `base_unit` question.
+    /// Metres per CAD unit this projection calibrated from drawing evidence, if any. Only
+    /// `--only lengths` resolves a scale; `blocks` / `layer-areas` resolve none.
     pub fn calibrated_m_per_unit(&self) -> Option<f64> {
         let MeasureOnlyDetail::Lengths { meters_per_scaled_unit, scale_source, .. } = &self.detail
         else {
             return None;
         };
-        meters_per_scaled_unit
-            .filter(|m| m.is_finite() && *m > 0.0)
-            .filter(|_| scale_source != "explicit_override")
+        drawing_calibrated_m_per_unit(*meters_per_scaled_unit, scale_source)
+    }
+}
+
+impl StatsOutput {
+    /// Metres per CAD unit the default `measure` calibrated from drawing evidence, if any
+    /// (see [`drawing_calibrated_m_per_unit`]).
+    pub fn calibrated_m_per_unit(&self) -> Option<f64> {
+        drawing_calibrated_m_per_unit(self.meters_per_scaled_unit, &self.scale_source)
     }
 }
 
