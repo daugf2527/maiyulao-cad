@@ -4,6 +4,9 @@
 #[path = "support/bounded_cli.rs"]
 mod bounded_cli;
 
+use _rust_core::scale_consensus::{
+    cluster_scale_ratios, snap_dimension_scale_ratio, DIMENSION_SCALE_CLUSTER_TOL,
+};
 use acadrust::{
     entities::{Dimension, DimensionLinear, LwPolyline},
     types::{Vector2, Vector3},
@@ -11,6 +14,36 @@ use acadrust::{
 };
 use bounded_cli::{hermetic_tempdir, path_str, run_json};
 use serde_json::Value;
+
+/// Every fixture dimension spans 500 CAD units, so a label's raw scale vote is `label / 500`.
+const SPAN: f64 = 500.0;
+
+/// The #1626 fixtures below pin literal expectations, so their premises are checked here against
+/// main's shared `scale_consensus` (no local clusterer, no local tolerance): none of the labels
+/// snaps to a standard scale, `60`/`61.22` falls inside `DIMENSION_SCALE_CLUSTER_TOL` and
+/// `60`/`61.5` outside it. If the shared snap table or tolerance moves, this fails first and
+/// names the premise instead of leaving a silently mis-aimed CLI case.
+#[test]
+fn enlarged_1626_fixture_premises_follow_shared_scale_consensus() {
+    for label in [60.0_f64, 61.22, 61.5] {
+        let raw = label / SPAN;
+        let snapped = snap_dimension_scale_ratio(raw).expect("finite positive ratio");
+        assert!(
+            (snapped - raw).abs() <= 1e-12,
+            "{label}/{SPAN} = {raw} must stay unsnapped, got {snapped}"
+        );
+    }
+    let (a, near, far) = (60.0 / SPAN, 61.22 / SPAN, 61.5 / SPAN);
+    assert!((near - a) / near < DIMENSION_SCALE_CLUSTER_TOL);
+    assert!((far - a) / far > DIMENSION_SCALE_CLUSTER_TOL);
+    let grouped = cluster_scale_ratios(&[near, a]);
+    assert_eq!(grouped.len(), 1, "60/61.22 must group: {grouped:?}");
+    assert_eq!(grouped[0].1, 2);
+    assert!((grouped[0].0 - a).abs() <= 1e-12, "{grouped:?}");
+    let split = cluster_scale_ratios(&[far, a]);
+    assert_eq!(split.len(), 2, "60/61.5 must stay apart: {split:?}");
+    assert!((split[0].0 - a).abs() <= 1e-12, "tie goes to the smaller scale: {split:?}");
+}
 
 /// One closed frame with one 500-unit horizontal dimension per label, stacked so the
 /// first label is the topmost dimension. All spans stay at 500 so each label's ratio is
@@ -32,7 +65,7 @@ fn write_enlarged_dxf(path: &std::path::Path, shown: &[&str]) {
         let mut dim =
             DimensionLinear::horizontal(Vector3::new(100.0, y, 0.0), Vector3::new(600.0, y, 0.0));
         dim.definition_point = Vector3::new(100.0, y + 150.0, 0.0);
-        dim.base.actual_measurement = 500.0;
+        dim.base.actual_measurement = SPAN;
         dim.base.text = (*label).to_string();
         doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim))))
             .unwrap();
@@ -58,13 +91,16 @@ fn inspect_and_split_frames_preserve_enlarged_inferred_scale() {
         // #1626 through the CLI, each in both dimension orders. The shared `cluster_scale_ratios`
         // sorts snapped votes ascending, groups with the symmetric `max(|a|, |b|)` denominator
         // and breaks vote ties by the smaller scale, so the order never changes the answer.
-        // 0.12 vs 0.12244: 0.00244 / 0.12244 = 0.0199 <= 0.02, grouped, 2 votes beat 1:1.
+        // Premises checked in `enlarged_1626_fixture_premises_follow_shared_scale_consensus`.
+        // 0.12 vs 0.12244: 0.00244 / 0.12244 = 0.0199 <= DIMENSION_SCALE_CLUSTER_TOL, grouped,
+        // so 2 votes beat one 1:1.
         ("near", &["500", "60", "61.22"], 0.12),
         ("near_rev", &["500", "61.22", "60"], 0.12),
         // Grouped pair ties two 1:1 votes; the tie goes to the smaller scale.
         ("near_tie", &["500", "500", "60", "61.22"], 0.12),
         ("near_tie_rev", &["500", "500", "61.22", "60"], 0.12),
-        // 0.12 vs 0.123: 0.003 / 0.123 = 0.0244 > 0.02, split, so two 1:1 votes win.
+        // 0.12 vs 0.123: 0.003 / 0.123 = 0.0244 > DIMENSION_SCALE_CLUSTER_TOL, split, so two
+        // 1:1 votes win.
         ("split", &["500", "500", "60", "61.5"], 1.0),
         ("split_rev", &["500", "500", "61.5", "60"], 1.0),
         // Three single votes tie; the smallest scale wins in either order.
