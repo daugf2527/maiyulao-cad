@@ -306,6 +306,8 @@ class TestReforgedFourDimGate(unittest.TestCase):
             stray: bool = False,
             lineage: str = "",
             journal: str = "",
+            nod: bool = False,
+            lineage_code: int = 350,
         ) -> Path:
             made = [f"{first + i:X}" for i in range(5)]
             notes, record, spare, other, circle_notes = made
@@ -323,6 +325,16 @@ class TestReforgedFourDimGate(unittest.TestCase):
                 + pairs(0, "SECTION", 2, "ENTITIES")
                 + entities
                 + pairs(0, "ENDSEC", 0, "SECTION", 2, "OBJECTS")
+                # The named objects dictionary lists its records, the export's own among them, and gains the
+                # journal's key when the edit adds one.
+                + (
+                    pairs(0, "DICTIONARY", 5, "C", 330, "0", 100, "AcDbDictionary", 281, 1, 3, "ACAD_GROUP", 350, "D")
+                    + pairs(3, "ACAD_SCALELIST", 350, other, 3, "SPARE", 350, spare)
+                    + (pairs(3, "MAIYULAO_LINEAGE_V1", lineage_code, lineage) if lineage else "")
+                    + pairs(0, "DICTIONARY", 5, "D", 330, "C", 100, "AcDbDictionary", 281, 1)
+                    if nod
+                    else ""
+                )
                 + pairs(0, "DICTIONARY", 5, "60", 330, "C", 100, "AcDbDictionary", 3, "OWN", 360, "61")
                 + pairs(0, "XRECORD", 5, "61", 330, "60", 100, "AcDbXrecord", 1, "own")
                 # The edit's lineage journal, owned by the named objects dictionary like the real one.
@@ -414,6 +426,27 @@ class TestReforgedFourDimGate(unittest.TestCase):
             changed_journal.write_text(text.replace("1\nspare\n", "1\nedited\n"), encoding="utf-8")
             drifted = oda_strict_compare_pair(before, changed_journal, {"100", "101"})
             self.assertEqual((drifted["strict_clean"], drifted["export_objects_left_in_place"]), (False, 1), drifted)
+
+            # With the named objects dictionary in the exports: it keeps its handle, gains a 350 key for the
+            # journal and lists the export's moved records, and the audit still checks it and stays clean.
+            nod_before = export(root / "nod_before.dxf", 0x100, nod=True)
+            nod_after = export(root / "nod_after.dxf", 0x103, added=True, nod=True, lineage="102", journal="j1")
+            with_nod = oda_strict_compare_pair(nod_before, nod_after, {"100", "101"})
+            self.assertTrue(with_nod["strict_clean"], with_nod)
+            self.assertEqual((with_nod["shared_handles_checked"], with_nod["export_objects_left_in_place"]), (6, 0))
+            # A later edit rewrites the journal the dictionary already lists.
+            nod_kept = export(root / "nod_kept.dxf", 0x100, nod=True, lineage="62", journal="j1")
+            nod_next = export(root / "nod_next.dxf", 0x102, added=True, nod=True, lineage="62", journal="j2")
+            self.assertTrue(oda_strict_compare_pair(nod_kept, nod_next, {"100", "101"})["strict_clean"])
+            # The journal's key is no blind spot for the dictionary's hard pointers: one the edit added is reported.
+            nod_hard = export(root / "nod_hard.dxf", 0x103, added=True, nod=True, lineage="102", journal="j1", lineage_code=360)
+            hard = oda_strict_compare_pair(nod_before, nod_hard, {"100", "101"})
+            self.assertEqual((hard["strict_clean"], hard["code_360_dict_drift"]), (False, 1), hard)
+            # Nor does the dictionary hide a record of the source DWG that kept its handle past the added ones.
+            nod_stray_before = export(root / "nod_stray_before.dxf", 0x100, nod=True, stray=True)
+            nod_stray = export(root / "nod_stray.dxf", 0x103, added=True, nod=True, stray=True, lineage="102", journal="j1")
+            missed_nod = oda_strict_compare_pair(nod_stray_before, nod_stray, {"100", "101"})
+            self.assertEqual((missed_nod["strict_clean"], missed_nod["export_objects_left_in_place"]), (False, 1), missed_nod)
 
     def test_sampler_excludes_libredwg_tokens_and_assigns_tiers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
