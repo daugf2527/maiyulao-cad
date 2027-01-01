@@ -162,7 +162,8 @@ export class Draft {
         }
         const index = named ?? (group.length === 1 ? 0 : undefined)
         if (++tries >= MAX_TRIES) {
-          refuse(this.waiting, error, `Too many steps were refused, so this one was not tried alone. The last reason: ${error.message}`)
+          // A limit on purpose, so also good steps of the same use are left out. The AI must not take them for wrong.
+          refuse(this.waiting, error, `Too many steps were refused, so this one was not tried alone and may be right. Draw it again if it is still needed. The last reason: ${error.message}`)
           break
         }
         if (index === undefined) {

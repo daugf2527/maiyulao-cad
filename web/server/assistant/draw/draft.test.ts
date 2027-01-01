@@ -237,6 +237,8 @@ test('many steps that the CLI refuses without a name do not keep the person wait
   const gone = events.flatMap((event) => (event.type === 'draw-gone' ? event.steps : []))
   assert.equal(new Set(gone).size, 60)
   assert.ok(events.filter(({ type }) => type === 'draw-gone').length < 40, `${Date.now() - started} ms`)
+  // Those that were never tried alone may be right, and the AI must not take them for wrong.
+  assert.match(lastResult().content[0]!.text, /not tried alone and may be right\. Draw it again if it is still needed/)
 })
 
 test('after a problem that is not about the steps, the AI hears that they are in the draft', async () => {
@@ -463,8 +465,21 @@ test('a late Undo takes back a version that no page has, and never one that some
   const { ask, keep, undo, others } = await open()
   const second = draftIn(await ask(draw(line(1))))
   const kept = await keptIn(await keep(second))
-  assert.equal((await undo(second)).status, 200)
+  // The page must tell a late Undo that did nothing from one that took the version back.
+  const late = await undo(second)
+  assert.equal(late.status, 200)
+  const { doc, steps } = (await late.json()) as DraftResult
+  assert.deepEqual([doc?.id, steps], [kept.id, [1]])
   assert.deepEqual(others(), [kept.id])
+})
+
+test('a late Undo that takes the version back gives nothing', async () => {
+  const { ask, keep, undo, others } = await open()
+  const draft = draftIn(await ask(draw(line(1))))
+  assert.equal((await keep(draft)).status, 200)
+  const undone = await undo(draft)
+  assert.deepEqual([undone.status, await undone.json()], [200, {}])
+  assert.deepEqual(others(), [])
 })
 
 test('a script that saves hears that nothing was saved, and its objects are in the draft', async () => {
@@ -499,6 +514,23 @@ test('the next question hears what the person did with the draft', async () => {
   assert.ok(!asked().includes('last draft'), 'only once')
   await ask('Hm')
   assert.match(asked(), /undid your last draft/)
+})
+
+test('a question without a decision undoes the draft, and the AI hears it only in the session that drew it', async () => {
+  const { doc, chat, ask, keep } = await open()
+  const asked = () => (readFileSync(LOG, 'utf8').trim().split('\n').map((one) => JSON.parse(one) as Json).findLast((entry) => entry.args)!.question as string)
+  const first = draftIn(await ask(draw(line(1))))
+  // The same question again: it goes on from before the drawing, so there is nothing to tell.
+  const body = JSON.stringify({ chat, turn: randomUUID(), after: [], question: 'Once more', layout: 'Model', selected: [], service: 'Anthropic' })
+  await (await request(`/docs/${doc.id}/ask`, { method: 'POST', body })).text()
+  assert.ok(!asked().includes('last draft'))
+  assert.equal(await codeOf(await keep(first)), 'DRAFT_GONE')
+  const second = draftIn(await ask(draw(line(2))))
+  await ask('Something else')
+  assert.match(asked(), /undid your last draft/)
+  assert.equal(await codeOf(await keep(second)), 'DRAFT_GONE')
+  await ask('And now?')
+  assert.ok(!asked().includes('last draft'), 'only once')
 })
 
 test('after Keep and then undo, the next question does not hear that the draft is in the drawing', async () => {

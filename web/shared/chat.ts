@@ -47,7 +47,10 @@ export type DraftStep = { n: number; layer: string; shape: Shape; /** The style 
 
 /** What one use of `draw` added to the draft, and what it could not. Only the first few of those have a name. */
 export type Drawn = { steps: number; refused: number; names?: { type: string; layer?: string }[] }
-/** The new version when the draft was kept, with the numbers of the steps that are in it. */
+/**
+ * The new version when the draft was kept, with the numbers of the steps that are in it. Undo gives nothing, except when
+ * it came after a Keep whose version somebody opened: that version stays, and the answer is the same as for the Keep.
+ */
 export type DraftResult = { doc?: Doc; steps?: number[] }
 
 export type Choice = { name: string; detail?: string; recommended?: boolean }
