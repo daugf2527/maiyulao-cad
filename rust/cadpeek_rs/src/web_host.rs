@@ -674,8 +674,7 @@ fn audit_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         ))
         .map_err(|e| CadError::runtime(format!("Failed serializing multi-layout audit: {e}")));
     }
-    let (res, health) = audit_with_health(file, layout, PAGE_AUTO_ROTATE, None, &[], None)
-        .map_err(CadError::from)?;
+    let (res, health) = audit_with_health(file, layout, PAGE_AUTO_ROTATE, None, &[], None)?;
     let eff_layout = res.active_layout.clone();
     let prepared = command_dispatch::prepare_audit_layout(
         &res,

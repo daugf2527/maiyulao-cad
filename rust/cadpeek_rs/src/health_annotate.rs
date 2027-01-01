@@ -4,7 +4,6 @@
 //! DWG/DXF revision-cloud annotator powered by `acadrust`.
 
 use crate::fidelity_ext::resolve_external_image_path;
-use crate::doc_loader::load_cached_doc;
 use crate::render::compute_robust_bbox_for_doc;
 use crate::topology::{audit_doc, AuditOutcome};
 use crate::{
@@ -1663,7 +1662,9 @@ fn annotate_xref_overlay_typed(
         .is_some_and(|s| s.eq_ignore_ascii_case("dwg"));
 
     let source_version = crate::cache_version::FileVersion::read(in_p, None)?;
-    let (doc_arc, _probe, _) = load_cached_doc(in_p)?;
+    let doc_arc = std::sync::Arc::clone(
+        &crate::doc_loader::load_cad_doc_cached_typed(input_path)?.doc,
+    );
     let source_doc = doc_arc.as_ref();
     let analysis = analyze_source_for_overlay(source_doc, in_p, notes, opts)?;
     let robust_bbox = analysis.robust_bbox;
@@ -1841,7 +1842,10 @@ pub fn annotate_review_dxf_typed(
     }
 
     let source_version = crate::cache_version::FileVersion::read(in_p, None)?;
-    let (doc_arc, probe, _) = load_cached_doc(in_p)?;
+    let (doc_arc, probe) = {
+        let cached = crate::doc_loader::load_cad_doc_cached_typed(input_path)?;
+        (std::sync::Arc::clone(&cached.doc), cached.probe.clone())
+    };
     if is_dwg_out && !allow_lossy_dwg {
         crate::writeback::inventory::source(in_p, &doc_arc)?;
     }
@@ -3432,10 +3436,9 @@ mod tests {
         );
 
         let wrong_insert = doc
-            .add_entity(EntityType::Insert(acadrust::entities::Insert::new(
-                "OTHER",
-                Vector3::ZERO,
-            )))
+            .add_entity(crate::expander::insert_entity(
+                acadrust::entities::Insert::new("OTHER", Vector3::ZERO),
+            ))
             .unwrap();
         let block = verify_overlay_xref_readback(&doc, "FileNotFound", "other.dwg", wrong_insert)
             .unwrap_err();
@@ -3447,6 +3450,32 @@ mod tests {
 
         for err in [missing, flags, path, insert, block] {
             assert_publish_refusals(err);
+        }
+    }
+
+    #[test]
+    fn annotate_load_errors_keep_the_typed_loader_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.dxf");
+        let out = out.to_str().unwrap();
+        for (name, code) in [
+            ("notes.txt", crate::CadErrorCode::UnsupportedFormat),
+            ("bad_magic.dwg", crate::CadErrorCode::ParseError),
+        ] {
+            let src = dir.path().join(name);
+            fs::write(&src, b"not a drawing\n").unwrap();
+            let src = src.to_str().unwrap();
+            let expected = crate::doc_loader::load_cad_doc_cached_typed(src).unwrap_err();
+            assert_eq!(expected.code(), code, "{name}");
+            for overlay in [false, true] {
+                let opts = AnnotateReviewOpts {
+                    overlay,
+                    ..Default::default()
+                };
+                let err = annotate_review_dxf_typed(src, out, &[], &opts).unwrap_err();
+                assert_eq!(err.code(), expected.code(), "{name} overlay={overlay}");
+                assert_eq!(err.message(), expected.message(), "{name} overlay={overlay}");
+            }
         }
     }
 
