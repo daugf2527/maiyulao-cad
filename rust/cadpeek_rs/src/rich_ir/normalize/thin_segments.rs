@@ -224,6 +224,19 @@ mod tests {
         }
     }
 
+    /// The hidden frame is not drawn, but a corrupt one still makes the polyline invalid.
+    #[test]
+    fn a_spline_fit_polyline_with_a_corrupt_frame_is_not_drawn() {
+        for width in [0., 5.] {
+            let mut p = fitted(4, width);
+            p.vertices[0].location.x = f64::NAN;
+            let mut doc = CadDocument::new();
+            doc.add_entity(EntityType::Polyline2D(p)).unwrap();
+            let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new("thin.dxf"), "Model", false, None).unwrap();
+            assert!(ir.primitives.is_empty(), "width {width}: {:?}", ir.primitives);
+        }
+    }
+
     #[test]
     fn a_thin_spline_fit_polyline_leaves_out_its_frame() {
         let fit: Vec<[f64; 2]> = FIT.iter().map(|&(x, y)| [x, y]).collect();

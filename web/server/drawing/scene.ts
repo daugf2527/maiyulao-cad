@@ -18,7 +18,13 @@ export type CliInsert = {
 }
 
 /** Everything on one sheet, kept in memory so a click is answered at once. */
-export type Scene = { units: unknown; objects: Map<string, Entity>; snap: SnapGeometry }
+export type Scene = {
+  units: unknown
+  objects: Map<string, Entity>
+  /** For the pieces inside a block, the objects that they are a part of. One block can be in many places. */
+  owners: Map<string, string[]>
+  snap: SnapGeometry
+}
 
 /** Joins the CLI's loose pieces into whole objects, so a click on part of a block selects the block. */
 export function groupObjects(entities: CliEntity[], inserts: CliInsert[]): Map<string, Entity> {
@@ -49,6 +55,15 @@ export function groupObjects(entities: CliEntity[], inserts: CliInsert[]): Map<s
   return objects
 }
 
+export function ownersOf(entities: CliEntity[]): Map<string, string[]> {
+  const owners = new Map<string, Set<string>>()
+  for (const { insert_handle_path: path = [], handle_hex } of entities) {
+    const [top, ...blocks] = path
+    if (top) for (const piece of [...blocks, handle_hex]) owners.set(piece, (owners.get(piece) ?? new Set()).add(top))
+  }
+  return new Map([...owners].map(([piece, tops]) => [piece, [...tops]]))
+}
+
 async function readScene(doc: StoredDoc, sheetArgs: string[], signal: AbortSignal): Promise<Scene> {
   const query = (...args: string[]): Promise<Json> => runCli(['query', doc.file, ...sheetArgs, '--limit=0', ...args], { signal })
   const [all, blocks] = await Promise.all([query('--include-points'), query('--type=INSERT')])
@@ -57,6 +72,7 @@ async function readScene(doc: StoredDoc, sheetArgs: string[], signal: AbortSigna
   return {
     units: all.units,
     objects: groupObjects(entities, (blocks.instances ?? []) as CliInsert[]),
+    owners: ownersOf(entities),
     snap: snapGeometry(entities),
   }
 }
