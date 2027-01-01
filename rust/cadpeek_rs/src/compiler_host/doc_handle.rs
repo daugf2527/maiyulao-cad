@@ -3,7 +3,7 @@
 use super::decompiler::{decompile_document, decompile_document_with_opts, DecompileOpts};
 use super::geometry_audit::{
     entity_to_rich_json, extract_dimensions, extract_inserts, extract_segments,
-    find_duplicate_segments, point_in_polygon, scene_bbox,
+    find_duplicate_segments, layout_placements, point_in_polygon, scene_bbox, InsertFilter,
 };
 use crate::doc_loader::CachedCadDoc;
 use crate::drawing::lineage::Index;
@@ -26,6 +26,7 @@ pub(super) struct OpenDocHandle {
     pub snapshot: String,
     pub version: crate::cache_version::FileVersion,
     lineage: std::sync::OnceLock<Result<Index, crate::CadError>>,
+    layout_block_handle: std::sync::OnceLock<acadrust::Handle>,
 }
 
 pub(super) fn parse_string_list(v: Option<&Value>) -> Vec<String> {
@@ -387,6 +388,7 @@ impl OpenDocHandle {
             cached,
             version,
             lineage: Default::default(),
+            layout_block_handle: Default::default(),
         })
     }
 
@@ -461,10 +463,25 @@ impl OpenDocHandle {
                 .map(|s| s.to_ascii_lowercase())
                 .collect();
         match method {
+            // Both list what the active layout shows, by the same top-level entities as
+            // `entities()` and `summary()`, never the whole drawing database.
             "dimensions" => {
                 let sc = self.scene(include_hidden).map_err(crate::CadError::runtime)?;
+                let own = self
+                    .top_level_space_entities()
+                    .map_err(crate::CadError::runtime)?;
+                let placements = layout_placements(
+                    &self.cached.doc,
+                    &own,
+                    &sc,
+                    sc.entities
+                        .iter()
+                        .filter(|e| e.etype.eq_ignore_ascii_case("DIMENSION"))
+                        .map(|e| (e.source_document_id, e.handle, e.space.as_str(), e.bbox)),
+                );
                 Ok(Value::Array(extract_dimensions(
                     &self.cached.doc,
+                    &placements,
                     &sc,
                     &layers,
                     include_hidden,
@@ -475,13 +492,27 @@ impl OpenDocHandle {
                 let block = opts
                     .and_then(|o| o.get("block").or_else(|| o.get("block_name")))
                     .and_then(Value::as_str);
+                let own = self
+                    .top_level_space_entities()
+                    .map_err(crate::CadError::runtime)?;
+                let placements = layout_placements(
+                    &self.cached.doc,
+                    &own,
+                    &sc,
+                    sc.block_instances
+                        .iter()
+                        .map(|r| (r.source_document_id, r.handle, r.space.as_str(), r.bbox)),
+                );
                 Ok(Value::Array(extract_inserts(
                     &self.cached.doc,
                     &self.path,
+                    &placements,
                     &sc,
-                    block,
-                    &layers,
-                    include_hidden,
+                    &InsertFilter {
+                        block,
+                        layers: &layers,
+                        include_hidden,
+                    },
                 )))
             }
             "segments" => {
@@ -643,9 +674,15 @@ impl OpenDocHandle {
     }
 
     fn top_level_space_entities(&self) -> Result<Vec<&acadrust::EntityType>, String> {
-        let layer_states = self.cached.layer_states();
-        let (_raw_layout, _br_h, ents, _summaries) =
-            crate::resolve_active_layout(&self.cached.doc, &self.layout, layer_states)?;
+        let ents = if let Some(&br_h) = self.layout_block_handle.get() {
+            crate::layout_entities(&self.cached.doc, br_h)
+        } else {
+            let layer_states = self.cached.layer_states();
+            let (_raw_layout, br_h, ents, _summaries) =
+                crate::resolve_active_layout(&self.cached.doc, &self.layout, layer_states)?;
+            let _ = self.layout_block_handle.set(br_h);
+            ents
+        };
         Ok(ents
             .into_iter()
             .filter(|e| {

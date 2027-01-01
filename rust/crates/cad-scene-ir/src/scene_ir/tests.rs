@@ -1548,6 +1548,7 @@ fn test_scene_cache_byte_budget_lru_eviction() {
             key: SceneKey {
                 path: name.to_string(),
                 layout: "Model".to_string(),
+                exact_layout: false,
                 auto_rotate: true,
                 policy: crate::fidelity_ext::XrefSandboxPolicy::Disabled,
                 include_hidden_layers: false,
