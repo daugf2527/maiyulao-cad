@@ -601,7 +601,13 @@ def _workspace_root(rel: str, manifests: dict[str, dict]) -> str:
     package = manifests[rel].get("package")
     explicit = package.get("workspace") if isinstance(package, dict) else None
     if isinstance(explicit, str):
-        return posixpath.normpath(posixpath.join(posixpath.dirname(rel), explicit, "Cargo.toml"))
+        directory = posixpath.dirname(rel)
+        candidate = posixpath.normpath(posixpath.join(directory, explicit, "Cargo.toml"))
+        # Manifest keys use "/" even on Windows. Prefer an existing literal POSIX
+        # path, then resolve Windows separators independently of the CI runner.
+        if candidate not in manifests and "\\" in explicit:
+            candidate = posixpath.normpath(posixpath.join(directory, explicit.replace("\\", "/"), "Cargo.toml"))
+        return candidate
     directory = posixpath.dirname(rel)
     while True:
         candidate = posixpath.join(directory, "Cargo.toml") if directory else "Cargo.toml"

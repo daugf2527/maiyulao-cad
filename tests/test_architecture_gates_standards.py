@@ -200,6 +200,32 @@ parse.workspace = true
                                 and "`lopdf`" in e for e in errors))
             self.assertFalse(any("dependencies.engine" in e and "tools/ws/member" in e for e in errors))
 
+    def test_windows_workspace_paths_resolve_parser_aliases_on_every_runner(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "tools/ws/Cargo.toml", """
+[workspace]
+members = ["member"]
+[workspace.dependencies]
+reader = { package = "lopdf", version = "0.48" }
+hayro = { package = "other-crate", version = "1" }
+""")
+            for workspace in ("..", "..\\", ".\\..", "./..\\"):
+                with self.subTest(workspace=workspace):
+                    _write(root, "tools/ws/member/Cargo.toml", f"""
+[package]
+name = "member"
+version = "0.1.0"
+workspace = '{workspace}'
+[dependencies]
+reader.workspace = true
+hayro.workspace = true
+""")
+                    errors = vag.check_shadow_parser_dependencies(root)
+                    self.assertEqual(len(errors), 1, errors)
+                    self.assertIn("tools/ws/member/Cargo.toml [dependencies.reader]", errors[0])
+                    self.assertIn("`lopdf`", errors[0])
+
     def test_main_manifest_is_scanned_against_its_declared_parsers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
