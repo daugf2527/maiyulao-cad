@@ -9,6 +9,8 @@ use std::process::Command;
 const CONFLICT: &str = "unit_context_conflicts_with_calibration";
 
 const REGION: &str = "--bbox=-100000,-100000,100000,100000";
+/// The same region with its corners swapped; CLI and MCP pass it through as given.
+const REGION_REVERSED: &str = "--bbox=100000,100000,-100000,-100000";
 
 fn run(path: &Path, args: &[&str]) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_maiyulao-cad"));
@@ -223,5 +225,75 @@ fn region_and_multi_layout_stay_quiet_without_a_conflict() {
         let forced = [&["--unit", "inch"][..], extra].concat();
         assert!(!hints_conflict(&measure(&path, &forced)["degraded_hints"]), "{extra:?}");
         assert!(!measure_text(&path, &forced).1, "{extra:?}");
+    }
+}
+
+#[test]
+fn reversed_region_decides_on_the_measured_region() {
+    let tmp = project();
+    let path = calibrated(tmp.path());
+    for mode in [&[REGION_REVERSED][..], &[REGION_REVERSED, "--loops"]] {
+        let out = measure(&path, mode);
+        assert_eq!(out["total_net_area_m2"], 24.0, "{mode:?}");
+        assert_eq!(out["meters_per_scaled_unit"], 0.01, "{mode:?}");
+        assert_eq!(out["area_m2_confidence"], "conflicted", "{mode:?}");
+        assert_ne!(out["units_source"], "context_verified", "{mode:?}");
+        assert!(has_conflict(&out) && hints_conflict(&out["degraded_hints"]), "{mode:?}");
+        // A matching project unit must not be flagged just because the box is reversed.
+        let args = [&["--context", r#"{"base_unit":"cm"}"#][..], mode].concat();
+        let matched = measure(&path, &args);
+        assert_eq!(matched["units_source"], "context_verified", "{mode:?}");
+        assert!(!has_conflict(&matched), "{mode:?}");
+    }
+    assert!(measure_text(&path, &[REGION_REVERSED]).1);
+}
+
+/// `Degraded=...` note and units source shown by the XLSX Summary sheet.
+fn xlsx_summary(xlsx: &Path) -> (String, String) {
+    use calamine::{open_workbook, Data, Reader, Xlsx};
+    let mut wb: Xlsx<_> = open_workbook(xlsx).unwrap();
+    let sheet = wb.worksheet_range("Summary").unwrap();
+    let cells: Vec<String> = sheet
+        .rows()
+        .flatten()
+        .filter_map(|c| match c {
+            Data::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    let subtitle = cells.iter().find(|c| c.starts_with("File: ")).unwrap().clone();
+    let degraded = cells.iter().find(|c| c.starts_with("Degraded=")).unwrap().clone();
+    (subtitle, degraded)
+}
+
+#[test]
+fn xlsx_export_matches_the_json_unit_decision() {
+    let tmp = project();
+    let path = calibrated(tmp.path());
+    for (name, extra) in [
+        ("conflict.xlsx", &[][..]),
+        ("matched.xlsx", &["--context", r#"{"base_unit":"cm"}"#][..]),
+    ] {
+        let xlsx = tmp.path().join(name);
+        let xlsx_arg = xlsx.to_str().unwrap();
+        let args = [extra, &["--xlsx", xlsx_arg][..]].concat();
+        let out = measure(&path, &args);
+        let (subtitle, degraded) = xlsx_summary(&xlsx);
+        let source = out["units_source"].as_str().unwrap();
+        assert!(subtitle.contains(&format!("({source})")), "{name}: {subtitle}");
+        assert!(
+            degraded.starts_with(&format!("Degraded={},", out["degraded"])),
+            "{name}: {degraded}"
+        );
+        if name == "conflict.xlsx" {
+            assert_eq!(out["degraded"], true);
+            assert!(!subtitle.contains("context_verified"), "{subtitle}");
+        } else {
+            assert_eq!(source, "context_verified");
+        }
+        // The text CLI writes the same workbook before printing.
+        std::fs::remove_file(&xlsx).unwrap();
+        run(&path, &args);
+        assert_eq!(xlsx_summary(&xlsx), (subtitle, degraded), "{name}");
     }
 }

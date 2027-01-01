@@ -1,7 +1,7 @@
 //! Typed measurement requests shared by CLI and MCP after transport-specific validation.
 use super::{
     apply_measure_context_verified_to_loops, apply_measure_context_verified_to_stats, execute_loops,
-    execute_measure_rooms, execute_measure_symbols_at, execute_stats, finalize_measure_enrichments,
+    execute_measure_rooms, execute_measure_symbols_at, execute_stats_with, finalize_measure_enrichments,
     JsonOutput, LayoutMeasureRequest, LoopsRequest, MeasureFinalizeOpts, MeasureFlagSpec,
     MeasureRoomsRequest, MeasureSymbolsRequest, MultiLayoutMeasureAggregator, StatsRequest,
 };
@@ -102,6 +102,28 @@ impl<'a> MeasureRequest<'a> {
     ) -> Result<(Option<&'a str>, Option<&'static str>), CadError> {
         let decision = self.options.decide_unit(region.layout, region.bbox, false)?;
         Ok((decision.unit, decision.conflict_reason()))
+    }
+
+    /// The unit decision for one region, for callers that also need its provenance.
+    pub fn decide_for_region(
+        &self,
+        region: &MeasureRegion<'_>,
+    ) -> Result<super::unit_prior::UnitDecision<'a>, CadError> {
+        self.options.decide_unit(region.layout, region.bbox, false)
+    }
+
+    /// Full statistics with the unit decision and its provenance applied before
+    /// `--csv-dir`/`--xlsx` are written, so exports match the JSON and text output.
+    pub fn stats_decided(
+        &self,
+        bbox: Bounds,
+        decision: super::unit_prior::UnitDecision<'a>,
+    ) -> Result<crate::dimensions_scale::StatsOutput, CadError> {
+        let from_context = self.options.unit_from_context;
+        execute_stats_with(&StatsRequest { unit: decision.unit, ..self.stats(bbox) }, |res| {
+            decision.report(&mut res.degraded, &mut res.degraded_reasons);
+            apply_measure_context_verified_to_stats(res, from_context);
+        })
     }
 
     pub fn loops(&self, bbox: Bounds) -> LoopsRequest<'a> {
@@ -277,9 +299,7 @@ impl<'a> MeasureRequest<'a> {
                 !res.degraded && !res.loops_incomplete && res.total_net_area.is_some_and(f64::is_finite),
             );
         }
-        let mut res = execute_stats(&StatsRequest { unit: decision.unit, ..self.stats(bbox) })?;
-        decision.report(&mut res.degraded, &mut res.degraded_reasons);
-        apply_measure_context_verified_to_stats(&mut res, o.unit_from_context);
+        let res = self.stats_decided(bbox, decision)?;
         let (a, b) = finish(&res.active_layout, Some(&res.units.name), self.finalize.skip_block_enrichments)?;
         let c = self.faces(&res.active_layout, face_bounds)?;
         let doc_id = id();
@@ -314,18 +334,16 @@ impl<'a> MeasureRequest<'a> {
             data.push(agg.measure_layout(o, layout, bounds(layout)?)?);
         }
         // Each row reports its own source. The summary can only claim context
-        // verification if no layout replaced that prior, and otherwise repeats
-        // the conflict so the summed totals carry the same warning as the rows.
+        // verification if no layout replaced that prior; `into_body` repeats the
+        // conflict so the summed totals carry the same warning as the rows.
         let conflict = agg.unit_conflict_reason();
-        let hints = conflict.map(|r| crate::response_envelope::degraded_hints_from_strings(&[r.to_owned()]));
         let (native, context) = finalize_measure_enrichments(&self.finalize)?;
         let body = agg
             .into_body(data)
             .with_measure_finalize(o.unit_from_context && conflict.is_none(), Some(native));
         output.write(
             "multi-layout measure",
-            &ResponseEnvelope::with_context(request_doc_id_or_derive(o.file), body, context)
-                .with_degraded_hints(hints),
+            &ResponseEnvelope::with_context(request_doc_id_or_derive(o.file), body, context),
         )
     }
 

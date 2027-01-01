@@ -40,7 +40,10 @@ impl UnitScope<'_> {
             return Ok(unchanged);
         }
         let visible = self.include_occluded;
-        let bounds = self.bounds;
+        // CLI `--bbox`/`--norm` and MCP `bbox` pass a reversed box through as given.
+        // The measurement normalizes it before gathering scale evidence, so the
+        // decision must see the same region or it judges a different calibration.
+        let bounds = self.bounds.map(cad_kernel::normalize_bbox);
         let calibrated = if lengths_only {
             crate::measure_search::resolve_length_units(
                 &scene,

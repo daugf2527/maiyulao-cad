@@ -603,6 +603,10 @@ pub struct MultiLayoutMeasureBody<L: Serialize = Value> {
     pub total_linear_length_unavailable_reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub units_source: Option<&'static str>,
+    /// Summary-level hints (e.g. a row replaced the saved project unit), set by the
+    /// aggregator so CLI and MCP summaries carry the same warning as their rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degraded_hints: Option<Vec<Value>>,
     #[serde(flatten)]
     pub native: Option<MeasureNativeEnrichments>,
 }
@@ -2502,6 +2506,7 @@ mod tests {
             total_net_area_unavailable_reason: Some("mixed_layout_coordinate_systems"),
             total_linear_length_unavailable_reason: Some("not_computed_in_loops_mode"),
             units_source: None,
+            degraded_hints: None,
             native: None,
         };
         let env = ResponseEnvelope::new(Some("doc-42".to_string()), body);

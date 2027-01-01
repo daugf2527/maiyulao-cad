@@ -27,7 +27,7 @@ use _rust_core::command_dispatch::{
     self, AuditLayoutBuildOpts, ContextOpts, InspectPreviewOpts, InspectRequest, InspectTarget,
     LoopsRequest, MatchSymbolRequest, MeasureFinalizeOpts, MeasureFlagSpec, PdfRenderOutput,
     PdfRenderRequest, QueryFinalizeOpts, QueryFlagSpec, RasterRenderOutput, RasterRenderRequest,
-    RenderRequest, RenderRoute, StatsRequest, SvgRenderRequest, TileRenderRequest,
+    RenderRequest, RenderRoute, SvgRenderRequest, TileRenderRequest,
 };
 use _rust_core::error_classify::CadError;
 use _rust_core::health_annotate::{audit_with_health, ReviewAnnotation};
@@ -48,7 +48,7 @@ use _rust_core::{
     build_layer_states, clear_cad_doc_cache, inspect_for_output_with_aliases,
     list_target_layouts_for_all_file, load_cad_doc_cached, load_cad_doc_cached_with_hit,
     maybe_trim_heap, resolve_measure_layout_with_reason,
-    InspectOutput, InspectOutputOpts, BUILD_GIT_HEAD, BUILD_ID,
+    InspectOutput, InspectOutputOpts, StatsOutput, BUILD_GIT_HEAD, BUILD_ID,
     BUILD_SRC_HASH, CORE_VERSION,
 };
 use cad_plugin_api::VerbKind;
@@ -1680,39 +1680,34 @@ fn print_instances_page(page: &QueryPage<'_>, json: bool) -> Result<(), String> 
     Ok(())
 }
 
-fn execute_stats_cmd(req: &StatsRequest<'_>, json: bool) -> Result<(), CadError> {
-    let res = command_dispatch::execute_stats(req)?;
-    if json {
-        print_json_pretty(&with_degraded_hints(&res)?)?;
-    } else {
-        println!(
-            "Layout: {} | Visible: {} | Inserts: {} | Length: {:.2} | Closed Area: {:?}",
-            res.active_layout,
-            res.total_visible_entities,
-            res.total_inserts,
-            res.total_linear_length,
-            res.total_closed_area
-        );
-        println!("Top Blocks:");
-        for b in res.by_block.iter().take(10) {
-            println!("  {:30} x{}", b.block, b.count);
-        }
-        println!("Top Layers:");
-        for l in res.by_layer.iter().take(10) {
-            let area_s = l
-                .closed_area
-                .map(|v| format!("{v:.2}"))
-                .unwrap_or_else(|| "N/A".to_string());
-            println!(
-                "  {:30} ents={:<6} len={:<12.2} area={}",
-                l.layer, l.entity_count, l.total_length, area_s
-            );
-        }
-        if let Some(xlsx_path) = req.xlsx {
-            println!("Exported XLSX: {xlsx_path}");
-        }
+/// Text summary for `measure` full statistics. JSON output goes through `write_single`.
+fn print_stats_text(res: &StatsOutput, xlsx: Option<&str>) {
+    println!(
+        "Layout: {} | Visible: {} | Inserts: {} | Length: {:.2} | Closed Area: {:?}",
+        res.active_layout,
+        res.total_visible_entities,
+        res.total_inserts,
+        res.total_linear_length,
+        res.total_closed_area
+    );
+    println!("Top Blocks:");
+    for b in res.by_block.iter().take(10) {
+        println!("  {:30} x{}", b.block, b.count);
     }
-    Ok(())
+    println!("Top Layers:");
+    for l in res.by_layer.iter().take(10) {
+        let area_s = l
+            .closed_area
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "N/A".to_string());
+        println!(
+            "  {:30} ents={:<6} len={:<12.2} area={}",
+            l.layer, l.entity_count, l.total_length, area_s
+        );
+    }
+    if let Some(xlsx_path) = xlsx {
+        println!("Exported XLSX: {xlsx_path}");
+    }
 }
 
 /// Text output has no `degraded_hints`; print the registered message on stderr instead.
@@ -3082,10 +3077,11 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 } else if instances {
                     print_instances_page(&request.instances(&region)?, false)?;
                 } else {
-                    let (unit, conflict) = request.unit_for_region(&region)?;
-                    let req = StatsRequest { unit, ..request.stats(bb) };
-                    execute_stats_cmd(&req, false)?;
-                    warn_reason(conflict);
+                    // Apply the unit decision before --xlsx/--csv-dir are written.
+                    let decision = request.decide_for_region(&region)?;
+                    let res = request.stats_decided(bb, decision)?;
+                    print_stats_text(&res, request.xlsx);
+                    warn_reason(decision.conflict_reason());
                 }
                 persist()?;
             }

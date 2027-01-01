@@ -2885,8 +2885,18 @@ impl<'a> StatsRequest<'a> {
 }
 
 pub fn execute_stats(req: &StatsRequest<'_>) -> Result<StatsOutput, CadError> {
+    execute_stats_with(req, |_| {})
+}
+
+/// Like [`execute_stats`], but lets the caller finish the result (unit-prior
+/// conflict, `units_source`, confidence) before CSV/XLSX export, so a file
+/// written by the same request never disagrees with its JSON or text output.
+pub fn execute_stats_with(
+    req: &StatsRequest<'_>,
+    annotate: impl FnOnce(&mut StatsOutput),
+) -> Result<StatsOutput, CadError> {
     req.validate()?;
-    let res = crate::measure_search::stats_impl_with_opts(
+    let mut res = crate::measure_search::stats_impl_with_opts(
         req.file,
         req.layout,
         &crate::measure_search::MeasureStatsOpts {
@@ -2901,6 +2911,7 @@ pub fn execute_stats(req: &StatsRequest<'_>) -> Result<StatsOutput, CadError> {
             skip_closed_loops: req.skip_closed_loops,
         },
     )?;
+    annotate(&mut res);
     if let Some(dir) = req.csv_dir {
         crate::batch_frames::write_stats_csv(Path::new(dir), &res)?;
     }
@@ -3304,6 +3315,11 @@ impl MultiLayoutMeasureAggregator {
             total_net_area_unavailable_reason,
             total_linear_length_unavailable_reason,
             units_source: None,
+            // Every transport builds its summary here, so the conflict cannot be
+            // repeated on one entry point and dropped on another.
+            degraded_hints: self.unit_conflict_reason().map(|r| {
+                crate::response_envelope::degraded_hints_from_strings(&[r.to_owned()])
+            }),
             native: None,
         }
     }
@@ -3318,6 +3334,27 @@ impl MultiLayoutMeasureAggregator {
 mod tests {
     use super::*;
     use crate::error_classify::CadErrorCode;
+
+    #[test]
+    fn multi_layout_summary_carries_unit_conflict_for_every_transport() {
+        let quiet = serde_json::to_value(MultiLayoutMeasureAggregator::new(false).into_body::<Value>(vec![]))
+            .unwrap();
+        assert!(quiet.get("degraded_hints").is_none(), "{quiet}");
+
+        let mut agg = MultiLayoutMeasureAggregator::new(true);
+        agg.unit_conflict = true;
+        // MCP serializes the bare body; the CLI wraps it in an envelope. Both must warn.
+        let bare = serde_json::to_value(agg.into_body::<Value>(vec![])).unwrap();
+        let mut agg = MultiLayoutMeasureAggregator::new(true);
+        agg.unit_conflict = true;
+        let wrapped = serde_json::to_value(ResponseEnvelope::new(None, agg.into_body::<Value>(vec![])))
+            .unwrap();
+        for out in [&bare, &wrapped] {
+            let hints = out["degraded_hints"].as_array().expect("summary hints");
+            assert_eq!(hints.len(), 1, "{out}");
+            assert_eq!(hints[0]["reason_code"], crate::scene_ir::UNIT_CONTEXT_CONFLICT, "{out}");
+        }
+    }
 
     fn sample_inspect_req<'a>() -> InspectRequest<'a> {
         InspectRequest {
