@@ -130,6 +130,53 @@ fn only_closed_curves_on_column_layers_are_obstacles() {
     }
 }
 
+#[test]
+fn wall_layer_column_rings_in_a_double_line_office_are_deducted_once() {
+    // Columns drawn on the wall layer itself: 0.28 m² rings sit inside the island range,
+    // so they are deducted once like the bulge polyline rings, never stitched in as
+    // curved walls. 60 mm sleeves on the wall layer are ignored.
+    for origin in [0., 1.0e7] {
+        let mut circles = office_at(origin, 1., 4);
+        let mut bulges = office_at(origin, 1., 4);
+        for (x, y) in [(2000., 2000.), (8000., 2000.), (2000., 8000.), (8000., 8000.)] {
+            let (x, y) = (origin + x, origin + y);
+            let mut circle = Circle::from_coords(x, y, 0., 300.);
+            circle.common.layer = "WALL".into();
+            circles.add_entity(EntityType::Circle(circle)).unwrap();
+
+            let mut poly = LwPolyline::new();
+            poly.common.layer = "WALL".into();
+            poly.is_closed = true;
+            for dx in [-300., 300.] {
+                let mut vertex = LwVertex::new(Vector2::new(x + dx, y));
+                vertex.bulge = 1.;
+                poly.vertices.push(vertex);
+            }
+            bulges.add_entity(EntityType::LwPolyline(poly)).unwrap();
+        }
+        for doc in [&mut circles, &mut bulges] {
+            let mut sleeve = Circle::from_coords(origin + 5000., origin + 3000., 0., 60.);
+            sleeve.common.layer = "WALL".into();
+            doc.add_entity(EntityType::Circle(sleeve)).unwrap();
+            let mut poly = LwPolyline::new();
+            poly.common.layer = "WALL".into();
+            poly.is_closed = true;
+            for dx in [-60., 60.] {
+                let mut vertex = LwVertex::new(Vector2::new(origin + 5000. + dx, origin + 7000.));
+                vertex.bulge = 1.;
+                poly.vertices.push(vertex);
+            }
+            doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
+        }
+        let expected = 100. - 4. * PI * 0.3_f64.powi(2);
+        for doc in [&circles, &bulges] {
+            let area = measure(doc, 4).area_m2.unwrap();
+            // Both rings are sampled at the wall width; the report rounds to 0.001 m².
+            assert!((area - expected).abs() < 0.012, "{origin}: {area} vs {expected}");
+        }
+    }
+}
+
 fn add_column(doc: &mut CadDocument, x: f64, y: f64, side: f64) {
     let mut column = LwPolyline::new();
     column.common.layer = "S-COL".into();

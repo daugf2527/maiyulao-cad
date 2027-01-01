@@ -2209,15 +2209,63 @@ fn extract_room_spaces(
 
 /// Close the sampled outline of a closed curve. A sampled full conic already ends on
 /// its start point, but a closed SPLINE row keeps its closing chord implicit (like a
-/// closed polyline): without it the ring stays open and bounds no face.
-fn close_curve_ring(mut points: Vec<[f64; 2]>, closed: bool) -> Vec<[f64; 2]> {
+/// closed polyline): without it the ring stays open and bounds no face. An end within
+/// `tol` (the noding snap tolerance, so it scales with the drawing unit) is welded onto
+/// the start instead of adding a micro chord; a larger gap gets the closing chord.
+fn close_curve_ring(mut points: Vec<[f64; 2]>, closed: bool, tol: f64) -> Vec<[f64; 2]> {
     if closed && points.len() >= 3 {
-        let (first, last) = (points[0], points[points.len() - 1]);
-        if (last[0] - first[0]).hypot(last[1] - first[1]) > 1e-6 {
+        let first = points[0];
+        let last = points.len() - 1;
+        if (points[last][0] - first[0]).hypot(points[last][1] - first[1]) <= tol {
+            points[last] = first;
+        } else {
             points.push(first);
         }
     }
     points
+}
+
+/// How a curve on an explicit wall layer (ARC, CIRCLE, ELLIPSE, SPLINE, or a bulged
+/// polyline) enters the wall graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WallCurveUse {
+    /// A closed ring below the island range (a sleeve or a symbol), or an open curve too
+    /// short to be a wall by itself (a break line, a sketch spline). It is no wall, no
+    /// void and no curved evidence.
+    Skip,
+    /// A closed ring inside the island range: a column or a shaft drawn on the wall
+    /// layer. It is deducted once as an island and is never curved evidence, nor does it
+    /// enter the graph without wall confirmation. A bulged polyline ring keeps its chords
+    /// as ordinary wall-layer chords, like any closed polyline.
+    Island,
+    /// An open wall curve, or a ring larger than the island ceiling (a round room): a
+    /// curved boundary that enters the graph directly and confirms single-line walls.
+    Curved,
+}
+
+/// `ring_area` is `None` for an open curve. `open_span` says whether an open curve is
+/// long enough to be a wall by itself.
+fn wall_curve_use(
+    ring_area: Option<f64>,
+    island_area: &std::ops::RangeInclusive<f64>,
+    open_span: bool,
+) -> WallCurveUse {
+    match ring_area {
+        Some(area) if !(area >= *island_area.start()) => WallCurveUse::Skip,
+        Some(area) if area <= *island_area.end() => WallCurveUse::Island,
+        Some(_) => WallCurveUse::Curved,
+        None if open_span => WallCurveUse::Curved,
+        None => WallCurveUse::Skip,
+    }
+}
+
+/// Area of a closed sampled ring; a degenerate ring has none.
+fn closed_ring_area(points: &[[f64; 2]]) -> f64 {
+    if points.len() >= 3 { poly_signed_area(points).abs() } else { 0.0 }
+}
+
+fn path_length(points: &[[f64; 2]]) -> f64 {
+    points.windows(2).map(|p| (p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1])).sum()
 }
 
 /// Route an ARC, CIRCLE, ELLIPSE or SPLINE on a column layer. A closed ring inside the
@@ -2228,7 +2276,7 @@ fn close_curve_ring(mut points: Vec<[f64; 2]>, closed: bool) -> Vec<[f64; 2]> {
 fn push_curved_column_piece(
     e: &crate::scene_ir::SceneEntity,
     scene_row: usize,
-    island_area: std::ops::RangeInclusive<f64>,
+    island_area: &std::ops::RangeInclusive<f64>,
     col_segs: &mut Vec<ObstacleSegment>,
     island_polys: &mut Vec<(Vec<[f64; 2]>, RingSources)>,
 ) {
@@ -2276,6 +2324,8 @@ fn extract_rooms_on_layers_with_budget(
     let max_island_area_cad = rules.max_island_area_m2 / area_to_m2.max(1e-12);
     let min_sl_len = (rules.min_single_line_wall_mm * mm_to_unit).max(w_min * 0.5);
     let sl_cos_face = rules.door_facing_angle_deg.to_radians().cos();
+    let island_area = min_island_area_cad..=max_island_area_cad;
+    let snap_tol = (w_min * 0.15).clamp(2.0 * mm_to_unit, 20.0 * mm_to_unit);
 
     let mut all_segs: Vec<RawSeg> = Vec::new();
     let mut wall_curves = std::collections::BTreeMap::new();
@@ -2441,35 +2491,46 @@ fn extract_rooms_on_layers_with_budget(
         }
 
         if role == EntityRole::ColumnObstacle && matches!(e.etype.as_str(), "ARC" | "CIRCLE" | "ELLIPSE" | "SPLINE") {
-            let island_area = min_island_area_cad..=max_island_area_cad;
-            push_curved_column_piece(e, ei, island_area, &mut col_segs, &mut island_polys);
+            push_curved_column_piece(e, ei, &island_area, &mut col_segs, &mut island_polys);
             continue;
         }
 
-        // Every curve on an explicit wall layer is a curved boundary: arcs, elliptical
-        // arcs and splines, open or closed. Curves on other layers (columns, symbols,
-        // grid bubbles) keep their own roles.
+        // A curve on an explicit wall layer (arc, elliptical arc or spline, open or
+        // closed) is a curved boundary unless `wall_curve_use` reads it as a sleeve, a
+        // column ring or a break line. Curves on other layers (columns, symbols, grid
+        // bubbles) keep their own roles.
         let wall_curve = role == EntityRole::ExplicitWall
             && matches!(e.etype.as_str(), "ARC" | "CIRCLE" | "ELLIPSE" | "SPLINE");
         if e.etype == "ARC" || wall_curve {
             if wall_curve {
-                // A closed curve bounds a face of its own. Below the island threshold it
-                // is a sleeve or a symbol: it must neither be subtracted as a wall void
-                // nor count toward the curved evidence that confirms single-line walls.
-                if e.closed
-                    && (e.points.len() < 3
-                        || poly_signed_area(&e.points).abs() < min_island_area_cad)
-                {
-                    continue;
-                }
                 let sampled = match e.projected_arc.as_deref() {
-                    Some(pa) => {
-                        wall_curves.insert(ei, w_min);
-                        sample_projected_arc(pa, w_min)
-                    }
+                    Some(pa) => sample_projected_arc(pa, w_min),
                     None => e.points.clone(),
                 };
-                let sampled = close_curve_ring(sampled, e.closed);
+                let sampled = close_curve_ring(sampled, e.closed, snap_tol);
+                // A circular ARC keeps its main behaviour (a wall piece and a door swing
+                // candidate); an open elliptical arc or spline shorter than the narrowest
+                // door cannot separate rooms by itself.
+                let open_span = e.etype == "ARC" || path_length(&sampled) >= g_min;
+                let usage =
+                    wall_curve_use(e.closed.then(|| closed_ring_area(&sampled)), &island_area, open_span);
+                if usage == WallCurveUse::Skip {
+                    continue;
+                }
+                if e.projected_arc.is_some() {
+                    wall_curves.insert(ei, w_min);
+                }
+                if usage == WallCurveUse::Island {
+                    // Deduct the column ring once, like a closed polyline in the island
+                    // range. Its chords stay out: they would only add wall-layer evidence
+                    // for a shape the drawing never meant as a wall. The closed sample
+                    // ends on its start; polyline rings keep that chord implicit.
+                    if sampled.len() >= 4 {
+                        let ring = sampled[..sampled.len() - 1].to_vec();
+                        island_polys.push((ring, RingSources::entity(ei)));
+                    }
+                    continue;
+                }
                 for pair in sampled.windows(2) {
                     if (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]) > 1e-6 {
                         all_segs.push(RawSeg {
@@ -2592,14 +2653,25 @@ fn extract_rooms_on_layers_with_budget(
         }
 
         // Polyline (LWPOLYLINE / POLYLINE / POLYLINE2D / POLYLINE3D)
-        let has_bulge_curves = e.curve_segments.is_some();
-        let curved_wall = is_wall_ly && has_bulge_curves;
-        let pts = if let Some(segments) = e.curve_segments.as_deref().filter(|_| curved_wall) {
-            wall_curves.insert(ei, w_min);
+        let wall_bulges = is_wall_ly && e.curve_segments.is_some();
+        let pts = if let Some(segments) = e.curve_segments.as_deref().filter(|_| wall_bulges) {
             wall_points(segments, e.closed, w_min)
         } else {
             e.points.clone()
         };
+        // A bulged polyline on a wall layer is a curve like a CIRCLE (a closed one may be
+        // a circle drawn with bulges): the same ring thresholds decide whether it is a
+        // sleeve, an island-sized column or a curved wall. An open one stays a curved
+        // wall piece, like an ARC. The island range below still deducts a column ring.
+        let curved_wall = wall_bulges
+            && match wall_curve_use(e.closed.then(|| closed_ring_area(&pts)), &island_area, true) {
+                WallCurveUse::Skip => continue,
+                WallCurveUse::Island => false,
+                WallCurveUse::Curved => true,
+            };
+        if wall_bulges {
+            wall_curves.insert(ei, w_min);
+        }
 
         if pts.len() < 2 {
             continue;
@@ -3282,7 +3354,6 @@ fn extract_rooms_on_layers_with_budget(
         ));
     }
 
-    let snap_tol = (w_min * 0.15).clamp(2.0 * mm_to_unit, 20.0 * mm_to_unit);
     let min_seg_len = (1.0 * mm_to_unit).max(1e-5);
     let mut is_jamb_cap: Vec<bool> = vec![false; cand_segs.len()];
     let mut virtual_bridges: Vec<([f64; 2], [f64; 2])> = Vec::new();
@@ -6487,14 +6558,189 @@ mod tests {
 
     #[test]
     fn close_curve_ring_adds_only_a_missing_closing_chord() {
-        let tri = vec![[0., 0.], [10., 0.], [0., 10.]];
-        assert_eq!(close_curve_ring(tri.clone(), true), [[0., 0.], [10., 0.], [0., 10.], [0., 0.]]);
-        // Open curves, degenerate rows and already closed samples stay as they are.
-        assert_eq!(close_curve_ring(tri.clone(), false), tri);
-        assert_eq!(close_curve_ring(vec![[0., 0.], [10., 0.]], true), [[0., 0.], [10., 0.]]);
-        let ended = vec![[0., 0.], [10., 0.], [0., 10.], [0., 1e-9]];
-        assert_eq!(close_curve_ring(ended.clone(), true), ended);
-        assert!(close_curve_ring(Vec::new(), true).is_empty());
+        for (offset, tol) in [(0., 2.), (1e7, 2.), (0., 0.002)] {
+            let at = |x: f64, y: f64| [offset + x, offset + y];
+            let tri = vec![at(0., 0.), at(1000., 0.), at(0., 1000.)];
+            let mut closed = tri.clone();
+            closed.push(at(0., 0.));
+            assert_eq!(close_curve_ring(tri.clone(), true, tol), closed);
+            // Open curves, degenerate rows and exactly closed samples stay as they are.
+            assert_eq!(close_curve_ring(tri.clone(), false, tol), tri);
+            let pair = vec![at(0., 0.), at(1000., 0.)];
+            assert_eq!(close_curve_ring(pair.clone(), true, tol), pair);
+            assert_eq!(close_curve_ring(closed.clone(), true, tol), closed);
+            assert!(close_curve_ring(Vec::new(), true, tol).is_empty());
+            // A sampled end a little off the start is welded onto it: no micro chord.
+            let mut near = tri.clone();
+            near.push([offset + 0.5 * tol, offset + 0.5 * tol]);
+            assert_eq!(close_curve_ring(near, true, tol), closed);
+            // A gap larger than the snap tolerance is a real closing chord.
+            let mut far = tri.clone();
+            far.push(at(0., 2. * tol));
+            let out = close_curve_ring(far.clone(), true, tol);
+            assert_eq!(out.len(), far.len() + 1);
+            assert_eq!(out[..far.len()], far[..]);
+            assert_eq!(out[far.len()], at(0., 0.));
+        }
+    }
+
+    #[test]
+    fn wall_curve_use_separates_sleeves_columns_and_curved_walls() {
+        use WallCurveUse::{Curved, Island, Skip};
+        let range = 200.0..=4000.0;
+        for (ring_area, open_span, expected) in [
+            (Some(0.), true, Skip),
+            (Some(199.999), true, Skip),
+            (Some(f64::NAN), true, Skip),
+            (Some(200.), false, Island),
+            (Some(4000.), true, Island),
+            (Some(4000.001), false, Curved),
+            (Some(f64::INFINITY), true, Curved),
+            (None, true, Curved),
+            (None, false, Skip),
+        ] {
+            assert_eq!(wall_curve_use(ring_area, &range, open_span), expected, "{ring_area:?} {open_span}");
+        }
+    }
+
+    /// Closed rings on the wall layer, centred at `c` with radius `r`: a CIRCLE, a closed
+    /// ELLIPSE, a closed degree-1 SPLINE and a LWPOLYLINE circle with two bulges. Each
+    /// comes with its area in m² (mm drawing).
+    fn wall_ring(kind: usize, c: (f64, f64), r: f64, layer: &str) -> (EntityType, f64) {
+        use acadrust::entities::{Circle, Ellipse, Spline};
+        use std::f64::consts::{PI, TAU};
+        const SIDES: u32 = 32;
+        let m2 = |v: f64| v * 1e-6;
+        match kind {
+            0 => {
+                let mut circle = Circle::from_coords(c.0, c.1, 0., r);
+                circle.common.layer = layer.into();
+                (EntityType::Circle(circle), m2(PI * r * r))
+            }
+            1 => {
+                let mut el = Ellipse::new();
+                el.common.layer = layer.into();
+                el.center = Vector3::new(c.0, c.1, 0.);
+                el.major_axis = Vector3::new(r, 0., 0.);
+                el.minor_axis_ratio = 0.75;
+                el.start_parameter = 0.;
+                el.end_parameter = TAU;
+                (EntityType::Ellipse(el), m2(PI * r * r * 0.75))
+            }
+            2 => {
+                let points = (0..SIDES)
+                    .map(|k| {
+                        let t = TAU * f64::from(k) / f64::from(SIDES);
+                        Vector3::new(c.0 + r * t.cos(), c.1 + r * t.sin(), 0.)
+                    })
+                    .collect();
+                let mut sp = Spline::from_control_points(1, points);
+                sp.flags.closed = true;
+                sp.common.layer = layer.into();
+                let n = f64::from(SIDES);
+                (EntityType::Spline(sp), m2(0.5 * n * r * r * (TAU / n).sin()))
+            }
+            _ => {
+                let mut lp = LwPolyline::new();
+                lp.common.layer = layer.into();
+                lp.is_closed = true;
+                for dx in [-r, r] {
+                    let mut v = LwVertex::new(Vector2::new(c.0 + dx, c.1));
+                    v.bulge = 1.;
+                    lp.vertices.push(v);
+                }
+                (EntityType::LwPolyline(lp), m2(PI * r * r))
+            }
+        }
+    }
+
+    #[test]
+    fn island_sized_rings_on_wall_layers_are_columns_not_curved_walls() {
+        for offset in [0., 1e7] {
+            for kind in 0..4 {
+                // Alone, a 0.38 to 0.5 m² ring on the wall layer is a column, not a room:
+                // it must not switch the partition to single-line walls by itself.
+                let mut doc = CadDocument::new();
+                doc.header.insertion_units = 4;
+                let (ring, _) = wall_ring(kind, (offset, offset), 400., "A-WALL");
+                doc.add_entity(ring).unwrap();
+                doc.add_entity(EntityType::Text(
+                    Text::with_value("会议室", Vector3::new(offset, offset + 80., 0.)).with_height(180.),
+                )).unwrap();
+                let report = extract_virtual_rooms_from_doc(&doc, "ring.dxf", "Model", false, None).unwrap();
+                assert!(report.virtual_rooms.is_empty(), "{offset} {kind}: {:?}", report.virtual_rooms);
+
+                // In a single-line room, the same column is deducted exactly once, and a
+                // 60 mm sleeve of the same kind is neither a wall nor a void.
+                let mut doc = CadDocument::new();
+                doc.header.insertion_units = 4;
+                let at = |x: f64, y: f64| (offset + x, offset + y);
+                let corners = [at(0., 0.), at(5000., 0.), at(5000., 4000.), at(0., 4000.)];
+                add_poly(&mut doc, &corners, true, "A-WALL");
+                let (column, column_m2) = wall_ring(kind, at(1500., 2000.), 300., "A-WALL");
+                doc.add_entity(column).unwrap();
+                let (sleeve, _) = wall_ring(kind, at(3500., 1000.), 60., "A-WALL");
+                doc.add_entity(sleeve).unwrap();
+                doc.add_entity(EntityType::Text(
+                    Text::with_value("办公室", Vector3::new(offset + 3500., offset + 2500., 0.)).with_height(180.),
+                )).unwrap();
+                let report = extract_virtual_rooms_from_doc(&doc, "column.dxf", "Model", false, None).unwrap();
+                assert_eq!(report.virtual_rooms.len(), 1, "{offset} {kind}: {:?}", report.virtual_rooms);
+                let room = &report.virtual_rooms[0];
+                assert_eq!(room.subtracted_islands, 1, "{offset} {kind}");
+                let expected = 20. - column_m2;
+                assert!((room.area_m2.unwrap() - expected).abs() <= 0.01, "{offset} {kind}: {:?} vs {expected}", room.area_m2);
+                assert_holes_conserve_area(room);
+                assert!(room.validate_geometry_contract());
+                assert!(report.door_openings.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn short_open_wall_splines_are_not_curved_walls() {
+        use acadrust::entities::Spline;
+        let wall_line = |doc: &mut CadDocument, a: (f64, f64), b: (f64, f64)| {
+            let mut line = Line::from_coords(a.0, a.1, 0., b.0, b.1, 0.);
+            line.common.layer = "A-WALL".into();
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        };
+        let wall_spline = |doc: &mut CadDocument, points: Vec<Vector3>| {
+            let mut sp = Spline::from_control_points(1, points);
+            sp.common.layer = "A-WALL".into();
+            doc.add_entity(EntityType::Spline(sp)).unwrap();
+        };
+        // A wavy break line (about 0.43 m long) across a 400 mm gap in a single-line room
+        // is no wall: it must not close the room. A 3 m spline that closes a room with a
+        // straight wall is still a curved wall.
+        for long in [false, true] {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            if long {
+                wall_line(&mut doc, (0., 0.), (3000., 0.));
+                wall_spline(&mut doc, (0..=16).map(|k| {
+                    let x = 3000. * f64::from(k) / 16.;
+                    Vector3::new(x, 1.6 * x * (1. - x / 3000.), 0.)
+                }).collect());
+            } else {
+                wall_line(&mut doc, (0., 0.), (3000., 0.));
+                wall_line(&mut doc, (3000., 0.), (3000., 3000.));
+                wall_line(&mut doc, (3000., 3000.), (1700., 3000.));
+                wall_line(&mut doc, (1300., 3000.), (0., 3000.));
+                wall_line(&mut doc, (0., 3000.), (0., 0.));
+                wall_spline(&mut doc, (0..=16).map(|k| {
+                    let t = f64::from(k);
+                    let y = if k == 0 || k == 16 { 0. } else { 5. * (t * 1.3).sin() };
+                    Vector3::new(1300. + 25. * t, 3000. + y, 0.)
+                }).collect());
+            }
+            doc.add_entity(EntityType::Text(
+                Text::with_value("会议室", Vector3::new(1500., 450., 0.)).with_height(180.),
+            )).unwrap();
+            let report = extract_virtual_rooms_from_doc(&doc, "spline.dxf", "Model", false, None).unwrap();
+            assert_eq!(report.virtual_rooms.len(), usize::from(long), "{long}: {:?}", report.virtual_rooms);
+            assert!(report.door_openings.is_empty(), "{long}: {:?}", report.door_openings);
+        }
     }
 
     #[test]
