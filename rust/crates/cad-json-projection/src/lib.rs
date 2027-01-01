@@ -6,9 +6,66 @@
 //! `--fields` filtering or a `--budget-tokens N` cap does a response pass through this module.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
 
 use serde_json::{Map, Value};
+
+/// Immutable request metadata captured before `--fields` projection or budget pruning.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InspectRecoveryContext<'a> {
+    pub file_hint: &'a str,
+    /// Raw DXF layout name resolved before projection (e.g. `res.raw_layout`).
+    pub raw_layout: Option<&'a str>,
+    /// Selection provenance (`"explicit_arg"`, `"tilemode_1_model"`, etc.).
+    pub layout_selection_reason: Option<&'a str>,
+    /// Whether `--include-occluded` was requested for the original `inspect`.
+    pub include_occluded: bool,
+}
+
+impl<'a> InspectRecoveryContext<'a> {
+    pub fn from_file(file_hint: &'a str) -> Self {
+        Self {
+            file_hint,
+            raw_layout: None,
+            layout_selection_reason: None,
+            include_occluded: false,
+        }
+    }
+}
+
+struct BudgetState<'a> {
+    ctx: InspectRecoveryContext<'a>,
+    layout_arg: String,
+    occluded_arg: &'static str,
+    max_bytes: usize,
+    pruned: Vec<String>,
+    hints: BTreeMap<String, String>,
+}
+
+const PROTECTED_KEYS: &[&str] = &[
+    "ok",
+    "doc_id",
+    "multi_layout",
+    "layout_count",
+    "layouts_inspected",
+    "active_layout",
+    "bbox",
+    "sheet_bbox",
+    "extents_bbox",
+    "title_block",
+    "degraded",
+    "degraded_reasons",
+    "degraded_hints",
+    "needs_oda_fallback",
+    "calibrated_scale",
+    "other_layouts",
+    "frames",
+    "design_notes",
+    "design_notes_total",
+    "design_notes_truncated",
+    "budget_tokens",
+    "budget_pruned",
+    "retrieval_hints",
+];
 
 struct CountingWriter(usize);
 
@@ -107,9 +164,40 @@ fn inspect_recovery_layout_arg(layout: &str) -> String {
         })
     {
         format!(" --layout \"{layout}\"")
+    } else if layout.starts_with('-') {
+        // Attach via `=` so Clap treats a flag-like name (e.g. `-A`) as the value of
+        // `--layout` rather than parsing it as an unexpected option (#1582).
+        " --layout=\"REPLACE WITH EXACT LAYOUT NAME\"".to_string()
     } else {
         " --layout \"REPLACE WITH EXACT LAYOUT NAME\"".to_string()
     }
+}
+
+fn recovery_args_for(
+    obj: &Map<String, Value>,
+    ctx: InspectRecoveryContext<'_>,
+) -> (String, &'static str) {
+    // Prefer the immutable request snapshot captured before `--fields` removed
+    // `layout_selection_reason` / `active_layout` (#1536). Leave auto recovery alone:
+    // auto Model may also collect certain paper-layout fields.
+    let explicit_layout = ctx
+        .layout_selection_reason
+        .or_else(|| obj.get("layout_selection_reason").and_then(Value::as_str))
+        == Some("explicit_arg");
+    let layout = ctx
+        .raw_layout
+        .or_else(|| obj.get("raw_layout").and_then(Value::as_str))
+        .or_else(|| obj.get("active_layout").and_then(Value::as_str));
+    let layout_arg = layout
+        .filter(|_| explicit_layout)
+        .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("all"))
+        .map_or_else(String::new, inspect_recovery_layout_arg);
+    let occluded_arg = if ctx.include_occluded {
+        " --include-occluded"
+    } else {
+        ""
+    };
+    (layout_arg, occluded_arg)
 }
 
 /// Apply an explicit `--budget-tokens N` cap to a serialized `inspect` JSON value
@@ -120,59 +208,96 @@ pub fn apply_token_budget(
     file_hint: &str,
     multi_layout: bool,
 ) {
+    apply_token_budget_with_context(
+        val,
+        budget_tokens,
+        InspectRecoveryContext::from_file(file_hint),
+        multi_layout,
+    );
+}
+
+/// Context-preserving variant of [`apply_token_budget`] so recovery hints keep the
+/// original path, explicit layout, and `--include-occluded` flag even after `--fields`
+/// filtering (#1536, #1550, #1573, #1582).
+pub fn apply_token_budget_with_context(
+    val: &mut Value,
+    budget_tokens: usize,
+    ctx: InspectRecoveryContext<'_>,
+    multi_layout: bool,
+) {
+    let per_layout: &[InspectRecoveryContext<'_>] = &[];
+    if multi_layout {
+        apply_multi_layout_value_with_contexts(val, budget_tokens, ctx, per_layout);
+    } else if let Some(obj) = val.as_object_mut().filter(|_| budget_tokens > 0) {
+        apply_inspect_token_budget_map_with_context(obj, budget_tokens, ctx);
+    }
+}
+
+/// Apply a multi-layout token budget to a serialized `inspect --layout all` JSON value,
+/// forwarding pre-projection metadata for each layout entry.
+pub fn apply_multi_layout_value_with_contexts(
+    val: &mut Value,
+    budget_tokens: usize,
+    ctx: InspectRecoveryContext<'_>,
+    per_layout: &[InspectRecoveryContext<'_>],
+) {
     if budget_tokens == 0 {
         return;
     }
-    let Some(obj) = val.as_object_mut() else {
-        return;
-    };
-    if multi_layout {
-        apply_multi_layout_token_budget_map(obj, budget_tokens, file_hint);
-    } else {
-        apply_inspect_token_budget_map(obj, budget_tokens, file_hint);
+    if let Some(obj) = val.as_object_mut() {
+        apply_multi_layout_token_budget_with_contexts(obj, budget_tokens, ctx, per_layout);
     }
 }
 
 /// Apply an explicit `--budget-tokens N` cap to a serialized `inspect` JSON object map without
-/// altering default JSON field types when `--budget-tokens` is omitted. Prunes in reverse agent
-/// priority: duplicate frame payloads / `dynamic_fields` -> bulky arrays (`ole_tables`, `dims`,
-/// `texts`, `sub_views`, tables, `design_notes`) -> native enrichments (`custom_object_enablers`,
-/// `underlays_and_gis`, `layer_states`, etc.) -> secondary count maps -> boilerplate/probe,
-/// always preserving `title_block`, bboxes, `degraded_reasons`, `degraded_hints`,
-/// `calibrated_scale`, `other_layouts`, and lossless `retrieval_hints`.
+/// altering default JSON field types when `--budget-tokens` is omitted.
 pub fn apply_inspect_token_budget_map(
     obj: &mut Map<String, Value>,
     budget_tokens: usize,
     file_hint: &str,
 ) {
+    apply_inspect_token_budget_map_with_context(
+        obj,
+        budget_tokens,
+        InspectRecoveryContext::from_file(file_hint),
+    );
+}
+
+/// Context-preserving variant of [`apply_inspect_token_budget_map`].
+pub fn apply_inspect_token_budget_map_with_context(
+    obj: &mut Map<String, Value>,
+    budget_tokens: usize,
+    ctx: InspectRecoveryContext<'_>,
+) {
     if budget_tokens == 0 {
         return;
     }
-    // Explicit-layout recovery must not switch to the default tab. Leave auto
-    // recovery alone: auto Model may also collect certain paper-layout fields.
-    let explicit_layout =
-        obj.get("layout_selection_reason").and_then(Value::as_str) == Some("explicit_arg");
-    let layout_arg = obj
-        .get("active_layout")
-        .filter(|_| explicit_layout)
-        .and_then(Value::as_str)
-        .filter(|layout| !layout.is_empty() && !layout.eq_ignore_ascii_case("all"))
-        .map_or_else(String::new, inspect_recovery_layout_arg);
     let max_bytes = budget_tokens.saturating_mul(4).max(1024);
-    let cur_len = |m: &Map<String, Value>| -> usize { json_byte_len(m) };
-    if cur_len(obj) <= max_bytes {
+    if json_byte_len(obj) <= max_bytes {
         return;
     }
+    let (layout_arg, occluded_arg) = recovery_args_for(obj, ctx);
+    let mut st = BudgetState {
+        ctx,
+        layout_arg,
+        occluded_arg,
+        max_bytes,
+        pruned: Vec::new(),
+        hints: BTreeMap::new(),
+    };
+    strip_redundant_frame_notes(obj, &mut st);
+    prune_bulky_arrays(obj, &mut st);
+    prune_optional_enrichments(obj, &mut st);
+    compact_boilerplate_and_probe(obj, &mut st);
+    attach_budget_hints(obj, budget_tokens, &mut st);
+}
 
-    let mut pruned: Vec<String> = Vec::new();
-    let mut hints: BTreeMap<String, String> = BTreeMap::new();
-
+fn strip_redundant_frame_notes(obj: &mut Map<String, Value>, st: &mut BudgetState<'_>) {
     // First, so that every older field keeps the space it had under the same budget.
     if obj.shift_remove("linetype_counts").is_some() {
-        pruned.push("linetype_counts".to_string());
+        st.pruned.push("linetype_counts".to_string());
     }
-
-    // Step 1: Drop redundant copies inside frames[] (preserving design_note_indices & compact frame meta)
+    // Drop redundant copies inside frames[] (preserving design_note_indices & compact frame meta)
     // and dynamic_fields.
     if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
         if let Some(arr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut()) {
@@ -187,26 +312,84 @@ pub fn apply_inspect_token_budget_map(
                 }
             }
             if stripped_notes {
-                pruned.push("frames[].design_notes".to_string());
-                hints.insert(
-                    "frames[].design_notes".to_string(),
+                st.pruned.push("frames[].design_notes".to_string());
+                let has_top_notes = obj
+                    .get("design_notes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                // Avoid pointing callers at a top-level `design_notes` key already stripped by
+                // `--fields` projection (#1607).
+                let hint = if has_top_notes {
                     "Use top-level design_notes indexed by frames[].design_note_indices"
-                        .to_string(),
-                );
+                        .to_string()
+                } else {
+                    format!(
+                        "maiyulao-cad inspect \"{}\" --fields frames --full --json{}{}",
+                        st.ctx.file_hint, st.layout_arg, st.occluded_arg
+                    )
+                };
+                st.hints.insert("frames[].design_notes".to_string(), hint);
             }
         }
     }
-    if cur_len(obj) > max_bytes
+    if json_byte_len(obj) > st.max_bytes
         && obj
             .get("dynamic_fields")
             .and_then(|v| v.as_array())
             .is_some_and(|a| !a.is_empty())
     {
         obj.insert("dynamic_fields".into(), serde_json::json!([]));
-        pruned.push("dynamic_fields".to_string());
+        st.pruned.push("dynamic_fields".to_string());
     }
+}
 
-    // Step 2: Progressively prune bulky arrays (including top-level sub_views and ole_tables) -> design_notes
+fn sync_frame_table_indices(
+    obj: &mut Map<String, Value>,
+    field: &str,
+    prev_native_len: usize,
+    cur_native_len: usize,
+    target: usize,
+) {
+    let Some(farr) = obj
+        .get_mut("frames")
+        .and_then(|v| v.get_mut("frames"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for fm in farr.iter_mut().filter_map(Value::as_object_mut) {
+        let Some(idxs) = fm.get_mut("table_indices").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        if field == "native_tables" {
+            let mut remapped = Vec::with_capacity(idxs.len());
+            for v in idxs.iter() {
+                if let Some(idx_u64) = v.as_u64() {
+                    let idx = idx_u64 as usize;
+                    if idx < prev_native_len {
+                        if idx < target {
+                            remapped.push(serde_json::json!(idx));
+                        }
+                    } else {
+                        let grid_idx = idx - prev_native_len;
+                        remapped.push(serde_json::json!(target + grid_idx));
+                    }
+                }
+            }
+            *idxs = remapped;
+        } else if field == "grid_tables" {
+            idxs.retain(|v| {
+                v.as_u64().is_some_and(|idx_u64| {
+                    let idx = idx_u64 as usize;
+                    idx < cur_native_len || (idx - cur_native_len) < target
+                })
+            });
+        }
+    }
+}
+
+fn prune_bulky_arrays(obj: &mut Map<String, Value>, st: &mut BudgetState<'_>) {
+    // Progressively prune bulky arrays (including top-level sub_views and ole_tables) -> design_notes
     let steps: &[(&str, &str, Option<&str>)] = &[
         (
             "ole_tables",
@@ -250,124 +433,74 @@ pub fn apply_inspect_token_budget_map(
     ];
 
     // Track live native_tables length so frames[].table_indices (which packs
-    // `0..native_len` followed by `native_len + grid_idx`) stays synchronized and
-    // free of dangling indices when native_tables or grid_tables are pruned (#7.3).
+    // `0..native_len` followed by `native_len + grid_idx`) stays synchronized (#7.3).
     let mut cur_native_len = obj
         .get("native_tables")
         .and_then(|v| v.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
+        .map_or(0, Vec::len);
 
     for &(field, trunc_flag, hint_tpl) in steps {
-        if cur_len(obj) <= max_bytes {
+        if json_byte_len(obj) <= st.max_bytes {
             break;
         }
         let cur_n = obj
             .get(field)
             .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
+            .map_or(0, Vec::len);
         if cur_n == 0 {
             continue;
         }
         // First try shrinking to a small preview (min 5), then empty if still over budget.
         for &target in &[cur_n / 3, 5usize, 0usize] {
-            if cur_len(obj) <= max_bytes {
+            if json_byte_len(obj) <= st.max_bytes {
                 break;
             }
-            if target < cur_n {
-                if let Some(arr) = obj.get_mut(field).and_then(|v| v.as_array_mut()) {
-                    arr.truncate(target);
-                }
-                if field == "native_tables" {
-                    let prev_native_len = cur_native_len;
-                    cur_native_len = target;
-                    if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
-                        if let Some(farr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut())
-                        {
-                            for f in farr.iter_mut() {
-                                if let Some(idxs) = f
-                                    .as_object_mut()
-                                    .and_then(|fm| fm.get_mut("table_indices"))
-                                    .and_then(|v| v.as_array_mut())
-                                {
-                                    let mut remapped = Vec::with_capacity(idxs.len());
-                                    for v in idxs.iter() {
-                                        if let Some(idx_u64) = v.as_u64() {
-                                            let idx = idx_u64 as usize;
-                                            if idx < prev_native_len {
-                                                if idx < target {
-                                                    remapped.push(serde_json::json!(idx));
-                                                }
-                                            } else {
-                                                let grid_idx = idx - prev_native_len;
-                                                remapped
-                                                    .push(serde_json::json!(target + grid_idx));
-                                            }
-                                        }
-                                    }
-                                    *idxs = remapped;
-                                }
-                            }
-                        }
-                    }
-                } else if field == "grid_tables" {
-                    let native_len = cur_native_len;
-                    if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
-                        if let Some(farr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut())
-                        {
-                            for f in farr.iter_mut() {
-                                if let Some(idxs) = f
-                                    .as_object_mut()
-                                    .and_then(|fm| fm.get_mut("table_indices"))
-                                    .and_then(|v| v.as_array_mut())
-                                {
-                                    idxs.retain(|v| {
-                                        v.as_u64().is_some_and(|idx_u64| {
-                                            let idx = idx_u64 as usize;
-                                            idx < native_len || (idx - native_len) < target
-                                        })
-                                    });
-                                }
-                            }
-                        }
-                    }
-                } else if field == "design_notes" {
-                    // Synchronize frames[].design_note_indices so zero out-of-bounds indices survive!
-                    trim_frame_note_indices(obj, target);
-                    if target == 0 {
-                        hints.insert(
-                            "frames[].design_notes".to_string(),
-                            format!(
-                                "maiyulao-cad inspect \"{file_hint}\" --fields design_notes --full --json"
-                            ),
-                        );
-                    }
-                }
-                if !trunc_flag.is_empty() {
-                    obj.insert(trunc_flag.into(), Value::Bool(true));
-                }
-                if !pruned.iter().any(|p| p == field) {
-                    pruned.push(field.to_string());
-                }
-                if let Some(tpl) = hint_tpl {
-                    hints.insert(
-                        field.to_string(),
+            if target >= cur_n {
+                continue;
+            }
+            if let Some(arr) = obj.get_mut(field).and_then(|v| v.as_array_mut()) {
+                arr.truncate(target);
+            }
+            if field == "native_tables" {
+                let prev_native_len = cur_native_len;
+                cur_native_len = target;
+                sync_frame_table_indices(obj, field, prev_native_len, cur_native_len, target);
+            } else if field == "grid_tables" {
+                sync_frame_table_indices(obj, field, cur_native_len, cur_native_len, target);
+            } else if field == "design_notes" {
+                trim_frame_note_indices(obj, target);
+                if target == 0 {
+                    st.hints.insert(
+                        "frames[].design_notes".to_string(),
                         format!(
-                            "maiyulao-cad {}{layout_arg}",
-                            tpl.replace("{file}", file_hint)
+                            "maiyulao-cad inspect \"{}\" --fields design_notes --full --json{}{}",
+                            st.ctx.file_hint, st.layout_arg, st.occluded_arg
                         ),
                     );
                 }
             }
+            if !trunc_flag.is_empty() {
+                obj.insert(trunc_flag.into(), Value::Bool(true));
+            }
+            if !st.pruned.iter().any(|p| p == field) {
+                st.pruned.push(field.to_string());
+            }
+            if let Some(tpl) = hint_tpl {
+                st.hints.insert(
+                    field.to_string(),
+                    format!(
+                        "maiyulao-cad {}{}{}",
+                        tpl.replace("{file}", st.ctx.file_hint),
+                        st.layout_arg,
+                        st.occluded_arg
+                    ),
+                );
+            }
         }
     }
+}
 
-    // Step 3: If still over budget, prune optional native enrichments (including bulky
-    // `custom_object_enablers`, `underlays_and_gis`, `layer_states`), secondary count maps,
-    // bulky raw title_block arrays, and nested/secondary summary arrays while strictly
-    // preserving title_block structured fields, bboxes, degraded_reasons, calibrated_scale,
-    // and interactive elicitation contracts.
+fn prune_optional_enrichments(obj: &mut Map<String, Value>, st: &mut BudgetState<'_>) {
     for opt_field in [
         "custom_object_enablers",
         "underlays_and_gis",
@@ -383,17 +516,15 @@ pub fn apply_inspect_token_budget_map(
         "underlays",
         "context_applied",
     ] {
-        if cur_len(obj) <= max_bytes {
+        if json_byte_len(obj) <= st.max_bytes {
             break;
         }
         if obj.shift_remove(opt_field).is_some() {
-            pruned.push(opt_field.to_string());
+            st.pruned.push(opt_field.to_string());
         }
     }
-    // Never silently drop `"elicitation"` under tight token budgets; instead compact it to
-    // `{compact, question_ids, recommended}` (~120 bytes) so the agent still knows which
-    // ambiguities need confirmation while honoring `--budget-tokens`.
-    if cur_len(obj) > max_bytes {
+    // Never silently drop `"elicitation"` under tight token budgets; compact it instead.
+    if json_byte_len(obj) > st.max_bytes {
         if let Some(questions) = obj
             .get("elicitation")
             .and_then(|e| e.get("questions"))
@@ -421,11 +552,11 @@ pub fn apply_inspect_token_budget_map(
                     "recommended": rec,
                 }),
             );
-            pruned.push("elicitation_details".to_string());
+            st.pruned.push("elicitation_details".to_string());
         }
     }
     for map_field in ["layers_counts", "aci_counts", "entity_types"] {
-        if cur_len(obj) <= max_bytes {
+        if json_byte_len(obj) <= st.max_bytes {
             break;
         }
         if obj
@@ -434,11 +565,11 @@ pub fn apply_inspect_token_budget_map(
             .is_some_and(|m| !m.is_empty())
         {
             obj.insert(map_field.into(), serde_json::json!({}));
-            pruned.push(map_field.to_string());
+            st.pruned.push(map_field.to_string());
         }
     }
     for sub in ["raw_rows", "title_block_raw_cells", "grid"] {
-        if cur_len(obj) <= max_bytes {
+        if json_byte_len(obj) <= st.max_bytes {
             break;
         }
         if let Some(tb_obj) = obj.get_mut("title_block").and_then(|v| v.as_object_mut()) {
@@ -448,29 +579,29 @@ pub fn apply_inspect_token_budget_map(
                 .is_some_and(|a| !a.is_empty())
             {
                 tb_obj.insert(sub.into(), serde_json::json!([]));
-                pruned.push(format!("title_block.{sub}"));
+                st.pruned.push(format!("title_block.{sub}"));
             }
         }
     }
-    if cur_len(obj) > max_bytes {
-        if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
-            if let Some(farr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut()) {
-                let mut stripped_sv = false;
-                for f in farr.iter_mut() {
-                    if let Some(fm) = f.as_object_mut() {
-                        if fm
-                            .get("sub_views")
-                            .and_then(|v| v.as_array())
-                            .is_some_and(|a| !a.is_empty())
-                        {
-                            fm.insert("sub_views".into(), serde_json::json!([]));
-                            stripped_sv = true;
-                        }
-                    }
+    if json_byte_len(obj) > st.max_bytes {
+        if let Some(farr) = obj
+            .get_mut("frames")
+            .and_then(|v| v.get_mut("frames"))
+            .and_then(Value::as_array_mut)
+        {
+            let mut stripped_sv = false;
+            for fm in farr.iter_mut().filter_map(Value::as_object_mut) {
+                if fm
+                    .get("sub_views")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    fm.insert("sub_views".into(), serde_json::json!([]));
+                    stripped_sv = true;
                 }
-                if stripped_sv {
-                    pruned.push("frames[].sub_views".to_string());
-                }
+            }
+            if stripped_sv {
+                st.pruned.push("frames[].sub_views".to_string());
             }
         }
     }
@@ -480,7 +611,7 @@ pub fn apply_inspect_token_budget_map(
         "rich_other_layouts",
         "xrefs",
     ] {
-        if cur_len(obj) <= max_bytes {
+        if json_byte_len(obj) <= st.max_bytes {
             break;
         }
         if obj
@@ -489,53 +620,23 @@ pub fn apply_inspect_token_budget_map(
             .is_some_and(|a| !a.is_empty())
         {
             obj.shift_remove(secondary_arr);
-            pruned.push(secondary_arr.to_string());
+            st.pruned.push(secondary_arr.to_string());
         }
     }
+}
 
-    // Step 4: If still over max_bytes, compact zero-information boilerplate / empty secondary containers
-    // while strictly preserving core agent invariants:
-    // (`ok`, `doc_id`, `active_layout`, `bbox`, `sheet_bbox`, `extents_bbox`, `title_block`,
-    //  `degraded`, `degraded_reasons`, `degraded_hints`, `needs_oda_fallback`, `calibrated_scale`,
-    //  `other_layouts`, `frames`, `design_notes`, `budget_tokens`, `budget_pruned`, `retrieval_hints`).
-    const PROTECTED_KEYS: &[&str] = &[
-        "ok",
-        "doc_id",
-        "multi_layout",
-        "layout_count",
-        "layouts_inspected",
-        "active_layout",
-        "bbox",
-        "sheet_bbox",
-        "extents_bbox",
-        "title_block",
-        "degraded",
-        "degraded_reasons",
-        "degraded_hints",
-        "needs_oda_fallback",
-        "calibrated_scale",
-        "other_layouts",
-        "frames",
-        "design_notes",
-        "design_notes_total",
-        "design_notes_truncated",
-        "budget_tokens",
-        "budget_pruned",
-        "retrieval_hints",
-    ];
-    if cur_len(obj) > max_bytes {
-        // 4a. Drop redundant boilerplate / duplicate diagnostics
+fn compact_boilerplate_and_probe(obj: &mut Map<String, Value>, st: &mut BudgetState<'_>) {
+    if json_byte_len(obj) > st.max_bytes {
         for drop_k in ["hint", "warning_samples", "warning_counts", "layouts"] {
-            if cur_len(obj) <= max_bytes {
+            if json_byte_len(obj) <= st.max_bytes {
                 break;
             }
             if obj.shift_remove(drop_k).is_some() {
-                pruned.push(drop_k.to_string());
+                st.pruned.push(drop_k.to_string());
             }
         }
     }
-    if cur_len(obj) > max_bytes {
-        // 4b. Drop empty arrays/objects/nulls on non-protected secondary fields
+    if json_byte_len(obj) > st.max_bytes {
         let empty_keys: Vec<String> = obj
             .iter()
             .filter(|(k, v)| {
@@ -547,14 +648,13 @@ pub fn apply_inspect_token_budget_map(
             .map(|(k, _)| k.clone())
             .collect();
         for k in empty_keys {
-            if cur_len(obj) <= max_bytes {
+            if json_byte_len(obj) <= st.max_bytes {
                 break;
             }
             obj.shift_remove(&k);
         }
     }
-    if cur_len(obj) > max_bytes {
-        // 4c. Drop redundant zero/false auxiliary flags on non-protected fields
+    if json_byte_len(obj) > st.max_bytes {
         let zero_keys: Vec<String> = obj
             .iter()
             .filter(|(k, v)| {
@@ -564,14 +664,13 @@ pub fn apply_inspect_token_budget_map(
             .map(|(k, _)| k.clone())
             .collect();
         for k in zero_keys {
-            if cur_len(obj) <= max_bytes {
+            if json_byte_len(obj) <= st.max_bytes {
                 break;
             }
             obj.shift_remove(&k);
         }
     }
-    if cur_len(obj) > max_bytes {
-        // 4d. Compact verbose `probe` sub-object to non-zero diagnostics + version/size
+    if json_byte_len(obj) > st.max_bytes {
         if let Some(probe_obj) = obj.get_mut("probe").and_then(|v| v.as_object_mut()) {
             probe_obj.retain(|k, v| {
                 matches!(k.as_str(), "version_code" | "file_size_bytes")
@@ -581,47 +680,60 @@ pub fn apply_inspect_token_budget_map(
             });
         }
     }
+}
 
-    if !pruned.is_empty() {
-        obj.insert("budget_tokens".into(), serde_json::json!(budget_tokens));
-        obj.insert("budget_pruned".into(), serde_json::json!(pruned));
-        if !hints.is_empty() {
-            // Keep lossless retrieval hints compact so metadata itself never blows the budget
-            let hints_val = serde_json::json!(hints);
-            let hints_bytes = json_byte_len(&hints_val)
-                .saturating_add(r#","retrieval_hints":"#.len());
-            let with_hints = cur_len(obj).saturating_add(hints_bytes);
-            if with_hints <= max_bytes
-                || (hints.contains_key("texts")
-                    && make_room_for_text_recovery(obj, &mut pruned, with_hints.saturating_sub(max_bytes)))
-            {
-                obj.insert("retrieval_hints".into(), hints_val);
-            } else {
-                let short_file = Path::new(file_hint)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(file_hint);
-                let fields_csv: Vec<&str> = hints
-                    .keys()
-                    .map(String::as_str)
-                    .filter(|k| !k.contains('['))
-                    .collect();
-                let mut compact_hints = BTreeMap::new();
-                if !fields_csv.is_empty() {
-                    compact_hints.insert(
-                        "reload".to_string(),
-                        format!(
-                            "inspect \"{short_file}\" --fields {} --full --json{layout_arg}",
-                            fields_csv.join(",")
-                        ),
-                    );
-                } else if let Some((k, v)) = hints.into_iter().next() {
-                    compact_hints.insert(k, v);
-                }
-                obj.insert("retrieval_hints".into(), serde_json::json!(compact_hints));
-            }
-        }
+fn attach_budget_hints(
+    obj: &mut Map<String, Value>,
+    budget_tokens: usize,
+    st: &mut BudgetState<'_>,
+) {
+    if st.pruned.is_empty() {
+        return;
     }
+    obj.insert("budget_tokens".into(), serde_json::json!(budget_tokens));
+    obj.insert("budget_pruned".into(), serde_json::json!(st.pruned));
+    if st.hints.is_empty() {
+        return;
+    }
+    // Keep lossless retrieval hints compact so metadata itself never blows the budget.
+    let hints_val = serde_json::json!(st.hints);
+    let hints_bytes = json_byte_len(&hints_val).saturating_add(r#","retrieval_hints":"#.len());
+    let with_hints = json_byte_len(obj).saturating_add(hints_bytes);
+    if with_hints <= st.max_bytes
+        || (st.hints.contains_key("texts")
+            && make_room_for_text_recovery(
+                obj,
+                &mut st.pruned,
+                with_hints.saturating_sub(st.max_bytes),
+            ))
+    {
+        obj.insert("retrieval_hints".into(), hints_val);
+        return;
+    }
+    // Preserve the full input path so compact `reload` never opens a sibling file with
+    // the same basename in cwd (#1550).
+    let fields_csv: Vec<&str> = st
+        .hints
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !k.contains('['))
+        .collect();
+    let mut compact_hints = BTreeMap::new();
+    if !fields_csv.is_empty() {
+        compact_hints.insert(
+            "reload".to_string(),
+            format!(
+                "inspect \"{}\" --fields {} --full --json{}{}",
+                st.ctx.file_hint,
+                fields_csv.join(","),
+                st.layout_arg,
+                st.occluded_arg
+            ),
+        );
+    } else if let Some((k, v)) = st.hints.iter().next() {
+        compact_hints.insert(k.clone(), v.clone());
+    }
+    obj.insert("retrieval_hints".into(), serde_json::json!(compact_hints));
 }
 
 /// Keep `frames[].design_note_indices` inside the first `target` sheet-wide notes and
@@ -677,6 +789,22 @@ pub fn apply_multi_layout_token_budget_map(
     budget_tokens: usize,
     file_hint: &str,
 ) {
+    apply_multi_layout_token_budget_with_contexts(
+        root_inspect,
+        budget_tokens,
+        InspectRecoveryContext::from_file(file_hint),
+        &[],
+    );
+}
+
+/// Context-preserving variant of [`apply_multi_layout_token_budget_map`] that forwards
+/// each inspected layout's pre-projection metadata plus `--include-occluded`.
+pub fn apply_multi_layout_token_budget_with_contexts(
+    root_inspect: &mut Map<String, Value>,
+    budget_tokens: usize,
+    ctx: InspectRecoveryContext<'_>,
+    per_layout: &[InspectRecoveryContext<'_>],
+) {
     if budget_tokens == 0 {
         return;
     }
@@ -684,8 +812,14 @@ pub fn apply_multi_layout_token_budget_map(
     if json_byte_len(root_inspect) <= max_bytes {
         return;
     }
+    let root_ctx = InspectRecoveryContext {
+        file_hint: ctx.file_hint,
+        raw_layout: None,
+        layout_selection_reason: None,
+        include_occluded: ctx.include_occluded,
+    };
     // 1. Prune top-level bulky enrichments first so layouts keep as much room as possible.
-    apply_inspect_token_budget_map(root_inspect, budget_tokens, file_hint);
+    apply_inspect_token_budget_map_with_context(root_inspect, budget_tokens, root_ctx);
     if json_byte_len(root_inspect) <= max_bytes {
         return;
     }
@@ -696,15 +830,16 @@ pub fn apply_multi_layout_token_budget_map(
     {
         let n = arr.len().max(1);
         let per = (budget_tokens / n).max(64);
-        for item in arr.iter_mut() {
+        for (i, item) in arr.iter_mut().enumerate() {
             if let Some(m) = item.as_object_mut() {
-                apply_inspect_token_budget_map(m, per, file_hint);
+                let item_ctx = per_layout.get(i).copied().unwrap_or(root_ctx);
+                apply_inspect_token_budget_map_with_context(m, per, item_ctx);
             }
         }
     }
     // 3. Final pass on root to ensure top-level `budget_tokens` reflects the overall constraint.
     if json_byte_len(root_inspect) > max_bytes {
-        apply_inspect_token_budget_map(root_inspect, budget_tokens, file_hint);
+        apply_inspect_token_budget_map_with_context(root_inspect, budget_tokens, root_ctx);
     }
 }
 
@@ -972,5 +1107,93 @@ mod tests {
         );
         assert!(val.get("custom_object_enablers").is_none());
         assert_eq!(val["layout_count"], 2);
+    }
+
+    #[test]
+    fn recovery_context_preserves_layout_path_occluded_and_dash_prefix() {
+        let texts: Vec<Value> = (0..60).map(|i| json!({"text": format!("T_{i:03} {}", "p".repeat(60))})).collect();
+        let mut projected = json!({
+            "ok": true,
+            "doc_id": "abc-3",
+            "texts": texts,
+            "texts_total": 60,
+            "texts_truncated": false,
+        });
+        project_fields(&mut projected, "texts");
+        let ctx = InspectRecoveryContext {
+            file_hint: "sub/plan.dxf",
+            raw_layout: Some("Model"),
+            layout_selection_reason: Some("explicit_arg"),
+            include_occluded: true,
+        };
+        apply_token_budget_with_context(&mut projected, 300, ctx, false);
+        let hint = projected["retrieval_hints"]["texts"]
+            .as_str()
+            .or_else(|| projected["retrieval_hints"]["reload"].as_str())
+            .expect("recovery hint");
+        assert!(hint.contains("\"sub/plan.dxf\""), "{hint}");
+        assert!(hint.contains("--layout \"Model\""), "{hint}");
+        assert!(hint.contains("--include-occluded"), "{hint}");
+
+        let mut dash = json!({
+            "ok": true,
+            "doc_id": "abc-4",
+            "texts": (0..60).map(|i| json!({"text": format!("P_{i:03} {}", "q".repeat(60))})).collect::<Vec<_>>(),
+            "texts_total": 60,
+            "texts_truncated": false,
+        });
+        let dash_ctx = InspectRecoveryContext {
+            file_hint: "sub/sheet.dxf",
+            raw_layout: Some("-A"),
+            layout_selection_reason: Some("explicit_arg"),
+            include_occluded: false,
+        };
+        apply_token_budget_with_context(&mut dash, 300, dash_ctx, false);
+        let dash_hint = dash["retrieval_hints"]["texts"]
+            .as_str()
+            .or_else(|| dash["retrieval_hints"]["reload"].as_str())
+            .expect("dash recovery hint");
+        assert!(dash_hint.contains("\"sub/sheet.dxf\""), "{dash_hint}");
+        assert!(
+            dash_hint.contains("--layout=\"REPLACE WITH EXACT LAYOUT NAME\""),
+            "{dash_hint}"
+        );
+        assert!(!dash_hint.contains("--include-occluded"), "{dash_hint}");
+    }
+
+    #[test]
+    fn frames_only_budget_avoids_dangling_top_level_design_notes_hint() {
+        let notes: Vec<Value> = (0..8)
+            .map(|i| json!({"header": format!("Note {i}"), "lines": ["a".repeat(180)]}))
+            .collect();
+        let mut val = json!({
+            "design_notes": notes,
+            "frames": {"frames": [{
+                "design_notes": notes,
+                "design_notes_total": 8,
+                "design_note_indices": [0, 1, 2, 3, 4, 5, 6, 7],
+            }]},
+        });
+        project_fields(&mut val, "frames");
+        let ctx = InspectRecoveryContext {
+            file_hint: "sub/unit.dxf",
+            raw_layout: Some("Model"),
+            layout_selection_reason: Some("explicit_arg"),
+            include_occluded: true,
+        };
+        apply_token_budget_with_context(&mut val, 300, ctx, false);
+        assert!(val.get("design_notes").is_none());
+        assert!(val["frames"]["frames"][0].get("design_notes").is_none());
+        let hint = val["retrieval_hints"]["frames[].design_notes"]
+            .as_str()
+            .expect("frames[].design_notes recovery hint");
+        assert_ne!(
+            hint,
+            "Use top-level design_notes indexed by frames[].design_note_indices"
+        );
+        assert!(
+            hint.contains("inspect \"sub/unit.dxf\" --fields frames --full --json --layout \"Model\" --include-occluded"),
+            "{hint}"
+        );
     }
 }

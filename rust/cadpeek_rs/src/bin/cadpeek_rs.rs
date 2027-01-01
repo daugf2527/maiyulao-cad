@@ -2513,10 +2513,16 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             context_env,
                         );
                         if let Some(bt) = budget_tokens.filter(|&n| n > 0) {
-                            _rust_core::json_projection::apply_token_budget(
+                            let recovery = _rust_core::json_projection::InspectRecoveryContext {
+                                file_hint: &file,
+                                raw_layout: Some(&res.raw_layout),
+                                layout_selection_reason: Some(&res.layout_selection_reason),
+                                include_occluded,
+                            };
+                            _rust_core::json_projection::apply_token_budget_with_context(
                                 &mut inspect_val,
                                 bt,
-                                &file,
+                                recovery,
                                 false,
                             );
                         }

@@ -606,7 +606,8 @@ impl<'a> InspectProjectedBody<'a> {
             degraded_reasons,
             degraded_hints,
             frames: fr.map(InspectFramesSection::from_frames),
-            sub_views: fr
+            sub_views: frames_out
+                .filter(|_| wants("frames") || wants("sub_views"))
                 .filter(|f| !f.sub_views.is_empty())
                 .map(|f| f.sub_views.as_slice()),
         }
