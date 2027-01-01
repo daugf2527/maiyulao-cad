@@ -951,15 +951,18 @@ fn estimate_geometric_unit_to_mm(scene: &NormalizedScene, note_to_m: Option<f64>
 
 /// Resolve authoritative room-takeoff scale via the single L2 scale consensus resolver
 /// (`crate::scale_consensus::resolve_m_per_cad_with_scene_evidence`), returning `(unit_to_mm, unit_inferred, context_conflict)`.
-/// A unit in `units` goes before the one in the drawing context; its scale is part of `unit_to_mm`.
+/// A unit in `units` goes before the one saved in the drawing context (`units.context_to_m`,
+/// parsed like `--unit` when `units` was built); its scale is part of `unit_to_mm`.
+///
+/// The saved-unit check compares against the same whole-scene resolution this function
+/// applies: room extraction calibrates on the whole scene and windows rooms afterwards, so a
+/// region never changes which calibration the saved unit is measured against here.
 fn resolve_scene_unit_to_mm(
     scene: &NormalizedScene,
     pack: Option<&cad_plugin_api::RulePack>,
     units: MeasureUnits,
 ) -> (f64, bool, bool) {
-    let context_to_m = pack
-        .and_then(|p| crate::rule_pack_ctx::context_unit_to_mm(&p.context))
-        .map(|mm| mm / 1000.0);
+    let context_to_m = units.context_to_m;
     let raw_unit_mismatch = crate::detect_unit_mismatch_from_texts(
         scene.units.insunits_code,
         scene.unit_note_texts(false),

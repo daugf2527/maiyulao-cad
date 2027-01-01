@@ -82,7 +82,7 @@ fn compute_bbox(segs: &[Seg2], circs: &[Circ2]) -> Option<[f64; 4]> {
 
 fn estimate_scene_diag_and_unit_to_mm(
     scene: &NormalizedScene,
-    SymbolTakeoffContext { pack, units }: SymbolTakeoffContext<'_>,
+    SymbolTakeoffContext { units, .. }: SymbolTakeoffContext<'_>,
     degradation: &mut cad_kernel::DegradationMeta,
 ) -> (f64, f64, bool) {
     let mut x0 = f64::INFINITY;
@@ -110,10 +110,9 @@ fn estimate_scene_diag_and_unit_to_mm(
         10_000.0
     };
 
-    // Single authoritative L2 scale consensus resolver
-    let context_to_m = pack
-        .and_then(|p| crate::rule_pack_ctx::context_unit_to_mm(&p.context))
-        .map(|mm| mm / 1000.0);
+    // Single authoritative L2 scale consensus resolver. The saved unit was parsed like
+    // `--unit` when `units` was built, as `measure` and the rooms takeoff read it.
+    let context_to_m = units.context_to_m;
     let raw_unit_mismatch = crate::detect_unit_mismatch_from_texts(
         scene.units.insunits_code,
         scene.unit_note_texts(false),

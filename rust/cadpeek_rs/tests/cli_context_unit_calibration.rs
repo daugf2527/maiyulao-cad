@@ -352,6 +352,51 @@ fn invalid_saved_scale_is_rejected_not_dropped_as_a_conflict() {
     assert!(has_conflict(&measure(&path, &[])));
 }
 
+/// Every takeoff reads a saved unit with the `--unit` parser: a spelling it accepts is
+/// compared against the calibration everywhere, and one it rejects fails everywhere,
+/// instead of rooms and symbols ignoring it (or, for `dm`, applying it on their own).
+#[test]
+fn saved_unit_spellings_are_read_alike_by_every_takeoff() {
+    let modes: [&[&str]; 6] = [
+        &[],
+        &["--loops"],
+        &["--only", "lengths"],
+        &["--only", "layer-areas"],
+        &["--rooms"],
+        &["--symbols"],
+    ];
+    for unit in ["\u{82f1}\u{5bf8}", "inches"] {
+        let tmp = project_with(&format!("base_unit = \"{unit}\""));
+        let path = calibrated(tmp.path());
+        for mode in modes {
+            let out = measure(&path, mode);
+            assert!(has_conflict(&out), "{unit} {mode:?}: {out}");
+            assert_ne!(out["units_source"], "context_verified", "{unit} {mode:?}");
+        }
+    }
+    for unit in ["dm", "km"] {
+        let tmp = project_with(&format!("base_unit = \"{unit}\""));
+        let path = calibrated(tmp.path());
+        for mode in modes {
+            let mut args = vec!["--json"];
+            args.extend_from_slice(mode);
+            let out = run(&path, &args);
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!out.status.success(), "{unit} {mode:?}: {text}");
+            assert!(text.contains("InvalidUnit"), "{unit} {mode:?}: {text}");
+            assert!(!text.contains(CONFLICT), "{unit} {mode:?}: {text}");
+        }
+        // The caller's own unit goes first, so the saved one is never read.
+        let forced = measure(&path, &["--rooms", "--unit", "cm"]);
+        assert!(approx(&forced["rooms_total_area_m2"], 24.0), "{unit}: {forced}");
+        assert!(!has_conflict(&forced), "{unit}: {forced}");
+    }
+}
+
 /// `audit --domain aec --json` output, requiring success.
 fn audit_aec(path: &Path) -> Value {
     let out = run_verb("audit", path, &["--domain", "aec", "--json"]);
