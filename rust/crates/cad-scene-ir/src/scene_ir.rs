@@ -247,6 +247,13 @@ pub fn attdef_value(
     }
 }
 
+/// Text an ATTDEF draws as a member of a block or XREF instance (non-empty SceneIR
+/// `block_path`): only a visible, non-blank constant default. Variable and hidden
+/// definitions are ATTRIB templates there, so their TAG never reaches any bound.
+pub fn attdef_instance_value(def: &acadrust::entities::AttributeDefinition) -> Option<&str> {
+    attdef_value(def, true).ok().filter(|v| !v.trim().is_empty())
+}
+
 impl<'a> BuildCtx<'a> {
     fn skipped(&self, handle: u64, kind: &str, space: &str, reason: &str) {
         crate::cad_trace!("scene.skip", "document"=>self.source_document_id,

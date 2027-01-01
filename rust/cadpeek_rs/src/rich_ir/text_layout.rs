@@ -4,6 +4,7 @@ use crate::lazy_font::LazyFont;
 use acadrust::entities::mtext_format::MTextDocument;
 use acadrust::entities::MText;
 use cad_scene_ir::mtext_layout::{self, padded_space};
+pub(crate) use cad_scene_ir::mtext_layout::StyleShx;
 pub(crate) use cad_scene_ir::mtext_layout::{
     collect_linked_mtext_column_widths, horizontal_scale, mtext_rotation, Layout, EM_PER_HEIGHT,
     MTEXT_DEFAULT_WIDTH,
@@ -118,11 +119,17 @@ pub(crate) fn pixel_advance(chars: &[char], i: usize, advance: f32, height: u16,
 pub(crate) struct LayoutOpts<'a> {
     pub font: Option<&'a LazyFont>,
     pub linked_column_width: Option<f64>,
+    /// The style's SHX fonts, from the registry the backends stroke text with.
+    pub shx: Option<StyleShx<'a>>,
 }
 
 impl<'a> LayoutOpts<'a> {
-    pub(crate) fn new(font: Option<&'a LazyFont>, linked_column_width: Option<f64>) -> Self {
-        Self { font, linked_column_width }
+    pub(crate) fn new(
+        font: Option<&'a LazyFont>,
+        linked_column_width: Option<f64>,
+        shx: Option<StyleShx<'a>>,
+    ) -> Self {
+        Self { font, linked_column_width, shx }
     }
 }
 
@@ -142,6 +149,7 @@ pub(crate) fn layout<'a>(
         LayoutOpts {
             font,
             linked_column_width: None,
+            shx: None,
         },
     )
 }
@@ -157,6 +165,7 @@ pub(crate) fn layout_with_opts<'a>(
     let opts = mtext_layout::LayoutOpts {
         font_advance: Some(&font_advance),
         linked_column_width: opts.linked_column_width,
+        shx: opts.shx,
     };
     mtext_layout::layout_mtext(m, doc, base, base_width, opts)
 }
@@ -371,6 +380,7 @@ mod tests {
             LayoutOpts {
                 font: None,
                 linked_column_width: map.get(&cont_h).copied(),
+                shx: None,
             },
         );
         let other_layout = layout(&unrelated, &parsed, 10.0, 1.0, None);

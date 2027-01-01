@@ -750,11 +750,18 @@ fn polyline2d_wide_view(p: &acadrust::entities::Polyline2D) -> Option<LwPolyline
         lp.vertices.push(lv);
     }
     lp.is_closed = p.flags.is_closed();
+    lp.plinegen = polyline2d_plinegen(p);
     lp.normal = p.normal;
     lp.elevation = p.elevation;
     lp.common = p.common.clone();
     lwpolyline_filled_vertex_width(&lp)?;
     Some(lp)
+}
+
+/// Linetype generation (PLINEGEN) of a 2D `POLYLINE`: group 70 bit 128, the bit an
+/// `LWPOLYLINE` keeps as `plinegen`.
+fn polyline2d_plinegen(p: &acadrust::entities::Polyline2D) -> bool {
+    p.flags.bits() & acadrust::entities::PolylineFlags::LINETYPE_CONTINUOUS.bits() != 0
 }
 
 /// The larger of the two stretches of a plane that is scaled unevenly or sheared, where a line
@@ -1161,6 +1168,14 @@ impl<'a> PreparedXrefBboxNode<'a> {
                 for xe in model.entity_handles.iter().filter_map(|h| xr.doc.get_entity(*h)) {
                     if !entity_is_visible(xe, &eff_layer_states) {
                         continue;
+                    }
+                    // XREF model space has instance semantics (SceneIR walks it with a
+                    // non-empty block path), while the bound helpers below treat an ATTDEF
+                    // as standalone. Drop templates here so both bound branches agree.
+                    if let EntityType::AttributeDefinition(def) = xe {
+                        if crate::scene_ir::attdef_instance_value(def).is_none() {
+                            continue;
+                        }
                     }
                     let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(
                         &xr.doc,
@@ -1682,6 +1697,8 @@ struct RichBuildCtx<'a> {
     in_underlay_page: bool,
     is_paper_space: bool,
     shx_reg: Option<Arc<crate::shx_font::ShxFontRegistry>>,
+    /// Where text is stroked from: the registry the backends draw SHX text with.
+    text_shx_reg: Arc<crate::shx_font::ShxFontRegistry>,
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
     global_lt_scale: f64,
     /// Extra linetype scale multiplier for PaperSpace viewports when `PSLTSCALE == 0`
@@ -2071,6 +2088,37 @@ impl<'a> RichBuildCtx<'a> {
             let points = part.points.into_iter().map(|p| [p.x, p.y]).collect();
             self.emit_polyline_with_linetype(points, closed, style);
             self.attach_last_bezier_cubics(index, cubics);
+        }
+    }
+
+    /// Strokes a thin or evenly wide `LWPOLYLINE` / 2D `POLYLINE` with its linetype.
+    ///
+    /// With linetype generation off (PLINEGEN, group 70 bit 128 clear, AutoCAD's default for
+    /// new polylines) every segment starts and ends its own pattern at its vertices, a bulge arc
+    /// counting as one segment, exactly as the same segments drawn as separate lines. With it on,
+    /// one pattern runs on along the whole polyline. A linetype that can never draw a gap looks
+    /// the same either way, so it keeps one path and its joins: `CONTINUOUS` and its spellings,
+    /// but also an `LTYPE` pattern every backend strokes solid (no gap, no dash, or only
+    /// vanishing lengths). Zero-length segments draw nothing either way.
+    fn emit_planar_polyline(
+        &mut self,
+        spec: &crate::entity_geom::polyline::PlanarPolylineSpec,
+        px_scale: f64,
+        plinegen: bool,
+        style: PolylineStyle<'_>,
+    ) {
+        use crate::entity_geom::polyline::{sample_planar_bulge_world, sample_planar_bulge_world_segments};
+        let one_segment = spec.raw_vertices.len() < 3 && !spec.closed;
+        let can_dash = crate::render::linetype_can_dash(&self.merged_linetypes, style.lt_name);
+        if plinegen || one_segment || !can_dash {
+            let pts = sample_planar_bulge_world(spec, px_scale);
+            self.emit_polyline_with_linetype(pts, spec.closed, style);
+        } else {
+            for run in sample_planar_bulge_world_segments(spec, px_scale) {
+                if run.iter().any(|p| *p != run[0]) {
+                    self.emit_polyline_with_linetype(run, false, style);
+                }
+            }
         }
     }
 
@@ -4057,11 +4105,10 @@ impl<'a> RichBuildCtx<'a> {
                         }
                     }
                 }
-                let world_pts =
-                    crate::entity_geom::polyline::sample_planar_bulge_world(&spec, px_scale);
-                self.emit_polyline_with_linetype(
-                    world_pts,
-                    lp.is_closed,
+                self.emit_planar_polyline(
+                    &spec,
+                    px_scale,
+                    lp.plinegen,
                     PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id)
                         .with_constant_width(stroke_width * mat_scale),
                 );
@@ -4084,10 +4131,10 @@ impl<'a> RichBuildCtx<'a> {
                 else {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 };
-                let wpts = crate::entity_geom::polyline::sample_planar_bulge_world(&spec, px_scale);
-                self.emit_polyline_with_linetype(
-                    wpts,
-                    spec.closed,
+                self.emit_planar_polyline(
+                    &spec,
+                    px_scale,
+                    polyline2d_plinegen(p),
                     PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
                 );
             }
@@ -5223,9 +5270,17 @@ impl<'a> RichBuildCtx<'a> {
             super::text_layout::MTEXT_DEFAULT_WIDTH,
         );
         let decoded = self.decode_ctx.decode_mtext_spans(raw, &sfont);
+        let (pf, bf) = self.style_font_pair(&m.style);
+        // Runs are stroked from this registry, so their SHX advances also place and wrap them.
+        let shx = super::text_layout::StyleShx {
+            registry: &self.text_shx_reg,
+            primary: &pf,
+            big_font: &bf,
+        };
         let opts = super::text_layout::LayoutOpts::new(
             self.layout_font,
             self.linked_mtext_col_widths.get(&m.common.handle).copied(),
+            Some(shx),
         );
         let layout = super::text_layout::layout_with_opts(m, &decoded, base_h, base_wf, opts);
         if layout.incomplete {
@@ -5236,7 +5291,6 @@ impl<'a> RichBuildCtx<'a> {
         let (sr, cr) = rotation.sin_cos();
         // Use the same WCS baseline and parent transform as the run anchors below.
         let mrot = effective_text_rot(rotation, 1.0, &mat);
-        let (pf, bf) = self.style_font_pair(&m.style);
         let grp = (layout.runs.len() > 1).then(|| {
             self.next_label_group = self.next_label_group.wrapping_add(1);
             self.next_label_group
@@ -6381,17 +6435,14 @@ fn normalize_layout<'a>(
     let (page_images, page_image_bytes) = underlay::images(&prepared.underlay_pages);
     let mut xref_by_id: Vec<Option<&Arc<PreparedRichXref<'_>>>> = Vec::new();
     PreparedRichXref::collect_flat(&xref_map, &mut xref_by_id);
-    let shx_reg = if opts.expand_complex_linetypes {
-        Some(crate::render::cached_shx_registry_for_drawing(
-            opts.shx_dir
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(Path::new),
-            Some(parent_path),
-        ))
-    } else {
-        None
-    };
+    let text_shx_reg = crate::render::cached_shx_registry_for_drawing(
+        opts.shx_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(Path::new),
+        Some(parent_path),
+    );
+    let shx_reg = opts.expand_complex_linetypes.then(|| Arc::clone(&text_shx_reg));
 
     let track_hidden_layers = !matches!(output, LayoutOutput::Paint | LayoutOutput::Pdf);
     let (sources, origin_path, pdf) = output.origins(doc, parent_path, prepared);
@@ -6416,6 +6467,7 @@ fn normalize_layout<'a>(
         in_underlay_page: false,
         is_paper_space: !prepared.decoded_layout.eq_ignore_ascii_case("Model"),
         shx_reg,
+        text_shx_reg,
         layout_font,
         global_lt_scale,
         vp_lt_scale: 1.0,
@@ -8002,6 +8054,9 @@ pub fn build_rich_scene_ir(
 mod wide_dash_tests;
 
 #[cfg(test)]
+mod plinegen_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{
@@ -8108,6 +8163,7 @@ mod tests {
 
     fn test_context(doc: &CadDocument) -> RichBuildCtx<'_> {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::default_western();
+        let text_shx_reg = Arc::clone(&decode_ctx.shx_registry);
         let parent_path = Path::new("test.dxf");
         let layer_states = Arc::new(build_layer_states(doc));
         let sort_index = Arc::new(SortOrderIndex::build(doc));
@@ -8136,6 +8192,7 @@ mod tests {
             in_underlay_page: false,
             is_paper_space: false,
             shx_reg: None,
+            text_shx_reg,
             layout_font: None,
             global_lt_scale: 1.0,
             vp_lt_scale: 1.0,
@@ -9101,10 +9158,10 @@ mod tests {
         let (nx0, nx1) = x_bounds(&neg);
         assert!(x0 > 0.0 && x1 > x0, "+Z glyph extends right: [{x0}, {x1}]");
         assert!(nx1 < 0.0 && nx0 < nx1, "-Z glyph mirrors left: [{nx0}, {nx1}]");
-        assert!(
-            (x0 + nx1).abs() < 1e-6 && (x1 + nx0).abs() < 1e-6,
-            "mirror mismatch: [{x0}, {x1}] vs [{nx0}, {nx1}]"
-        );
+        // N = (0,0,-1) has the exact arbitrary-axis basis Ax = (-1,0,0), Ay = (0,1,0), so every
+        // stroke vertex must be the bit-exact mirror of its +Z counterpart: no tolerance needed.
+        let mirrored: Vec<[f64; 2]> = pos.iter().map(|p| [-p[0], p[1]]).collect();
+        assert_eq!(neg, mirrored, "-Z SHAPE strokes must mirror +Z exactly about the anchor");
         // Oblique normal: strokes must land on the canonical OCS arbitrary-axis projection,
         // not on the old WCS-plane rotation of the same offsets.
         let oblique = Vector3::new(0.6, 0.0, 0.8);
