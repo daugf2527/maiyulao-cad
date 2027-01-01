@@ -2434,6 +2434,92 @@ fn unmatched_diff_index(
     RTree::bulk_load(rem_a_items)
 }
 
+/// Tier 2 candidates: every still-unmatched `(b, a)` pair of one entity type whose boxes lie
+/// within `search_tol`, in rank order (bounds distance, center distance, same layer, same text,
+/// then a canonical shape order, so file order never breaks a tie). A text-bearing pair whose
+/// text differs must lie within `tight_text_dist` or share enough text. Each candidate records
+/// whether it is unchanged within `tol`, judged before any pair is locked (#1239).
+fn collect_diff_candidates(
+    [ents_a, ents_b]: [&[DiffEnt]; 2],
+    [matched_a, matched_b]: [&[bool]; 2],
+    search_tol: f64,
+    tight_text_dist: f64,
+    tol: f64,
+) -> Vec<DiffCandidate> {
+    let bbox_center_dist = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| -> f64 {
+        let acx = 0.5 * (a.0 + a.2);
+        let acy = 0.5 * (a.1 + a.3);
+        let bcx = 0.5 * (b.0 + b.2);
+        let bcy = 0.5 * (b.1 + b.3);
+        (acx - bcx).hypot(acy - bcy)
+    };
+    let tree_a = unmatched_diff_index(ents_a, matched_a);
+    let mut cand_pairs: Vec<DiffCandidate> = Vec::new();
+    for (bi, eb) in ents_b.iter().enumerate() {
+        if matched_b[bi]
+            || !(eb.bbox.0.is_finite()
+                && eb.bbox.1.is_finite()
+                && eb.bbox.2.is_finite()
+                && eb.bbox.3.is_finite())
+        {
+            continue;
+        }
+        let env = AABB::from_corners(
+            [eb.bbox.0 - search_tol, eb.bbox.1 - search_tol],
+            [eb.bbox.2 + search_tol, eb.bbox.3 + search_tol],
+        );
+        for it in tree_a.locate_in_envelope_intersecting(env) {
+            let ai = it.data;
+            let ea = &ents_a[ai];
+            if matched_a[ai] || ea.etype != eb.etype {
+                continue;
+            }
+            let Some(bounds_d) = bbox_bounds_dist(ea.bbox, eb.bbox) else {
+                continue;
+            };
+            let d = bbox_center_dist(ea.bbox, eb.bbox);
+            if !d.is_finite() {
+                continue;
+            }
+            let is_text_bearing = matches!(
+                eb.etype,
+                "TEXT" | "MTEXT" | "DIMENSION" | "MULTILEADER" | "INSERT"
+            );
+            if is_text_bearing && ea.text_val != eb.text_val {
+                let compat = diff_text_compat_score(&ea.text_val, &eb.text_val);
+                if d > tight_text_dist && compat < 0.25 {
+                    continue;
+                }
+            }
+            // Continuous translation-invariant R*-tree metric check (`V6-13`):
+            // entities within effective Euclidean / D_n vertex tolerance are identical
+            // regardless of grid-quantization rounding boundaries. Under `--auto-align`, widen the
+            // true geometric tolerance to the fitted tolerance, NEVER override geometry mismatches via AABB corners alone!
+            let within = diff_geom_within_tol(ea, eb, tol, true);
+            cand_pairs.push((
+                bounds_d,
+                d,
+                ea.layer != eb.layer,
+                ea.text_val != eb.text_val,
+                bi,
+                ai,
+                within,
+            ));
+        }
+    }
+    cand_pairs.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| diff_ent_canonical_cmp(&ents_b[a.4], &ents_b[b.4]))
+            .then_with(|| diff_ent_canonical_cmp(&ents_a[a.5], &ents_a[b.5]))
+            .then_with(|| a.4.cmp(&b.4))
+            .then_with(|| a.5.cmp(&b.5))
+    });
+    cand_pairs
+}
+
 /// Each complete straight polyline contributes at most one independent
 /// correspondence. Reserve its lines only if every drawn edge has a distinct mate.
 ///
@@ -4357,7 +4443,6 @@ pub fn diff_impl_opts_with_theme(
         let (ea, eb) = (&ents_a[ai], &ents_b[bi]);
         representation_only_total += note_frame_change(&mut representation_only_changes, ea, eb, eff_unchanged_tol);
     }
-    let tree_a = unmatched_diff_index(&ents_a, &matched_a);
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
 
     let mut changes: Vec<DiffItem> = Vec::new();
@@ -4365,79 +4450,13 @@ pub fn diff_impl_opts_with_theme(
     let mut modified = 0usize;
     let mut added = 0usize;
     let mut removed = 0usize;
-    let search_tol = tol.max(scale_b.collinear_tol());
-    let tight_text_dist = (scale_b.median_text_h * 2.5).max(scale_b.collinear_tol());
-
-    let bbox_center_dist = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| -> f64 {
-        let acx = 0.5 * (a.0 + a.2);
-        let acy = 0.5 * (a.1 + a.3);
-        let bcx = 0.5 * (b.0 + b.2);
-        let bcy = 0.5 * (b.1 + b.3);
-        (acx - bcx).hypot(acy - bcy)
-    };
-    let mut cand_pairs: Vec<DiffCandidate> = Vec::new();
-    for (bi, eb) in ents_b.iter().enumerate() {
-        if matched_b[bi]
-            || !(eb.bbox.0.is_finite()
-                && eb.bbox.1.is_finite()
-                && eb.bbox.2.is_finite()
-                && eb.bbox.3.is_finite())
-        {
-            continue;
-        }
-        let env = AABB::from_corners(
-            [eb.bbox.0 - search_tol, eb.bbox.1 - search_tol],
-            [eb.bbox.2 + search_tol, eb.bbox.3 + search_tol],
-        );
-        for it in tree_a.locate_in_envelope_intersecting(env) {
-            let ai = it.data;
-            let ea = &ents_a[ai];
-            if matched_a[ai] || ea.etype != eb.etype {
-                continue;
-            }
-            let Some(bounds_d) = bbox_bounds_dist(ea.bbox, eb.bbox) else {
-                continue;
-            };
-            let d = bbox_center_dist(ea.bbox, eb.bbox);
-            if !d.is_finite() {
-                continue;
-            }
-            let is_text_bearing = matches!(
-                eb.etype,
-                "TEXT" | "MTEXT" | "DIMENSION" | "MULTILEADER" | "INSERT"
-            );
-            if is_text_bearing && ea.text_val != eb.text_val {
-                let compat = diff_text_compat_score(&ea.text_val, &eb.text_val);
-                if d > tight_text_dist && compat < 0.25 {
-                    continue;
-                }
-            }
-            // Continuous translation-invariant R*-tree metric check (`V6-13`):
-            // entities within effective Euclidean / D_n vertex tolerance are identical
-            // regardless of grid-quantization rounding boundaries. Under `--auto-align`, widen the
-            // true geometric tolerance to the fitted tolerance, NEVER override geometry mismatches via AABB corners alone!
-            let within = diff_geom_within_tol(ea, eb, eff_unchanged_tol, true);
-            cand_pairs.push((
-                bounds_d,
-                d,
-                ea.layer != eb.layer,
-                ea.text_val != eb.text_val,
-                bi,
-                ai,
-                within,
-            ));
-        }
-    }
-    cand_pairs.sort_by(|a, b| {
-        a.0.total_cmp(&b.0)
-            .then_with(|| a.1.total_cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.3.cmp(&b.3))
-            .then_with(|| diff_ent_canonical_cmp(&ents_b[a.4], &ents_b[b.4]))
-            .then_with(|| diff_ent_canonical_cmp(&ents_a[a.5], &ents_a[b.5]))
-            .then_with(|| a.4.cmp(&b.4))
-            .then_with(|| a.5.cmp(&b.5))
-    });
+    let cand_pairs = collect_diff_candidates(
+        [&ents_a, &ents_b],
+        [&matched_a, &matched_b],
+        tol.max(scale_b.collinear_tol()),
+        (scale_b.median_text_h * 2.5).max(scale_b.collinear_tol()),
+        eff_unchanged_tol,
+    );
     // Tolerance is judged before a pair is locked, never after: first as many pairs as possible
     // that are unchanged within tolerance, then the nearest remaining shapes. A greedy lock on
     // distance alone lets the entity order decide which of two in-tolerance partners wins (#1239).
