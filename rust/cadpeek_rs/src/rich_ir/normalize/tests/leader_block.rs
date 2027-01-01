@@ -252,7 +252,7 @@ fn multileader_block_values_follow_attmode_in_frame_and_render() {
 }
 
 #[test]
-fn multileader_block_placement_ignores_every_valid_group_47_matrix() {
+fn multileader_block_placement_validates_group_47_matrix() {
     let mut doc = CadDocument::new();
     let mut block = BlockRecord::new("BUBBLE");
     block.handle = doc.allocate_handle();
@@ -277,11 +277,16 @@ fn multileader_block_placement_ignores_every_valid_group_47_matrix() {
     doc.block_records.add(block).unwrap();
     let boxes = HashMap::from([("BUBBLE".to_owned(), (3., 4., 6., 4.))]);
 
-    // Group 47 per the MLEADER DXF reference: identity, the full block transform that
-    // groups 15, 16 and 46 describe (in both storage orders), and a matrix
-    // carrying only a translation that a producer left behind. Those groups and the
-    // block scale are authoritative; none of these may move or scale the block a second time.
+    // Group 47 per the MLEADER DXF reference: unset (all-zero), identity, and the exact
+    // placement composed from groups 14/15/16/46 (with or without `-base`, row- or
+    // column-major) agree with those groups without moving or scaling the block twice.
+    // Contradicting non-identity matrices (e.g. stale translation or extra shear) fail loudly
+    // with `UnsupportedBlockTransform` instead of silently drawing at the wrong position.
     let p = ml.context.block_content_location;
+    let composed = Mat4::translation(p.x, p.y, p.z)
+        .mul(&Mat4::rotation_z(ml.context.block_rotation))
+        .mul(&Mat4::scale(2., 3., 1.))
+        .0;
     let full = Mat4::translation(p.x, p.y, p.z)
         .mul(&Mat4::rotation_z(ml.context.block_rotation))
         .mul(&Mat4::scale(2., 3., 1.))
@@ -289,11 +294,14 @@ fn multileader_block_placement_ignores_every_valid_group_47_matrix() {
         .0;
     let transposed: [f64; 16] = std::array::from_fn(|i| full[(i % 4) * 4 + i / 4]);
     let identity: [f64; 16] = std::array::from_fn(|i| if i % 5 == 0 { 1. } else { 0. });
+    let zeros = [0.0; 16];
     let mut stale = identity;
     stale[3] = 999.;
     stale[7] = -999.;
-    stale[12] = 999.;
-    stale[13] = -999.;
+    let mut shear = composed;
+    shear[1] = 0.5;
+    let mut nonfinite = identity;
+    nonfinite[0] = f64::NAN;
 
     let mut baseline = ml.clone();
     baseline.context.transform_matrix = identity;
@@ -302,11 +310,27 @@ fn multileader_block_placement_ignores_every_valid_group_47_matrix() {
     // (3, 4) is the base point: the line starts at the WCS anchor and runs along +Y.
     assert_eq!(expected_draw.1, [vec![[110., 220.], [110., 226.]]]);
     assert_eq!(expected_draw.0, [("T42".to_owned(), [104., 222.])]);
-    for matrix in [full, transposed, stale] {
+    for matrix in [zeros, composed, full, transposed] {
         let mut variant = ml.clone();
         variant.context.transform_matrix = matrix;
         assert_eq!(frame(&doc, &variant, &boxes), expected_frame, "{matrix:?}");
         assert_eq!(labels_and_lines(&draw(&doc, variant, false)), expected_draw, "{matrix:?}");
+    }
+    for (matrix, expected_issue) in [
+        (stale, crate::entity_geom::leader::BlockContentIssue::UnsupportedBlockTransform),
+        (shear, crate::entity_geom::leader::BlockContentIssue::UnsupportedBlockTransform),
+        (nonfinite, crate::entity_geom::leader::BlockContentIssue::NonFinitePlacement),
+    ] {
+        let mut variant = ml.clone();
+        variant.context.transform_matrix = matrix;
+        assert_eq!(
+            crate::entity_geom::leader::block_content_placement(&doc, &variant).err(),
+            Some(expected_issue),
+            "{matrix:?}"
+        );
+        let (labels, lines) = labels_and_lines(&draw(&doc, variant, false));
+        assert!(labels.is_empty(), "{labels:?}");
+        assert!(lines.is_empty(), "{lines:?}");
     }
 }
 
@@ -630,11 +654,14 @@ fn multileader_block_issues_leave_the_leader_drawn() {
     missing.block_content_handle = None;
     let mut far = ml.clone();
     far.context.block_content_location = Vector3::new(f64::INFINITY, 0., 0.);
+    let mut bad_tm = ml.clone();
+    bad_tm.context.transform_matrix[3] = 999.;
     let mut text = ml.clone();
     text.content_type = acadrust::entities::LeaderContentType::MText;
     for (variant, issue, reason) in [
         (&flat, BlockContentIssue::InvalidNormal, "invalid_block_normal"),
         (&missing, BlockContentIssue::UnresolvedBlock, "unresolved_block"),
+        (&bad_tm, BlockContentIssue::UnsupportedBlockTransform, "unsupported_block_transform"),
         (&far, BlockContentIssue::NonFinitePlacement, "nonfinite_projection"),
         (&text, BlockContentIssue::NotBlock, "not_block_content"),
     ] {
@@ -645,7 +672,7 @@ fn multileader_block_issues_leave_the_leader_drawn() {
     // Only the block is left out: every leader stroke of the placed draw remains.
     let (labels, placed) = labels_and_lines(&draw(&doc, ml, false));
     assert_eq!(labels.len(), 1, "{labels:?}");
-    for variant in [flat, missing] {
+    for variant in [flat, missing, bad_tm] {
         let (labels, lines) = labels_and_lines(&draw(&doc, variant, false));
         assert!(labels.is_empty(), "{labels:?}");
         assert!(!lines.is_empty());

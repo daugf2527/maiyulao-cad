@@ -2161,7 +2161,7 @@ pub fn off_placed_block_bbox(
             doc,
             &leaf,
             block_name,
-            layer_states,
+            Some(layer_states),
             xclip_index,
             0,
             true,
