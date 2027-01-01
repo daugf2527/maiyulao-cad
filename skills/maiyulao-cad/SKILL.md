@@ -167,7 +167,7 @@ See `examples/apartment.js` and `examples/flange-sketch-ir.js` for complete runn
 | # | Core Verb | Mental Model | Key Capabilities & Flags |
 |---|---|---|---|
 | 1 | `maiyulao-cad inspect <path>` | **See overview** | File/dir/`.dst` metadata, title block, tables, frames, design notes (`--fields`, `--max-texts`, `--budget-tokens`, `--layout`, `--include-occluded`, `--allow-external-xrefs`, `--context`, `--save-context`). |
-| 2 | `maiyulao-cad query <path>` | **Find targets** | `--text "<pat>" [--regex]`, `--instances [--block]`, `--like-bbox`, `--with-axes`, `--dependencies <handle>`, `--include-occluded`. |
+| 2 | `maiyulao-cad query <path>` | **Find targets** | `--text "<pat>" [--regex]`, `--block` (ASCII case-insensitive, resolves dynamic block names; entity rows: exact name or `*`/`?` glob, anonymous `*U12` always literal; `--instances --block` stays substring, so `Door*` finds 0 instances and `*U4` also hits `*U40`), `--instances`, `--like-bbox`, `--with-axes`, `--dependencies <handle>`, `--include-occluded`. |
 | 3 | `maiyulao-cad measure <file>` | **Calculate quantities** | BOM counts + per-layer lengths/closed areas (`--csv-dir`), `--loops [--min-area] [--gap-tol]`, `--include-occluded`, `--instances`. |
 | 4 | `maiyulao-cad render <file> -o <out>` | **Produce visuals / splits** | `.jpg/.png` (`--grid`, `--max-px`, `--max-kb`), searchable OCG `.pdf` (`--layout all`), `.svg`, `--split-frames`, `--tiles` (`--gcp`, `--format geojson`). |
 | 5 | `maiyulao-cad audit <file>` | **Inspect quality & semantics** | `0-100` health score, dimension tamper checks, `--spec`, `--standards <.dws|.dwt|.toml>`, `--domain aec|mcad`, `--with-axes`. |

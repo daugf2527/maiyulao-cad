@@ -438,7 +438,9 @@ fn wildcard_matches(pattern: &str, text: &str) -> bool {
 ///   instance envelopes via `block_rtree`.
 /// - Under an enclosing XCLIP (`model_vp_cache.rs`), an empty/fully-clipped insert cell whose
 ///   origin falls outside the clip boundary is dropped from `scene.block_instances` (and emits no
-///   entities); any entity still present without an instance row falls back to raw `block_path`.
+///   entities); any entity still present without an instance row falls back to raw `block_path`,
+///   so it matches its `*U` name but not its dynamic name (pinned by the scene test
+///   `entity_block_filter_orphaned_by_xclip_falls_back_to_raw_block_path_only`).
 struct BlockFilter<'a> {
     /// ASCII-lower-cased pattern.
     pat: String,

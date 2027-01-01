@@ -4766,3 +4766,67 @@ fn entity_block_filter_anonymous_boundaries_match_review() {
         }
     }
 }
+
+/// #1328 review: when an enclosing XCLIP drops an insert cell from `scene.block_instances`
+/// (`model_vp_cache.rs`, `on_insert_cell_leave`) while some of its entities are still present,
+/// those orphaned rows have no placement to resolve a dynamic name through. Entity-mode
+/// `--block` then only reaches them through their raw `block_path` names (`*U5`), never through
+/// the dynamic block name (`Window`), in literal and glob mode alike. Pins the documented
+/// fallback so a change to it is deliberate.
+#[test]
+fn entity_block_filter_orphaned_by_xclip_falls_back_to_raw_block_path_only() {
+    let mut doc = CadDocument::new();
+    let mut br = BlockRecord::new("*U5");
+    let h = doc.allocate_handle();
+    br.handle = h;
+    doc.block_records.add(br).unwrap();
+    let mut ln = Line::default();
+    ln.end = Vector3::new(1.0, 1.0, 0.0);
+    ln.common.owner_handle = h;
+    doc.add_entity(EntityType::Line(ln)).unwrap();
+    for x in [0.0, 100.0] {
+        doc.add_entity(EntityType::Insert(Insert::new("*U5", Vector3::new(x, 0.0, 0.0))))
+            .unwrap();
+    }
+    let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert_eq!(scene.block_instances.len(), 2);
+    resolve_dynamic_block_name(&mut scene, "*U5", "Window");
+    // Model the XCLIP drop of the second placement: its row goes, its LINE stays.
+    let dropped = scene
+        .block_instances
+        .iter()
+        .position(|row| row.x > 50.0)
+        .expect("second placement");
+    let dropped_path = scene.block_instances.remove(dropped).insert_handle_path;
+    let orphan = |row: &SceneEntity| row.insert_handle_path.starts_with(&dropped_path);
+    assert_eq!(scene.entities.iter().filter(|&e| orphan(e)).count(), 1);
+
+    let lines = ["LINE".to_string()];
+    for (pattern, inst_total, ent_total, reaches_orphan) in [
+        // Dynamic name: only the placement that still has an instance row.
+        ("Window", 1, 1, false),
+        ("WINDOW", 1, 1, false),
+        ("Win*", 0, 1, false),
+        ("W?ndow", 0, 1, false),
+        // Raw anonymous name (literal) and its glob: the placement plus the orphan's block_path.
+        ("*U5", 1, 2, true),
+        ("*u5", 1, 2, true),
+        ("*U?", 0, 2, true),
+        ("", 1, 0, false),
+    ] {
+        let listed = block_instance_view(&scene, Some(pattern), None, &[], 0, 0);
+        assert_eq!(listed.total, inst_total, "{pattern:?}: instances");
+        let filter = SceneQueryFilter {
+            etypes: &lines,
+            block_name: Some(pattern),
+            ..SceneQueryFilter::default()
+        };
+        let page = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+        assert_eq!(page.total, ent_total, "{pattern:?}: entities");
+        assert_eq!(
+            page.entities.iter().any(|row| orphan(row.entity)),
+            reaches_orphan,
+            "{pattern:?}: orphaned row"
+        );
+    }
+}
