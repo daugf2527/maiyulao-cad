@@ -1340,6 +1340,133 @@ pub(crate) fn intersect_polygon_rect_f64(
     clip_polygon_with_margin_f64(ring, rect, 0.0)
 }
 
+/// An output space text is culled in: the world-to-output projection together with the
+/// smallest clipped extent, in that space's own unit, still counted as visible. The unit
+/// belongs to the space (raster pixels, PDF points), never to the shared culler (#1426).
+pub(crate) trait ClipSpace {
+    fn project(&self, wx: f64, wy: f64) -> (f64, f64);
+    fn min_visible_extent(&self) -> f64;
+}
+
+impl<S: ClipSpace + ?Sized> ClipSpace for &S {
+    #[inline]
+    fn project(&self, wx: f64, wy: f64) -> (f64, f64) {
+        (**self).project(wx, wy)
+    }
+
+    #[inline]
+    fn min_visible_extent(&self) -> f64 {
+        (**self).min_visible_extent()
+    }
+}
+
+impl ClipSpace for Viewport {
+    #[inline]
+    fn project(&self, wx: f64, wy: f64) -> (f64, f64) {
+        self.to_px_f64(wx, wy)
+    }
+
+    /// Half a raster pixel: a sliver thinner than that lights no pixel (`--labels-json` rule).
+    #[inline]
+    fn min_visible_extent(&self) -> f64 {
+        0.5
+    }
+}
+
+/// Positive polygons of each primitive's clip chain, projected once into one output space.
+/// Normalization culls paper viewports with a deliberately loose box, so model text beyond a
+/// viewport edge still arrives carrying that viewport's clip. `--labels-json`, SVG, PDF and the
+/// web binary all ask this one question, and text entirely outside its clip is never written,
+/// rather than kept hidden but searchable (#1426). It stays a conservative box test, not a glyph
+/// coverage test: partly visible text is kept and the clip itself trims it. The culler owns its
+/// space, so the cached polygons can never be projected by one mapping and queried by another.
+pub(crate) struct ClipChainCuller<'a, S: ClipSpace> {
+    space: S,
+    regions: &'a [crate::rich_ir::ClipRegion],
+    projected: Vec<std::cell::OnceCell<Vec<(f64, f64)>>>,
+}
+
+impl<'a, S: ClipSpace> ClipChainCuller<'a, S> {
+    pub(crate) fn new(space: S, regions: &'a [crate::rich_ir::ClipRegion]) -> Self {
+        Self {
+            space,
+            regions,
+            projected: (0..regions.len()).map(|_| std::cell::OnceCell::new()).collect(),
+        }
+    }
+
+    /// Intersect `bbox` (in the culler's output space) with each positive clip polygon, not
+    /// with its outer bounds: concave viewport cutouts would otherwise keep invisible text.
+    ///
+    /// The sliver rule only judges what a clip cut away: an axis is dropped when clipping
+    /// left it below the space's visible extent *and* below its own unclipped size. A run
+    /// that is tiny to begin with but wholly inside its clip is kept exactly as unclipped
+    /// text of the same size is, since vector output can be zoomed and searched.
+    pub(crate) fn clipped_bounds(&self, bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
+        let min_extent = self.space.min_visible_extent();
+        let min_w = min_extent.min(bbox[2] - bbox[0]);
+        let min_h = min_extent.min(bbox[3] - bbox[1]);
+        self.clip_chain_bounds(bbox, clip_id, |w, h| !(w < min_w || h < min_h))
+    }
+
+    /// The part of `bbox` inside every positive clip of `clip_id`, however thin, with no
+    /// sliver rule. `None` only when no part with positive area survives.
+    ///
+    /// For occlusion, not culling: a run clipped to 0.3 px is still painted ink, so a test
+    /// that certifies a label as hidden must see it even where [`Self::clipped_bounds`]
+    /// would drop it as text (#1469).
+    pub(crate) fn visible_part(&self, bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
+        let has_area = |w: f64, h: f64| w > 0.0 && h > 0.0;
+        if !has_area(bbox[2] - bbox[0], bbox[3] - bbox[1]) {
+            return None;
+        }
+        self.clip_chain_bounds(bbox, clip_id, has_area)
+    }
+
+    /// The space the culler projects its clip polygons into.
+    pub(crate) fn space(&self) -> &S {
+        &self.space
+    }
+
+    /// Shrink `bbox` clip by clip along the chain, giving up as soon as `keep(width, height)`
+    /// rejects the remaining bounds. The bounds only shrink, so `keep` sees each step's result.
+    fn clip_chain_bounds(
+        &self,
+        mut bbox: [f64; 4],
+        clip_id: Option<u32>,
+        keep: impl Fn(f64, f64) -> bool,
+    ) -> Option<[f64; 4]> {
+        for id in crate::rich_ir::clip_chain(self.regions, clip_id) {
+            let reg = &self.regions[id as usize];
+            if reg.inverted || reg.polygon_world.len() < 3 {
+                continue;
+            }
+            let polygon = self.projected[id as usize].get_or_init(|| {
+                reg.polygon_world.iter().map(|p| self.space.project(p[0], p[1])).collect()
+            });
+            let intersection = intersect_polygon_rect_f64(polygon, bbox);
+            if intersection.len() < 3 {
+                return None;
+            }
+            bbox = intersection.iter().fold(
+                [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+                |[x0, y0, x1, y1], &(x, y)| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+            );
+            if !keep(bbox[2] - bbox[0], bbox[3] - bbox[1]) {
+                return None;
+            }
+        }
+        Some(bbox)
+    }
+
+    /// Whether conservative text run bounds, already limited to the page, reach the
+    /// visible part of their clip chain.
+    pub(crate) fn keeps_run(&self, run: tiny_skia::Rect, clip_id: Option<u32>) -> bool {
+        let bbox = [run.left(), run.top(), run.right(), run.bottom()].map(f64::from);
+        self.clipped_bounds(bbox, clip_id).is_some()
+    }
+}
+
 fn clip_polygon_with_margin_f64(
     ring: &[(f64, f64)],
     rect: [f64; 4],
@@ -4047,7 +4174,7 @@ impl<'a> PreparedFrameRenderBatch<'a> {
             &ir_opts,
             self.font.as_deref(),
         );
-        ir.check_text_layout()?;
+        ir.check_publish_limits()?;
         let mut glyph_cache = HashMap::with_capacity(256);
         let mut emitter = RasterEmitter::new(
             RenderResources {
@@ -4444,7 +4571,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         &ir_opts,
         font_pair.as_ref().map(|(f, _)| f.as_ref()),
     );
-    ir.check_text_layout()?;
+    ir.check_publish_limits()?;
     let font = font_pair.map(|(f, _)| f);
     let shx_reg = shx_registry_for_render(opts.shx_dir, path);
     let missing_glyphs = scan_ir_missing_glyphs(
@@ -4496,8 +4623,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         &xref_status,
         opts.shx_dir,
         Some(path),
-        ir.cycle_refs_count,
-        ir.depth_truncated_count,
+        ir.block_skips(),
     );
     ir.linetype_rep_limits.append_reason(&mut degraded_reasons);
     if let Some(mg) = &missing_glyphs {
@@ -5617,5 +5743,139 @@ mod tests {
         assert_eq!(mem_out.width, file_out.width);
         assert_eq!(mem_out.height, file_out.height);
         assert_eq!(mem_out.bbox, file_out.bbox);
+    }
+
+    fn clip(points: &[[f64; 2]], inverted: bool, parent_clip: Option<u32>) -> crate::rich_ir::ClipRegion {
+        crate::rich_ir::ClipRegion { polygon_world: points.to_vec(), inverted, parent_clip }
+    }
+
+    fn run(l: f32, t: f32, r: f32, b: f32) -> tiny_skia::Rect {
+        tiny_skia::Rect::from_ltrb(l, t, r, b).expect("valid run")
+    }
+
+    /// A test output space: world points scaled by `scale`, slivers measured in its own unit.
+    #[derive(Clone, Copy)]
+    struct ScaledSpace {
+        scale: f64,
+        min_extent: f64,
+    }
+
+    impl ClipSpace for ScaledSpace {
+        fn project(&self, wx: f64, wy: f64) -> (f64, f64) {
+            (self.scale * wx, self.scale * wy)
+        }
+
+        fn min_visible_extent(&self) -> f64 {
+            self.min_extent
+        }
+    }
+
+    const SAME: ScaledSpace = ScaledSpace { scale: 1., min_extent: 0.5 };
+
+    #[test]
+    fn clip_chain_culler_drops_text_only_when_it_misses_the_visible_clip() {
+        // An L-shaped viewport: the top-right quarter of its bounding box is cut away.
+        let concave = [[0., 0.], [200., 0.], [200., 100.], [100., 100.], [100., 200.], [0., 200.]];
+        let regions = [clip(&concave, false, None)];
+        let culler = ClipChainCuller::new(SAME, &regions);
+        assert!(culler.keeps_run(run(20., 20., 60., 30.), Some(0)));
+        // Partly visible text is kept for the clip to trim, on a straight edge and at the notch.
+        assert!(culler.keeps_run(run(190., 20., 230., 30.), Some(0)));
+        assert!(culler.keeps_run(run(80., 150., 130., 160.), Some(0)));
+        // Wholly outside, past an edge or inside the notch of the bounding box (#1426).
+        assert!(!culler.keeps_run(run(230., 20., 280., 30.), Some(0)));
+        assert!(!culler.keeps_run(run(20., -60., 60., -40.), Some(0)));
+        assert!(!culler.keeps_run(run(120., 120., 160., 135.), Some(0)));
+        // Unclipped text and an unknown clip id keep the old page-only behavior.
+        assert!(culler.keeps_run(run(230., 20., 280., 30.), None));
+        assert!(culler.keeps_run(run(230., 20., 280., 30.), Some(9)));
+        assert_eq!(
+            culler.clipped_bounds([190., 20., 230., 30.], Some(0)),
+            Some([190., 20., 200., 30.]),
+        );
+    }
+
+    #[test]
+    fn clip_chain_culler_follows_the_parent_chain_and_ignores_inverted_holes() {
+        let square = |a: f64, b: f64| [[a, a], [b, a], [b, b], [a, b]];
+        let regions = [
+            clip(&square(0., 10.), false, None),
+            clip(&square(5., 20.), false, Some(0)),
+            clip(&square(0., 10.), true, None),
+        ];
+        let culler = ClipChainCuller::new(SAME, &regions);
+        assert!(culler.keeps_run(run(6., 6., 8., 8.), Some(1)));
+        // Inside the nested clip but outside its parent viewport.
+        assert!(!culler.keeps_run(run(12., 12., 15., 15.), Some(1)));
+        // An inverted XCLIP hole stays a conservative keep; the clip path still hides it.
+        assert!(culler.keeps_run(run(2., 2., 4., 4.), Some(2)));
+        // A projection maps world clips into the run's own output space.
+        let scaled = ClipChainCuller::new(ScaledSpace { scale: 2., min_extent: 0.5 }, &regions);
+        assert!(scaled.keeps_run(run(14., 14., 16., 16.), Some(0)));
+        assert!(!scaled.keeps_run(run(24., 24., 30., 30.), Some(0)));
+    }
+
+    #[test]
+    fn clip_chain_culler_measures_slivers_in_its_own_space_unit() {
+        // The run overlaps the clip edge at x = 10 by 0.4 world units.
+        let regions = [clip(&[[0., 0.], [10., 0.], [10., 10.], [0., 10.]], false, None)];
+        // A 0.4-unit sliver is below the 0.5 rule of a pixel space but above a finer space's rule.
+        let sliver = run(9.6, 2., 14., 4.);
+        assert!(!ClipChainCuller::new(SAME, &regions).keeps_run(sliver, Some(0)));
+        let fine = ScaledSpace { scale: 1., min_extent: 0.25 };
+        assert!(ClipChainCuller::new(fine, &regions).keeps_run(sliver, Some(0)));
+        // An overlap exactly at the space's threshold is visible; a coarser threshold drops it.
+        let half = run(9.5, 2., 14., 4.);
+        assert!(ClipChainCuller::new(SAME, &regions).keeps_run(half, Some(0)));
+        let coarse = ScaledSpace { scale: 1., min_extent: 0.6 };
+        assert!(!ClipChainCuller::new(coarse, &regions).keeps_run(half, Some(0)));
+        // At 2x the clip edge sits at x = 20 and the overlap is measured after projection.
+        let doubled = ClipChainCuller::new(ScaledSpace { scale: 2., min_extent: 0.5 }, &regions);
+        assert!(doubled.keeps_run(run(19.4, 4., 28., 8.), Some(0)));
+        assert!(!doubled.keeps_run(run(19.6, 4., 28., 8.), Some(0)));
+        // A run wholly past the edge has no clipped bounds in any space.
+        assert_eq!(ClipChainCuller::new(fine, &regions).clipped_bounds([20., 20., 30., 30.], Some(0)), None);
+    }
+
+    #[test]
+    fn clip_chain_culler_keeps_tiny_runs_the_clip_does_not_cut() {
+        let square = |a: f64, b: f64| [[a, a], [b, a], [b, b], [a, b]];
+        let regions = [clip(&square(0., 10.), false, None), clip(&square(1., 9.), false, Some(0))];
+        let culler = ClipChainCuller::new(SAME, &regions);
+        // Thinner than the half-unit rule on both axes, wholly inside every clip of the chain:
+        // kept, like the same run without a clip (#1426 review).
+        let tiny = run(4., 4., 4.3, 4.2);
+        assert!(culler.keeps_run(tiny, None));
+        assert!(culler.keeps_run(tiny, Some(0)));
+        assert!(culler.keeps_run(tiny, Some(1)));
+        assert_eq!(culler.clipped_bounds([4., 4., 4.3, 4.2], Some(1)), Some([4., 4., 4.3, 4.2]));
+        // Only one axis tiny, the other far inside: still kept.
+        assert!(culler.keeps_run(run(2., 4., 7., 4.1), Some(1)));
+        // A tiny run the clip does cut is judged again: its clipped sliver is below both the
+        // rule and its own size, so it is dropped.
+        assert!(!culler.keeps_run(run(8.8, 4., 9.1, 4.2), Some(1)));
+        // A normal run cut to a sliver keeps the old rule.
+        assert!(!culler.keeps_run(run(8.7, 4., 14., 6.), Some(1)));
+        assert!(culler.keeps_run(run(8.5, 4., 14., 6.), Some(1)));
+    }
+
+    #[test]
+    fn clip_chain_culler_visible_part_keeps_every_sliver_with_area() {
+        let square = |a: f64, b: f64| [[a, a], [b, a], [b, b], [a, b]];
+        let regions = [clip(&square(0., 10.), false, None), clip(&square(1., 9.), false, Some(0))];
+        let culler = ClipChainCuller::new(SAME, &regions);
+        // A run cut to 0.3 units: dropped as text, still visible ink for occlusion (#1469).
+        let cut = [8.7, 4., 14., 6.];
+        assert_eq!(culler.clipped_bounds(cut, Some(1)), None);
+        let [x0, y0, x1, y1] = culler.visible_part(cut, Some(1)).unwrap();
+        assert!((x0 - 8.7).abs() < 1e-12 && (x1 - 9.).abs() < 1e-12 && y0 == 4. && y1 == 6.);
+        // Touching the edge, wholly outside, degenerate or non-finite boxes have no ink.
+        assert_eq!(culler.visible_part([9., 4., 14., 6.], Some(1)), None);
+        assert_eq!(culler.visible_part([9.5, 4., 14., 6.], Some(1)), None);
+        assert_eq!(culler.visible_part([4., 4., 4., 6.], Some(1)), None);
+        assert_eq!(culler.visible_part([4., 4., 3., 6.], None), None);
+        assert_eq!(culler.visible_part([f64::NAN, 4., 5., 6.], None), None);
+        // No clip chain: the box comes back unchanged however small.
+        assert_eq!(culler.visible_part([4., 4., 4.01, 4.01], None), Some([4., 4., 4.01, 4.01]));
     }
 }

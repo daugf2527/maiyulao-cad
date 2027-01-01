@@ -12,13 +12,12 @@ use crate::render::{
     LinetypeScaleCtx, PaletteLut, StrokeStyle, TextPlacement, ThemeMode,
 };
 use crate::rich_ir::{
-    build_rich_scene_ir_prepared_with_font, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
+    build_rich_scene_ir_prepared_with_font, PreparedLayout, RichBuildOptions, RichFillRule,
     RichPrimitive, RichSceneIR, StyleEntry,
 };
 pub(crate) use crate::render::{PixelProjector, Viewport as SvgViewport};
 use crate::lazy_font::{GlyphMetrics as Metrics, LazyFont as Font};
 use serde::Serialize;
-use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -102,60 +101,18 @@ impl SvgViewport {
     }
 }
 
-struct LabelClipper<'a> {
-    vp: &'a SvgViewport,
-    regions: &'a [ClipRegion],
-    projected: Vec<OnceCell<Vec<(f64, f64)>>>,
-}
+/// Pixel-space [`crate::render::ClipChainCuller`]: `--labels-json` and SVG `<text>` keep or
+/// drop text by the same clip polygons and the same half-pixel sliver rule (#1426).
+type LabelClipper<'a> = crate::render::ClipChainCuller<'a, &'a SvgViewport>;
 
-impl<'a> LabelClipper<'a> {
-    fn new(vp: &'a SvgViewport, regions: &'a [ClipRegion]) -> Self {
-        Self {
-            vp,
-            regions,
-            projected: (0..regions.len()).map(|_| OnceCell::new()).collect(),
-        }
-    }
-
-    /// Intersect the estimated text box with each positive clip polygon, not with
-    /// its outer bounds: concave viewport cutouts can otherwise report invisible labels.
-    /// This deliberately stays a conservative bbox estimate, not a glyph coverage test.
-    ///
-    /// `None` means no part of `bbox` with area survives. The result only shrinks
-    /// from clip to clip, so callers apply their minimum size once, at the end.
-    fn clipped_bounds(&self, mut bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
-        for id in crate::rich_ir::clip_chain(self.regions, clip_id) {
-            let reg = &self.regions[id as usize];
-            if reg.inverted || reg.polygon_world.len() < 3 {
-                continue;
-            }
-            let polygon = self.projected[id as usize].get_or_init(|| {
-                reg.polygon_world
-                    .iter()
-                    .map(|p| self.vp.to_px_f64(p[0], p[1]))
-                    .collect()
-            });
-            let intersection = crate::render::intersect_polygon_rect_f64(polygon, bbox);
-            if intersection.len() < 3 {
-                return None;
-            }
-            bbox = intersection.iter().fold(
-                [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
-                |[x0, y0, x1, y1], &(x, y)| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
-            );
-            if !has_area(bbox) {
-                return None;
-            }
-        }
-        Some(bbox)
-    }
-
+impl LabelClipper<'_> {
     /// The unrounded part of a screen box inside the canvas and every clip of
     /// `clip_id`, however thin. `None` only when no part of it reaches the image.
     ///
     /// Occlusion must see every sliver: a run clipped to 0.3 px is still ink,
     /// and treating it like a run off screen would let a WIPEOUT over the other
-    /// runs certify the whole label as hidden (#1469).
+    /// runs certify the whole label as hidden (#1469). Only [`LabelMeasurer::build_item`]
+    /// applies the space's minimum visible extent, to decide what is exported.
     fn visible_box(
         &self,
         screen_box: (f64, f64, f64, f64),
@@ -165,27 +122,17 @@ impl<'a> LabelClipper<'a> {
         if !(raw_x0.is_finite() && raw_y0.is_finite() && raw_x1.is_finite() && raw_y1.is_finite()) {
             return None;
         }
-        let wf = self.vp.width as f64;
-        let hf = self.vp.height as f64;
+        let vp: &SvgViewport = self.space();
+        let wf = vp.width as f64;
+        let hf = vp.height as f64;
         let canvas = [
             raw_x0.clamp(0.0, wf),
             raw_y0.clamp(0.0, hf),
             raw_x1.clamp(0.0, wf),
             raw_y1.clamp(0.0, hf),
         ];
-        if !has_area(canvas) {
-            return None;
-        }
-        self.clipped_bounds(canvas, clip_id)
+        self.visible_part(canvas, clip_id)
     }
-}
-
-/// Smallest clipped label, in source pixels, worth exporting as a label.
-const MIN_LABEL_PX: f64 = 0.5;
-
-#[inline]
-fn has_area([x0, y0, x1, y1]: [f64; 4]) -> bool {
-    x1 > x0 && y1 > y0
 }
 
 // ---------------------------------------------------------------------------
@@ -604,8 +551,11 @@ impl<'a> LabelMeasurer<'a> {
         if text.is_empty() {
             return None;
         }
+        // Same box and the same space-owned half-pixel floor as SVG `<text>` culling
+        // (#1426); `visible_box` itself keeps thinner slivers for occlusion (#1469).
         let [px0, py0, px1, py1] = clipper.visible_box(screen_box, clip_id)?;
-        if px1 - px0 < MIN_LABEL_PX || py1 - py0 < MIN_LABEL_PX {
+        let min_px = crate::render::ClipSpace::min_visible_extent(self.vp);
+        if px1 - px0 < min_px || py1 - py0 < min_px {
             return None;
         }
         let wf = self.vp.width as f64;
@@ -825,7 +775,7 @@ pub fn export_labels_json(label_opts: &SvgLabelOpts<'_>) -> Result<LabelsExportO
     };
     let font = load_font(font_path);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
-    ir.check_text_layout()?;
+    ir.check_publish_limits()?;
 
     export_labels_from_scene_opts(LabelSceneExportOpts {
         out_json_path,
@@ -1130,6 +1080,7 @@ struct SvgEmitter<'a> {
     open_stroke: Option<(String, String)>,
     elements_written: usize,
     text_elements: usize,
+    text_clip: LabelClipper<'a>,
 }
 
 impl<'a> SvgEmitter<'a> {
@@ -1204,6 +1155,7 @@ impl<'a> SvgEmitter<'a> {
             open_stroke: None,
             elements_written: 0,
             text_elements: 0,
+            text_clip: LabelClipper::new(vp, &ir.clips),
         }
     }
 
@@ -1705,10 +1657,11 @@ impl<'a> SvgEmitter<'a> {
         let Some(page) = tiny_skia::Rect::from_xywh(0., 0., wf as f32, hf as f32) else {
             return;
         };
-        if crate::rich_ir::text_layout::run_bounds(
+        // A clip-path only hides text; viewers would still search and extract it (#1426).
+        if !crate::rich_ir::text_layout::run_bounds(
             (bx as f32, by as f32), advance as f32, px_h as f32, (align_x, align_y),
             if eff_rot_deg.abs() > 0.5 { eff_rot_deg as f32 } else { 0. }, 2. * px_h as f32,
-        ).and_then(|r| r.intersect(&page)).is_none() {
+        ).and_then(|r| r.intersect(&page)).is_some_and(|r| self.text_clip.keeps_run(r, clip_id)) {
             return;
         }
         let length = if advance > 0.0 && advance.is_finite() {
@@ -2264,7 +2217,7 @@ pub(crate) fn prepare_rich_ir_for_svg_opts(
     let font_source = font_pair.as_ref().map(|(_, s)| s.clone());
     let font = font_pair.map(|(f, _)| f);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
-    ir.check_text_layout()?;
+    ir.check_publish_limits()?;
     let visible_entities = prepared.visible_entities;
     Ok(PreparedWebRichIr {
         doc,
@@ -2316,8 +2269,7 @@ where
         &prep.xref_status,
         None,
         Some(path),
-        prep.ir.cycle_refs_count,
-        prep.ir.depth_truncated_count,
+        prep.ir.block_skips(),
     );
     prep.ir.linetype_rep_limits.append_reason(&mut prep.degraded_reasons);
     let fallback_reason = resolve_svg_fallback_and_tags(&prep.ir, &prep.probe, &mut prep.degraded_reasons);
@@ -2391,7 +2343,7 @@ mod tests {
     #[test]
     fn slivers_are_visible_ink_but_not_labels() {
         let vp = SvgViewport::from_rendered([0.0, 0.0, 100.0, 100.0], 100, 100, 0.0);
-        let regions = [ClipRegion {
+        let regions = [crate::rich_ir::ClipRegion {
             polygon_world: vec![[10.0, 10.0], [90.0, 10.0], [90.0, 90.0], [10.0, 90.0]],
             inverted: false,
             parent_clip: None,
@@ -2406,7 +2358,11 @@ mod tests {
             let [x0, _, x1, _] = clipper.visible_box(sliver, clip_id).unwrap();
             assert!(near(x0, edge) && near(x1, edge + 0.3), "{clip_id:?}: {x0} {x1}");
             assert!(x1 > x0);
-            assert!(x1 - x0 < MIN_LABEL_PX);
+            assert!(x1 - x0 < crate::render::ClipSpace::min_visible_extent(&vp));
+            // The text culler drops the clipped sliver, yet occlusion still counts it.
+            if clip_id.is_some() {
+                assert_eq!(clipper.clipped_bounds([edge - 20.0, 40.0, edge + 0.3, 50.0], clip_id), None);
+            }
             // Touching or ending outside the edge leaves no ink.
             assert_eq!(clipper.visible_box((edge - 20.0, 40.0, edge, 50.0), clip_id), None);
             assert_eq!(clipper.visible_box((edge - 20.0, 40.0, edge - 0.1, 50.0), clip_id), None);

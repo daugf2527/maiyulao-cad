@@ -20,7 +20,8 @@ use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, Color, EntityType, Handle, Layer};
 use cad_scene_ir::decode_ctx::DocDecodeCtx;
 use cad_scene_ir::geometry_core::{
-    attribute_corners_2d, dimension_bounds_2d, leaf_entity_bbox_mat4_scaled, TextSource,
+    attribute_corners_2d, block_multileader_bounds, dimension_bounds_2d,
+    leaf_entity_bbox_mat4_scaled, TextSource,
 };
 use cad_scene_ir::scene_ir::{build_xclip_index, ActiveClip, XClipIndex, XClipPoly};
 use cad_scene_ir::transform::Mat4;
@@ -389,10 +390,72 @@ fn visit_extent_entity(
     if !matches!(ent, EntityType::Point(_)) {
         acc.any_non_point = true;
     }
-    if let Some(b) = clipped_leaf_extent(ent, world, is_identity, ctx).map_err(|e| e.to_string())? {
+    if let EntityType::AttributeDefinition(def) = ent {
+        // A cached block also uses the identity matrix. Only depth distinguishes
+        // its empty constant defaults and variable templates from standalone tags.
+        if depth > 0 && cad_scene_ir::scene_ir::attdef_instance_value(def).is_none() {
+            return Ok(());
+        }
+    }
+    let bounds = visible_leaf_extent(ent, world, is_identity, ctx, acc, depth);
+    if let Some(b) = bounds.map_err(|e| e.to_string())? {
         union_bbox(&mut acc.bbox, b);
     }
     Ok(())
+}
+
+/// A block MULTILEADER frames its content through this walk; any other leaf frames itself.
+/// Either is cut by the active clips.
+fn visible_leaf_extent(
+    ent: &EntityType,
+    world: &Mat4,
+    is_identity: bool,
+    ctx: &mut ExtentsCtx<'_>,
+    acc: &mut BlockExtent,
+    depth: usize,
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
+    let doc = ctx.doc;
+    match cad_scene_ir::entity_geom::leader::placed_block_leader(doc, ent) {
+        Some((ml, content)) => Ok(block_leader_extent(ml, content, world, ctx, acc, depth)?
+            .and_then(|b| ctx.clips.iter().try_fold(b, |b, clip| clip.clamp_box(b)))),
+        None => clipped_leaf_extent(ent, world, is_identity, ctx),
+    }
+}
+
+/// Frame of a block MULTILEADER placed by `world`. Its content block is measured by this walk,
+/// like the block of an INSERT: with the walk's layer states, the XCLIPs of inserts nested in
+/// it, and the shared block memo. Layer "0" of the content follows the leader, which is shown.
+/// A content block that cannot be expanded (a cycle, the depth limit, an XREF) leaves the
+/// leader lines alone, as the scene measure does.
+fn block_leader_extent(
+    ml: &acadrust::entities::MultiLeader,
+    content: &str,
+    world: &Mat4,
+    ctx: &mut ExtentsCtx<'_>,
+    acc: &mut BlockExtent,
+    depth: usize,
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
+    let expandable = cad_kernel::check_block_expand(depth, content, &ctx.stack)
+        == cad_kernel::BlockExpandGuard::Allow;
+    let record = cad_kernel::resolve_block_record(ctx.doc, content)
+        .filter(|br| expandable && !crate::fidelity_ext::is_xref_block(br));
+    let mut content_box = None;
+    if let Some(br) = record {
+        let outer = std::mem::replace(&mut ctx.zero_hidden, false);
+        let local = get_or_compute_block_extent(br, &content.to_ascii_lowercase(), ctx, depth);
+        ctx.zero_hidden = outer;
+        let local = local?;
+        if depth.saturating_add(1).saturating_add(local.max_subdepth) <= cad_kernel::MAX_BLOCK_DEPTH {
+            acc.max_subdepth = acc.max_subdepth.max(local.max_subdepth.saturating_add(1));
+            acc.visited = acc.visited.saturating_add(local.visited);
+            content_box = local.bbox.map(|[x0, y0, x1, y1]| (x0, y0, x1, y1));
+        }
+    }
+    // Without layer states every layer counts, as for the attributes of an INSERT.
+    let all_layers = HashMap::new();
+    let layer_states = Some(ctx.layer_states.unwrap_or(&all_layers));
+    let source = TextSource { doc: ctx.doc, decode: ctx.decode };
+    Ok(block_multileader_bounds(source, ml, content_box, layer_states, world))
 }
 
 fn walk_extents_recursive(
@@ -515,7 +578,7 @@ fn has_snap_expr(v: &Value) -> bool {
     }
 }
 
-fn is_deferred_raw(raw: &Value) -> bool {
+pub(super) fn is_deferred_raw(raw: &Value) -> bool {
     let Some(obj) = raw.as_object() else {
         return true;
     };
@@ -597,6 +660,13 @@ pub(crate) struct NativeDrawingBuilder {
 
 fn source_line(lines: Option<&Value>, n: usize) -> Option<u64> {
     lines?.get(n)?.as_u64()
+}
+
+fn entity_error(index: usize, line: Option<u64>, error: impl std::fmt::Display) -> String {
+    match line {
+        Some(line) => format!("entities[{index}]: {error} (script line {line})"),
+        None => format!("entities[{index}]: {error}"),
+    }
 }
 
 impl NativeDrawingBuilder {
@@ -924,7 +994,7 @@ impl NativeDrawingBuilder {
         self.push_chunk_from(items, None)
     }
 
-    /// `lines` has the script line of each item, or nothing when the run is not traced.
+    /// `lines` has the script line of each item when supplied by the VM.
     pub(crate) fn push_chunk_from(
         &mut self,
         items: Vec<Value>,
@@ -968,7 +1038,7 @@ impl NativeDrawingBuilder {
                 continue;
             }
             let item: Item =
-                serde_json::from_value(raw).map_err(|e| format!("entity: {e}"))?;
+                serde_json::from_value(raw).map_err(|e| entity_error(self.immediate_count, line, e))?;
             let weight = match &item.shape {
                 Shape::Insert { block, .. } => self
                     .batch
@@ -982,11 +1052,13 @@ impl NativeDrawingBuilder {
             self.batch.reserve(1, weight)?;
             let h = entities::add_item(&mut self.doc, item, None, 0).map_err(|e| {
                 self.batch.give_back(1, weight);
-                format!("entities[{idx}]: {e}")
+                entity_error(idx, line, e)
             })?;
             self.record_entity_obstacles(h);
             self.batch.record_immediate(idx, kind, h);
-            self.batch.source_lines.extend(line.map(|line| (idx, line)));
+            if crate::cad_trace::is_enabled() {
+                self.batch.source_lines.extend(line.map(|line| (idx, line)));
+            }
             self.immediate_count += 1;
         }
         if crate::cad_trace::is_enabled() {
@@ -1222,12 +1294,15 @@ impl NativeDrawingBuilder {
             let len = model_len(&self.doc);
             self.batch
                 .add(&mut self.doc, item, idx)
-                .map_err(|e| format!("entities[{idx}]: {e}"))?;
+                .map_err(|e| {
+                    let line = self.batch.source_lines.get(&idx).copied();
+                    entity_error(idx, line, e)
+                })?;
             counts.push(model_len(&self.doc).saturating_sub(len));
         }
         self.restore_model_order(&counts).map_err(String::from)?;
         let operation_lines = std::mem::take(&mut self.operation_lines);
-        let base_op = self.batch.created_count();
+        let base_op = self.batch.next_input_index();
         self.batch
             .source_lines
             .extend(operation_lines.into_iter().map(|(i, line)| (base_op + i, line)));
@@ -1882,6 +1957,70 @@ mod tests {
         let far = [-10.0, -37398010.0, 200.0, -37397990.0];
         assert_eq!(clipped_extents("*Model_Space", far, true), [98.0, -2.0, 210.0, 40.0]);
         assert_eq!(clipped_extents("TOP", far, true), [98.0, -2.0, 210.0, 40.0]);
+    }
+
+    /// Visible extents of a TAG leader in block HOST, which is inserted at (100, 0), and of
+    /// the same leader at the top level. TAG draws a symbol from (2, 2) to (4, 4) on layer 0,
+    /// and a stroke to (60, 4) and a value at (21, 4) on NOTES; the leader places it at
+    /// (10, 20). `hide` marks NOTES hidden in the states, as a viewport freeze does.
+    fn block_leader_extents(hide: bool) -> ([f64; 4], [f64; 4]) {
+        use acadrust::entities::{AttributeDefinition, BlockAttribute, Insert, Line, MultiLeader};
+        use acadrust::tables::BlockRecord;
+        use acadrust::types::Vector3;
+        fn member(doc: &mut CadDocument, e: EntityType) -> Handle {
+            let h = doc.add_entity(e).unwrap();
+            doc.block_records.get_mut("*Model_Space").unwrap().entity_handles.retain(|&x| x != h);
+            h
+        }
+        let mut doc = CadDocument::new();
+        doc.layers.add(Layer::new("NOTES")).unwrap();
+        let mut tag = BlockRecord::new("TAG");
+        tag.handle = doc.allocate_handle();
+        let symbol = Line::from_coords(2., 2., 0., 4., 4., 0.);
+        tag.entity_handles.push(member(&mut doc, EntityType::Line(symbol)));
+        let mut far = Line::from_coords(2., 2., 0., 60., 4., 0.);
+        far.common.layer = "NOTES".into();
+        tag.entity_handles.push(member(&mut doc, EntityType::Line(far)));
+        let mut def = AttributeDefinition::simple("ID");
+        def.insertion_point = Vector3::new(21., 4., 0.);
+        def.height = 1.5;
+        def.common.layer = "NOTES".into();
+        let def_h = member(&mut doc, EntityType::AttributeDefinition(def));
+        tag.entity_handles.push(def_h);
+        let mut ml = MultiLeader::new();
+        ml.set_block_content(tag.handle, Vector3::new(10., 20., 0.));
+        let mut attr = BlockAttribute::new("T42");
+        attr.attribute_definition_handle = Some(def_h);
+        ml.block_attributes.push(attr);
+        doc.block_records.add(tag).unwrap();
+        let leader = EntityType::MultiLeader(Box::new(ml));
+        let mut host = BlockRecord::new("HOST");
+        host.handle = doc.allocate_handle();
+        host.entity_handles.push(member(&mut doc, leader.clone()));
+        doc.block_records.add(host).unwrap();
+        let mut states = cad_kernel::expander::build_layer_states(&doc);
+        if hide {
+            states.get_mut("notes").unwrap().visible = false;
+        }
+        let hosted = EntityType::Insert(Insert::new("HOST", Vector3::new(100., 0., 0.)));
+        let measure = |e: &EntityType| fast_visible_layout_extents(&doc, "Model", &[e], &states).unwrap();
+        (measure(&hosted), measure(&leader))
+    }
+
+    #[test]
+    fn visible_extents_measure_block_leader_content_with_the_walk_states() {
+        let close = |a: [f64; 4], b: [f64; 4]| {
+            assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9), "{a:?} != {b:?}");
+        };
+        // NOTES is shown: the stroke reaches x 70 and the value y 25.5, nested or not.
+        let (hosted, top) = block_leader_extents(false);
+        close(top, [12., 22., 70., 25.5]);
+        close(hosted, [112., 22., 170., 25.5]);
+        // Hidden by the states, as a viewport freeze hides it from the render walk, only the
+        // symbol on layer 0 is left. The content used to be measured with the document table.
+        let (hosted, top) = block_leader_extents(true);
+        close(top, [12., 22., 14., 24.]);
+        close(hosted, [112., 22., 114., 24.]);
     }
 
     /// Visible extents of a block reference in block TOP, which is inserted at the origin. Its
