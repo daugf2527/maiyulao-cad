@@ -64,12 +64,10 @@ pub(crate) fn extract_text_entity(
             sfont,
             crate::decode_ctx::HostTextSyntax::SingleLine,
         )
-        .unwrap_or_else(|| ctx.decode_ctx.decode_text(&t.value, sfont))
-        .trim()
-        .to_string();
-    if txt.is_empty() {
+        .unwrap_or_else(|| ctx.decode_ctx.decode_text(&t.value, sfont));
+    let Some(txt) = crate::decode_ctx::single_line_visible_text(&txt).map(str::to_string) else {
         return;
-    }
+    };
     let (ox, oy) = text_anchor_ocs(t);
     let (wx, wy) = placement.mat.apply(ox, oy);
     if !placement.in_clip(wx, wy) {
@@ -257,28 +255,34 @@ pub(crate) fn extract_block_const_attdef(
     if txt.is_empty() {
         return;
     }
-    // ATTDEF group code 10 lives in the entity's own OCS: map it with the full Arbitrary Axis
-    // normal and its z (elevation), the same path query/scene_ir and the title-block join use.
-    let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
-        attdef.normal,
-        attdef.insertion_point.x,
-        attdef.insertion_point.y,
-        attdef.insertion_point.z,
-    );
+    // A constant ATTDEF draws as the ATTRIB AutoCAD would make from it: anchor it with the
+    // same OCS rule render and query use, an explicit origin alignment point included (#1233).
+    let placed =
+        acadrust::entities::AttributeEntity::from_definition(attdef, Some(attdef.default_value.clone()));
+    let (ox, oy) = attrib_anchor_xy(&placed);
     let (wx, wy) = placement.mat.apply(ox, oy);
     if !placement.in_clip(wx, wy) {
         return;
     }
     let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
-    // Keep the approximate axis-aligned box separate from the reported glyph height.
-    let h_w = (attdef.height * sc).abs();
-    let est_w = estimate_cad_text_width(&txt, h_w.max(1e-4), attdef.width_factor.abs().max(0.1));
-    let vb = Some([rx, ry, rx + est_w.max(h_w * 0.5), ry + h_w.max(1e-4)]);
+    let vb = visual_corners_aabb_xf(
+        attrib_visual_corners_2d_with_font(&placed, &ctx.decode_ctx, ctx.primary_decode_font(&attdef.text_style)),
+        placement.mat_opt(),
+        placement.rotation.do_rot,
+        placement.rotation.cos_a,
+        placement.rotation.sin_a,
+    )
+    .unwrap_or_else(|| {
+        // Keep the approximate axis-aligned box separate from the reported glyph height.
+        let h_w = (attdef.height * sc).abs();
+        let est_w = estimate_cad_text_width(&txt, h_w.max(1e-4), attdef.width_factor.abs().max(0.1));
+        [rx, ry, rx + est_w.max(h_w * 0.5), ry + h_w.max(1e-4)]
+    });
     target.texts.push(TextItem {
         x: norm_coord(rx),
         y: norm_coord(ry),
-        cx: norm_coord(rx + 0.5 * est_w),
-        cy: norm_coord(ry + 0.5 * h_w),
+        cx: norm_coord(0.5 * (vb[0] + vb[2])),
+        cy: norm_coord(0.5 * (vb[1] + vb[3])),
         text: txt,
         etype: "ATTRIB".to_string(),
         layer: meta.layer,
@@ -291,7 +295,7 @@ pub(crate) fn extract_block_const_attdef(
             attdef.height,
         )),
         handle: meta.handle,
-        visual_bbox: vb,
+        visual_bbox: Some(vb),
     });
 }
 

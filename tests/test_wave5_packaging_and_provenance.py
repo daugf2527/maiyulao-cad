@@ -1,6 +1,7 @@
 """Wave 5 regression gates for packaging, release/CI hardening, docs verifiability, and fixture provenance (#30, #36, #37, #38, #40)."""
 from __future__ import annotations
 
+import copy
 from functools import partial
 import hashlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -271,6 +272,146 @@ def test_permission_gate_accepts_current_workflow_and_flags_stale_or_top_level_d
 
     elevated_top = dict(data, permissions={"contents": "read", "actions": "read"})
     assert any("top-level" in v for v in _workflow_permission_violations("release.yml", elevated_top, allow))
+
+
+# Third-party actions executing inside a job that holds write scopes must be pinned to a reviewed
+# full commit SHA: a movable tag can be repointed to new code that inherits the write token.
+# First-party ``actions/*`` (GitHub-owned, same trust domain as the runner) and local ``./``
+# actions stay out of scope. The trailing ``# vX.Y.Z`` comment names the reviewed release so
+# Dependabot keeps proposing bumps against the pin.
+SHA_PINNED_WRITE_JOBS: dict[str, tuple[str, ...]] = {
+    "nightly.yml": ("ratchet-propose",),
+}
+_FULL_SHA_USES = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+# Node 24 actions (peter-evans/create-pull-request v8+) require Actions Runner >= 2.327.1 on
+# self-hosted runners; GitHub-hosted images always ship a current runner, so these write jobs
+# must stay on GitHub-hosted labels unless a self-hosted runner version is verified first.
+_GITHUB_HOSTED_LABEL = re.compile(r"^(ubuntu|windows|macos)-(latest|\d[\w.-]*)$")
+
+
+def _write_job_supply_chain_violations(
+    wf_name: str, data: dict, raw_text: str, job_ids: tuple[str, ...]
+) -> list[str]:
+    """Return every unpinned third-party action / non-GitHub-hosted runner in the listed write jobs."""
+    violations: list[str] = []
+    jobs = data.get("jobs") or {}
+    for job_id in job_ids:
+        cfg = jobs.get(job_id)
+        if cfg is None:
+            violations.append(f"{wf_name}:{job_id} is listed as a SHA-pinned write job but no longer exists")
+            continue
+        runs_on = cfg.get("runs-on")
+        labels = runs_on if isinstance(runs_on, list) else [runs_on]
+        if not labels or not all(isinstance(lb, str) and _GITHUB_HOSTED_LABEL.match(lb) for lb in labels):
+            violations.append(
+                f"{wf_name}:{job_id} runs-on {runs_on!r} is not a GitHub-hosted image "
+                "(a self-hosted runner must be verified >= 2.327.1 for Node 24 actions first)"
+            )
+        for step in cfg.get("steps") or []:
+            uses = str(step.get("uses") or "")
+            if not uses or uses.startswith(("actions/", "./")):
+                continue
+            if not _FULL_SHA_USES.match(uses):
+                violations.append(f"{wf_name}:{job_id} uses {uses} not pinned to a full 40-hex commit SHA")
+            elif not re.search(rf"uses:[ \t]*{re.escape(uses)}[ \t]+#[ \t]*v\d+\.\d+\.\d+\b", raw_text):
+                violations.append(f"{wf_name}:{job_id} uses {uses} lacks a '# vX.Y.Z' reviewed-release comment")
+    return violations
+
+
+def _nightly_workflow() -> tuple[dict, str]:
+    raw = (REPO_ROOT / ".github" / "workflows" / "nightly.yml").read_text(encoding="utf-8")
+    return yaml.safe_load(raw), raw
+
+
+def test_write_jobs_pin_third_party_actions_to_reviewed_sha_on_github_hosted_runners() -> None:
+    wf_dir = REPO_ROOT / ".github" / "workflows"
+    violations: list[str] = []
+    for wf_name, job_ids in SHA_PINNED_WRITE_JOBS.items():
+        raw = (wf_dir / wf_name).read_text(encoding="utf-8")
+        violations.extend(_write_job_supply_chain_violations(wf_name, yaml.safe_load(raw), raw, job_ids))
+    assert not violations, "\n".join(violations)
+    # Every pinned job must hold write scopes per the least-privilege allowlist (no dead entries).
+    for wf_name, job_ids in SHA_PINNED_WRITE_JOBS.items():
+        for job_id in job_ids:
+            scopes = ALLOWED_ELEVATED_JOB_PERMISSIONS[wf_name][job_id]
+            assert "write" in scopes.values(), f"{wf_name}:{job_id} holds no write scope: {scopes}"
+    _, nightly_raw = _nightly_workflow()
+    assert re.search(r"uses: peter-evans/create-pull-request@[0-9a-f]{40} # v8\.\d+\.\d+\n", nightly_raw)
+
+
+_CPR_STEP = "Open baseline ratchet PR (never auto-merged)"
+
+
+def _with_cpr_uses(data: dict, raw: str, new_ref: str, comment: str | None) -> tuple[dict, str]:
+    data = copy.deepcopy(data)
+    step = next(st for st in data["jobs"]["ratchet-propose"]["steps"] if st.get("name") == _CPR_STEP)
+    old = step["uses"]
+    step["uses"] = new_ref
+    line = re.search(rf"uses: {re.escape(old)}[^\n]*", raw)
+    assert line, old
+    new_line = f"uses: {new_ref}" + (f" # {comment}" if comment else "")
+    return data, raw[: line.start()] + new_line + raw[line.end():]
+
+
+@pytest.mark.parametrize(
+    ("new_ref", "comment", "needle"),
+    [
+        ("peter-evans/create-pull-request@v8", None, "not pinned to a full 40-hex commit SHA"),
+        ("peter-evans/create-pull-request@v8.1.5", None, "not pinned to a full 40-hex commit SHA"),
+        ("peter-evans/create-pull-request@e5b5aa8", "v8.1.5", "not pinned to a full 40-hex commit SHA"),
+        ("peter-evans/create-pull-request@main", None, "not pinned to a full 40-hex commit SHA"),
+        (
+            "peter-evans/create-pull-request@E5B5AA8E18F676760A46CA8F5678522165749F77",
+            "v8.1.5",
+            "not pinned to a full 40-hex commit SHA",
+        ),
+        (
+            "peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77",
+            None,
+            "reviewed-release comment",
+        ),
+        (
+            "peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77",
+            "v8",
+            "reviewed-release comment",
+        ),
+    ],
+)
+def test_write_job_supply_chain_gate_rejects_movable_or_unlabelled_refs(
+    new_ref: str, comment: str | None, needle: str
+) -> None:
+    data, raw = _with_cpr_uses(*_nightly_workflow(), new_ref, comment)
+    violations = _write_job_supply_chain_violations("nightly.yml", data, raw, ("ratchet-propose",))
+    assert any("ratchet-propose" in v and needle in v for v in violations), violations
+
+
+@pytest.mark.parametrize(
+    "runs_on",
+    [["self-hosted", "linux"], "self-hosted", "hark/8c16g", "${{ matrix.os }}", None],
+)
+def test_write_job_supply_chain_gate_rejects_unverified_runners(runs_on) -> None:
+    data, raw = _nightly_workflow()
+    data["jobs"]["ratchet-propose"]["runs-on"] = runs_on
+    violations = _write_job_supply_chain_violations("nightly.yml", data, raw, ("ratchet-propose",))
+    assert any("not a GitHub-hosted image" in v for v in violations), violations
+
+
+def test_write_job_supply_chain_gate_accepts_reviewed_pins_and_flags_stale_jobs() -> None:
+    data, raw = _nightly_workflow()
+    assert _write_job_supply_chain_violations("nightly.yml", data, raw, ("ratchet-propose",)) == []
+    # Another reviewed full-SHA pin with its release comment is accepted on an allowed hosted label.
+    pinned, pinned_raw = _with_cpr_uses(
+        data, raw, "peter-evans/create-pull-request@98357b18bf14b5342f975ff684046ec3b2a07725", "v8.0.0"
+    )
+    pinned["jobs"]["ratchet-propose"]["runs-on"] = ["ubuntu-24.04"]
+    assert _write_job_supply_chain_violations("nightly.yml", pinned, pinned_raw, ("ratchet-propose",)) == []
+    # First-party actions/* on major tags stay out of scope.
+    assert any(
+        str(st.get("uses", "")).startswith("actions/checkout@v") for st in data["jobs"]["ratchet-propose"]["steps"]
+    )
+    assert any(
+        "no longer exists" in v for v in _write_job_supply_chain_violations("nightly.yml", data, raw, ("gone-job",))
+    )
 
 
 def test_win7_target_synced_across_all_installers_and_sync_versions(tmp_path: Path) -> None:
