@@ -10,6 +10,11 @@
 //! oversized file at that name can neither block the export nor exhaust memory. Its tile list is
 //! kept only up to `MAX_TILES_HARD_CAP` in-range entries while it streams in, so a forged list
 //! can never turn into millions of allocations or `remove_file` calls.
+//! Something at the manifest name that cannot be used (not a regular file, unreadable, or not a
+//! tile manifest this reader understands) purges nothing but is reported as degraded, so a
+//! directory whose earlier outputs could not be identified is never reported as clean.
+//! The caller purges only after the new `tilemap.json` is published (#1293), so a failed export
+//! leaves the previous manifest and everything it lists in place for the next run to purge.
 
 use super::{MAX_EXPORT_ZOOM, MAX_TILES_HARD_CAP};
 use serde::de::{Deserializer, SeqAccess, Visitor};
@@ -104,6 +109,8 @@ pub(super) struct PriorExport {
     index_html: bool,
     /// The manifest exceeded `MAX_PRIOR_MANIFEST_BYTES`, so what it lists is unknown.
     manifest_too_large: bool,
+    /// Something exists at the manifest name but could not be read as a tile manifest.
+    manifest_unreadable: bool,
     /// In-range tiles listed past `MAX_TILES_HARD_CAP`; they were neither kept nor purged.
     tiles_over_cap: usize,
 }
@@ -114,6 +121,8 @@ pub(super) struct PurgeReport {
     pub failed_files: usize,
     /// The previous manifest was too large to read; its outputs were left in place.
     pub manifest_too_large: bool,
+    /// A file at the manifest name could not be read as a tile manifest; nothing was purged.
+    pub manifest_unreadable: bool,
     /// The previous manifest listed more tiles than an export can write; the excess was left in place.
     pub tiles_over_cap: usize,
 }
@@ -130,6 +139,9 @@ impl PurgeReport {
                 "stale_tile_outputs_not_purged(manifest_over_{MAX_PRIOR_MANIFEST_BYTES}_bytes)"
             ));
         }
+        if self.manifest_unreadable {
+            reasons.push("stale_tile_outputs_not_purged(manifest_unreadable)".to_string());
+        }
         if self.tiles_over_cap > 0 {
             reasons.push(format!("stale_tile_outputs_not_purged(manifest_tiles_over_{MAX_TILES_HARD_CAP})"));
         }
@@ -139,15 +151,20 @@ impl PurgeReport {
 
 enum ManifestRead {
     Parsed(PriorManifest),
+    /// Nothing exists at the manifest name: a fresh directory, nothing to purge or report.
+    Missing,
     TooLarge,
+    /// Something exists at the name but is not a readable tile manifest.
     Unusable,
 }
 
 /// Stream-parse the manifest through a byte cap. Only a regular file is opened (checked without
 /// following links, then again on the open handle), so a FIFO or device at the name is never read.
 fn read_prior_manifest(path: &Path, max_bytes: u64) -> ManifestRead {
-    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
-        return ManifestRead::Unusable;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return ManifestRead::Missing,
+        _ => return ManifestRead::Unusable,
     }
     let Ok(file) = File::open(path) else {
         return ManifestRead::Unusable;
@@ -168,8 +185,9 @@ fn read_prior_manifest(path: &Path, max_bytes: u64) -> ManifestRead {
 }
 
 impl PriorExport {
-    /// Read the previous manifest; a missing, non-regular or unparsable one lists nothing, so
-    /// nothing is purged. One over the byte cap also purges nothing but is reported as degraded.
+    /// Read the previous manifest. A missing one lists nothing and is not reported. One that is
+    /// non-regular, unreadable, unparsable or over the byte cap also purges nothing, but is
+    /// reported as degraded because outputs it may list could still be served.
     pub(super) fn read(out_root: &Path) -> Self {
         if !is_real_dir(out_root) {
             return Self::default();
@@ -177,8 +195,9 @@ impl PriorExport {
         let path = out_root.join(MANIFEST_FILE);
         let manifest = match read_prior_manifest(&path, MAX_PRIOR_MANIFEST_BYTES) {
             ManifestRead::Parsed(manifest) => manifest,
+            ManifestRead::Missing => return Self::default(),
             ManifestRead::TooLarge => return Self { manifest_too_large: true, ..Self::default() },
-            ManifestRead::Unusable => return Self::default(),
+            ManifestRead::Unusable => return Self { manifest_unreadable: true, ..Self::default() },
         };
         let tile_ext = match manifest.format.as_deref() {
             Some("png") => Some("png"),
@@ -197,6 +216,7 @@ impl PriorExport {
             geojson: manifest.geojson_path.as_deref() == Some(GEOJSON_FILE),
             index_html: manifest.index_html_path.as_deref() == Some(INDEX_HTML_FILE),
             manifest_too_large: false,
+            manifest_unreadable: false,
             tiles_over_cap,
         }
     }
@@ -205,6 +225,7 @@ impl PriorExport {
     pub(super) fn purge_superseded(&self, out_root: &Path, next: &NewExport<'_>) -> PurgeReport {
         let mut report = PurgeReport {
             manifest_too_large: self.manifest_too_large,
+            manifest_unreadable: self.manifest_unreadable,
             tiles_over_cap: self.tiles_over_cap,
             ..PurgeReport::default()
         };
@@ -368,6 +389,10 @@ mod tests {
         fs::remove_dir_all(&root).expect("cleanup");
     }
 
+    fn unreadable() -> PurgeReport {
+        PurgeReport { manifest_unreadable: true, ..PurgeReport::default() }
+    }
+
     #[test]
     fn missing_or_foreign_manifest_purges_nothing() {
         let root = scratch("foreign");
@@ -375,8 +400,20 @@ mod tests {
         put(&root, "features.geojson", "keep");
         let kept: HashSet<_> = HashSet::new();
         let next = NewExport { tiles: &kept, tile_ext: Some("png"), writes_geojson: false, writes_index_html: true };
-        assert_eq!(PriorExport::read(&root).purge_superseded(&root, &next), PurgeReport::default());
+        // No manifest at all is a fresh directory: nothing purged and nothing to report.
+        let fresh = PriorExport::read(&root).purge_superseded(&root, &next);
+        assert_eq!(fresh, PurgeReport::default());
+        assert!(fresh.degraded_reasons().is_empty());
+        // A file that is not JSON purges nothing but is reported, since what it owned is unknown.
         manifest(&root, "not json");
+        let garbage = PriorExport::read(&root).purge_superseded(&root, &next);
+        assert_eq!(garbage, unreadable());
+        assert_eq!(garbage.degraded_reasons(), vec!["stale_tile_outputs_not_purged(manifest_unreadable)".to_string()]);
+        // An empty file is present but unparsable, too.
+        manifest(&root, "");
+        assert_eq!(PriorExport::read(&root).purge_superseded(&root, &next), unreadable());
+        // Parsable JSON in a foreign format lists nothing this reader can own: not reported.
+        manifest(&root, r#"{"format":"webp","tiles_index":[{"z":0,"x":0,"y":0}]}"#);
         assert_eq!(PriorExport::read(&root).purge_superseded(&root, &next), PurgeReport::default());
         // Path-like or out-of-range entries are never turned into a filesystem path.
         manifest(
@@ -384,8 +421,15 @@ mod tests {
             r#"{"format":"../png","geojson_path":"../features.geojson","tiles_index":[{"z":0,"x":0,"y":0}]}"#,
         );
         assert_eq!(PriorExport::read(&root).purge_superseded(&root, &next), PurgeReport::default());
-        // A negative coordinate is not a u32: the whole manifest is unusable, so nothing is purged.
+        // A negative coordinate is not a u32: the whole manifest is unusable, so nothing is purged,
+        // and that is reported rather than passed off as a clean re-export.
         manifest(&root, r#"{"format":"png","tiles_index":[{"z":0,"x":0,"y":0},{"z":-1,"x":0,"y":0}]}"#);
+        assert_eq!(PriorExport::read(&root).purge_superseded(&root, &next), unreadable());
+        // One past u32::MAX is equally out of type.
+        manifest(&root, r#"{"format":"png","tiles_index":[{"z":0,"x":4294967296,"y":0}]}"#);
+        assert_eq!(PriorExport::read(&root).purge_superseded(&root, &next), unreadable());
+        // u32::MAX itself is in type; at z=0 it names a path no export writes, which is absent.
+        manifest(&root, r#"{"format":"png","tiles_index":[{"z":0,"x":4294967295,"y":0}]}"#);
         assert_eq!(PriorExport::read(&root).purge_superseded(&root, &next), PurgeReport::default());
         assert!(root.join("0/0/0.png").exists());
         assert!(root.join("features.geojson").exists());
@@ -475,6 +519,8 @@ mod tests {
         // Garbage within the cap is merely unusable.
         fs::write(&path, "not json").expect("write garbage");
         assert!(matches!(read_prior_manifest(&path, 1024), ManifestRead::Unusable));
+        fs::remove_file(&path).expect("remove manifest");
+        assert!(matches!(read_prior_manifest(&path, 1024), ManifestRead::Missing));
         fs::remove_dir_all(&root).expect("cleanup");
     }
 
@@ -513,6 +559,8 @@ mod tests {
         // Independent causes are each reported rather than one hiding the other.
         let both = PurgeReport { failed_files: 1, tiles_over_cap: 7, ..PurgeReport::default() };
         assert_eq!(both.degraded_reasons().len(), 2);
+        let unread = PurgeReport { manifest_unreadable: true, ..PurgeReport::default() };
+        assert_eq!(unread.degraded_reasons(), vec!["stale_tile_outputs_not_purged(manifest_unreadable)".to_string()]);
         fs::remove_dir_all(&root).expect("cleanup");
     }
 
@@ -522,10 +570,10 @@ mod tests {
         put(&root, "0/0/0.png", "keep");
         let kept: HashSet<_> = HashSet::new();
         let next = NewExport { tiles: &kept, tile_ext: Some("png"), writes_geojson: false, writes_index_html: true };
-        // A directory squatting on the manifest name.
+        // A directory squatting on the manifest name: never read, reported as unreadable.
         fs::create_dir(root.join(MANIFEST_FILE)).expect("mkdir manifest");
         assert!(matches!(read_prior_manifest(&root.join(MANIFEST_FILE), 1024), ManifestRead::Unusable));
-        assert_eq!(PriorExport::read(&root).purge_superseded(&root, &next), PurgeReport::default());
+        assert_eq!(PriorExport::read(&root).purge_superseded(&root, &next), unreadable());
         fs::remove_dir(root.join(MANIFEST_FILE)).expect("rmdir manifest");
         #[cfg(unix)]
         {
@@ -533,7 +581,7 @@ mod tests {
             let elsewhere = root.join("elsewhere.json");
             fs::write(&elsewhere, r#"{"format":"png","tiles_index":[{"z":0,"x":0,"y":0}]}"#).expect("write");
             std::os::unix::fs::symlink(&elsewhere, root.join(MANIFEST_FILE)).expect("symlink");
-            assert_eq!(PriorExport::read(&root).purge_superseded(&root, &next), PurgeReport::default());
+            assert_eq!(PriorExport::read(&root).purge_superseded(&root, &next), unreadable());
             fs::remove_file(root.join(MANIFEST_FILE)).expect("unlink symlink");
             // A FIFO would block `open` forever if it were ever opened for reading.
             let made = std::process::Command::new("mkfifo")
@@ -542,7 +590,7 @@ mod tests {
                 .is_ok_and(|s| s.success());
             if made {
                 assert!(matches!(read_prior_manifest(&root.join(MANIFEST_FILE), 1024), ManifestRead::Unusable));
-                assert_eq!(PriorExport::read(&root).purge_superseded(&root, &next), PurgeReport::default());
+                assert_eq!(PriorExport::read(&root).purge_superseded(&root, &next), unreadable());
             }
         }
         assert!(root.join("0/0/0.png").exists());

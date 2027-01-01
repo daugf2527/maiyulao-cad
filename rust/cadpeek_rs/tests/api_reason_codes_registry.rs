@@ -363,6 +363,10 @@ fn classify_known_templates() {
             "stale_tile_outputs_not_purged(manifest_over_67108864_bytes)",
             "stale_tile_outputs_not_purged",
         ),
+        (
+            "stale_tile_outputs_not_purged(manifest_unreadable)",
+            "stale_tile_outputs_not_purged",
+        ),
         ("dwg_version_upgrade(AC1015->AC1027)", "dwg_version_upgrade"),
         ("with_axes_layout_unavailable(Layout1: no grid)", "with_axes_layout_unavailable"),
         ("  unknown_entities(4)  ", "unknown_entities"),
