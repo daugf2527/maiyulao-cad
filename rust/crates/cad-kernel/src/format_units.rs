@@ -369,29 +369,63 @@ pub const CLAIMED_AREA_LABEL_PREFIXES: &[&str] = &["面积", "S", "A"];
 /// Parse an explicit claimed area value in square meters from a CAD annotation
 /// (e.g. `"1,200.50 m²"`, `"1.200,5 m²"`, `"S: 0,500 ㎡"`, `"面积=12.5 m2"`).
 pub fn parse_claimed_area_m2(s: &str) -> Option<f64> {
-    let raw = unit_note::find_claimed_area_number(s)?;
+    let (_, raw, _) = unit_note::find_claimed_area(s)?;
+    normalize_grouped_decimal(raw)
+}
+
+/// Parse a claimed area only when the whole annotation is that one claim (`"面积：24㎡"`,
+/// `"S = 1,200.5 m²"`), never a claim found inside a longer note (`"约24㎡"`, `"12m2)。"`).
+pub fn parse_exact_claimed_area_m2(s: &str) -> Option<f64> {
+    let s = s.trim();
+    match unit_note::find_claimed_area(s)? {
+        (0, raw, end) if end == s.len() => normalize_grouped_decimal(raw),
+        _ => None,
+    }
+}
+
+/// Parse one whole plain decimal token (`24`, `12,5`, `1,234.5`, `1.234,5`, `1.200.000`) with
+/// the same grouping rules as [`parse_claimed_area_m2`]; signs, exponents and stray text fail.
+pub fn parse_grouped_decimal(raw: &str) -> Option<f64> {
+    if unit_note::number_end(raw, 0) != Some(raw.len()) {
+        return None;
+    }
+    normalize_grouped_decimal(raw)
+}
+
+/// `lead(sep ddd)+` with a 1-3 digit lead that has no leading zero.
+fn is_thousands_grouped(raw: &str, sep: char) -> bool {
+    let parts: Vec<&str> = raw.split(sep).collect();
+    parts.len() >= 2
+        && (1..=3).contains(&parts[0].len())
+        && !parts[0].starts_with('0')
+        && parts[0].bytes().all(|b| b.is_ascii_digit())
+        && parts[1..].iter().all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Normalize a lexed `\d+(?:[.,]\d+)*` token: with both marks the last one is the decimal mark and
+/// the integer part must be thousands-grouped by the other (`1,234.5`, `1.234,5`); a lone comma
+/// groups thousands only in `1,234` form; repeated dots group thousands only in `1.234.567` form
+/// (a single dot stays a decimal mark).
+fn normalize_grouped_decimal(raw: &str) -> Option<f64> {
     let normalized = match (raw.rfind(','), raw.rfind('.')) {
         (Some(c_pos), Some(d_pos)) => {
-            if c_pos > d_pos {
-                raw.replace('.', "").replace(',', ".")
-            } else {
-                raw.replace(',', "")
+            // The last mark is the decimal mark; everything before it must be grouped by the other.
+            let (group, mark_at) = if c_pos > d_pos { ('.', c_pos) } else { (',', d_pos) };
+            let int = &raw[..mark_at];
+            if !is_thousands_grouped(int, group) {
+                return None;
             }
+            format!("{}.{}", int.replace(group, ""), &raw[mark_at + 1..])
         }
         (Some(_), None) => {
-            let parts: Vec<&str> = raw.split(',').collect();
-            let is_thousands = parts.len() >= 2
-                && (1..=3).contains(&parts[0].len())
-                && !parts[0].starts_with('0')
-                && parts[0].bytes().all(|b| b.is_ascii_digit())
-                && parts[1..]
-                    .iter()
-                    .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()));
-            if is_thousands {
+            if is_thousands_grouped(raw, ',') {
                 raw.replace(',', "")
             } else {
                 raw.replace(',', ".")
             }
+        }
+        (None, Some(d_pos)) if raw.find('.') != Some(d_pos) && is_thousands_grouped(raw, '.') => {
+            raw.replace('.', "")
         }
         _ => raw.to_string(),
     };
@@ -660,7 +694,7 @@ mod unit_note {
     }
 
     /// `\d+(?:[.,]\d+)*` starting at `i` (ASCII digits); returns its end offset.
-    fn number_end(s: &str, i: usize) -> Option<usize> {
+    pub(super) fn number_end(s: &str, i: usize) -> Option<usize> {
         let b = s.as_bytes();
         let digits = |from: usize| from + b.get(from..).map_or(0, |r| r.iter().take_while(|c| c.is_ascii_digit()).count());
         let mut j = digits(i);
@@ -692,8 +726,9 @@ mod unit_note {
     }
 
     /// `<number>\s*(?:m2|m²|㎡)` at `i` with strict left/right token boundaries;
-    /// returns `Ok(number_slice)` on match or `Err(number_end)` to advance past the digits in O(N).
-    fn area_number(s: &str, i: usize, check_left: bool) -> Result<&str, Option<usize>> {
+    /// returns `Ok((number_slice, unit_end))` on match or `Err(number_end)` to advance past the
+    /// digits in O(N).
+    fn area_number(s: &str, i: usize, check_left: bool) -> Result<(&str, usize), Option<usize>> {
         if check_left
             && prev_char(s, i).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
         {
@@ -706,7 +741,7 @@ mod unit_note {
         for u in ["m2", "m²", "㎡"] {
             if let Some(after) = token(s, unit_at, u) {
                 if u != "m2" || is_area_unit_boundary(s, after) {
-                    return Ok(&s[i..end]);
+                    return Ok((&s[i..end], after));
                 }
             }
         }
@@ -715,7 +750,8 @@ mod unit_note {
 
     /// Linear-time claimed-area scan: supports optional label (`面积`, `S`, `A`) with `=`/`:`
     /// and rejects glued identifiers such as `"12 m23"`, `"4 M20"`, `"12 m2/h"`, and `"A12 m²"`.
-    pub(super) fn find_claimed_area_number(s: &str) -> Option<&str> {
+    /// Returns the claim's start (its label, if any), the number slice and the unit's end.
+    pub(super) fn find_claimed_area(s: &str) -> Option<(usize, &str, usize)> {
         let mut i = 0usize;
         while i < s.len() {
             let labelled = prev_char(s, i)
@@ -742,11 +778,11 @@ mod unit_note {
                     })
                 })
                 .flatten();
-            if let Some(raw) = labelled {
-                return Some(raw);
+            if let Some((raw, end)) = labelled {
+                return Some((i, raw, end));
             }
             match area_number(s, i, true) {
-                Ok(raw) => return Some(raw),
+                Ok((raw, end)) => return Some((i, raw, end)),
                 Err(Some(num_end)) if num_end > i => i = num_end,
                 Err(_) => {
                     let step = next_char(s, i).map_or(1, char::len_utf8);
@@ -784,11 +820,50 @@ mod tests {
         assert_eq!(parse_claimed_area_m2("A12 m²"), None);
         assert_eq!(parse_claimed_area_m2("-12 m²"), None);
         assert_eq!(parse_claimed_area_m2("12m2)。"), Some(12.0));
+        assert_eq!(parse_claimed_area_m2("1.200.000 m²"), Some(1_200_000.0));
+        assert_eq!(parse_claimed_area_m2("1.200 m²"), Some(1.2));
+        // Both marks: the integer part must be grouped, so malformed tokens claim nothing.
+        assert_eq!(parse_claimed_area_m2("1234,567.8 m²"), None);
+        assert_eq!(parse_claimed_area_m2("01,234.5 m²"), None);
+        assert_eq!(parse_claimed_area_m2("1,234.5.6 m²"), None);
         // Linear O(N) guard on a long digit run without a trailing unit.
         let long_digits = "1".repeat(50_000);
         let t0 = std::time::Instant::now();
         assert_eq!(parse_claimed_area_m2(&long_digits), None);
         assert!(t0.elapsed().as_millis() < 200);
+    }
+
+    #[test]
+    fn exact_claimed_area_and_grouped_decimal_take_whole_tokens() {
+        for (s, v) in [
+            ("24㎡", 24.0),
+            (" 面积：24㎡ ", 24.0),
+            ("面积 = 24.5 M²", 24.5),
+            ("S=12,345,678 m2", 12_345_678.0),
+            ("A: 1.234,5 ㎡", 1234.5),
+        ] {
+            assert_eq!(parse_exact_claimed_area_m2(s), Some(v), "{s}");
+        }
+        for s in [
+            "约24㎡", "面积::24㎡", "12m2)。", "24㎡ 主卧", "H=24㎡", "A12 m²", "-12 m²",
+            "1,234,5㎡", "1.2.3 m2", "12 m2/h", "", "面积",
+        ] {
+            assert_eq!(parse_exact_claimed_area_m2(s), None, "{s}");
+        }
+        for (s, v) in [
+            ("2700", 2700.0),
+            ("2,7", 2.7),
+            ("3,000", 3000.0),
+            ("1,234.5", 1234.5),
+            ("1.234,5", 1234.5),
+            ("1.200.000", 1_200_000.0),
+            ("3.0", 3.0),
+        ] {
+            assert_eq!(parse_grouped_decimal(s), Some(v), "{s}");
+        }
+        for s in ["", "+3", "-3", "1e3", "inf", "NaN", " 3", "3 ", "3.", ".5", "1.2.3", "1,234,5", "1,23,456"] {
+            assert_eq!(parse_grouped_decimal(s), None, "{s}");
+        }
     }
 
     #[test]
