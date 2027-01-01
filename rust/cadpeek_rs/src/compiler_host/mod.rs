@@ -198,6 +198,16 @@ pub fn eval_cad_script(source: &str, opts: &CompilerEvalOpts) -> Result<Value, V
     }
 }
 
+/// Stable error code of a failed [`eval_cad_script`] result. The CLI `eval`, PyO3 `cad_eval` and
+/// MCP `cad_eval` close their traces with this code, so a script failure is recorded as a failed
+/// span with the same code whether the transport returns it as data or as a tool error.
+pub fn eval_error_code(err: &Value) -> &str {
+    err.get("error_code")
+        .and_then(Value::as_str)
+        .filter(|code| !code.is_empty())
+        .unwrap_or("EVAL_ERROR")
+}
+
 fn compact_telemetry_json(t: &VmPhaseTelemetry) -> Value {
     let mut m = Map::new();
     m.insert("preflight_us".into(), json!(t.preflight_us));
@@ -1807,6 +1817,20 @@ pub(super) fn call_note_in_process(
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn eval_error_code_names_script_failures_for_every_transport() {
+        let opts = CompilerEvalOpts::default();
+        let syntax = eval_cad_script("return (", &opts).expect_err("syntax error must fail");
+        assert_eq!(eval_error_code(&syntax), "SYNTAX_ERROR");
+        let thrown = eval_cad_script("throw new Error(\"boom\");", &opts).expect_err("throw must fail");
+        assert_eq!(eval_error_code(&thrown), "RUNTIME_ERROR");
+        assert!(eval_cad_script("return 1;", &opts).is_ok());
+        // A failure without a usable code still closes as failed, never as success.
+        assert_eq!(eval_error_code(&json!({"ok": false})), "EVAL_ERROR");
+        assert_eq!(eval_error_code(&json!({"ok": false, "error_code": ""})), "EVAL_ERROR");
+        assert_eq!(eval_error_code(&json!({"ok": false, "error_code": 7})), "EVAL_ERROR");
+    }
 
     #[test]
     fn exports_stay_in_sync_with_dts_and_stdlib_ast() {

@@ -356,7 +356,7 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
             json!({
                 "name": l.name,
                 "entities": l.entities,
-                "texts": l.annotations,
+                "texts": l.direct_texts,
                 "direct_native_tables": l.direct_native_tables,
                 "drawing_title": Value::Null,
                 "hint": format!("Switch sheet to \"{}\"", l.name),
@@ -659,6 +659,7 @@ fn measure_in_request(
             file,
             active_layout: Some("all"),
             unit_name: None,
+            calibrated_m_per_unit: None,
             region_bbox: None,
             skip_block_enrichments: true,
             insert_handles: None,
@@ -1684,13 +1685,45 @@ fn emit_startup_banner(handle: &WebServerHandle, ui_source: &str, opts: &WebCliO
 /// `SIGTERM`, `SIGHUP` (the launcher terminal window closed) or a Windows console close /
 /// logoff / shutdown, so a desktop launcher that keeps the viewer in a visible terminal leaves
 /// nothing running or on disk once that window is closed.
-pub fn run_web_cli(opts: WebCliOptions) -> Result<(), CadError> {
+///
+/// `prepare` is the process setup the server needs first (the CLI's worker pool); it runs inside
+/// the startup span, so its records and failure belong to that startup.
+pub fn run_web_cli(
+    opts: WebCliOptions,
+    prepare: impl FnOnce() -> Result<(), CadError>,
+) -> Result<(), CadError> {
     STOP_REQUESTED.store(false, Ordering::Release);
     SHUTDOWN_COMPLETE.store(false, Ordering::Release);
     install_stop_signal_handlers();
 
+    // The server outlives its requests, so startup is its own span and closes before serving:
+    // a bad host, a taken port or a failed preload ends it as failed with its error code.
+    let handle = {
+        let _startup = crate::cad_trace::IdentityTrace::begin("web", "startup");
+        let started = prepare().and_then(|()| start_web_server(&opts));
+        if let Err(err) = &started {
+            crate::cad_trace::mark_outcome(false, err.code().as_str());
+        }
+        started?
+    };
+
+    if opts.open && !opts.no_open && !opts.json {
+        open_url_in_browser(&handle.launch_url());
+    }
+
+    let watch_done = handle.shutdown_trigger().map(spawn_signal_watcher);
+    handle.wait();
+    SHUTDOWN_COMPLETE.store(true, Ordering::Release);
+    if let Some(done) = watch_done {
+        done.store(true, Ordering::Release);
+    }
+    Ok(())
+}
+
+/// Bind, preload and announce the server: everything `web` does before it serves.
+fn start_web_server(opts: &WebCliOptions) -> Result<WebServerHandle, CadError> {
     let runtime = RuntimeConfig::from_env();
-    let bind_addr = resolve_bind_addr(&opts, &runtime)?;
+    let bind_addr = resolve_bind_addr(opts, &runtime)?;
     let mut config = WebServerConfig::from_runtime_config(bind_addr, &runtime);
     if let Some(ref ui_dir) = opts.ui_dir {
         config.ui_dir = Some(PathBuf::from(ui_dir));
@@ -1715,19 +1748,8 @@ pub fn run_web_cli(opts: WebCliOptions) -> Result<(), CadError> {
 
     let backend = NativeWebBackend::with_allow_external_xrefs(opts.allow_external_xrefs);
     let handle = start_server(config, backend)?;
-    emit_startup_banner(&handle, ui_source, &opts)?;
-
-    if opts.open && !opts.no_open && !opts.json {
-        open_url_in_browser(&handle.launch_url());
-    }
-
-    let watch_done = handle.shutdown_trigger().map(spawn_signal_watcher);
-    handle.wait();
-    SHUTDOWN_COMPLETE.store(true, Ordering::Release);
-    if let Some(done) = watch_done {
-        done.store(true, Ordering::Release);
-    }
-    Ok(())
+    emit_startup_banner(&handle, ui_source, opts)?;
+    Ok(handle)
 }
 
 #[cfg(test)]

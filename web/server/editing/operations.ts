@@ -91,15 +91,21 @@ export function curveOperation(action: CurveAction, targets: EditTarget[]): Oper
   return TOGETHER.includes(action.op) ? { ...action, handles } : { ...action, handle_hex: handles[0] }
 }
 
-/** Place all new fills in a single step so they keep their relative order. */
-export function additions({ shapes, ...common }: AddAction, canOrder = true): Operation[] {
+/** Gives new hatch operations IDs and appends one `draw_order` to the back when `canOrder` is true. */
+export function withHatchOrder(operations: Operation[], canOrder = true): Operation[] {
+  if (!canOrder) return operations
   const refs: string[] = []
-  const operations: Operation[] = shapes.map((shape, i) => {
-    if (!canOrder || shape.type !== 'hatch') return { ...common, ...shape }
+  const next = operations.map((operation, i) => {
+    if (operation.type !== 'hatch') return operation
     const id = `fill${i}`
     refs.push(id)
-    return { ...common, ...shape, id }
+    return { ...operation, id }
   })
-  if (refs.length) operations.push({ op: 'draw_order', refs, to: 'back' })
-  return operations
+  if (refs.length > 0) next.push({ op: 'draw_order', refs, to: 'back' })
+  return next
+}
+
+/** Place all new fills in a single step so they keep their relative order. */
+export function additions({ shapes, ...common }: AddAction, canOrder = true): Operation[] {
+  return withHatchOrder(shapes.map((shape) => ({ ...common, ...shape })), canOrder)
 }

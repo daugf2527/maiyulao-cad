@@ -44,13 +44,17 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
    14. `[P2-WASM-PORTABLE-VM]` (#783): `cad-vm` and its browser probe use no std API that
        compiles for wasm32-unknown-unknown but panics or returns Unsupported at run time
        (`std::time::{Instant,SystemTime}`, `std::thread`, `std::fs`, `std::process`, `std::net`, `rayon`).
+   15. `[P2-SHADOW-PARSER-FULL]` (#1370): direct CAD/PDF parser dependencies in any repository
+       Cargo manifest are restricted to existing consumers.
 """
 from __future__ import annotations
 
 import argparse
 import os
+import posixpath
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -530,8 +534,134 @@ def check_area_paths(source: Path, scene_source: Path = SCENE_IR_SRC_ROOT) -> li
     return errors
 
 
+# Direct CAD/PDF parser crates that must stay behind the shared entry points (#1370).
+SHADOW_PARSER_CRATES = frozenset({"acadrust", "hayro", "lopdf"})
+SHADOW_PARSER_CRATE_PREFIXES = ("hayro-",)
+# Directories that never hold a first-party crate manifest: build output, VCS, envs, caches.
+_MANIFEST_SKIP_DIRS = frozenset({".git", "target", "node_modules", ".venv", "venv", "__pycache__"})
+_MAIN_MANIFEST = "rust/cadpeek_rs/Cargo.toml"
+
+# Keep exceptions bound to the existing consumers and to the exact parser crates they already
+# declare, not to a package name a new crate can reuse or a whole manifest (#1370).
+_ACADRUST_ONLY = frozenset({"acadrust"})
+_PARSER_CONSUMERS: dict[str, frozenset[str]] = {
+    # The main crate owns PDF import and the native CAD entry points.
+    _MAIN_MANIFEST: frozenset({"acadrust", "hayro-interpret", "lopdf"}),
+    **{
+        f"rust/crates/{name}/Cargo.toml": _ACADRUST_ONLY
+        for name in (
+            "cad-enablers", "cad-kernel", "cad-render-assets", "cad-runtime", "cad-scene-ir",
+            "cad-shx", "cad-sidecar", "cad-standards", "cad-vm",
+        )
+    },
+    # Offline 3D evaluation harness: its own workspace, never linked into a shipped crate.
+    "scripts/eval/cad3d/Cargo.toml": _ACADRUST_ONLY,
+}
+
+
+def _crate_key(package: str) -> str:
+    # Cargo treats `-`/`_` as equivalent and registry names are case-insensitive.
+    return package.replace("_", "-").lower()
+
+
+def _is_shadow_parser(package: str) -> bool:
+    name = _crate_key(package)
+    return name in SHADOW_PARSER_CRATES or name.startswith(SHADOW_PARSER_CRATE_PREFIXES)
+
+
+def _direct_dependencies(
+    manifest: dict, workspace_deps: dict
+) -> Iterator[tuple[str, str | None]]:
+    """Yield `(location, package)`; `package` is None for a table Cargo would reject."""
+    scopes: list[tuple[str, object]] = [("", manifest)]
+    targets = manifest.get("target", {})
+    if isinstance(targets, dict):
+        scopes.extend((f"target.{cfg}.", table) for cfg, table in targets.items())
+    else:
+        yield "target", None
+    for prefix, scope in scopes:
+        if not isinstance(scope, dict):
+            yield prefix.rstrip("."), None
+            continue
+        for section, deps in scope.items():
+            if section.replace("_", "-") not in {"dependencies", "build-dependencies", "dev-dependencies"}:
+                continue
+            if not isinstance(deps, dict):
+                yield f"{prefix}{section}", None
+                continue
+            for alias, spec in deps.items():
+                if isinstance(spec, dict) and spec.get("workspace") is True:
+                    spec = workspace_deps.get(alias)
+                package = spec.get("package", alias) if isinstance(spec, dict) else alias
+                yield f"{prefix}{section}.{alias}", package if isinstance(package, str) else None
+
+
+def _workspace_root(rel: str, manifests: dict[str, dict]) -> str:
+    """Resolve the manifest `workspace = true` inherits from, the way Cargo does."""
+    package = manifests[rel].get("package")
+    explicit = package.get("workspace") if isinstance(package, dict) else None
+    if isinstance(explicit, str):
+        return posixpath.normpath(posixpath.join(posixpath.dirname(rel), explicit, "Cargo.toml"))
+    directory = posixpath.dirname(rel)
+    while True:
+        candidate = posixpath.join(directory, "Cargo.toml") if directory else "Cargo.toml"
+        if isinstance(manifests.get(candidate, {}).get("workspace"), dict):
+            return candidate
+        if not directory:
+            # Cargo would reject the inheritance; still check it against the main workspace.
+            return _MAIN_MANIFEST
+        directory = posixpath.dirname(directory)
+
+
+def check_shadow_parser_dependencies(repo_root: Path = REPO) -> list[str]:
+    """Check direct Cargo declarations without resolving the graph or running build scripts."""
+    tag = "[P2-SHADOW-PARSER-FULL]"
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        try:
+            import tomli as tomllib
+        except ModuleNotFoundError:
+            return [f"{tag} run P2 with Python 3.11+ or install tomli on Python 3.10"]
+
+    errors = []
+    manifests: dict[str, dict] = {}
+    # Scan the whole repository: a crate under scripts/ or tools/ links the same parsers.
+    for directory, dirs, files in os.walk(repo_root):
+        dirs[:] = sorted(d for d in dirs if d not in _MANIFEST_SKIP_DIRS and not d.startswith(".cache"))
+        if "Cargo.toml" not in files:
+            continue
+        path = Path(directory) / "Cargo.toml"
+        rel = path.relative_to(repo_root).as_posix()
+        try:
+            manifests[rel] = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+            errors.append(f"{tag} {rel}: {exc}")
+
+    for rel, manifest in manifests.items():
+        allowed = _PARSER_CONSUMERS.get(rel, frozenset())
+        # A workspace entry is a shared definition, not a dependency until a member opts in.
+        workspace = manifests.get(_workspace_root(rel, manifests), {}).get("workspace", {})
+        workspace_deps = workspace.get("dependencies", {}) if isinstance(workspace, dict) else {}
+        if not isinstance(workspace_deps, dict):
+            workspace_deps = {}
+        for location, package in _direct_dependencies(manifest, workspace_deps):
+            if package is None:
+                errors.append(f"{tag} {rel} [{location}] is not a valid dependency table")
+                continue
+            if _crate_key(package) in allowed:
+                continue
+            if _is_shadow_parser(package):
+                errors.append(
+                    f"{tag} {rel} [{location}] must not depend directly on `{package}`; "
+                    "use the shared CAD/PDF entry points"
+                )
+    return errors
+
+
 def check_p2(notices: list[str] | None = None) -> list[str]:
     errors = check_area_paths(SRC_ROOT, SCENE_IR_SRC_ROOT)
+    errors.extend(check_shadow_parser_dependencies())
     kernel_toml = KERNEL_CRATE_ROOT / "Cargo.toml"
     if not kernel_toml.is_file():
         errors.append("[P2-KERNEL] rust/crates/cad-kernel/Cargo.toml does not exist")
@@ -1322,7 +1452,7 @@ LEGACY_TMA_FILES: dict[str, int] = {
     "rust/crates/cad-kernel/src/canonical_scene.rs": 1,
     "rust/crates/cad-kernel/src/expander.rs": 4,
     "rust/crates/cad-scene-ir/src/fidelity_ext.rs": 1,
-    "rust/crates/cad-scene-ir/src/geometry_core.rs": 6,
+    "rust/crates/cad-scene-ir/src/geometry_core.rs": 5,
     "rust/crates/cad-scene-ir/src/scale_consensus.rs": 1,
     "rust/crates/cad-scene-ir/src/scale_metrics.rs": 1,
     "rust/crates/cad-scene-ir/src/scene_ir.rs": 1,
@@ -1503,22 +1633,16 @@ LEGACY_MAP_ERR_TO_STRING_FILES: dict[str, int] = {
 LEGACY_SCORE_MAGIC_FILES: dict[str, int] = {}
 
 LEGACY_UNLAYERED_BBOX_FILES: dict[str, int] = {
-    "rust/cadpeek_rs/src/batch_frames.rs": 1,
     "rust/cadpeek_rs/src/inspect_engine/entity_extract.rs": 1,
-    "rust/cadpeek_rs/src/inspect_engine/layout_analysis.rs": 1,
     "rust/cadpeek_rs/src/inspect_engine/table_extract.rs": 1,
     "rust/cadpeek_rs/src/rich_ir/normalize.rs": 1,
-    "rust/crates/cad-scene-ir/src/geometry_core.rs": 2,
-    "rust/crates/cad-scene-ir/src/text_decode.rs": 1,
+    "rust/crates/cad-scene-ir/src/geometry_core.rs": 1,
 }
 
-LEGACY_GLOBAL_XREF_FILES: dict[str, int] = {
-    "rust/cadpeek_rs/src/bin/cadpeek_rs.rs": 1,
-}
+LEGACY_GLOBAL_XREF_FILES: dict[str, int] = {}
 
 LEGACY_SCALE_HEURISTIC_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/batch_frames.rs": 1,
-    "rust/cadpeek_rs/src/topology.rs": 1,
 }
 
 # Tracking issue #266 (166 legacy production functions > 150 lines; new fns <= 150, legacy growth <= +10)
@@ -1642,7 +1766,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-scene-ir/src/scene_ir/spline_nodes/line_contacts.rs", "line_contacts"): 528,
     ("rust/crates/cad-scene-ir/src/scene_ir/spline_nodes/line_contacts.rs", "prepare"): 177,
     ("rust/crates/cad-scene-ir/src/scene_ir/stitch.rs", "stitch_with_budget"): 453,
-    ("rust/crates/cad-scene-ir/src/scene_ir/wipeout.rs", "apply_wipeout_occlusion"): 289,
     ("rust/crates/cad-scene-ir/src/text_stitch.rs", "collect_stitched_with"): 224,
     ("rust/crates/cad-sidecar/src/accore_bridge.rs", "build_accore_invocation"): 185,
     ("rust/crates/cad-sidecar/src/stroke_ocr.rs", "detect_exploded_stroke_text"): 292,

@@ -5,6 +5,7 @@ import { CliError, type Json } from '../cli/run.ts'
 import { askOnce, type StoredDoc } from '../documents/store.ts'
 import { objectsIn, sceneOf, type Scene } from '../drawing/scene.ts'
 import { MAX_NAME } from '../names.ts'
+import { tableKey } from '../../shared/tableName.ts'
 import { list } from './json.ts'
 
 /** The page can ask for this many objects at once. More are shown as one area. */
@@ -47,18 +48,23 @@ function byHandles({ scene }: Where, given: unknown): Found {
   return { box, handles: [...handles], missing, ...(isInside && { note: 'Some handles are pieces of a block, so the whole block is selected.' }) }
 }
 
+/** A layer is found in any case, as the CLI finds it (`normalize_name`), and the page hears the name the drawing gives it. */
 function byLayer({ scene }: Where, name: unknown): Found {
+  const key = typeof name === 'string' ? tableKey(name) : undefined
+  const isIt = (layer: string) => key !== undefined && tableKey(layer) === key
   const boxes: Box[] = []
   const handles: string[] = []
   const names = new Set<string>()
+  let found: string | undefined
   for (const { handle_hex, layer, bbox, parts } of scene.objects.values()) {
-    const on = layer === name ? [bbox] : parts.flatMap((part) => (part.layer === name ? [part.bbox] : []))
+    const on = isIt(layer) ? [bbox] : parts.flatMap((part) => (isIt(part.layer) ? [part.bbox] : []))
     if (on.length > 0) handles.push(handle_hex)
     boxes.push(...on)
+    found ??= isIt(layer) ? layer : parts.find((part) => isIt(part.layer))?.layer
     parts.forEach((part) => names.add(part.layer))
   }
   if (handles.length === 0) throw wrong(`Nothing visible on that layer on this sheet. Layers with something: ${JSON.stringify([...names].slice(0, MAX_NAMES))}`)
-  return { box: boxOfAll(boxes), handles, layer: String(name) }
+  return { box: boxOfAll(boxes), handles, layer: found ?? String(name) }
 }
 
 const WORD = '[\\p{Script=Latin}\\p{N}]'
@@ -88,7 +94,8 @@ async function byRoom({ doc, sheet, signal }: Where, asked: unknown): Promise<Fo
 
 async function byText({ doc, sheet, scene, signal }: Where, asked: unknown): Promise<Found> {
   // The CLI cannot be started with some control characters.
-  const words = typeof asked === 'string' ? asked.replace(/\p{Cc}/gu, ' ').trim().slice(0, MAX_NAME) : ''
+  // Nor with half of an emoji, which a cut at the limit can leave behind.
+  const words = typeof asked === 'string' ? asked.replace(/\p{Cc}/gu, ' ').trim().slice(0, MAX_NAME).replace(/\p{Cs}/gu, '').trim() : ''
   if (!words) throw wrong('Give the text to look for.')
   const answer = await askOnce(doc, ['query', doc.file, ...sheet, `--text=${words}`, `--limit=${MAX_HITS}`], signal)
   const hits = list(answer.hits) as unknown as { handle_hex: string; insert_handle_path?: string[]; bbox?: Box }[]
