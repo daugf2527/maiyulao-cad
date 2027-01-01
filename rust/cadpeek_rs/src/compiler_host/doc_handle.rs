@@ -154,14 +154,30 @@ impl RegionOpts {
 
     /// Measure and audit project `norm` onto the layout measure picks for `"auto"`, as the
     /// CLI does; a `bbox` or a named layout needs no extra lookup.
+    ///
+    /// One box can only be projected from one layout's extent. A partial `norm` with
+    /// `layout: "all"` is refused here: the CLI projects it onto each layout separately
+    /// (`audit_all_layouts`), and projecting it once onto the combined extent would silently
+    /// filter another region than the one asked for (#1408). Callers that do go layout by
+    /// layout (`query` / `measure` with `"all"`) call [`Self::resolve`] per layout instead.
     pub(super) fn resolve_for_measure(
         &self,
         path: &str,
         layout: &str,
         auto_rotate: bool,
     ) -> Result<Option<[f64; 4]>, crate::CadError> {
-        if self.bbox.is_some() || self.norm.is_none() {
+        let Some([u0, v0, u1, v1]) = self.norm.filter(|_| self.bbox.is_none()) else {
             return self.resolve(path, layout, auto_rotate);
+        };
+        if layout.eq_ignore_ascii_case("all") {
+            crate::error_classify::validate_norm4_typed(u0, v0, u1, v1)?;
+            if crate::command_dispatch::norm_covers_whole_sheet((u0, v0, u1, v1)) {
+                return Ok(None);
+            }
+            return Err(crate::CadError::invalid_args(
+                "norm with layout \"all\" requires a single layout in a script; \
+                 name one layout or pass a world bbox",
+            ));
         }
         let (active, _) = crate::command_dispatch::resolve_measure_norm_layout(path, layout)?;
         self.resolve(path, &active, auto_rotate)
@@ -1474,6 +1490,45 @@ mod region_opts_tests {
         let expected = Some([-5.0, 2.0, 30.5, 40.0]);
         assert_eq!(region.resolve(NO_FILE, "auto", true).unwrap(), expected);
         assert_eq!(region.resolve_for_measure(NO_FILE, "auto", true).unwrap(), expected);
+    }
+
+    /// Review of #1484: one box cannot be projected from every layout at once. A partial norm
+    /// with `layout: "all"` is refused before any drawing is read (in any letter case); a
+    /// whole-sheet one stays no filter, a bad one keeps its own error, and a bbox still wins.
+    #[test]
+    fn partial_norm_on_all_layouts_is_refused_for_measure_and_audit() {
+        for layout in ["all", "ALL", "All"] {
+            for partial in [json!([0, 0, 0.5, 0.5]), json!("0.25,0,1,1"), json!([1, 1, 0, 0.5])] {
+                let region = parse(json!({ "norm": partial })).unwrap();
+                let err = region
+                    .resolve_for_measure(NO_FILE, layout, true)
+                    .expect_err("partial norm projected onto every layout at once")
+                    .to_string();
+                assert!(err.contains("norm") && err.contains("single layout"), "{layout}: {err}");
+            }
+            for whole in [json!([0, 0, 1, 1]), json!([1, 1, 0, 0]), json!([-0.0, 0, 1, 1])] {
+                let region = parse(json!({ "norm": whole })).unwrap();
+                assert_eq!(region.resolve_for_measure(NO_FILE, layout, true).unwrap(), None);
+            }
+            let bad = parse(json!({ "norm": [0, 0, 2, 0.5] })).unwrap();
+            let err = bad.resolve_for_measure(NO_FILE, layout, true).unwrap_err().to_string();
+            assert!(err.contains("norm") && !err.contains("single layout"), "{err}");
+            let both = parse(json!({"bbox": [1, 2, 3, 4], "norm": [0, 0, 0.5, 0.5]})).unwrap();
+            assert_eq!(
+                both.resolve_for_measure(NO_FILE, layout, true).unwrap(),
+                Some([1.0, 2.0, 3.0, 4.0])
+            );
+        }
+    }
+
+    /// `cad.audit(path, {layout: "all", norm})` fails with that refusal instead of auditing
+    /// a region projected from the combined extent.
+    #[test]
+    fn script_audit_refuses_partial_norm_on_all_layouts() {
+        let opts = json!({"layout": "all", "norm": [0, 0, 0.5, 0.5]});
+        let err = super::super::call_audit_in_process(NO_FILE, opts.as_object())
+            .expect_err("audit projected a norm onto every layout at once");
+        assert!(err.contains("norm") && err.contains("single layout"), "{err}");
     }
 
     /// A partial norm has to be projected onto the drawing, so it can never resolve to "no

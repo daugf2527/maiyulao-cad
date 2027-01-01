@@ -259,12 +259,7 @@ pub fn resolve_bbox_or_norm_coords(
     }
     if let Some((u0, v0, u1, v1)) = norm {
         error_classify::validate_norm4_typed(u0, v0, u1, v1)?;
-        if full_norm_unbounded
-            && u0.min(u1) <= 0.0
-            && v0.min(v1) <= 0.0
-            && u0.max(u1) >= 1.0
-            && v0.max(v1) >= 1.0
-        {
+        if full_norm_unbounded && norm_covers_whole_sheet((u0, v0, u1, v1)) {
             return Ok(None);
         }
         let cached = load_cad_doc_cached(file)?;
@@ -276,6 +271,12 @@ pub fn resolve_bbox_or_norm_coords(
         )));
     }
     Ok(None)
+}
+
+/// Whether a validated `norm` `(u0, v0, u1, v1)` spans the whole sheet on both axes, in either
+/// corner order, so it selects every entity and needs no projection onto any layout.
+pub fn norm_covers_whole_sheet((u0, v0, u1, v1): (f64, f64, f64, f64)) -> bool {
+    u0.min(u1) <= 0.0 && v0.min(v1) <= 0.0 && u0.max(u1) >= 1.0 && v0.max(v1) >= 1.0
 }
 
 /// Resolve `"auto"` layout for measure/audit `--norm` projection using the cached drawing's measure

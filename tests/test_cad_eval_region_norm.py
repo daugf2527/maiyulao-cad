@@ -146,6 +146,18 @@ def test_audit_norm_matches_cli(ws):
     assert {k: scripted.get(k) for k in keys} != {k: whole.get(k) for k in keys}
 
 
+@pytest.mark.parametrize("layout", ["all", "ALL"])
+@pytest.mark.parametrize("norm", [QUARTER, QUARTER_CLI])
+def test_audit_all_layouts_refuses_partial_norm(ws, layout, norm):
+    """One region cannot be projected from every layout at once. The CLI audits each layout
+    with its own projection; a script audit says so instead of using the combined extent."""
+    payload = _eval_raw(ws, _call("audit", MULTI, {"layout": layout, "norm": norm}))
+    assert payload.get("ok") is False, payload
+    assert payload.get("result") is None, payload
+    message = payload.get("message", "")
+    assert "norm" in message and "single layout" in message, payload
+
+
 @pytest.mark.parametrize("fn", ["measure", "query", "audit"])
 def test_whole_sheet_norm_is_no_filter(ws, fn):
     opts = {"count_only": True} if fn == "query" else {}

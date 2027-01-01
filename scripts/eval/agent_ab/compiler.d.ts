@@ -697,7 +697,8 @@ declare namespace cad {
   /** source accepts a lineage ID or source_ref to measure one entity. */
   /** bbox (world) or norm ([u0,v0,u1,v1] fractions of the measured layout, as `--norm`) limits the
    * take-off; an explicit bbox wins, a whole-sheet norm is no filter, a bad norm is an error.
-   * The same region options apply to cad.query and cad.audit.
+   * The same region options apply to cad.query and cad.audit. With layout "all", query and
+   * measure project norm onto each layout; audit refuses a partial norm there (name one layout).
    * rooms:true selects candidates on one layout. Optional layer(s), bbox or norm (centroid), unit,
    * scale, context, limit (0 for all), no_vertices and no_rotate. Check truncated, degraded,
    * rooms_meta, rooms[].source_handles and room_reconciliation before using area_m2.

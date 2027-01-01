@@ -517,18 +517,19 @@ impl CadCompilerHost {
             "query" => {
                 let raw = req_arg_str(args, 0, "query(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                query_file(&p, args.get(1).and_then(Value::as_object)).map(HostReturn::Json)
+                in_file_layout(&p, args.get(1).and_then(Value::as_object), call_query_in_process)
+                    .map(HostReturn::Json)
             }
             "measure" => {
                 let raw = req_arg_str(args, 0, "measure(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                call_measure_in_process(&p, args.get(1).and_then(Value::as_object))
+                in_file_layout(&p, args.get(1).and_then(Value::as_object), call_measure_in_process)
                     .map(HostReturn::Json)
             }
             "audit" => {
                 let raw = req_arg_str(args, 0, "audit(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                call_audit_in_process(&p, args.get(1).and_then(Value::as_object))
+                in_file_layout(&p, args.get(1).and_then(Value::as_object), call_audit_in_process)
                     .map(HostReturn::Json)
             }
             "diff" => {
@@ -1256,10 +1257,16 @@ pub(super) fn call_inspect_in_process(
     serde_json::to_value(out).map_err(|e| e.to_string())
 }
 
-/// `cad.query(path, opts)`: the rows and what is added to them come from one version of the file.
-fn query_file(path: &str, opts: Option<&Map<String, Value>>) -> Result<Value, String> {
+/// `cad.query` / `cad.measure` / `cad.audit(path, opts)`: the `norm` projection, the rows and
+/// what is added to them all come from one version of the file, read with the PDF page scope
+/// of the requested layout. `cad.open(...)` handles get the same scope from `dispatch_in_view`.
+fn in_file_layout<T>(
+    path: &str,
+    opts: Option<&Map<String, Value>>,
+    call: impl FnOnce(&str, Option<&Map<String, Value>>) -> T,
+) -> T {
     let layout = opts.and_then(|o| o.get("layout")).and_then(Value::as_str).unwrap_or("auto");
-    crate::with_request_layout_snapshot(path, layout, || call_query_in_process(path, opts))
+    crate::with_request_layout_snapshot(path, layout, || call(path, opts))
 }
 
 pub(super) fn call_query_in_process(
@@ -1618,13 +1625,9 @@ pub(super) fn call_measure_in_process(
             serde_json::to_value(response)
                 .map_err(|e| crate::CadError::runtime(format!("Failed serializing measure instances: {e}")))
         };
-        // A caller that already projected a region may have pinned this file version.
-        return if crate::doc_loader::request_host_version(path).is_some() {
-            read_page()
-        } else {
-            crate::with_request_layout_snapshot(path, layout, read_page)
-        }
-        .map_err(String::from);
+        // Callers (`in_file_layout`, `dispatch_in_view`) already hold the request scope the
+        // region above was projected in; a nested scope here would read another file version.
+        return read_page().map_err(String::from);
     }
     if loops_mode {
         let min_area = opts
