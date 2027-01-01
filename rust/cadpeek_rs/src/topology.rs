@@ -2478,47 +2478,64 @@ fn lock_diff_pairs_within_tol(
 /// lie at most `tol` apart too; a circle or an arc is held to its center and text or a block to
 /// its anchor the same way. A shape judged by its box moves each side by at most `tol`, so the
 /// box centers lie within `√2 · tol`.
+///
+/// `slack` bounds how far rounding can have moved the computed `at` from the exact mean. It is
+/// scaled by the largest coordinate of the points that were summed, not by `at` itself: a shape
+/// centered on the origin (a symmetric outline, block-local coordinates) averages to about 0
+/// while each term of the sum, and so its rounding error, is as large as its farthest point.
 #[derive(Clone, Copy, Debug)]
 struct DiffProbe {
     at: [f64; 2],
     reach: f64,
+    slack: f64,
+}
+
+/// Rounding bound for the mean of `n` points whose coordinates are all at most `largest` in
+/// magnitude. Naive summation of `n` terms errs by at most `γ_{n-1} · Σ|x_i| ≤ (n - 1) · u · n ·
+/// largest` with `u = ε / 2`, and the division by `n` adds `u` relative, so each coordinate of
+/// the mean is off by at most about `n · u · largest`; across two coordinates that is within
+/// `(n + 1) · ε · largest`, which is doubled again for margin. Non-finite input yields a
+/// non-finite slack, which rules nothing out.
+fn diff_mean_slack(n: usize, largest: f64) -> f64 {
+    2.0 * (n as f64 + 1.0) * f64::EPSILON * largest
 }
 
 /// `None` when the shape has no point to average; such a pair is never ruled out by its probe.
 fn diff_within_probe(e: &DiffEnt) -> Option<DiffProbe> {
-    fn mean(pts: impl Iterator<Item = (f64, f64)>) -> Option<[f64; 2]> {
-        let (mut n, mut sx, mut sy) = (0usize, 0.0_f64, 0.0_f64);
+    fn mean(pts: impl Iterator<Item = (f64, f64)>) -> Option<DiffProbe> {
+        let (mut n, mut sx, mut sy, mut largest) = (0usize, 0.0_f64, 0.0_f64, 0.0_f64);
         for (x, y) in pts {
             n += 1;
             sx += x;
             sy += y;
+            // `f64::max` skips NaN; the NaN in `sx`/`sy` already keeps the pair in.
+            largest = largest.max(x.abs()).max(y.abs());
         }
-        (n > 0).then(|| [sx / n as f64, sy / n as f64])
+        (n > 0).then(|| DiffProbe {
+            at: [sx / n as f64, sy / n as f64],
+            reach: 1.0,
+            slack: diff_mean_slack(n, largest),
+        })
     }
-    let point = |at: [f64; 2]| Some(DiffProbe { at, reach: 1.0 });
+    // A point taken as is: no sum, so only the comparison itself rounds.
+    let point = |at: [f64; 2]| {
+        Some(DiffProbe { at, reach: 1.0, slack: diff_mean_slack(1, at[0].abs().max(at[1].abs())) })
+    };
     match &e.geom {
-        DiffGeom::Line(a, b) => point([0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])]),
+        DiffGeom::Line(a, b) => mean([(a[0], a[1]), (b[0], b[1])].into_iter()),
         DiffGeom::Conic(arc) => point([arc.center.0, arc.center.1]),
-        DiffGeom::Polyline { pts, .. } | DiffGeom::Polygon(pts) => {
-            mean(pts.iter().map(|p| (p[0], p[1]))).and_then(point)
-        }
-        DiffGeom::SpacePolyline { pts, .. } => {
-            mean(pts.iter().map(|p| (p[0], p[1]))).and_then(point)
-        }
-        DiffGeom::Spline { controls, .. } => {
-            mean(controls.iter().flatten().map(|u| (u[0], u[1]))).and_then(point)
-        }
+        DiffGeom::Polyline { pts, .. } | DiffGeom::Polygon(pts) => mean(pts.iter().map(|p| (p[0], p[1]))),
+        DiffGeom::SpacePolyline { pts, .. } => mean(pts.iter().map(|p| (p[0], p[1]))),
+        DiffGeom::Spline { controls, .. } => mean(controls.iter().flatten().map(|u| (u[0], u[1]))),
         DiffGeom::MultiLeader { content_at: Some(at), .. } => point(*at),
         DiffGeom::MultiLeader { content_at: None, leaders, .. } => {
-            mean(leaders.iter().flatten().map(|p| (p[0], p[1]))).and_then(point)
+            mean(leaders.iter().flatten().map(|p| (p[0], p[1])))
         }
         DiffGeom::Text { .. } | DiffGeom::Block { .. } => point([e.anchor_xy.0, e.anchor_xy.1]),
         DiffGeom::TableOrOle(_) | DiffGeom::Other => {
             let (x0, y0, x1, y1) = e.bbox;
-            Some(DiffProbe {
-                at: [0.5 * (x0 + x1), 0.5 * (y0 + y1)],
-                reach: std::f64::consts::SQRT_2,
-            })
+            mean([(x0, y0), (x1, y1)].into_iter())
+                .map(|p| DiffProbe { reach: std::f64::consts::SQRT_2, ..p })
         }
     }
 }
@@ -2531,9 +2548,10 @@ fn diff_probes_may_match(a: Option<DiffProbe>, b: Option<DiffProbe>, tol: f64) -
         return true;
     };
     let apart = (a.at[0] - b.at[0]).hypot(a.at[1] - b.at[1]);
-    // The means round: allow a few parts per billion of the coordinates on top of the bound.
-    let magnitude = a.at[0].abs().max(a.at[1].abs()).max(b.at[0].abs()).max(b.at[1].abs());
-    !(apart > a.reach.max(b.reach) * tol * (1.0 + 1e-9) + 1e-9 * magnitude)
+    // Each mean carries its own rounding bound, scaled by the points it summed (see
+    // `DiffProbe::slack`); the relative term covers rounding in this distance and in the
+    // per-point distances `diff_geom_within_tol` compares against `tol`.
+    !(apart > a.reach.max(b.reach) * tol * (1.0 + 1e-9) + a.slack + b.slack)
 }
 
 fn unmatched_diff_index(
@@ -5970,15 +5988,80 @@ mod tests {
         assert_eq!(within_pairs, 4, "every moved shape must still be within tol of its original");
 
         // Negative: a probe that is not a number, or a shape without one, rules nothing out.
-        let p = |x: f64| Some(DiffProbe { at: [x, 0.0], reach: 1.0 });
+        let p = |x: f64| Some(DiffProbe { at: [x, 0.0], reach: 1.0, slack: 0.0 });
         assert!(diff_probes_may_match(p(f64::NAN), p(1e9), tol));
         assert!(diff_probes_may_match(None, p(1e9), tol));
         assert!(diff_probes_may_match(p(0.0), p(1.0), tol), "exactly at tol stays in");
         assert!(!diff_probes_may_match(p(0.0), p(1.01), tol));
         // A box-judged shape allows √2 · tol between its centers, and no more.
-        let boxed = |x: f64, y: f64| Some(DiffProbe { at: [x, y], reach: std::f64::consts::SQRT_2 });
+        let boxed = |x: f64, y: f64| {
+            Some(DiffProbe { at: [x, y], reach: std::f64::consts::SQRT_2, slack: 0.0 })
+        };
         assert!(diff_probes_may_match(boxed(0.0, 0.0), boxed(1.0, 1.0), tol));
         assert!(!diff_probes_may_match(boxed(0.0, 0.0), boxed(1.0, 1.01), tol));
+    }
+
+    #[test]
+    fn diff_probe_rounding_slack_follows_the_summed_points_not_the_mean() {
+        // Review of #1576: a shape centered on the origin averages to about 0, yet each term of
+        // the sum is as large as its farthest vertex, so the mean rounds by about `n · ε · R`. A
+        // margin scaled by the means alone (≈ 0 here) let the gate drop regular polygons of
+        // radius 1e5 to 1e6 moved by exactly `tol`, pairs main judges unchanged.
+        let tol = 1e-3;
+        let mut seed = 1239_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut a, mut b) = (CadDocument::new(), CadDocument::new());
+        for _ in 0..600 {
+            let n = 3 + (next() * 38.0) as usize;
+            let (radius, phase, heading) = (1e5 * (1.0 + 9.0 * next()), next() * TAU, next() * TAU);
+            let (dx, dy) = (tol * heading.cos(), tol * heading.sin());
+            let (mut pa, mut pb) = (LwPolyline::new(), LwPolyline::new());
+            pa.is_closed = true;
+            pb.is_closed = true;
+            for i in 0..n {
+                let t = phase + TAU * i as f64 / n as f64;
+                let (x, y) = (radius * t.cos(), radius * t.sin());
+                pa.add_point(Vector2::new(x, y));
+                pb.add_point(Vector2::new(x + dx, y + dy));
+            }
+            a.add_entity(EntityType::LwPolyline(pa)).unwrap();
+            b.add_entity(EntityType::LwPolyline(pb)).unwrap();
+        }
+        let (_, ents_a, _, _) =
+            extract_diff_entities_aligned(&a, None, "Model", false, None, 1000.0).unwrap();
+        let (_, ents_b, _, _) =
+            extract_diff_entities_aligned(&b, None, "Model", false, None, 1000.0).unwrap();
+        let mut within_pairs = 0;
+        for ea in &ents_a {
+            for eb in &ents_b {
+                if diff_geom_within_tol(ea, eb, tol, true) {
+                    within_pairs += 1;
+                    assert!(
+                        diff_probes_may_match(diff_within_probe(ea), diff_within_probe(eb), tol),
+                        "{:?} vs {:?}: gate ruled out an origin-centered pair within tol",
+                        diff_within_probe(ea), diff_within_probe(eb)
+                    );
+                }
+            }
+        }
+        assert!(within_pairs >= 50, "only {within_pairs} polygons stayed within tol after the move");
+
+        // The slack stays far below `tol`, so the gate still rules out a real move.
+        let slack = diff_mean_slack(40, 1e6);
+        assert!(slack < 1e-7 && slack > 0.0);
+        let centered = |x: f64| Some(DiffProbe { at: [x, 0.0], reach: 1.0, slack });
+        assert!(diff_probes_may_match(centered(0.0), centered(tol + 1e-10), tol));
+        assert!(!diff_probes_may_match(centered(0.0), centered(1.01 * tol), tol));
+        // Boundaries: an empty point list has no probe, a lone point at the origin has no slack,
+        // and a non-finite coordinate gives a slack that rules nothing out.
+        assert_eq!(diff_mean_slack(1, 0.0), 0.0);
+        assert_eq!(diff_mean_slack(1, -0.0_f64.abs()), 0.0);
+        assert!(diff_mean_slack(2, f64::INFINITY).is_infinite());
+        let far = Some(DiffProbe { at: [1e300, 0.0], reach: 1.0, slack: f64::INFINITY });
+        assert!(diff_probes_may_match(far, centered(0.0), tol));
     }
 
     #[test]
