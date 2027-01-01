@@ -4188,7 +4188,7 @@ pub(crate) mod tests {
             mm_to_pt(20.0)
         ));
 
-        let pdf_bytes = build_minimal_pdf(mm_to_pt(300.0), mm_to_pt(200.0), 0, &s, None, false);
+        let pdf_bytes = build_minimal_pdf(mm_to_pt(841.0), mm_to_pt(594.0), 0, &s, None, false);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("metric_room.pdf");
         std::fs::write(&path, pdf_bytes).unwrap();
