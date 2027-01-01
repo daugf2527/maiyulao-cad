@@ -40,7 +40,6 @@ use crate::render::{
 use crate::scene_ir::SceneMat2D;
 use crate::{
     build_layer_states, build_text_style_map, cad_text_has_underline,
-    compute_block_bboxes_with_shown,
     detect_ucs_deg, entity_bbox_rotated_indexed, entity_is_visible,
     is_finite_box,
     resolve_active_layout, resolve_style_wf_h, resolve_table_cell_text,
@@ -360,7 +359,7 @@ impl<'a> PreparedLayout<'a> {
             doc, &layer_states, Some(&xclip_index), Some(&shown), &decode_ctx,
         );
         let prepared_xref_boxes = if need_bbox && !resolved_xrefs.is_empty() {
-            PreparedXrefBboxNode::build_map(&layer_states, &resolved_xrefs, &underlay_pages)
+            PreparedXrefBboxNode::build_map(&layer_states, &resolved_xrefs, &underlay_pages, &decode_ctx.shx_registry)
         } else {
             HashMap::new()
         };
@@ -377,7 +376,8 @@ impl<'a> PreparedLayout<'a> {
         let mut has_image = false;
 
         let anno_scale = cad_enablers::document_annotation_scale(doc).name;
-        let off = OffInsertFrame::new(doc, &layer_states, Some(&xclip_index), (cos_a, sin_a, do_rot));
+        let off = OffInsertFrame::new(doc, &layer_states, Some(&xclip_index), (cos_a, sin_a, do_rot))
+            .with_decode(&decode_ctx);
         for &e in &ordered_ents {
             if !entity_is_visible(e, &layer_states) {
                 // Kernel rule: an OFF (unfrozen) INSERT still draws its visible-layer members.
@@ -407,6 +407,7 @@ impl<'a> PreparedLayout<'a> {
                             &xclip_index,
                             &anno,
                             rot,
+                            &decode_ctx,
                         ) {
                             boxes.push(att_bb);
                             box_is_text.push(false);
@@ -971,7 +972,7 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
                 }
             }
             if let Some(att_bb) = xref_insert_attrib_only_bbox(
-                ctx.doc, ins, ctx.layer_states, ctx.xclip_index, &anno, ctx.rot,
+                ctx.doc, ins, ctx.layer_states, ctx.xclip_index, &anno, ctx.rot, ctx.decode,
             ) {
                 boxes.push(att_bb);
                 box_is_text.push(false);
@@ -1051,7 +1052,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
         blk_bboxes
     };
     let prepared_xref_boxes = if !resolved_xrefs.is_empty() {
-        PreparedXrefBboxNode::build_map(layer_states, &resolved_xrefs, &underlay_pages)
+        PreparedXrefBboxNode::build_map(layer_states, &resolved_xrefs, &underlay_pages, &decode.shx_registry)
     } else {
         HashMap::new()
     };
@@ -1135,6 +1136,7 @@ fn xref_insert_attrib_only_bbox(
     xclip_index: &crate::scene_ir::XClipIndex,
     anno: &crate::scene_ir::SceneMat2D,
     rot: Rotation2D,
+    decode: &crate::decode_ctx::DocDecodeCtx,
 ) -> Option<(f64, f64, f64, f64)> {
     let Rotation2D { do_rot, cos_a, sin_a } = rot;
     if ins.attributes.is_empty() {
@@ -1151,6 +1153,7 @@ fn xref_insert_attrib_only_bbox(
             sin_a,
             do_rot,
             false,
+            Some(decode),
         );
     }
     let (l, b, r, t) = crate::geometry_core::transform_insert_local_box_rotated_with_layers(
@@ -1163,6 +1166,7 @@ fn xref_insert_attrib_only_bbox(
         0.0,
         false,
         false,
+        Some(decode),
     )?;
     crate::geometry_core::visual_corners_aabb_xf(
         Some([(l, b), (r, b), (r, t), (l, t)]),
@@ -1187,6 +1191,9 @@ enum XrefModelBboxEntry<'a> {
 
 struct PreparedXrefBboxNode<'a> {
     xref: &'a ResolvedXref,
+    /// The XREF's own code page with the host's SHX registry, which the painter strokes
+    /// XREF text from (`text_shx_reg` is not swapped when it enters an XREF).
+    decode: Arc<crate::decode_ctx::DocDecodeCtx>,
     eff_layer_states: HashMap<String, LayerState>,
     xclip_index: crate::scene_ir::XClipIndex,
     local_entries: Vec<XrefModelBboxEntry<'a>>,
@@ -1195,11 +1202,13 @@ struct PreparedXrefBboxNode<'a> {
 
 impl<'a> PreparedXrefBboxNode<'a> {
     /// `pages` holds the attached PDF pages, so a page inside an external reference, or inside a
-    /// block of one, counts with its whole outline.
+    /// block of one, counts with its whole outline. `text_shx` is the host's SHX registry, the
+    /// one nested XREF text is painted with.
     fn build_map(
         parent_layer_states: &HashMap<String, LayerState>,
         resolved: &'a [ResolvedXref],
         pages: &UnderlayPages,
+        text_shx: &Arc<crate::shx_font::ShxFontRegistry>,
     ) -> HashMap<String, Self> {
         let mut out = HashMap::with_capacity(resolved.len());
         for xr in resolved {
@@ -1207,13 +1216,15 @@ impl<'a> PreparedXrefBboxNode<'a> {
             let xclip_index = crate::scene_ir::build_xclip_index(&xr.doc);
             let local = underlay::LocalBounds::new(pages, &xr.doc, &xr.resolved_path);
             let shown = |e: &EntityType| local.of(e);
-            let blk_bboxes = compute_block_bboxes_with_shown(
+            let decode = xr.decode_ctx.with_shx_registry(Arc::clone(text_shx));
+            let blk_bboxes = crate::geometry_core::compute_block_bboxes_with_decode(
                 &xr.doc,
                 &eff_layer_states,
                 Some(&xclip_index),
                 Some(&shown),
+                &decode,
             );
-            let children = Self::build_map(&eff_layer_states, &xr.children, pages);
+            let children = Self::build_map(&eff_layer_states, &xr.children, pages, text_shx);
             let anno_scale = cad_enablers::document_annotation_scale(&xr.doc).name;
             let mut local_entries = Vec::new();
             if let Some(model) = xr.doc.block_records.get("*Model_Space") {
@@ -1243,15 +1254,14 @@ impl<'a> PreparedXrefBboxNode<'a> {
                         }
                         if anno.is_identity() {
                             let unclipped_box =
-                                crate::geometry_core::entity_bbox_rotated_indexed_with_layers(
+                                crate::geometry_core::entity_bbox_rotated_indexed_with_decode(
                                     &xr.doc,
                                     xe,
                                     &blk_bboxes,
                                     Some(&eff_layer_states),
                                     Some(&xclip_index),
-                                    1.0,
-                                    0.0,
-                                    false,
+                                    (1.0, 0.0, false),
+                                    Some(&*decode),
                                 );
                             local_entries.push(XrefModelBboxEntry::LocalInsert {
                                 ins: sub_ins,
@@ -1279,19 +1289,20 @@ impl<'a> PreparedXrefBboxNode<'a> {
                     let bb_opt = if page_box.is_some() {
                         page_box
                     } else if anno.is_identity() {
-                        crate::geometry_core::entity_bbox_rotated_indexed_with_layers(
+                        crate::geometry_core::entity_bbox_rotated_indexed_with_decode(
                             &xr.doc,
                             xe,
                             &blk_bboxes,
                             Some(&eff_layer_states),
                             Some(&xclip_index),
-                            1.0,
-                            0.0,
-                            false,
+                            (1.0, 0.0, false),
+                            Some(&*decode),
                         )
                     } else {
                         let view = crate::geometry_core::BboxViewCtx { doc: &xr.doc, blk_bboxes: &blk_bboxes, layer_states: &eff_layer_states, xclip_index: &xclip_index };
-                        crate::geometry_core::estimated_bounds(crate::geometry_core::annotated_entity_bbox(&view, xe, &anno, (1.0, 0.0, false)))
+                        crate::geometry_core::estimated_bounds(crate::geometry_core::annotated_entity_bbox_with_decode(
+                            &view, xe, &anno, (1.0, 0.0, false), Some(&*decode),
+                        ))
                     };
                     if let Some(bb) = bb_opt {
                         local_entries.push(XrefModelBboxEntry::Box(bb));
@@ -1302,6 +1313,7 @@ impl<'a> PreparedXrefBboxNode<'a> {
                 xr.block_name.to_ascii_lowercase(),
                 Self {
                     xref: xr,
+                    decode,
                     eff_layer_states,
                     xclip_index,
                     local_entries,
@@ -1399,6 +1411,7 @@ fn collect_prepared_xref_insert_boxes(
                         &node.xclip_index,
                         &crate::scene_ir::SceneMat2D::identity(),
                         Rotation2D::IDENTITY,
+                        &node.decode,
                     ) {
                         let corners = [
                             (att_bb.0, att_bb.1),
@@ -1451,6 +1464,7 @@ fn collect_prepared_xref_insert_boxes(
                             &mut budget,
                             depth + 1,
                             false,
+                            Some(&*node.decode),
                         ) {
                             crate::geometry_core::ExactInsertBbox::Computed(Some(wb)) => {
                                 out.push(wb);

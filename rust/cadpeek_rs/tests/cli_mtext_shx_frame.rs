@@ -32,6 +32,10 @@ fn wide_font() -> Vec<u8> {
 }
 
 fn drawing(path: &Path, value: &str, width: f64, in_block: bool) {
+    DxfWriter::new(&labelled(value, width, in_block)).write_to_file(path).unwrap();
+}
+
+fn labelled(value: &str, width: f64, in_block: bool) -> CadDocument {
     let mut doc = CadDocument::new();
     let mut style = TextStyle::new("CUSTOM");
     style.font_file = "sheet1327.shx".into();
@@ -51,7 +55,41 @@ fn drawing(path: &Path, value: &str, width: f64, in_block: bool) {
         doc.add_entity(EntityType::Insert(insert)).unwrap();
     }
     doc.add_entity(EntityType::MText(Box::new(m))).unwrap();
+    doc
+}
+
+// Five or more visible entities skip the sparse INSERT expansion: the INSERT is framed by the
+// shared entity bounds (exact block walk / block box cache) alone.
+fn dense_block_drawing(path: &Path) {
+    use acadrust::entities::Line;
+    let mut doc = labelled("AAAAAA", 0., true);
+    for i in 0..4 {
+        let x = 101. + f64::from(i);
+        let line = Line::from_coords(x, 12., 0., x + 0.5, 13., 0.);
+        doc.add_entity(EntityType::Line(line)).unwrap();
+    }
     DxfWriter::new(&doc).write_to_file(path).unwrap();
+}
+
+// `child.dxf` holds the styled MTEXT; the host only attaches it at (100, 20).
+fn xref_host(dir: &Path) -> std::path::PathBuf {
+    use acadrust::{entities::Insert, tables::BlockRecord};
+    drawing(&dir.join("child.dxf"), "AAAAAA", 0., false);
+    let mut host = CadDocument::new();
+    let mut block = BlockRecord::new("CHILD");
+    block.flags.is_xref = true;
+    block.xref_path = "child.dxf".into();
+    host.block_records.add(block).unwrap();
+    host.add_entity(EntityType::Insert(Insert::new("CHILD", Vector3::new(100., 20., 0.)))).unwrap();
+    let path = dir.join("host.dxf");
+    DxfWriter::new(&host).write_to_file(&path).unwrap();
+    path
+}
+
+fn assert_same(a: [f64; 4], b: [f64; 4], tag: &str) {
+    for (x, y) in a.into_iter().zip(b) {
+        assert!((x - y).abs() < 1e-6, "{tag}: {a:?} vs {b:?}");
+    }
 }
 
 fn frame(path: &Path, fonts: Option<&Path>, format: &str) -> [f64; 4] {
@@ -222,4 +260,53 @@ fn norm_window_is_taken_from_the_sheet_framed_with_explicit_shx() {
         let left = window(&path, Some(fonts.path()), format, Some("0,0,0.5,1"));
         assert!((left[2] - sx).abs() < 0.01, "{format}: {left:?} vs {sheet:?}");
     }
+}
+
+// A dense sheet (>= 5 visible entities) frames the block MTEXT with the same fonts as a sparse one.
+#[test]
+fn dense_block_text_uses_drawing_and_explicit_font_directories_consistently() {
+    let dir = hermetic_tempdir();
+    let bundled = hermetic_tempdir();
+    let path = dir.path().join("dense.dxf");
+    dense_block_drawing(&path);
+    let copy = bundled.path().join("dense.dxf");
+    std::fs::copy(&path, &copy).unwrap();
+    std::fs::write(bundled.path().join("sheet1327.shx"), wide_font()).unwrap();
+    let fallback = frame(&path, None, "svg");
+    for format in ["svg", "pdf"] {
+        let explicit = frame(&path, Some(bundled.path()), format);
+        assert!(
+            (explicit[0] - 100.).abs() < 1e-6 && (explicit[2] - 142.12).abs() < 1e-6,
+            "{format}: {explicit:?}"
+        );
+        assert_same(frame(&copy, None, format), explicit, format);
+    }
+    assert!(fallback[2] < 142.12 - 1e-3, "default metrics are narrower: {fallback:?}");
+    assert_same(inspected(&copy), frame(&copy, None, "svg"), "inspect");
+}
+
+// XREF text is painted with the host's SHX search path, so the XREF frame measures it with that too.
+#[test]
+fn xref_text_is_framed_with_the_host_font_directory() {
+    let dir = hermetic_tempdir();
+    let fonts = hermetic_tempdir();
+    let host = xref_host(dir.path());
+    std::fs::write(fonts.path().join("sheet1327.shx"), wide_font()).unwrap();
+    for format in ["svg", "pdf"] {
+        let explicit = frame(&host, Some(fonts.path()), format);
+        assert!(
+            (explicit[0] - 100.).abs() < 1e-6 && (explicit[2] - 142.12).abs() < 1e-6,
+            "{format}: {explicit:?}"
+        );
+    }
+    let fallback = frame(&host, None, "svg");
+    assert!(fallback[2] < 142.12 - 1e-3, "no font in reach: {fallback:?}");
+
+    // The host folder bundles the font: render and inspect frame the same sheet.
+    let bundled = hermetic_tempdir();
+    let host = xref_host(bundled.path());
+    std::fs::write(bundled.path().join("sheet1327.shx"), wide_font()).unwrap();
+    let rendered = frame(&host, None, "svg");
+    assert!((rendered[2] - rendered[0] - 42.12).abs() < 1e-6, "{rendered:?}");
+    assert_same(inspected(&host), rendered, "inspect");
 }

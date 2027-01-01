@@ -247,7 +247,8 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
             &self.ctx.layer_states,
             Some(&self.ctx.xclip_index),
             (cos_a, sin_a, do_rot),
-        );
+        )
+        .with_decode(&self.ctx.decode_ctx);
         if let Some(frame) = frame.of_insert(visit.insert, visit.anno_mat) {
             self.accum.boxes.push(frame);
             self.accum.box_is_text.push(false);

@@ -149,6 +149,19 @@ impl DocDecodeCtx {
         })
     }
 
+    /// Keep this document's code page and folder, but measure and stroke SHX glyphs from
+    /// `shx_registry`: an XREF painted inside a host reads the host's font search path.
+    pub fn with_shx_registry(&self, shx_registry: Arc<ShxFontRegistry>) -> Arc<Self> {
+        Arc::new(Self {
+            code_page_name: self.code_page_name.clone(),
+            legacy_encoding: self.legacy_encoding,
+            doc_dir: self.doc_dir.clone(),
+            shx_registry,
+            undecodable_percent_codes: AtomicUsize::new(0),
+            rebar_font_inferred_by_name: AtomicBool::new(false),
+        })
+    }
+
     /// Build a context from a raw `$DWGCODEPAGE` string (for unit tests or synthetic snippets).
     pub fn from_code_page(code_page: &str) -> Arc<Self> {
         let code_page_name = code_page.trim().to_string();
