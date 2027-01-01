@@ -3,7 +3,7 @@
 use _rust_core::compiler_host::{eval_cad_script, CompilerEvalOpts};
 use acadrust::{
     entities::{Dimension, DimensionLinear, Insert, Line},
-    tables::{BlockRecord, Layer},
+    tables::{BlockRecord, DimStyle, Layer},
     CadDocument, DxfWriter, EntityType, Vector3,
 };
 use serde_json::{json, Value};
@@ -177,4 +177,72 @@ fn a_constraint_in_a_reused_block_is_counted_once_per_definition() {
     );
     assert_eq!(report["emitted_entity_count"], 2);
     assert_eq!(report["emitted_block_count"], 1);
+}
+
+/// A linear dimension with a shown-text override placed by hand on a style
+/// replay does not rebuild: each detail `decompile` reports for a replayed
+/// dimension (#1260).
+fn dimension_with_text_and_style(layer: &str) -> EntityType {
+    let mut dim = dimension(layer);
+    if let EntityType::Dimension(d) = &mut dim {
+        if let Dimension::Linear(linear) = d.as_mut() {
+            linear.base.text = "BHtopLeft=BOLTHOLE".to_owned();
+            linear.base.text_middle_point = Vector3::new(5., 4., 0.);
+            linear.base.text_user_positioned = true;
+            linear.base.style_name = "PARAM_STYLE".to_owned();
+        }
+    }
+    dim
+}
+
+#[test]
+fn a_skipped_constraint_reports_no_text_or_style_loss_of_a_replayed_dimension() {
+    // The text and style losses belong to dimensions replay writes. A skipped
+    // constraint is counted once as itself, never also as DIMENSION_STYLE.
+    let base_doc = || {
+        let mut doc = CadDocument::new();
+        doc.dim_styles.add(DimStyle::new("PARAM_STYLE")).expect("dimension style");
+        doc
+    };
+    let doc = base_doc();
+    let control = tempfile::tempdir().expect("control workspace");
+    let (_, baseline) = decompile(&doc, &control);
+    let base_report = &baseline["loss_report"];
+    assert!(base_report["skipped_by_type"].get("DIMENSION_STYLE").is_none());
+
+    // Positive control: the same dimension on an ordinary layer is replayed and
+    // loses its style.
+    let mut ordinary = base_doc();
+    ordinary.add_entity(dimension_with_text_and_style("0")).expect("ordinary dimension");
+    let ws = tempfile::tempdir().expect("ordinary workspace");
+    let (_, dec) = decompile(&ordinary, &ws);
+    let report = &dec["loss_report"];
+    assert_eq!(report["skipped_by_type"]["DIMENSION_STYLE"], 1, "{report}");
+    assert!(report["skipped_by_type"].get("Dimension(dynamic_constraint)").is_none());
+    assert_eq!(report["emitted_entity_count"], 1);
+    assert!(dec["code"].as_str().expect("code").contains("BHtopLeft=BOLTHOLE"));
+
+    for layer in ["*LayerNameForDynamicConstraint", "*ADSK_CONSTRAINTS_2"] {
+        let mut doc = base_doc();
+        doc.layers.add(Layer::new(layer)).expect("layer");
+        doc.add_entity(dimension_with_text_and_style(layer)).expect("constraint");
+        let ws = tempfile::tempdir().expect("workspace");
+        let (_, dec) = decompile(&doc, &ws);
+        let report = &dec["loss_report"];
+        let mut expected = base_report["skipped_by_type"].clone();
+        expected["Dimension(dynamic_constraint)"] = json!(1);
+        assert_eq!(report["skipped_by_type"], expected, "{layer:?}");
+        assert_eq!(
+            report["emitted_entity_count"],
+            base_report["emitted_entity_count"],
+            "{layer:?}"
+        );
+        let code = dec["code"].as_str().expect("code");
+        assert!(!code.contains("BHtopLeft=BOLTHOLE"), "{layer:?}: {code}");
+        // Only an emitted dimension on Standard asks replay to rebuild Standard.
+        assert!(
+            !code.lines().next().unwrap_or("").contains("dimension_height"),
+            "{layer:?}: {code}"
+        );
+    }
 }
