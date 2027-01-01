@@ -42,8 +42,9 @@ fn param_value_from_eval(value: &BlockEvalValue) -> DynamicParamValue {
 /// Canonical block name for `insert`, and whether `def_handle` recovered a parent record other
 /// than the one the INSERT references. Handles are compared, not names: the block-record name
 /// index is case-insensitive, so a static INSERT spelled `door` for record `DOOR` is not a
-/// recovered parent (#1614). A handle naming another anonymous `*U...` record is not a parent
-/// either, matching scene IR's `resolve_effective_block_name_rs`.
+/// recovered parent (#1614). A handle naming another anonymous record (`*U...`, `*B...`; see
+/// `BlockRecord::is_anonymous`) is not a parent either, matching scene IR's
+/// `resolve_effective_block_name_rs`.
 fn canonical_name_and_recovery(
     doc: &CadDocument,
     insert: &Insert,
@@ -55,7 +56,7 @@ fn canonical_name_and_recovery(
     let canonical = def_handle.and_then(|h| {
         raw.filter(|r| !h.is_null() && r.handle == h)
             .or_else(|| doc.block_records.iter().find(|r| r.handle == h))
-            .filter(|r| !cad_kernel::is_anonymous_block_name(&r.name))
+            .filter(|r| !r.is_anonymous())
     });
     let recovered = canonical.is_some_and(|c| raw.is_none_or(|r| r.handle != c.handle));
     let name = canonical.map_or_else(|| insert.block_name.clone(), |r| r.name.clone());

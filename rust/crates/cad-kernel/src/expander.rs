@@ -263,16 +263,18 @@ pub fn resolve_dynamic_block_definition(
 /// `AcDbBlockRepresentationData`); (2) a `DynamicBlockData::Representation` entry inside the
 /// INSERT's own extension dictionary; (3) the INSERT's `AcDbBlockRepBTag` XData.
 ///
-/// Only an anonymous `*U...` instance (or an INSERT whose record cannot be found) can have a
-/// parent other than its own record: AutoCAD writes evaluated variants as `*U...` records. An
-/// INSERT of a named record is its own definition, so a representation or `AcDbBlockRepBTag`
-/// left stale on it never renames it or marks it dynamic (#1614).
+/// Only an INSERT of an anonymous record (or one whose record cannot be found) can have a
+/// parent other than its own record: evaluated variants are written as anonymous records,
+/// usually `*U...` but also other `*`-prefixed spellings such as `*B9` in older drawings, so
+/// the gate is the record's own anonymity ([`BlockRecord::is_anonymous`]: flag or `*` prefix),
+/// not the `*U` prefix. An INSERT of a named record is its own definition, so a representation
+/// or `AcDbBlockRepBTag` left stale on it never renames it or marks it dynamic (#1614).
 pub fn resolve_canonical_definition_handle(
     doc: &CadDocument,
     insert: &Insert,
 ) -> Option<acadrust::Handle> {
     if let Some(raw) = resolve_insert_block(doc, insert) {
-        if !is_anonymous_block_name(&raw.name) {
+        if !raw.is_anonymous() {
             return Some(raw.handle);
         }
     }
@@ -2273,7 +2275,8 @@ mod tests {
 
     /// #1614: a representation or `AcDbBlockRepBTag` left stale on an INSERT of a named record
     /// never replaces that record (whatever the INSERT's spelling), while the same tag on an
-    /// anonymous `*U...` INSERT is its recovered parent.
+    /// INSERT of an anonymous record (`*U...`, or another `*` spelling such as `*B9`) is its
+    /// recovered parent.
     #[test]
     fn canonical_definition_ignores_stale_tags_on_named_inserts() {
         use acadrust::objects::{
@@ -2286,6 +2289,9 @@ mod tests {
         let other = add_block(&mut doc, "OTHER");
         let named = add_block(&mut doc, "STATIC_BLK");
         add_block(&mut doc, "*U1");
+        // Anonymous variant spelled without the `*U` prefix (the real annotation sheet places
+        // `*B8`..`*B11` variants of its dynamic `Drawing Title`): still an anonymous instance.
+        add_block(&mut doc, "*B9");
         let mut app = AppId::new("AcDbBlockRepBTag");
         app.handle = doc.allocate_handle();
         doc.app_ids.add(app).unwrap();
@@ -2330,6 +2336,8 @@ mod tests {
             ("*U1", add_tagged(&mut doc, "*U1"), other),
             ("*u1", add_tagged(&mut doc, "*u1"), other),
             ("*U1 rep", add_represented(&mut doc, "*U1"), other),
+            ("*B9", add_tagged(&mut doc, "*B9"), other),
+            ("*B9 rep", add_represented(&mut doc, "*B9"), other),
         ];
         for (label, ins_h, expected) in cases {
             let Some(EntityType::Insert(ins)) = doc.get_entity(ins_h) else {

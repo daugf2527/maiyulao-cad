@@ -365,10 +365,13 @@ pub fn resolve_effective_block_name_rs(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
 ) -> (String, bool) {
-    let find_name_by_handle = |h: Handle| -> Option<String> {
+    // A recovered parent is a named record: a handle naming an anonymous record (its own
+    // `*U...`/`*B...` variant, or another one) has not recovered a parent.
+    let find_parent_name_by_handle = |h: Handle| -> Option<String> {
         doc.block_records
             .iter()
             .find(|br| br.handle == h)
+            .filter(|br| !br.is_anonymous())
             .map(|br| br.name.clone())
             .filter(|n| !n.trim().is_empty())
     };
@@ -382,10 +385,7 @@ pub fn resolve_effective_block_name_rs(
         // static INSERT spelled `door` resolves to its own `DOOR` record without any parent.
         let recovered = raw_br.map(|br| br.handle) != Some(def_h);
         if recovered || raw_is_dyn || doc.is_dynamic_block(def_h) {
-            // A handle still naming its own anonymous definition has not recovered a parent.
-            let name = find_name_by_handle(def_h)
-                .filter(|n| !cad_kernel::is_anonymous_block_name(n));
-            if let Some(name) = name {
+            if let Some(name) = find_parent_name_by_handle(def_h) {
                 return (name, true);
             }
         }

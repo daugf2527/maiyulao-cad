@@ -3760,13 +3760,19 @@ fn test_issue1614_anonymous_dynamic_block_canonical_name_parity() {
 
     /// Parent only in the INSERT's own `AcDbBlockRepBTag` XData record.
     fn with_insert_xdata_tag() -> (CadDocument, Handle) {
+        with_insert_xdata_tag_on("*U2")
+    }
+
+    /// Same, on an anonymous variant record named `raw`; `*B...` spellings (the real annotation
+    /// sheet's `Drawing Title` variants) are anonymous records too, not named static blocks.
+    fn with_insert_xdata_tag_on(raw: &str) -> (CadDocument, Handle) {
         let mut doc = CadDocument::new();
         let parent = add_dynamic_parent(&mut doc);
-        add_block(&mut doc, "*U2", true);
+        add_block(&mut doc, raw, true);
         let mut app = AppId::new("AcDbBlockRepBTag");
         app.handle = doc.allocate_handle();
         doc.app_ids.add(app).unwrap();
-        let mut ins = Insert::new("*U2", Vector3::ZERO);
+        let mut ins = Insert::new(raw, Vector3::ZERO);
         ins.common.extended_data.add_record(ExtendedDataRecord {
             application_name: "AcDbBlockRepBTag".to_string(),
             values: vec![XDataValue::Handle(parent)],
@@ -3834,6 +3840,7 @@ fn test_issue1614_anonymous_dynamic_block_canonical_name_parity() {
         ("xdict representation", with_xdict_representation(), "*U1", true),
         ("insert xdata tag", with_insert_xdata_tag(), "*U2", true),
         ("native rep by handle", with_native_representation_by_handle(), "*U3", false),
+        ("*B variant xdata tag", with_insert_xdata_tag_on("*B9"), "*B9", true),
     ];
     for (i, (label, (doc, ins_h), raw, file_roundtrip)) in positives.into_iter().enumerate() {
         // Scene IR block instances.
