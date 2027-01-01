@@ -615,18 +615,25 @@ pub(crate) fn filter_overhanging_gridlines(
             kept.push(si);
             continue;
         }
-        // Check whether BOTH endpoints are free (not touching any other segment within snap_tol)
-        let endpoint_free = |pt: [f64; 2]| -> bool {
+        let (ux, uy) = (dx / len, dy / len);
+        // Check whether BOTH endpoints are free (not touching any other segment within snap_tol).
+        // A collinear copy of this stroke (`is_collinear_backing`: a gridline drawn twice) is the
+        // same line, not a junction, so the copies cannot shield each other from this filter and
+        // then surface as free wall ends in `single_line_door_bridges` (#1374).
+        let endpoint_free = |pt: [f64; 2], out_dir: [f64; 2]| -> bool {
             let env = AABB::from_corners(
                 [pt[0] - snap_tol, pt[1] - snap_tol],
                 [pt[0] + snap_tol, pt[1] + snap_tol],
             );
             !sl_tree.locate_in_envelope_intersecting(env).any(|nb| {
                 let oi = nb.data;
-                oi != si && dist_pt_seg(pt, cand_segs[oi].a, cand_segs[oi].b) <= snap_tol
+                let os = &cand_segs[oi];
+                oi != si
+                    && dist_pt_seg(pt, os.a, os.b) <= snap_tol
+                    && !is_collinear_backing(pt, out_dir, os, snap_tol)
             })
         };
-        if !endpoint_free(s.a) || !endpoint_free(s.b) {
+        if !endpoint_free(s.a, [-ux, -uy]) || !endpoint_free(s.b, [ux, uy]) {
             kept.push(si);
             continue;
         }
@@ -698,6 +705,76 @@ fn is_collinear_backing(pt: [f64; 2], out_dir: [f64; 2], os: &RawSeg, tol: f64) 
     })
 }
 
+/// Collapse the free ends that the copies of one doubled wall all report at that wall's end, so a
+/// jamb yields one free end and an extra copy cannot pair or ray-cast a second bridge (#1374).
+///
+/// Two ends are grouped when either one's stroke is a collinear backing of the other end
+/// (`is_collinear_backing`). Each group keeps the end that reaches furthest along the wall's
+/// outward direction, i.e. where the drawn wall really stops. The copies' ends may differ by up
+/// to `tol`, so picking the outermost (ties: the earliest in `free_ends`, which the caller sorts
+/// canonically by coordinates) keeps doorway widths independent of entity order.
+fn dedup_backed_free_ends(
+    cand_segs: &[RawSeg],
+    free_ends: &mut Vec<(usize, [f64; 2], [f64; 2])>,
+    tol: f64,
+) {
+    fn root(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let n = free_ends.len();
+    if n < 2 {
+        return;
+    }
+    let fe_tree = RTree::bulk_load(
+        free_ends
+            .iter()
+            .enumerate()
+            .map(|(k, &(_, pt, _))| GeomWithData::new(pt, k))
+            .collect::<Vec<_>>(),
+    );
+    // Union-find whose root is always the smallest index of its group.
+    let mut parent: Vec<usize> = (0..n).collect();
+    for (k, &(sk, pk, dk)) in free_ends.iter().enumerate() {
+        let env = AABB::from_corners([pk[0] - tol, pk[1] - tol], [pk[0] + tol, pk[1] + tol]);
+        for nb in fe_tree.locate_in_envelope_intersecting(env) {
+            let j = nb.data;
+            let (sj, pj, dj) = free_ends[j];
+            if j <= k || sj == sk {
+                continue;
+            }
+            if is_collinear_backing(pk, dk, &cand_segs[sj], tol)
+                || is_collinear_backing(pj, dj, &cand_segs[sk], tol)
+            {
+                let (rk, rj) = (root(&mut parent, k), root(&mut parent, j));
+                parent[rk.max(rj)] = rk.min(rj);
+            }
+        }
+    }
+    let roots: Vec<usize> = (0..n).map(|k| root(&mut parent, k)).collect();
+    // keeper[r]: the member of group `r` reaching furthest along its first member's direction.
+    let mut keeper: Vec<usize> = (0..n).collect();
+    for (k, &r) in roots.iter().enumerate() {
+        let (_, pr, dr) = free_ends[r];
+        let reach = |i: usize| {
+            let p = free_ends[i].1;
+            (p[0] - pr[0]) * dr[0] + (p[1] - pr[1]) * dr[1]
+        };
+        if reach(k) > reach(keeper[r]) {
+            keeper[r] = k;
+        }
+    }
+    let mut k = 0;
+    free_ends.retain(|_| {
+        let keep = keeper[roots[k]] == k;
+        k += 1;
+        keep
+    });
+}
+
 /// Insert doorway bridges across free endpoints of single-line architectural walls
 /// (arbitrary orientation end-to-end facing pairs + corner ray-cast).
 pub(crate) fn single_line_door_bridges(
@@ -713,6 +790,8 @@ pub(crate) fn single_line_door_bridges(
         return;
     }
     let sl_snap = snap_tol.max(1e-9);
+    // Narrowest gap ever bridged: facing pairs and corner rays both accept `[sl_g_min, g_max]`.
+    let sl_g_min = g_min * 0.85;
     let sl_tree = RTree::bulk_load(
         sl_indices
             .iter()
@@ -771,49 +850,23 @@ pub(crate) fn single_line_door_bridges(
                 free_ends.push((si, pt, out_dir));
             }
         }
-        // The exemption above only frees ends that a copy used to block. A copied stroke left
-        // dangling at both ends and shorter than the narrowest doorway is a floating mark (a
-        // symbol cross drawn twice), not a wall: as on `main`, where its copies blocked each
-        // other, it contributes no free end, so its tips cannot ray-cast corner bridges.
-        if backed && len < g_min && free_ends.len() == first_end + 2 {
+        // The exemption above frees ends that a copy used to block. A stroke that has a collinear
+        // copy, dangles at both ends and is shorter than the narrowest bridgeable gap (`sl_g_min`,
+        // the same bound the pairing below uses) is a floating mark (a symbol cross drawn twice),
+        // not a wall, so it contributes no free end and its tips cannot ray-cast corner bridges.
+        // A single such stroke keeps both ends: without a copy there is no duplication evidence,
+        // and its ends were free before #1374 as well. This is not an exact replay of the old
+        // behaviour for a short stroke backed by only a partial copy at one end: the stroke's own
+        // ends are dropped here, while the copy (free at its outer tip only, so not truncated)
+        // keeps that outer tip. Before #1374 the one surviving free end was the stroke's far tip
+        // instead. Still one free end for the pair; the difference is accepted.
+        if backed && len < sl_g_min && free_ends.len() == first_end + 2 {
             free_ends.truncate(first_end);
         }
     }
     if free_ends.is_empty() {
         return;
     }
-    // The copies of one doubled wall now all report the same free end: keep the first one, so a
-    // jamb yields one free end and the extra copy cannot pair or ray-cast a second bridge.
-    if free_ends.len() > 1 {
-        let fe_tree = RTree::bulk_load(
-            free_ends
-                .iter()
-                .enumerate()
-                .map(|(k, &(_, pt, _))| GeomWithData::new(pt, k))
-                .collect::<Vec<_>>(),
-        );
-        let mut keep = vec![true; free_ends.len()];
-        for (k, &(sk, pk, _)) in free_ends.iter().enumerate() {
-            let env = AABB::from_corners(
-                [pk[0] - sl_snap, pk[1] - sl_snap],
-                [pk[0] + sl_snap, pk[1] + sl_snap],
-            );
-            let shadowed = fe_tree.locate_in_envelope_intersecting(env).any(|nb| {
-                let j = nb.data;
-                let (sj, pj, dj) = free_ends[j];
-                j < k
-                    && keep[j]
-                    && sj != sk
-                    && is_collinear_backing(pj, dj, &cand_segs[sk], sl_snap)
-            });
-            if shadowed {
-                keep[k] = false;
-            }
-        }
-        let mut keep_it = keep.into_iter();
-        free_ends.retain(|_| keep_it.next().unwrap_or(true));
-    }
-
     free_ends.sort_by(|a, b| {
         a.1[0]
             .total_cmp(&b.1[0])
@@ -821,8 +874,7 @@ pub(crate) fn single_line_door_bridges(
             .then_with(|| a.2[0].total_cmp(&b.2[0]))
             .then_with(|| a.2[1].total_cmp(&b.2[1]))
     });
-
-    let sl_g_min = g_min * 0.85;
+    dedup_backed_free_ends(cand_segs, &mut free_ends, sl_snap);
 
     let seg_crosses_open_interior =
         |p0: [f64; 2], p1: [f64; 2], skip_a: usize, skip_b: usize| -> bool {
@@ -1162,6 +1214,81 @@ mod tests {
             assert!(!backs([5000.0, 1000.0], [5000.0, 2500.0]), "{deg}");
             assert!(!backs([5000.0, 2000.0], [4000.0, 2000.0]), "{deg}");
             assert!(!backs([5000.0, 2000.0], [4500.0, 1000.0]), "{deg}");
+        }
+    }
+
+    #[test]
+    fn doubled_jamb_keeps_the_outermost_end_whatever_the_entity_order() {
+        // The copy stops 8 mm (< SNAP) past or short of the jamb at y=2000. The bridge must start
+        // where the drawn wall really ends, the outermost of the two, in either entity order.
+        let jamb = ([5000.0, 0.0], [5000.0, 2000.0]);
+        for (copy, start_y) in [
+            (([5000.0, 500.0], [5000.0, 2008.0]), 2008.0),
+            (([5000.0, 1992.0], [5000.0, 800.0]), 2000.0),
+        ] {
+            for (deg, off) in MOTIONS {
+                let t = rigid(deg, off);
+                let (lo, hi) = (t([5000.0, start_y]), t([5000.0, 2900.0]));
+                let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6;
+                for order in [[jamb, copy], [copy, jamb]] {
+                    let mut lines = two_rooms(&[]);
+                    let _jamb = lines.remove(4);
+                    lines.insert(0, order[0]);
+                    lines.push(order[1]);
+                    let out = bridges(&lines, deg, off);
+                    assert_eq!(out.len(), 1, "deg={deg} order={order:?} bridges={out:?}");
+                    let (p, q) = out[0];
+                    assert!(
+                        (near(p, lo) && near(q, hi)) || (near(p, hi) && near(q, lo)),
+                        "deg={deg} order={order:?} bridges={out:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn gridline_kept(extra: &[Line], deg: f64, off: [f64; 2]) -> Vec<usize> {
+        let t = rigid(deg, off);
+        let mut lines = HALL.to_vec();
+        lines.extend_from_slice(extra);
+        let segs: Vec<RawSeg> = lines.iter().map(|&(a, b)| seg(t(a), t(b))).collect();
+        let idx: Vec<usize> = (0..segs.len()).collect();
+        let mut kept = filter_overhanging_gridlines(&segs, &idx, SNAP, 300.0);
+        kept.sort_unstable();
+        kept
+    }
+
+    #[test]
+    fn a_gridline_drawn_twice_is_still_filtered_as_a_gridline() {
+        // A vertical axis crossing the hall and overhanging 1 m past both walls. Its copies (full,
+        // reversed, or off by less than SNAP at both ends) must not shield each other's ends.
+        let axis = ([4000.0, -1000.0], [4000.0, 9000.0]);
+        for (deg, off) in MOTIONS {
+            for extra in [
+                vec![axis],
+                vec![axis, axis],
+                vec![axis, (axis.1, axis.0)],
+                vec![axis, ([4000.0, -1005.0], [4000.0, 8995.0])],
+                vec![axis, axis, (axis.1, axis.0)],
+            ] {
+                let kept = gridline_kept(&extra, deg, off);
+                assert_eq!(kept, vec![0, 1, 2, 3], "deg={deg} extra={extra:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_doubled_partition_ending_on_walls_is_not_a_gridline() {
+        // Negative: a partition wall drawn twice that ends on the perimeter walls, and a doubled
+        // axis with one end tied to a short transverse wall, stay walls.
+        for (deg, off) in MOTIONS {
+            let part = ([4000.0, 0.0], [4000.0, 8000.0]);
+            let kept = gridline_kept(&[part, part], deg, off);
+            assert_eq!(kept, vec![0, 1, 2, 3, 4, 5], "deg={deg}");
+            let axis = ([4000.0, -1000.0], [4000.0, 9000.0]);
+            let tie = ([3700.0, 9000.0], [4300.0, 9000.0]);
+            let kept = gridline_kept(&[axis, axis, tie], deg, off);
+            assert_eq!(kept, vec![0, 1, 2, 3, 4, 5, 6], "deg={deg}");
         }
     }
 }
