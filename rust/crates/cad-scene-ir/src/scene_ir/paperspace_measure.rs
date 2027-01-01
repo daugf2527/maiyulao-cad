@@ -972,7 +972,6 @@ fn precompute_vp_clips_and_candidates(
         .filter(|(_, ent)| {
             ent.area_candidate()
                 && ent.bbox.iter().all(|v| v.is_finite())
-                && (include_occluded || !ent.occluded_by_wipeout)
                 && (include_nonplot_layers
                     || (!ent.nonplot_in_source && model_scene.layers.is_plottable(&ent.layer)))
         })
@@ -989,14 +988,31 @@ fn precompute_vp_clips_and_candidates(
             (idx, bb, ent.layer.to_ascii_lowercase())
         })
         .collect();
+    // Keep hidden bridges out of the partition for unrelated layer freezes.
+    // Nested masks may be hidden by an ancestor or a qualified XREF layer.
+    let mut mask_layers = HashSet::new();
+    let mut nested_mask = false;
+    if !include_occluded && model_scene.occluded_entities_count != 0 {
+        for mask in model_scene.entities.iter().filter(|e| e.etype == "WIPEOUT") {
+            if !mask.insert_handle_path.is_empty() || mask.source_document_id != 0 {
+                nested_mask = true;
+                break;
+            }
+            mask_layers.insert(mask.layer.to_ascii_lowercase());
+        }
+    }
     let mut candidates_by_key = HashMap::with_capacity(clips_by_key.len());
     for (key, (frozen_set, clip_bbs)) in clips_by_key {
+        let may_reveal = !frozen_set.is_empty() && (nested_mask || !frozen_set.is_disjoint(&mask_layers));
         let vis_rows: Vec<(usize, [f64; 4])> = base_rows
             .iter()
             // An external layer is addressed by its qualified host name. Keep
             // it for the path-aware check when collecting the actual contours.
             .filter(|(idx, _, layer_lower)| {
-                model_scene.entities[*idx].source_document_id != 0 || !frozen_set.contains(layer_lower)
+                let ent = &model_scene.entities[*idx];
+                // A frozen mask can reveal a row hidden in the shared ModelSpace scene.
+                (include_occluded || !ent.occluded_by_wipeout || may_reveal)
+                    && (ent.source_document_id != 0 || !frozen_set.contains(layer_lower))
             })
             .map(|(idx, bb, _)| (*idx, *bb))
             .collect();
@@ -2289,6 +2305,33 @@ mod tests {
                     assert_eq!(reasons, [format!("missing_xrefs({visible})")]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn restoring_viewport_area_respects_frozen_and_remaining_wipeouts() {
+        for (missing, second_mask, expected) in [
+            (true, false, [Some(100.0), None]),
+            (true, true, [Some(0.0), None]),
+            (false, false, [Some(100.0), Some(0.0)]),
+        ] {
+            let mut doc = ghost_document([true, false], GhostRef::Xref);
+            if !missing {
+                doc.block_records.get_mut("XR").unwrap().flags.is_xref = false;
+            }
+            let cover = [[-1., -1.], [11., -1.], [11., 11.], [-1., 11.]]
+                .map(|[x, y]| acadrust::types::Vector2::new(x, y));
+            let mut mask = acadrust::entities::Wipeout::polygonal(&cover, 0.);
+            mask.common.layer = "GHOST".into();
+            doc.add_entity(EntityType::Wipeout(mask)).unwrap();
+            if second_mask {
+                let visible = acadrust::entities::Wipeout::polygonal(&cover, 0.);
+                doc.add_entity(EntityType::Wipeout(visible)).unwrap();
+            }
+            let paper = build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap();
+            let (bd, _) = paperspace_measure_with_opts(&doc, "Layout1", &paper, &Default::default()).unwrap();
+            let net: Vec<_> = bd.viewports.iter().map(|v| v.model.total_net_area).collect();
+            assert_eq!(net, expected, "missing={missing}, second_mask={second_mask}");
         }
     }
 

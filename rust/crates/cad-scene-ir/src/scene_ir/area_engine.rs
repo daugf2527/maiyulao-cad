@@ -2240,6 +2240,9 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
         .map(|s| s.to_ascii_lowercase())
         .collect();
     let freeze = scope.frozen_layers.filter(|f| !f.is_empty()).map(|f| ViewportFreeze::new(scene, f));
+    let covered = freeze.as_ref().filter(|_| !scope.include_occluded).and_then(|view| {
+        wipeout::viewport_occlusion(scene, candidate_indices.as_deref(), |mask| view.hides(mask))
+    });
     let cont_axes = scope.norm_bbox.map(bbox_axis_eps);
 
     let mut by_space: HashMap<String, AreaSpaceBucket<'a>> = HashMap::new();
@@ -2248,7 +2251,9 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
     let mut omitted: Vec<usize> = Vec::new();
     let mut visible = |&idx: &usize| {
         let ent = &scene.entities[idx];
-        if !scope.include_occluded && ent.occluded_by_wipeout {
+        if !scope.include_occluded && ent.occluded_by_wipeout
+            && covered.as_ref().is_none_or(|rows| rows.binary_search(&idx).is_ok())
+        {
             return false;
         }
         if let Some(nb) = scope.norm_bbox {
