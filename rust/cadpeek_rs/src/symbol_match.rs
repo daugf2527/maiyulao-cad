@@ -873,6 +873,12 @@ pub(crate) fn match_template_from_geoms_with_budget(
     if let Some(&anchor_c) = local_circs.first() {
         // Circle-anchored proposal (fastest & highest discriminability for valves/sprinklers/lights!)
         let anchor_seg_opt = local_segs.first().copied();
+        // Radius order can put several concentric rings first. For a circle-only
+        // template, the first distinct center supplies the direction of the pair.
+        let offset_circle = local_circs.iter().skip(1).find_map(|&c| {
+            let distance = (c.c[0] - anchor_c.c[0]).hypot(c.c[1] - anchor_c.c[1]);
+            (distance > 1e-4).then_some((c, distance))
+        });
         for dc in all_circs {
             let s = dc.r / anchor_c.r;
             if s < scale_min || s > scale_max {
@@ -915,43 +921,27 @@ pub(crate) fn match_template_from_geoms_with_budget(
                         }
                     }
                 }
-            } else if local_circs.len() >= 2 {
-                // Multi-circle template without segments: pair circle 0 and circle 1
-                let c1 = local_circs[1];
-                let d01 = (c1.c[0] - anchor_c.c[0]).hypot(c1.c[1] - anchor_c.c[1]);
-                if d01 > 1e-4 {
-                    let search_r = d01 * s * 1.25;
-                    let env = AABB::from_corners(
-                        [dc.c[0] - search_r, dc.c[1] - search_r],
-                        [dc.c[0] + search_r, dc.c[1] + search_r],
-                    );
-                    for node in circ_tree.locate_in_envelope_intersecting(env) {
-                        let dc1 = all_circs[node.data];
-                        if (dc1.r - c1.r * s).abs() > c1.r * s * 0.12 {
-                            continue;
-                        }
-                        for &mir in mirror_modes {
-                            if let Some(sim) =
-                                Sim2D::from_segment_pair(anchor_c.c, c1.c, dc.c, dc1.c, mir)
-                            {
-                                if !push_hyp(sim) { break 'propose true; }
-                            }
+            } else if let Some((c1, distance)) = offset_circle {
+                let search_r = distance * s * 1.25;
+                let env = AABB::from_corners(
+                    [dc.c[0] - search_r, dc.c[1] - search_r],
+                    [dc.c[0] + search_r, dc.c[1] + search_r],
+                );
+                for node in circ_tree.locate_in_envelope_intersecting(env) {
+                    let dc1 = all_circs[node.data];
+                    if (dc1.r - c1.r * s).abs() > c1.r * s * 0.12 {
+                        continue;
+                    }
+                    for &mir in mirror_modes {
+                        if let Some(sim) =
+                            Sim2D::from_segment_pair(anchor_c.c, c1.c, dc.c, dc1.c, mir)
+                        {
+                            if !push_hyp(sim) { break 'propose true; }
                         }
                     }
-                } else {
-                    // Concentric circles: rotation-invariant
-                    if !push_hyp(Sim2D {
-                        scale: s,
-                        cos_t: 1.0,
-                        sin_t: 0.0,
-                        mirror_y: false,
-                        tx: dc.c[0] - s * anchor_c.c[0],
-                        ty: dc.c[1] - s * anchor_c.c[1],
-                        rot_rad: 0.0,
-                    }) { break 'propose true; }
                 }
             } else {
-                // Single circle template: rotation-invariant
+                // One circle or an entirely concentric template has no preferred angle.
                 if !push_hyp(Sim2D {
                     scale: s,
                     cos_t: 1.0,
@@ -1453,6 +1443,38 @@ mod tests {
         c.center = xform(0.0, 0.0);
         c.radius = 2.5 * scale;
         doc.add_entity(EntityType::Circle(c)).unwrap();
+    }
+
+    #[test]
+    fn circle_template_uses_an_offset_center_beyond_concentric_rings() {
+        for offset in [true, false] {
+            let mut doc = CadDocument::new();
+            for x in [0., 100., 200.] {
+                for radius in [10., 9.] {
+                    let ring = Circle::from_coords(x, 0., 0., radius);
+                    doc.add_entity(EntityType::Circle(ring)).unwrap();
+                }
+                if offset {
+                    let (cx, cy) = if x == 200. { (x, 26.) } else { (x + 26., 0.) };
+                    let mark = Circle::from_coords(cx, cy, 0., 8.);
+                    doc.add_entity(EntityType::Circle(mark)).unwrap();
+                }
+            }
+            let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+                .unwrap();
+            let result = match_symbol_in_ir(
+                &ir, [-11., -11., 35., 11.], 0.99, false, false, &[], 0,
+            ).unwrap();
+            assert_eq!(result.total_matches, 3, "{:?}", result.matches);
+            assert!(!result.truncated);
+            if offset {
+                assert!(result.matches.iter().any(|m| {
+                    m.center == [200., 12.] && m.rotation_deg == 90. && m.score == 1.
+                }));
+            } else {
+                assert!(result.matches.iter().all(|m| m.rotation_deg == 0.));
+            }
+        }
     }
 
     #[test]
