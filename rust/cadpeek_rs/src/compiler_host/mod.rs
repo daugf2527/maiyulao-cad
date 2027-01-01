@@ -1556,12 +1556,13 @@ pub(super) fn call_measure_in_process(
         // may select a paper layout even when measure defaults to Model.
         let read_page = || -> Result<_, crate::CadError> {
             let (active, reason) = crate::command_dispatch::resolve_measure_norm_layout(path, layout)?;
+            let block = opts
+                .and_then(|o| o.get("block").or_else(|| o.get("block_filter")))
+                .and_then(Value::as_str);
             let filter = crate::scene_ir::SceneQueryFilter {
                 bbox,
                 layers: &layers,
-                block_name: opts
-                    .and_then(|o| o.get("block").or_else(|| o.get("block_filter")))
-                    .and_then(Value::as_str),
+                block_name: block,
                 ..Default::default()
             };
             let page = crate::scene_ir::QueryPage::load_with_opts(
@@ -1570,11 +1571,11 @@ pub(super) fn call_measure_in_process(
             let result = page.instances()?;
             // Same placements as the rows, exactly as the CLI and MCP `measure --instances`.
             let native = crate::command_dispatch::PlacementScope {
-                layouts: &[(active.as_str(), bbox)],
+                layouts: &[(result.active_layout.as_str(), bbox)],
                 auto_rotate,
                 layers: &layers,
                 instances: true,
-                block: filter.block_name,
+                block,
             }
             .native_for(path)?;
             let body = crate::response_envelope::BlockInstancesPageBody::from_instances_result(
@@ -3078,6 +3079,149 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         assert!(entities_json[1].get("color").is_none());
     }
 
+    #[test]
+    fn decompiled_dimensions_keep_their_text_and_its_place_1260() {
+        let up = acadrust::Vector3::UNIT_Z;
+        let mut d = linear_dim_on(0.0, up);
+        d.base_mut().set_text_override(Some("<> TYP".to_owned()));
+        d.base_mut().text_middle_point = acadrust::Vector3::new(-5.0, 8.25, 0.0);
+        d.base_mut().text_user_positioned = true;
+        let (res, ents, code) = decompile_one_dim(&d);
+        assert_eq!(res, Ok(()), "{code}");
+        assert!(code.contains(r#"text_override: "<> TYP", text_middle_point: [-5, 8.25]"#), "{code}");
+        assert_eq!((&ents[0]["text_override"], &ents[0]["text_middle_point"]), (&json!("<> TYP"), &json!([-5.0, 8.25])), "{ents:?}");
+        assert!(ents[0].get("style").is_none(), "{ents:?}");
+        // DXF 11 is in the OCS: on a -Z plane its x is WCS -x, like the 50 angle.
+        d.base_mut().normal = acadrust::Vector3::new(0.0, 0.0, -1.0);
+        let (res, _, code) = decompile_one_dim(&d);
+        assert_eq!(res, Ok(()), "{code}");
+        assert!(code.contains("text_middle_point: [5, 8.25]"), "{code}");
+        // A stored point counts even when the text was not placed by hand, and
+        // so does the origin when it was.
+        for (at, by_hand, js) in [((3.0, 4.0), false, "[3, 4]"), ((0.0, 0.0), true, "[0, 0]")] {
+            let mut d = linear_dim_on(0.0, up);
+            d.base_mut().text_middle_point = acadrust::Vector3::new(at.0, at.1, 0.0);
+            d.base_mut().text_user_positioned = by_hand;
+            let (_, _, code) = decompile_one_dim(&d);
+            assert!(code.contains(&format!("text_middle_point: {js}")), "{code}");
+        }
+        // The measured text ("" or "<>") at its default place needs no option.
+        for text in [None, Some(""), Some("<>")] {
+            let mut d = linear_dim_on(0.0, up);
+            d.base_mut().set_text_override(text.map(str::to_owned));
+            d.base_mut().style_name = "standard".to_owned();
+            let (res, ents, code) = decompile_one_dim(&d);
+            assert_eq!(res, Ok(()), "{code}");
+            assert!(!code.contains("text_override") && !code.contains("text_middle_point"), "{text:?}: {code}");
+            assert!(["text_override", "text_middle_point", "style"].iter().all(|k| ents[0].get(*k).is_none()), "{ents:?}");
+        }
+        // Radial and angular dimensions carry the same options.
+        let mut rad = acadrust::entities::DimensionRadius::new(
+            acadrust::Vector3::new(10.0, 20.0, 0.0),
+            acadrust::Vector3::new(15.0, 20.0, 0.0),
+        );
+        rad.base.set_text_override(Some("R-X".to_owned()));
+        let mut ang = acadrust::entities::DimensionAngular3Pt::new(
+            acadrust::Vector3::new(0.0, 0.0, 0.0),
+            acadrust::Vector3::new(10.0, 0.0, 0.0),
+            acadrust::Vector3::new(10.0, 10.0, 0.0),
+        );
+        ang.definition_point = acadrust::Vector3::new(8.0, 3.0, 0.0);
+        ang.base.set_text_override(Some("45 DEG".to_owned()));
+        for d in [acadrust::entities::Dimension::Radius(rad), acadrust::entities::Dimension::Angular3Pt(ang)] {
+            let (res, _, code) = decompile_one_dim(&d);
+            assert_eq!(res, Ok(()), "{code}");
+            assert!(code.contains("text_override: \"R-X\"") || code.contains("text_override: \"45 DEG\""), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_dimension_text_or_style_replay_cannot_rebuild_is_recorded_not_written_1260() {
+        let mut d = linear_dim_on(0.0, acadrust::Vector3::UNIT_Z);
+        d.base_mut().set_text_override(Some("A\nB".to_owned()));
+        d.base_mut().style_name = "BIG".to_owned();
+        let (res, ents, code) = decompile_one_dim(&d);
+        // The geometry still replays; only the text and the style are lost.
+        assert_eq!(res, Ok(()), "{code}");
+        assert!(code.contains("mode: \"linear\"") && !code.contains("text_override") && !code.contains("BIG"), "{code}");
+        assert_eq!((&ents[0]["text_override"], &ents[0]["style"]), (&json!("A\nB"), &json!("BIG")), "{ents:?}");
+    }
+
+    #[test]
+    fn decompile_writes_a_dxf_dimension_text_and_its_place_1260() {
+        fn g(code: u16, value: impl std::fmt::Display) -> String {
+            format!("{code}\n{value}\n")
+        }
+        fn dim(layer: &str, extra: &str) -> String {
+            [g(0, "DIMENSION"), g(8, layer), g(70, 0)].concat()
+                + &[(10, [10.0, 5.0]), (13, [0.0, 0.0]), (14, [20.0, 0.0])]
+                    .iter()
+                    .map(|&(code, [x, y])| [g(code, x), g(code + 10, y), g(code + 20, 0)].concat())
+                    .collect::<String>()
+                + extra
+        }
+        let dir = std::env::temp_dir().join(format!("cadpeek_dim_text_1260_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let entities = [
+            g(0, "SECTION"), g(2, "ENTITIES"),
+            dim("KEEP", &[g(1, "ABC"), g(11, 10), g(21, 6), g(31, 0)].concat()),
+            dim("PLAIN", ""),
+            g(0, "ENDSEC"), g(0, "EOF"),
+        ]
+        .concat();
+        std::fs::write(dir.join("dims.dxf"), entities).expect("write dims.dxf");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const doc = cad.open("dims.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, loss: dec.loss_report };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let (code, loss) = (out["result"]["code"].as_str().expect("code"), &out["result"]["loss"]);
+        let keep = code.lines().find(|l| l.contains("layer: \"KEEP\"")).unwrap_or_else(|| panic!("no KEEP: {code}"));
+        assert!(keep.contains("text_override: \"ABC\", text_middle_point: [10, 6]"), "{keep}");
+        let plain = code.lines().find(|l| l.contains("layer: \"PLAIN\"")).unwrap_or_else(|| panic!("no PLAIN: {code}"));
+        assert!(!plain.contains("text_override") && !plain.contains("text_middle_point"), "{plain}");
+        // With no DIMSTYLE table both are on the imperial Standard (DIMTXT 0.18,
+        // DIMDEC 4: "20.0000"), which `dimension_height` cannot give replay.
+        assert_eq!(loss["skipped_by_type"], json!({ "DIMENSION_STYLE": 2 }), "{loss}");
+        assert_eq!(loss["emitted_entity_count"], json!(2), "{loss}");
+        assert_eq!(loss["lossy"], json!(true), "{loss}");
+        assert!(code.starts_with("const d = new cad.Drawing({ units: \"mm\" });\n"), "{code}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompile_rebuilds_the_standard_dimension_style_replay_draws_alike_1260() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_dim_standard_1260_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let decompile = |file: &str| format!(
+            "const doc = cad.open({file:?}, {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn {{ code: dec.code, loss: dec.loss_report }};\n"
+        );
+        let source = format!(
+            "const d = new cad.Drawing({{ units: \"mm\", dimension_height: 1.75 }});\nd.linearDim([0, 0], [20, 0], {{ offset: 5 }});\nd.alignedDim([0, 20], [20, 30], {{ offset: 5 }});\nd.save(\"std.dxf\");\n{}",
+            decompile("std.dxf")
+        );
+        let out = eval_cad_script(&source, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let (code, loss) = (out["result"]["code"].as_str().expect("code").to_owned(), &out["result"]["loss"]);
+        // 1.75 is not the 20 / 24 replay would infer: only the option keeps it.
+        assert!(code.starts_with("const d = new cad.Drawing({ units: \"mm\", dimension_height: 1.75 });\n"), "{code}");
+        assert_eq!(loss["skipped_by_type"], json!({}), "{loss}");
+        assert_eq!(loss["lossy"], json!(false), "{loss}");
+        let replay = format!("{code}d.save(\"replay.dxf\");\n{}", decompile("replay.dxf"));
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"]["code"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        // A drawing without dimensions needs no option.
+        let lines = format!("const d = new cad.Drawing({{ units: \"mm\", dimension_height: 1.75 }});\nd.line(0, 0, 20, 0);\nd.save(\"lines.dxf\");\n{}", decompile("lines.dxf"));
+        let out = eval_cad_script(&lines, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        assert!(out["result"]["code"].as_str().expect("code").starts_with("const d = new cad.Drawing({ units: \"mm\" });\n"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Linear dimension (0,0)-(-10,5) stored with OCS rotation `deg` on `normal`,
     /// its dimension line through (4.33, 7.5): the X mirror of (0,0)-(10,5) at 30°.
     fn linear_dim_on(deg: f64, normal: acadrust::Vector3) -> acadrust::entities::Dimension {
@@ -3266,9 +3410,11 @@ return { code: dec.code, entities: dec.entities, loss: dec.loss_report };
         let res = &out["result"];
         let code = res["code"].as_str().expect("decompiled code").to_owned();
         let loss = &res["loss"];
-        assert_eq!(loss["skipped_by_type"], json!({ "Dimension(tilted_ocs)": 3 }), "{loss}");
-        assert_eq!(loss["skipped_by_type"]["Dimension(tilted_ocs)"], json!(3), "{loss}");
-        assert_eq!(loss["skipped_count"], json!(3), "each tilted dimension is counted once: {loss}");
+        // LNEG and RUP replay, but on the imperial Standard a DXF with no
+        // DIMSTYLE table reads as, which `dimension_height` cannot give replay.
+        assert_eq!(loss["skipped_by_type"], json!({ "Dimension(tilted_ocs)": 3, "DIMENSION_STYLE": 2 }), "{loss}");
+        assert_eq!(loss["skipped_by_type"]["Dimension(tilted_ocs)"], json!(3), "each tilted dimension is counted once: {loss}");
+        assert_eq!(loss["skipped_count"], json!(5), "{loss}");
         assert_eq!(loss["emitted_entity_count"], json!(2), "LNEG and RUP: {loss}");
         assert_eq!(loss["lossy"], json!(true), "{loss}");
         for gone in ["LTILT", "RTILT", "ATILT"] {

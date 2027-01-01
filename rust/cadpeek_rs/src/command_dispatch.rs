@@ -16,7 +16,6 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use cad_plugin_api::DynamicBlockInstanceInfo;
 use cad_plugin_api::{RulePack, VerbKind};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -494,7 +493,13 @@ pub fn inspect_single_layout_enriched(
         envelope,
     );
     if let Some(bt) = req.budget_tokens.filter(|&n| n > 0) {
-        json_projection::apply_token_budget(&mut val, bt, req.file, false);
+        let recovery = json_projection::InspectRecoveryContext {
+            file_hint: req.file,
+            raw_layout: Some(&res.raw_layout),
+            layout_selection_reason: Some(&res.layout_selection_reason),
+            include_occluded: req.include_occluded,
+        };
+        json_projection::apply_token_budget_with_context(&mut val, bt, recovery, false);
     }
     Ok(val)
 }
@@ -542,17 +547,30 @@ fn inspect_single_layout_raw(
     Ok((res, frames, raw))
 }
 
+struct LayoutRecoveryMeta {
+    raw_layout: String,
+    reason: String,
+}
+
+type AllLayoutsParts = (
+    InspectOutput,
+    Option<FramesOutput>,
+    Vec<Box<serde_json::value::RawValue>>,
+    Vec<LayoutRecoveryMeta>,
+);
+
 fn inspect_all_layouts_parts_raw(
     req: &InspectRequest<'_>,
     cached: &CachedCadDoc,
     pack: Option<&RulePack>,
-) -> Result<(InspectOutput, Option<FramesOutput>, Vec<Box<serde_json::value::RawValue>>), CadError> {
+) -> Result<AllLayoutsParts, CadError> {
     use rayon::prelude::*;
     let tb_aliases = pack.and_then(rule_pack_ctx::compile_titleblock_aliases_arc);
     let layout_names = list_target_layouts_for_all(&cached.doc, cached.layer_states());
     let mut primary_res: Option<InspectOutput> = None;
     let mut primary_frames: Option<FramesOutput> = None;
     let mut layouts_inspected = Vec::with_capacity(layout_names.len());
+    let mut layout_metas = Vec::with_capacity(layout_names.len());
     let request = cad_kernel::request_ctx::RequestContext::capture();
     let pool = if layout_names.len() >= 4 {
         crate::batch_frames::batch_rayon_pool()
@@ -564,7 +582,16 @@ fn inspect_all_layouts_parts_raw(
     while idx < layout_names.len() {
         crate::cache_version::check_cancelled_typed()?;
         let window = &layout_names[idx..layout_names.len().min(idx + batch_size)];
-        let batch_out: Vec<Result<(Option<(InspectOutput, Option<FramesOutput>)>, Box<serde_json::value::RawValue>), CadError>> =
+        let batch_out: Vec<
+            Result<
+                (
+                    Option<(InspectOutput, Option<FramesOutput>)>,
+                    LayoutRecoveryMeta,
+                    Box<serde_json::value::RawValue>,
+                ),
+                CadError,
+            >,
+        > =
             if let Some(pool) = pool.as_ref() {
                 pool.install(|| {
                     (0..window.len())
@@ -579,7 +606,11 @@ fn inspect_all_layouts_parts_raw(
                                     lay,
                                     tb_aliases.clone(),
                                 )?;
-                                Ok((need_primary.then_some((res, frames)), raw))
+                                let meta = LayoutRecoveryMeta {
+                                    raw_layout: res.raw_layout.clone(),
+                                    reason: res.layout_selection_reason.clone(),
+                                };
+                                Ok((need_primary.then_some((res, frames)), meta, raw))
                             })
                         })
                         .collect()
@@ -588,14 +619,19 @@ fn inspect_all_layouts_parts_raw(
                 let need_primary = idx == 0;
                 let (res, frames, raw) =
                     inspect_single_layout_raw(req, cached, &window[0], tb_aliases.clone())?;
-                vec![Ok((need_primary.then_some((res, frames)), raw))]
+                let meta = LayoutRecoveryMeta {
+                    raw_layout: res.raw_layout.clone(),
+                    reason: res.layout_selection_reason.clone(),
+                };
+                vec![Ok((need_primary.then_some((res, frames)), meta, raw))]
             };
         for item in batch_out {
-            let (maybe_primary, raw) = item?;
+            let (maybe_primary, meta, raw) = item?;
             if let Some((res, frames)) = maybe_primary {
                 primary_res = Some(res);
                 primary_frames = frames;
             }
+            layout_metas.push(meta);
             layouts_inspected.push(raw);
         }
         idx += window.len();
@@ -604,7 +640,7 @@ fn inspect_all_layouts_parts_raw(
         pool.broadcast(|_| crate::maybe_trim_heap(60_000));
     }
     let res0 = primary_res.ok_or_else(|| CadError::empty_drawing("no inspectable layouts found"))?;
-    Ok((res0, primary_frames, layouts_inspected))
+    Ok((res0, primary_frames, layouts_inspected, layout_metas))
 }
 
 /// Inspect every target layout and also retain the primary layout's [`FramesOutput`] so
@@ -614,7 +650,7 @@ pub fn inspect_all_layouts_with_frames_and_pack(
     cached: &CachedCadDoc,
     pack: Option<&RulePack>,
 ) -> Result<(InspectOutput, Option<FramesOutput>, Value), CadError> {
-    let (res0, primary_frames, layouts_inspected) =
+    let (res0, primary_frames, layouts_inspected, _metas) =
         inspect_all_layouts_parts_raw(req, cached, pack)?;
     let env = ResponseEnvelope::new(
         res0.doc_id.clone(),
@@ -647,7 +683,31 @@ pub fn inspect_all_layouts_streaming_envelope(
     ),
     CadError,
 > {
-    let (primary_res, primary_frames, layouts_inspected) =
+    let (primary_res, env, _metas) = inspect_all_layouts_envelope_with_meta(
+        req,
+        cached,
+        source_file,
+        pack,
+        include_json_enrichments,
+    )?;
+    Ok((primary_res, env))
+}
+
+fn inspect_all_layouts_envelope_with_meta(
+    req: &InspectRequest<'_>,
+    cached: &CachedCadDoc,
+    source_file: Option<&Path>,
+    pack: &RulePack,
+    include_json_enrichments: bool,
+) -> Result<
+    (
+        InspectOutput,
+        ResponseEnvelope<MultiLayoutInspectBody<Box<serde_json::value::RawValue>>>,
+        Vec<LayoutRecoveryMeta>,
+    ),
+    CadError,
+> {
+    let (primary_res, primary_frames, layouts_inspected, layout_metas) =
         inspect_all_layouts_parts_raw(req, cached, Some(pack))?;
     let file_path = Path::new(req.file);
     let fields_set = json_projection::parse_fields_set(req.fields);
@@ -696,7 +756,7 @@ pub fn inspect_all_layouts_streaming_envelope(
         },
         envelope,
     );
-    Ok((primary_res, env))
+    Ok((primary_res, env, layout_metas))
 }
 
 /// Inspect all layouts and enrich the top-level multi-layout object with strongly-typed
@@ -709,7 +769,7 @@ pub fn inspect_all_layouts_enriched(
     pack: &RulePack,
     include_json_enrichments: bool,
 ) -> Result<(InspectOutput, Value), CadError> {
-    let (primary_res, env) = inspect_all_layouts_streaming_envelope(
+    let (primary_res, env, layout_metas) = inspect_all_layouts_envelope_with_meta(
         req,
         cached,
         source_file,
@@ -719,7 +779,27 @@ pub fn inspect_all_layouts_enriched(
     let mut top_val = serde_json::to_value(&env)
         .map_err(|e| CadError::runtime(format!("Failed serializing multi-layout inspect: {e}")))?;
     if let Some(bt) = req.budget_tokens.filter(|&n| n > 0) {
-        json_projection::apply_token_budget(&mut top_val, bt, req.file, true);
+        let root_ctx = json_projection::InspectRecoveryContext {
+            file_hint: req.file,
+            raw_layout: None,
+            layout_selection_reason: None,
+            include_occluded: req.include_occluded,
+        };
+        let per_layout: Vec<json_projection::InspectRecoveryContext<'_>> = layout_metas
+            .iter()
+            .map(|m| json_projection::InspectRecoveryContext {
+                file_hint: req.file,
+                raw_layout: Some(&m.raw_layout),
+                layout_selection_reason: Some(&m.reason),
+                include_occluded: req.include_occluded,
+            })
+            .collect();
+        json_projection::apply_multi_layout_value_with_contexts(
+            &mut top_val,
+            bt,
+            root_ctx,
+            &per_layout,
+        );
     }
     Ok((primary_res, top_val))
 }
@@ -796,10 +876,14 @@ pub struct QueryFinalizeOpts<'a> {
 ///
 /// Always addresses [`SCENE_CACHE`] using the exact `(file, layout, auto_rotate)` key when
 /// querying a single layout so PaperSpace and ModelSpace enrichments never alias across layouts.
+///
+/// `dynamic_blocks` are not decided here: they describe the instance rows a response lists, so
+/// each caller derives them from its own rows with
+/// [`native_enablers_bridge::listed_dynamic_blocks`] (never by building another scene).
 pub fn finalize_query_context_and_enrich(
     extra_missing_shx_fonts: &[String],
     opts: &QueryFinalizeOpts<'_>,
-) -> Result<(Option<Vec<DynamicBlockInstanceInfo>>, ContextEnvelope), CadError> {
+) -> Result<ContextEnvelope, CadError> {
     let env_opts = EnvelopeFinalizeOpts {
         target_path: Path::new(opts.file),
         source_file: opts.source_file,
@@ -817,35 +901,24 @@ pub fn finalize_query_context_and_enrich(
         None
     };
     if let Some(qe) = cached_enrich {
-        let dyn_blocks =
-            (opts.instances && !qe.dynamic_blocks.is_empty()).then(|| qe.dynamic_blocks.clone());
-        let envelope = elicitation_eval::finalize_query_envelope_from_cache(
+        return Ok(elicitation_eval::finalize_query_envelope_from_cache(
             &qe,
             extra_missing_shx_fonts,
             &env_opts,
-        )?;
-        return Ok((dyn_blocks, envelope));
+        )?);
     }
     if let Ok(cached) = load_cad_doc_cached(opts.file) {
-        let dyn_blocks = if opts.instances {
-            let db = cad_enablers::extract_all_dynamic_blocks(&cached.doc);
-            (!db.is_empty()).then_some(db)
-        } else {
-            None
-        };
         let mut signals =
             SceneSummarySignals::from_file_and_layout(Some(Path::new(opts.file)), Some(opts.layout));
         signals.missing_shx_fonts = extra_missing_shx_fonts.to_vec();
-        let envelope = elicitation_eval::finalize_context_and_envelope(
+        return Ok(elicitation_eval::finalize_context_and_envelope(
             Some(VerbKind::Query),
             Some(&cached.doc),
             Some(&signals),
             &env_opts,
-        )?;
-        return Ok((dyn_blocks, envelope));
+        )?);
     }
-    let envelope = elicitation_eval::finalize_context_only(&env_opts)?;
-    Ok((None, envelope))
+    Ok(elicitation_eval::finalize_context_only(&env_opts)?)
 }
 
 /// Parameters for [`finalize_measure_enrichments`] and [`finalize_measure_value`].
@@ -897,17 +970,22 @@ pub fn finalize_measure_enrichments(
     finalize_scoped_measure(opts, None)
 }
 
+/// [`finalize_measure_enrichments`] for a response that counted block placements: the block
+/// enrichments describe exactly the placements `selection` names (see [`PlacementScope`]).
+/// Without a selection no placements were counted, so no `dynamic_bom_variants` are reported.
 fn finalize_scoped_measure(
     opts: &MeasureFinalizeOpts<'_>,
     selection: Option<&PlacementScope<'_>>,
 ) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
-    let (cached, _, version) = crate::doc_loader::load_versioned_doc(opts.file, None)?;
-    let native = if opts.skip_block_enrichments {
-        MeasureNativeEnrichments::default()
-    } else if let Some(scope) = selection {
-        scope.native(opts.file, &cached, version)?
-    } else {
-        native_enablers_bridge::build_measure_native_enrichments(&cached.doc, opts.region_bbox, false)
+    let cached = load_cad_doc_cached(opts.file)?;
+    let native = match selection {
+        Some(scope) if !opts.skip_block_enrichments => scope.native(opts.file, &cached.doc)?,
+        _ => native_enablers_bridge::build_measure_native_enrichments(
+            &cached.doc,
+            opts.region_bbox,
+            opts.skip_block_enrichments,
+            None,
+        ),
     };
     let signals = SceneSummarySignals::from_measure_units(
         Some(Path::new(opts.file)),
@@ -1629,7 +1707,7 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
         if opts.include_blocks {
             res.blocks = query::instance_blocks(opts.path, &res.instances);
         }
-        let (dyn_blocks, envelope) = finalize_query_context_and_enrich(
+        let envelope = finalize_query_context_and_enrich(
             &[],
             &QueryFinalizeOpts {
                 file: opts.path,
@@ -1641,12 +1719,15 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
                 save_context: false,
             },
         )?;
-        res.dynamic_blocks = dyn_blocks;
+        res.dynamic_blocks = native_enablers_bridge::listed_dynamic_blocks(
+            opts.path,
+            res.instances.iter().map(|r| (r.source_document_id, r.handle)),
+        );
         return pyo3_agent_json(res.snapshot_version.as_deref(), &res, &envelope);
     }
 
     let page = query.entities(opts.include_points, opts.include_occluded)?;
-    let (_dyn_blocks, envelope) = finalize_query_context_and_enrich(
+    let envelope = finalize_query_context_and_enrich(
         &page.missing_shx_fonts,
         &QueryFinalizeOpts {
             file: opts.path,
@@ -1689,7 +1770,7 @@ pub fn pyo3_block_instances_json(opts: &Pyo3BlockInstancesOpts<'_>) -> Result<St
         opts.offset,
         opts.limit,
     )?;
-    let (dyn_blocks, envelope) = finalize_query_context_and_enrich(
+    let envelope = finalize_query_context_and_enrich(
         &[],
         &QueryFinalizeOpts {
             file: opts.path,
@@ -1701,7 +1782,10 @@ pub fn pyo3_block_instances_json(opts: &Pyo3BlockInstancesOpts<'_>) -> Result<St
             save_context: false,
         },
     )?;
-    res.dynamic_blocks = dyn_blocks;
+    res.dynamic_blocks = native_enablers_bridge::listed_dynamic_blocks(
+        opts.path,
+        res.instances.iter().map(|r| (r.source_document_id, r.handle)),
+    );
     pyo3_agent_json(res.snapshot_version.as_deref(), &res, &envelope)
 }
 

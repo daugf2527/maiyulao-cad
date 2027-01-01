@@ -1645,7 +1645,7 @@ mod tests {
         doc.add_entity(entity).expect("shape");
         let mut budget = 1;
         let exact = crate::geometry_core::exact_insert_bbox_mat4_with_clips(
-            &doc, &ins, &Mat4::IDENTITY, None, None, &[], &mut Vec::new(), &mut budget, 0,
+            &doc, &ins, &Mat4::IDENTITY, None, None, &[], &mut Vec::new(), &mut budget, 0, false,
         );
         assert!(matches!(exact, crate::geometry_core::ExactInsertBbox::Computed(Some(b)) if b == bounds));
         assert_eq!(budget, 0);

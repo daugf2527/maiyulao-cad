@@ -1448,7 +1448,7 @@ impl NormalizedScene {
     }
 
     /// [`Self::degraded_reasons`] of a request that reads no areas.
-    pub(super) fn placement_reasons(&self) -> Vec<String> {
+    pub fn placement_reasons(&self) -> Vec<String> {
         let mut reasons = Vec::new();
         let mut push_unique = |reason: String| {
             if !reasons.contains(&reason) {

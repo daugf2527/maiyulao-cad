@@ -183,8 +183,13 @@ impl<'a> MeasureRequest<'a> {
         })
     }
 
-    fn placements<'b>(&'b self, layouts: &'b [(&'b str, Option<[f64; 4]>)]) -> PlacementScope<'b> {
-        let instances = self.flags.instances && !self.flags.loops;
+    /// The placements a response counts: `by_block` (stats, loops, `--only blocks`), or the
+    /// `--instances` rows with their own block filter.
+    fn placements<'b>(
+        &'b self,
+        layouts: &'b [(&'b str, Option<[f64; 4]>)],
+        instances: bool,
+    ) -> PlacementScope<'b> {
         PlacementScope {
             layouts,
             auto_rotate: self.options.auto_rotate,
@@ -203,7 +208,7 @@ impl<'a> MeasureRequest<'a> {
         let o = &self.options;
         let bbox = region.bbox;
         let arr = bbox.map(Into::into);
-        let finish = |layout: &str, unit: Option<&str>, skip| {
+        let finish = |layout: &str, unit: Option<&str>, skip: bool, instances: bool| {
             let opts = MeasureFinalizeOpts {
                 active_layout: Some(layout),
                 unit_name: unit,
@@ -211,18 +216,18 @@ impl<'a> MeasureRequest<'a> {
                 skip_block_enrichments: skip,
                 ..self.finalize
             };
-            finalize_scoped_measure(&opts, Some(&self.placements(&[(layout, arr)])))
+            finalize_scoped_measure(&opts, Some(&self.placements(&[(layout, arr)], instances)))
         };
         let id = || request_doc_id_or_derive(o.file);
         if self.flags.symbols {
             let body = self.symbols(bbox)?;
-            let (_, context) = finish(&body.active_layout, None, true)?;
+            let (_, context) = finish(&body.active_layout, None, true, false)?;
             return output
                 .write("measure symbols result", &ResponseEnvelope::with_context(id(), body, context));
         }
         if self.flags.rooms {
             let body = self.rooms(bbox)?;
-            let (_, context) = finish(&body.active_layout, None, true)?;
+            let (_, context) = finish(&body.active_layout, None, true, false)?;
             return output
                 .write("measure rooms result", &ResponseEnvelope::with_context(id(), body, context));
         }
@@ -243,7 +248,10 @@ impl<'a> MeasureRequest<'a> {
             )?;
             // Preserve the compatibility wrapper's JSON map order on the CLI.
             let value = serde_json::to_value(&result).map_err(|e| CadError::runtime(e.to_string()))?;
-            let (a, b) = finish(&result.active_layout, Some(&result.units.name), mode == "lengths")?;
+            // Block enrichments ride only on the projection that counts blocks; `lengths` and
+            // `layer-areas` count none, so they carry no variants or duplicate count either.
+            let skip = !crate::measure_search::only_counts_blocks(mode);
+            let (a, b) = finish(&result.active_layout, Some(&result.units.name), skip, false)?;
             let doc_id = id();
             return output.write(
                 "measure_only result",
@@ -254,7 +262,7 @@ impl<'a> MeasureRequest<'a> {
         if self.flags.instances && !self.flags.loops {
             let page = self.instances(region)?;
             let result = page.instances()?;
-            let (native, context) = finish(&result.active_layout, Some(&result.units.name), self.finalize.skip_block_enrichments)?;
+            let (native, context) = finish(&result.active_layout, Some(&result.units.name), self.finalize.skip_block_enrichments, true)?;
             let body = BlockInstancesPageBody::from_instances_result(&result, None, None).with_measure_meta(
                 region.reason,
                 o.unit_from_context,
@@ -268,7 +276,7 @@ impl<'a> MeasureRequest<'a> {
         if self.flags.loops {
             let mut res = execute_loops(&self.loops(bbox))?;
             apply_measure_context_verified_to_loops(&mut res, o.unit_from_context);
-            let (a, b) = finish(&res.active_layout, Some(&res.units.name), self.finalize.skip_block_enrichments)?;
+            let (a, b) = finish(&res.active_layout, Some(&res.units.name), self.finalize.skip_block_enrichments, false)?;
             let c = self.faces(&res.active_layout, face_bounds)?;
             let doc_id = id();
             let env = TypedAgentEnvelope::with_doc_id(&res, doc_id.as_deref(), Chain3 { a, b, c });
@@ -280,7 +288,7 @@ impl<'a> MeasureRequest<'a> {
         }
         let mut res = execute_stats(&self.stats(bbox))?;
         apply_measure_context_verified_to_stats(&mut res, o.unit_from_context);
-        let (a, b) = finish(&res.active_layout, Some(&res.units.name), self.finalize.skip_block_enrichments)?;
+        let (a, b) = finish(&res.active_layout, Some(&res.units.name), self.finalize.skip_block_enrichments, false)?;
         let c = self.faces(&res.active_layout, face_bounds)?;
         let doc_id = id();
         let env = TypedAgentEnvelope::with_doc_id(&res, doc_id.as_deref(), Chain3 { a, b, c });
@@ -302,7 +310,6 @@ impl<'a> MeasureRequest<'a> {
             .iter()
             .map(|name| Ok((name.as_str(), bounds(name)?.map(Into::into))))
             .collect::<Result<Vec<_>, CadError>>()?;
-        let scope = self.placements(&regions);
         if self.flags.instances && !self.flags.loops {
             let by_layout: std::collections::HashMap<_, _> = regions.iter().copied().collect();
             let val = self.all_instances(layouts, |name| {
@@ -310,7 +317,7 @@ impl<'a> MeasureRequest<'a> {
                     .map(|bbox| bbox.map(Into::into))
                     .ok_or_else(|| CadError::runtime("missing layout bounds"))
             })?;
-            let (a, b) = finalize_scoped_measure(&self.finalize, Some(&scope))?;
+            let (a, b) = finalize_scoped_measure(&self.finalize, Some(&self.placements(&regions, true)))?;
             let doc_id = request_doc_id_or_derive(o.file);
             return output.write(
                 "multi-layout instances",
@@ -323,7 +330,8 @@ impl<'a> MeasureRequest<'a> {
         for &(layout, bbox) in &regions {
             data.push(agg.measure_layout(o, layout, bbox.map(Into::into))?);
         }
-        let (native, context) = finalize_scoped_measure(&self.finalize, Some(&scope))?;
+        let (native, context) =
+            finalize_scoped_measure(&self.finalize, Some(&self.placements(&regions, false)))?;
         let body = agg.into_body(data).with_measure_finalize(o.unit_from_context, Some(native));
         output.write(
             "multi-layout measure",
