@@ -1550,7 +1550,7 @@ fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
             .copied()
             .filter(|&s| relative_error(s) <= 0.025)
             .min_by(|&a, &b| relative_error(a).total_cmp(&relative_error(b)))
-            .unwrap_or_else(|| (r * 100.0).round() / 100.0);
+            .unwrap_or_else(|| cad_kernel::round_sig12(r));
         if let Some(entry) = counts.iter_mut().find(|(s, _)| (snapped - *s).abs() / s.max(1e-6) <= 0.02) {
             entry.1 += 1;
         } else {
@@ -4401,6 +4401,20 @@ struct ProjectWalk {
     depth_limited: bool,
 }
 
+/// Format a root-relative path losslessly: on Unix, literal backslashes are valid
+/// filename characters and must stay distinct from nested `/` directories (#1606).
+fn format_rel_path(root: &Path, path: &Path) -> String {
+    let raw = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
+    #[cfg(windows)]
+    {
+        raw.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        raw.into_owned()
+    }
+}
+
 fn collect_cad_files_walk(
     root: &Path,
     cur: &Path,
@@ -4416,11 +4430,7 @@ fn collect_cad_files_walk(
             if cur == root {
                 return Err(format!("Failed reading directory {}: {e}", cur.display()));
             }
-            let rel = cur
-                .strip_prefix(root)
-                .unwrap_or(cur)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = format_rel_path(root, cur);
             skipped_dirs.push(SkippedDirEntry {
                 path: rel,
                 error: e.to_string(),
@@ -4433,11 +4443,7 @@ fn collect_cad_files_walk(
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                let rel = cur
-                    .strip_prefix(root)
-                    .unwrap_or(cur)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let rel = format_rel_path(root, cur);
                 skipped_dirs.push(SkippedDirEntry {
                     path: rel,
                     error: format!("Failed reading directory entry: {e}"),
@@ -4451,11 +4457,7 @@ fn collect_cad_files_walk(
         let ft = match entry.file_type() {
             Ok(ft) => ft,
             Err(e) => {
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let rel = format_rel_path(root, &path);
                 skipped_dirs.push(SkippedDirEntry {
                     path: rel,
                     error: format!("Failed reading file type: {e}"),
@@ -4486,11 +4488,7 @@ fn collect_cad_files_walk(
             .unwrap_or(false);
         let is_dst = ext.is_some_and(|ext| ext.eq_ignore_ascii_case("dst"));
         if is_cad || (is_dst && walk.dst_files.is_some()) {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = format_rel_path(root, &path);
             match walk.dst_files.as_mut() {
                 Some(dst_files) if is_dst => dst_files.push((rel, path)),
                 _ => out.push((rel, path)),
@@ -7699,6 +7697,61 @@ mod tests {
         assert_eq!(scale("100", 0.0, 1.0), None);
         assert_eq!(scale("-100", 10.0, 1.0), None);
         assert_eq!(scale("NTS", 10.0, 1.0), None);
+    }
+
+    #[test]
+    fn test_infer_subview_scale_preserves_enlargement_precision() {
+        let scale = |shown: &str, measured, factor| infer_subview_scale(&[&DimItem {
+            dim_type: Some("linear".to_string()),
+            shown: shown.to_string(),
+            measured_cad: Some(measured),
+            dimlfac: Some(factor),
+            ..Default::default()
+        }]);
+        for (shown, expected) in [
+            ("0.5", 0.001),
+            ("1", 0.002),
+            ("1.5", 0.003),
+            ("2", 0.004),
+            ("2.5", 0.005),
+            ("5", 0.01),
+            ("0.05", 0.0001),
+        ] {
+            let got = scale(shown, 500.0, 1.0).expect("scale");
+            assert!(
+                (got - expected).abs() <= 1e-12,
+                "shown={shown}: expected {expected}, got {got}"
+            );
+        }
+        // Standard snap targets remain unchanged within the 2.5% tolerance.
+        assert_eq!(scale("0.505", 500.0, 1.0), Some(0.001));
+        assert_eq!(scale("4.95", 500.0, 1.0), Some(0.01));
+        // Non-terminating enlargement ratios keep scale-invariant precision.
+        let third = scale("1", 300.0, 1.0).expect("1/300");
+        assert!((third - cad_kernel::round_sig12(1.0 / 300.0)).abs() <= 1e-15);
+        // Clustering groups close non-snapped enlargement ratios.
+        let d1 = DimItem {
+            dim_type: Some("linear".to_string()),
+            shown: "1".to_string(),
+            measured_cad: Some(500.0),
+            dimlfac: Some(1.0),
+            ..Default::default()
+        };
+        let d2 = DimItem {
+            dim_type: Some("linear".to_string()),
+            shown: "1.005".to_string(),
+            measured_cad: Some(500.0),
+            dimlfac: Some(1.0),
+            ..Default::default()
+        };
+        let d3 = DimItem {
+            dim_type: Some("linear".to_string()),
+            shown: "2.5".to_string(),
+            measured_cad: Some(500.0),
+            dimlfac: Some(1.0),
+            ..Default::default()
+        };
+        assert_eq!(infer_subview_scale(&[&d1, &d2, &d3]), Some(0.002));
     }
 
     #[test]

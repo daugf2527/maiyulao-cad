@@ -87,11 +87,9 @@ pub struct PdfPageInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_glyphs: Option<MissingGlyphsReport>,
     #[serde(skip)]
+    block_skips: crate::rich_ir::BlockSkips,
+    #[serde(skip)]
     linetype_rep_limits: crate::rich_ir::linetype::RepLimitHits,
-    #[serde(skip)]
-    pub(crate) cycle_refs_count: usize,
-    #[serde(skip)]
-    pub(crate) depth_truncated_count: usize,
     #[serde(skip)]
     hatch_limits: crate::rich_ir::HatchLimits,
     #[serde(skip)]
@@ -1735,13 +1733,20 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
     }
 }
 
+/// Kernel layer rule: an INSERT shows unless it is invisible or FROZEN (an OFF one still draws
+/// its members on visible layers); any other entity shows when its layer does.
+fn entity_can_show(e: &acadrust::EntityType, states: &HashMap<String, crate::LayerState>) -> bool {
+    if cad_kernel::as_insert(e).is_some() {
+        !entity_blocks_container(e, states)
+    } else {
+        entity_is_visible(e, states)
+    }
+}
+
 /// An unused sheet still has its own viewport. An INSERT on an OFF layer can show its children.
 fn shows_only_viewports(ents: &[&acadrust::EntityType], states: &HashMap<String, crate::LayerState>) -> bool {
-    ents.iter().all(|e| match e {
-        acadrust::EntityType::Viewport(_) => true,
-        _ if cad_kernel::as_insert(e).is_some() => entity_blocks_container(e, states),
-        _ => !entity_is_visible(e, states),
-    })
+    ents.iter()
+        .all(|e| matches!(e, acadrust::EntityType::Viewport(_)) || !entity_can_show(e, states))
 }
 
 fn hide_unplottable(states: &mut HashMap<String, crate::LayerState>) {
@@ -1873,7 +1878,7 @@ fn render_prepared_into_pdf_doc(
     let (ir, mut pdf_primitives) = build_for_pdf(
         doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),
     );
-    ir.check_text_layout()?;
+    ir.check_publish_limits()?;
     let shx_reg = crate::shx_font::cached_shx_registry_for_drawing(
         shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
         Some(parent_path),
@@ -2014,9 +2019,8 @@ fn render_prepared_into_pdf_doc(
         drawn_primitives: drawn,
         text_drawn,
         missing_glyphs,
+        block_skips: ir.block_skips(),
         linetype_rep_limits: ir.linetype_rep_limits,
-        cycle_refs_count: ir.cycle_refs_count,
-        depth_truncated_count: ir.depth_truncated_count,
         hatch_limits: ir.hatch_limits,
         vp_mm_per_pt,
         invalid_lineage: ir.unsupported_kinds.contains(&"INVALID_ENTITY_LINEAGE"),
@@ -2102,6 +2106,16 @@ fn new_pdf_document(path: &Path) -> Document {
     pdf_doc
 }
 
+fn sum_block_skips(pages: &[PdfPageInfo]) -> crate::rich_ir::BlockSkips {
+    let mut total = crate::rich_ir::BlockSkips::default();
+    for p in pages {
+        total.cycles += p.block_skips.cycles;
+        total.depth += p.block_skips.depth;
+        total.unresolved += p.block_skips.unresolved;
+    }
+    total
+}
+
 fn load_pdf_ctb(ctb_path: Option<&str>, degraded_reasons: &mut Vec<String>) -> Option<CtbMap> {
     match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => match crate::ctb::parse_ctb_file_checked(Path::new(p)) {
@@ -2144,8 +2158,6 @@ fn finish_pdf(
         degraded_reasons.push("invalid_entity_lineage".into());
     }
     push_page_geometry_reasons(&pages, &mut degraded_reasons);
-    let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
-    let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
     crate::append_render_doc_degraded_reasons(
         &mut degraded_reasons,
         doc,
@@ -2153,8 +2165,7 @@ fn finish_pdf(
         xref_status,
         shx_dir,
         Some(path),
-        cycle_total,
-        depth_total,
+        sum_block_skips(&pages),
     );
     let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), &pages, pdf_layers, doc, &mut degraded_reasons)?;
     let total_pages = pages.len();
@@ -2294,7 +2305,7 @@ fn render_all_layouts_into_pdf(
             skipped_layouts.push(decoded);
             continue;
         }
-        if !ents.iter().any(|e| entity_is_visible(e, &layer_states)) {
+        if !ents.iter().any(|e| entity_can_show(e, &layer_states)) {
             skipped_layouts.push(decoded);
             continue;
         }
@@ -2310,7 +2321,8 @@ fn render_all_layouts_into_pdf(
             true,
         )?;
         // Other objects without bounds, such as an XLINE, stay an error: they would be lost.
-        if unused && prepared.smart_bbox.is_none() {
+        // An OFF INSERT whose members all inherit OFF shows nothing either.
+        if (unused || prepared.visible_entities == 0) && prepared.smart_bbox.is_none() {
             skipped_layouts.push(decoded);
             continue;
         }
@@ -2536,8 +2548,6 @@ fn finalize_pdf_outcome(
         degraded_reasons.push("invalid_entity_lineage".into());
     }
     push_page_geometry_reasons(&pages, &mut degraded_reasons);
-    let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
-    let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
     crate::append_render_doc_degraded_reasons(
         &mut degraded_reasons,
         &doc,
@@ -2545,8 +2555,7 @@ fn finalize_pdf_outcome(
         &xref_status,
         opts.shx_dir,
         Some(path),
-        cycle_total,
-        depth_total,
+        sum_block_skips(&pages),
     );
     let (size_kb, bytes_opt) = match out_path_opt {
         Some(out_path_str) => {
@@ -2890,8 +2899,7 @@ fn finalize_diff_redline_pdf(
         &xref_status,
         None,
         Some(path),
-        info.cycle_refs_count,
-        info.depth_truncated_count,
+        info.block_skips,
     );
     info.linetype_rep_limits.append_reason(&mut degraded_reasons);
     if info.invalid_lineage {

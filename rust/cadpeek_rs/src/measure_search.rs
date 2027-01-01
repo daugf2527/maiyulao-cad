@@ -108,6 +108,8 @@ pub struct MeasureOnlyOutput {
     pub degraded_reasons: Vec<String>,
     pub depth_truncated_count: usize,
     pub cycle_refs_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_block_names: Vec<String>,
     pub invalid_entities_skipped: usize,
     #[serde(flatten)]
     pub detail: MeasureOnlyDetail,
@@ -189,6 +191,83 @@ struct QuantityScope<'a> {
     include_occluded: bool,
 }
 
+/// Inclusive AABB overlap against an already normalized region.
+fn bbox_touches(bb: [f64; 4], nb: [f64; 4]) -> bool {
+    bb[2] >= nb[0] && bb[0] <= nb[2] && bb[3] >= nb[1] && bb[1] <= nb[3]
+}
+
+/// The INSERT placements `total_inserts`/`by_block` count: own-sheet placements on a paper
+/// layout, the selected layers, and the region. `dynamic_bom_variants` reuses it so both
+/// report one scope (nested and MINSERT placements included).
+fn counted_block_instances<'s>(
+    scene: &'s scene_ir::NormalizedScene,
+    effective_layout: &'s str,
+    layer_set: &'s HashSet<String>,
+    region: Option<[f64; 4]>,
+) -> impl Iterator<Item = &'s scene_ir::BlockInstanceRow> + 's {
+    let is_paperspace = !scene.is_model_space;
+    scene.block_instances.iter().filter(move |bi| {
+        (!is_paperspace || bi.space.eq_ignore_ascii_case(effective_layout))
+            && (layer_set.is_empty() || layer_set.contains(&bi.layer.to_ascii_lowercase()))
+            && region.is_none_or(|nb| bbox_touches(bi.bbox, nb))
+    })
+}
+
+/// Which INSERT placements one `measure` layout response counts.
+#[derive(Debug, Clone, Copy)]
+pub struct MeasureInsertScope<'a> {
+    /// The response's resolved `active_layout`.
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub layers: &'a [String],
+    pub bbox: Option<(f64, f64, f64, f64)>,
+    /// `--instances` pages select placements with the page's own block/layer/region filter.
+    pub instances: bool,
+    pub block: Option<&'a str>,
+}
+
+/// Host-document INSERT handles, one per placement the response counts (`by_block` for
+/// stats/loops/`--only blocks`, the instance rows for `--instances`). External-reference
+/// placements live in another drawing and are left out.
+pub fn measure_insert_handles(
+    path: &str,
+    scope: &MeasureInsertScope<'_>,
+) -> Result<Vec<u64>, crate::CadError> {
+    let scene = scene_ir::load_or_build_scene_with_rotate(path, scope.layout, scope.auto_rotate)?;
+    let mut handles = Vec::new();
+    let mut keep = |bi: &scene_ir::BlockInstanceRow| {
+        if bi.source_document_id == 0 {
+            handles.push(bi.handle);
+        }
+    };
+    if scope.instances {
+        scene_ir::block_instance_page(
+            &scene,
+            scope.block,
+            scope.bbox.map(Into::into),
+            scope.layers,
+            scene_ir::PageCursor::new(usize::MAX, 0),
+            &mut keep,
+            |_| (),
+        );
+    } else {
+        let region = scope
+            .bbox
+            .map(crate::error_classify::validate_region_bbox)
+            .transpose()?;
+        let layer_set: HashSet<String> = scope
+            .layers
+            .iter()
+            .flat_map(|s| s.split(','))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        counted_block_instances(&scene, scope.layout, &layer_set, region).for_each(&mut keep);
+    }
+    Ok(handles)
+}
+
 fn trace_contribution(
     scene: &scene_ir::NormalizedScene,
     ent: &scene_ir::SceneEntity,
@@ -225,13 +304,7 @@ fn collect_quantities<'a>(
     let mut skipped_nonfinite_len = 0usize;
     let mut breakdown = scene_ir::length::Breakdown::default();
 
-    let intersects_nb = |bb: [f64; 4]| -> bool {
-        if let Some(nb) = norm_region {
-            bb[2] >= nb[0] && bb[0] <= nb[2] && bb[3] >= nb[1] && bb[1] <= nb[3]
-        } else {
-            true
-        }
-    };
+    let intersects_nb = |bb: [f64; 4]| norm_region.is_none_or(|nb| bbox_touches(bb, nb));
 
     let length_policy = scene_ir::length::LengthPolicy {
         include_nonplot: include_nonplot_layers,
@@ -303,17 +376,9 @@ fn collect_quantities<'a>(
         }
     }
 
-    let instances = if matches!(only, Some("lengths" | "layer-areas")) { &[][..] } else { &scene.block_instances[..] };
-    for bi in instances {
-        if is_paperspace && !bi.space.eq_ignore_ascii_case(effective_layout) {
-            continue;
-        }
-        if !layer_set.is_empty() && !layer_set.contains(&bi.layer.to_ascii_lowercase()) {
-            continue;
-        }
-        if !intersects_nb(bi.bbox) {
-            continue;
-        }
+    let count_blocks = only.is_none_or(only_counts_blocks);
+    let instances = counted_block_instances(scene, effective_layout, layer_set, norm_region);
+    for bi in instances.filter(|_| count_blocks) {
         total_inserts += 1;
         let canonical = bi.canonical_block.as_deref();
         let bacc = blk_map.entry(canonical.unwrap_or(&bi.block_name)).or_default();
@@ -408,6 +473,13 @@ fn resolve_length_units(
         None => baseline,
     };
     (to_m, source, reason, conflict)
+}
+
+/// Whether a narrow `measure --only` projection counts block placements (`total_inserts` /
+/// `by_block`). Only those responses carry the block enrichments (`dynamic_bom_variants`,
+/// `overlapping_block_duplicates_count`) that describe the placements they count.
+pub(crate) fn only_counts_blocks(only: &str) -> bool {
+    only == "blocks"
 }
 
 /// Strongly-typed narrow measurement projection.
@@ -542,6 +614,7 @@ pub fn measure_only_typed(
         degraded_reasons: reasons,
         depth_truncated_count: scene.depth_truncated_count,
         cycle_refs_count: scene.cycle_refs_count,
+        unresolved_block_names: scene.unresolved_blocks.names.clone(),
         invalid_entities_skipped: scene.invalid_entities_skipped + q.skipped_nonfinite_len,
         detail,
     })
@@ -961,6 +1034,7 @@ pub fn stats_impl_with_opts(
         unit_mismatch_warning,
         depth_truncated_count: scene.depth_truncated_count,
         cycle_refs_count: scene.cycle_refs_count,
+        unresolved_block_names: scene.unresolved_blocks.names.clone(),
         invalid_entities_skipped: scene.invalid_entities_skipped + skipped_nonfinite_len,
         measure_unit: unit_arg.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()),
         measure_scale: scale_arg,

@@ -84,7 +84,7 @@ pub use format_units::{
 };
 pub use transform::{
     is_ocs_normal_standard_z, normalize_ocs_normal, normalized_ocs_z, ocs_normal_is_defined,
-    ocs_to_wcs_2d, OrthoCamera3D,
+    ocs_to_wcs_2d, wrap_deg, OrthoCamera3D,
 };
 
 /// Canonical DXF entity type label (`"LINE"`, `"LWPOLYLINE"`, `"INSERT"`, etc.).

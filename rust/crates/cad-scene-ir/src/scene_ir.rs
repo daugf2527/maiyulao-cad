@@ -219,6 +219,7 @@ struct BuildCtx<'a> {
     truncated: bool,
     depth_truncated_count: usize,
     cycle_refs_count: usize,
+    unresolved_blocks: cad_kernel::expander::UnresolvedBlocks,
     invalid_entities_skipped: usize,
     invalid_coords_skipped: usize,
     hidden_layer_entity_count: usize,
@@ -643,7 +644,8 @@ impl<'a> BuildCtx<'a> {
         let eff = crate::effective_dim(self.doc, d, scale);
         let txt = eff.shown_text;
         let meas = eff.measured_cad;
-        let points = crate::dimension_bbox_points_2d(self.doc, dim_ent, d);
+        let layers = Some(self.layer_states);
+        let points = crate::dimension_bbox_points_2d_with_layers(self.doc, layers, dim_ent, d);
         let raw_pts = self.require_layout(points)?;
         let pts: Vec<[f64; 2]> = raw_pts
             .into_iter()
@@ -905,6 +907,7 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
             truncated: false,
             depth_truncated_count: 0,
             cycle_refs_count: 0,
+            unresolved_blocks: Default::default(),
             invalid_entities_skipped: 0,
             invalid_coords_skipped: 0,
             hidden_layer_entity_count: 0,
@@ -1428,6 +1431,7 @@ fn build_scene_with_diagnostics(
         truncated: false,
         depth_truncated_count: 0,
         cycle_refs_count: 0,
+        unresolved_blocks: Default::default(),
         invalid_entities_skipped: 0,
             invalid_coords_skipped: 0,
         hidden_layer_entity_count: 0,
@@ -1515,9 +1519,7 @@ fn build_scene_with_diagnostics(
             &mut hooks,
             &mut sink,
         );
-        if outcome.cancelled {
-            crate::cache_version::check_cancelled()?;
-        }
+        model_vp_cache::finish_walk(&mut ctx, outcome)?;
     } else {
         // Pre-plan all renderable PaperSpace viewports to enable Layer 1 conservative ModelSpace
         // spatial pruning and Layer 2 same-signature multi-viewport snapshot sharing (B9).
@@ -1669,6 +1671,7 @@ fn build_scene_with_diagnostics(
                                     model_bbox_index: model_bbox_index.as_ref(),
                                     cull_boxes: group_cull.as_ref(),
                                 };
+                                let saved_diag = model_vp_cache::WalkDiagnostics::begin(&mut ctx);
                                 let mut sink = model_vp_cache::SceneIrWalkSink::new(
                                     &mut ctx,
                                     &xref_by_id,
@@ -1691,9 +1694,8 @@ fn build_scene_with_diagnostics(
                                     &mut hooks,
                                     &mut sink,
                                 );
-                                if outcome.cancelled {
-                                    crate::cache_version::check_cancelled()?;
-                                }
+                                let walk_diagnostics =
+                                    model_vp_cache::WalkDiagnostics::detach(saved_diag, &mut ctx, outcome)?;
                                 let snap_entities = ctx.entities.split_off(before_len);
                                 let snap_blocks = ctx.block_instances.split_off(before_blk_len);
                                 let snap_dims = ctx.dim_samples.split_off(before_dim_len);
@@ -1715,6 +1717,7 @@ fn build_scene_with_diagnostics(
                                         ole_frames: snap_ole_frames,
                                         can_translate_exact: !has_spline,
                                         can_uniform_scale_exact: !has_spline && !has_dim_or_exploded,
+                                        walk_diagnostics,
                                     },
                                 );
                             }
@@ -1776,9 +1779,7 @@ fn build_scene_with_diagnostics(
                                 &mut hooks,
                                 &mut sink,
                             );
-                            if outcome.cancelled {
-                                crate::cache_version::check_cancelled()?;
-                            }
+                            model_vp_cache::finish_walk(&mut ctx, outcome)?;
                         }
                         model_vp_cache::finalize_viewport_suffix(
                             &mut ctx,
@@ -1846,9 +1847,7 @@ fn build_scene_with_diagnostics(
                 &mut hooks,
                 &mut sink,
             );
-            if outcome.cancelled {
-                crate::cache_version::check_cancelled()?;
-            }
+            model_vp_cache::finish_walk(&mut ctx, outcome)?;
         }
     }
 
@@ -1862,6 +1861,7 @@ fn build_scene_with_diagnostics(
     let truncated = ctx.truncated;
     let depth_truncated_count = ctx.depth_truncated_count;
     let cycle_refs_count = ctx.cycle_refs_count;
+    let unresolved_blocks = ctx.unresolved_blocks;
     let invalid_entities_skipped = ctx.invalid_entities_skipped;
     let invalid_coords_skipped = ctx.invalid_coords_skipped;
     let missing_xrefs_count = ctx.missing_xrefs_count;
@@ -1929,6 +1929,7 @@ fn build_scene_with_diagnostics(
         invalid_coords_skipped,
         missing_xrefs_count,
         missing_xref_blocks,
+        unresolved_blocks,
         xref_issues,
         spline_errors,
         omitted_regions,

@@ -7,6 +7,7 @@
 //! `BlockAlignmentParameter`, `BlockLookupParameter`, `BlockLookupAction`,
 //! `BlockPropertiesTable`) and `CadDocument::dynamic_block_properties`.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use acadrust::document::DynamicBlockProperty;
@@ -404,14 +405,31 @@ pub fn group_dynamic_bom_variants_from_entities<'a>(
 }
 
 /// Group instances already extracted by [`extract_dynamic_blocks_from_entities`] into
-/// BOM variants, so a caller that needs both the instances and their variants extracts
-/// the drawing once.
+/// BOM variants, one placement each, so a caller that needs both the instances and their
+/// variants extracts the drawing once.
 pub fn group_dynamic_bom_variants_from_instances(
     instances: &[DynamicBlockInstanceInfo],
 ) -> Vec<DynamicBomVariant> {
+    group_dynamic_bom_variants_from_placements(instances.iter().map(|info| (info, 1)))
+}
+
+/// Group already-extracted dynamic instances (owned or borrowed), each paired with how
+/// many placements it stands for. A nested or MINSERT placement repeats one INSERT handle,
+/// so callers that count placements (e.g. `measure`'s `by_block`) pass that multiplicity
+/// instead of re-evaluating the same INSERT for every placement. Rows with no placement
+/// and static rows never become variants.
+pub fn group_dynamic_bom_variants_from_placements<I, B>(placements: I) -> Vec<DynamicBomVariant>
+where
+    I: IntoIterator<Item = (B, usize)>,
+    B: Borrow<DynamicBlockInstanceInfo>,
+{
     let mut grouped: BTreeMap<String, DynamicBomVariant> = BTreeMap::new();
 
-    for info in instances {
+    for (info, placements) in placements {
+        let info: &DynamicBlockInstanceInfo = info.borrow();
+        if placements == 0 || !info.is_dynamic {
+            continue;
+        }
         let mut key_params: BTreeMap<String, DynamicParamValue> = BTreeMap::new();
         for (k, v) in &info.parameters {
             // A grip coordinate places this instance's grip; it is not a dimension.
@@ -459,7 +477,7 @@ pub fn group_dynamic_bom_variants_from_instances(
                 count: 0,
                 insert_handles: Vec::new(),
             });
-        entry.count += 1;
+        entry.count += placements;
         entry.insert_handles.push(info.insert_handle.clone());
     }
 
