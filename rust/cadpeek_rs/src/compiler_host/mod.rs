@@ -1486,6 +1486,23 @@ fn measure_all_layouts_in_process(
         .map_err(|e| crate::CadError::runtime(e.to_string()))
 }
 
+/// Native `measure --instances` enrichments whose `dynamic_bom_variants` group exactly the
+/// placements the instance rows count (same block/layer/region filter), as the CLI path does.
+fn measure_instances_native(
+    path: &str,
+    scope: &crate::measure_search::MeasureInsertScope<'_>,
+) -> Result<crate::native_enablers_bridge::MeasureNativeEnrichments, crate::CadError> {
+    let inserts = crate::measure_search::measure_insert_handles(path, scope)?;
+    let cached = crate::load_cad_doc_cached(path)?;
+    let bbox = scope.bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+    Ok(crate::native_enablers_bridge::build_measure_native_enrichments(
+        &cached.doc,
+        bbox,
+        false,
+        Some(&inserts),
+    ))
+}
+
 pub(super) fn call_measure_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
@@ -1544,22 +1561,27 @@ pub(super) fn call_measure_in_process(
         // may select a paper layout even when measure defaults to Model.
         let read_page = || -> Result<_, crate::CadError> {
             let (active, reason) = crate::command_dispatch::resolve_measure_norm_layout(path, layout)?;
+            let block = opts
+                .and_then(|o| o.get("block").or_else(|| o.get("block_filter")))
+                .and_then(Value::as_str);
             let filter = crate::scene_ir::SceneQueryFilter {
                 bbox,
                 layers: &layers,
-                block_name: opts
-                    .and_then(|o| o.get("block").or_else(|| o.get("block_filter")))
-                    .and_then(Value::as_str),
+                block_name: block,
                 ..Default::default()
             };
             let page = crate::scene_ir::QueryPage::load_with_opts(
                 path, &active, auto_rotate, &filter, cursor, true,
             )?;
             let result = page.instances()?;
-            let cached = crate::load_cad_doc_cached(path)?;
-            let native = crate::native_enablers_bridge::build_measure_native_enrichments(
-                &cached.doc, bbox, false,
-            );
+            let native = measure_instances_native(path, &crate::measure_search::MeasureInsertScope {
+                layout: &result.active_layout,
+                auto_rotate,
+                layers: &layers,
+                bbox: bbox.map(|[x0, y0, x1, y1]| (x0, y0, x1, y1)),
+                instances: true,
+                block,
+            })?;
             let body = crate::response_envelope::BlockInstancesPageBody::from_instances_result(
                 &result, None, None,
             ).with_measure_meta(reason.as_deref(), unit_from_context, Some(&native));
