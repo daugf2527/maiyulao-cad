@@ -397,11 +397,7 @@ fn entity_blocked_for_estimate(
     let raw_ly = e.common().layer.as_str();
     let is_ins = cad_kernel::is_insert(e);
     if depth == 0 {
-        return if is_ins {
-            entity_blocks_container(e, layer_states)
-        } else {
-            !entity_is_visible(e, layer_states)
-        };
+        return !entity_can_show(e, layer_states);
     }
     if raw_ly.is_empty() || raw_ly == "0" {
         return false;
@@ -2816,6 +2812,17 @@ pub fn entity_blocks_container(
     }
     get_ascii_ci(layer_states, &c.layer)
         .is_some_and(cad_kernel::expander::layer_blocks_container)
+}
+
+/// AutoCAD visibility rule: an `INSERT` may still draw explicit non-`"0"` children when placed
+/// on an `OFF` (unfrozen) layer, so only `invisible` or `FROZEN` blocks it; leaf entities use
+/// [`entity_is_visible`].
+pub fn entity_can_show(e: &EntityType, layer_states: &HashMap<String, LayerState>) -> bool {
+    if cad_kernel::is_insert(e) {
+        !entity_blocks_container(e, layer_states)
+    } else {
+        entity_is_visible(e, layer_states)
+    }
 }
 
 pub fn entity_aci_rs(e: &EntityType, layer_states: &HashMap<String, LayerState>) -> u16 {

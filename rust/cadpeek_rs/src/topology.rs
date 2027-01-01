@@ -396,6 +396,15 @@ fn is_symbolic_formula_dim(s: &str) -> bool {
     has_formula
 }
 
+/// Whether an explicit override's raw `shown / measured` ratio agrees with a valid drawing scale
+/// or with identity (`1:1`, i.e. the override restates the measurement). Uses the same inclusive
+/// band as scale snapping, so a ratio that snaps to a valid scale is never a mismatch against it.
+fn override_ratio_matches_valid_scale(ratio: f64, valid_scales: &[f64]) -> bool {
+    use crate::scale_consensus::within_standard_snap_band;
+    within_standard_snap_band(ratio, 1.0)
+        || valid_scales.iter().any(|&s| within_standard_snap_band(ratio, s))
+}
+
 fn is_descriptive_or_range_dim(s: &str) -> bool {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -789,7 +798,9 @@ pub(crate) fn audit_doc_filtered_with_source(
                                 override_text: ov,
                                 measured_cad: r2(meas),
                                 parsed_shown: parsed,
-                                ratio: ratio.map(r2),
+                                // Raw: the valid-scale match needs full precision (enlargements),
+                                // and the emitted ratio keeps 12 significant digits, not 2 decimals.
+                                ratio,
                                 is_explicit_override: is_explicit,
                             });
                         }
@@ -827,29 +838,8 @@ pub(crate) fn audit_doc_filtered_with_source(
         }
     }
 
-    // Multi-scale dimension clustering (detects dual-scale sheets like 9-8: 1:100 main + 1:20 detail)
-    let std_scales = [
-        0.001, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0,
-        1000.0,
-    ];
-    let snap_scale = |v: f64| -> f64 {
-        for &s in &std_scales {
-            if (v - s).abs() / s.max(1e-6) <= 0.025 {
-                return s;
-            }
-        }
-        (v * 100.0).round() / 100.0
-    };
-    let mut clusters: Vec<(f64, usize)> = Vec::new();
-    for &r in &dim_ratios {
-        let sn = snap_scale(r);
-        if let Some(c) = clusters.iter_mut().find(|(s, _)| (sn - *s).abs() / s.max(1e-6) <= 0.03) {
-            c.1 += 1;
-        } else {
-            clusters.push((sn, 1));
-        }
-    }
-    clusters.sort_by(|a, b| b.1.cmp(&a.1));
+    // Multi-scale dimension clustering (shared deterministic consensus, fixes #1626 & precision).
+    let clusters = crate::scale_consensus::cluster_scale_ratios(&dim_ratios);
     let inferred_scale = clusters.first().map(|c| c.0);
     let inferred_scale_unavailable_reason = if inferred_scale.is_some() {
         None
@@ -873,6 +863,9 @@ pub(crate) fn audit_doc_filtered_with_source(
         .filter(|c| c.is_primary || c.count >= 2)
         .map(|c| c.scale)
         .collect();
+    let matches_valid_scale = |ratio: Option<f64>| {
+        ratio.is_some_and(|r| override_ratio_matches_valid_scale(r, &valid_scales))
+    };
 
     let non_constraint_explicit: Vec<&PendingDim> = pending_dims
         .iter()
@@ -884,15 +877,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         .collect();
     let descriptive_cnt = non_constraint_explicit
         .iter()
-        .filter(|pd| {
-            let matches_phys = pd.ratio.is_some_and(|r| {
-                valid_scales
-                    .iter()
-                    .any(|&s| (r - s).abs() / s.max(1e-6) <= 0.025)
-                    || (r - 1.0).abs() <= 0.025
-            });
-            !matches_phys && is_descriptive_or_range_dim(&pd.shown)
-        })
+        .filter(|pd| !matches_valid_scale(pd.ratio) && is_descriptive_or_range_dim(&pd.shown))
         .count();
     let explicit_cnt = non_constraint_explicit.len();
     let dominant_cluster_cnt = scale_clusters.first().map(|c| c.count).unwrap_or(0);
@@ -929,13 +914,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         }
         let is_desc = is_descriptive_or_range_dim(&pd.shown);
         if is_desc {
-            let matches_valid = pd.ratio.is_some_and(|r| {
-                valid_scales
-                    .iter()
-                    .any(|&s| (r - s).abs() / s.max(1e-6) <= 0.025)
-                    || (r - 1.0).abs() <= 0.02
-            });
-            if !matches_valid {
+            if !matches_valid_scale(pd.ratio) {
                 schematic_dim_notes.push(DimAnomaly {
                     handle: pd.handle,
                     layer: pd.layer,
@@ -945,7 +924,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                     override_text: pd.override_text,
                     measured_cad: pd.measured_cad,
                     parsed_shown: pd.parsed_shown,
-                    ratio: pd.ratio,
+                    ratio: pd.ratio.map(crate::round_sig12),
                     kind: "descriptive_or_range_note".to_string(),
                     severity: "info",
                     anomaly_class: "schematic_or_range_note",
@@ -953,11 +932,8 @@ pub(crate) fn audit_doc_filtered_with_source(
             }
             continue;
         }
-        let (kind, sev, aclass) = if let Some(r) = pd.ratio {
-            let matches_valid = valid_scales
-                .iter()
-                .any(|&s| (r - s).abs() / s.max(1e-6) <= 0.025);
-            if matches_valid || (r - 1.0).abs() <= 0.02 {
+        let (kind, sev, aclass) = if pd.ratio.is_some() {
+            if matches_valid_scale(pd.ratio) {
                 ("manual_override_same".to_string(), "low", "numeric_scale_match")
             } else {
                 ("manual_override_mismatch".to_string(), "high", "numeric_scale_mismatch")
@@ -975,7 +951,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                 override_text: pd.override_text,
                 measured_cad: pd.measured_cad,
                 parsed_shown: pd.parsed_shown,
-                ratio: pd.ratio,
+                ratio: pd.ratio.map(crate::round_sig12),
                 kind,
                 severity: sev,
                 anomaly_class: aclass,
@@ -1446,8 +1422,10 @@ pub(crate) fn audit_doc_filtered_with_source(
     })
 }
 
+mod alignment;
 mod hidden_frame;
 use hidden_frame::{note_frame_change, HiddenFrame};
+mod outline;
 mod space_polyline;
 use space_polyline::{diff_space_polyline, space_digest, space_points, space_within_tol};
 
@@ -2333,29 +2311,25 @@ fn exploded_support(
     }
     let tree = unmatched_diff_index(lines, used_line);
     let mut count = 0;
-    let mut reserved = Vec::new();
     for (layer, edges) in candidates {
-        reserved.clear();
-        for &(p, q) in &edges {
+        let occupied = &*used_line;
+        let reserved = outline::distinct_lines(edges.len(), |i| {
+            let (p, q) = edges[i];
             let bounds = AABB::from_corners(
                 [p[0].min(q[0]) - tol, p[1].min(q[1]) - tol],
                 [p[0].max(q[0]) + tol, p[1].max(q[1]) + tol],
             );
-            let found = tree.locate_in_envelope_intersecting(bounds).find_map(|item| {
+            tree.locate_in_envelope_intersecting(bounds).filter_map(move |item| {
                 let j = item.data;
                 let DiffGeom::Line(a, b) = lines[j].geom else { return None };
-                (!used_line[j] && &lines[j].layer == layer && same_segment(p, q, a, b, tol))
+                (!occupied[j] && &lines[j].layer == layer && same_segment(p, q, a, b, tol))
                     .then_some(j)
-            });
-            let Some(j) = found else { break };
-            used_line[j] = true;
-            reserved.push(j);
-        }
-        if reserved.len() == edges.len() {
+            })
+        });
+        if let Some(reserved) = reserved {
             count += 1;
-        } else {
-            for &j in &reserved {
-                used_line[j] = false;
+            for j in reserved {
+                used_line[j] = true;
             }
         }
     }
@@ -2370,37 +2344,21 @@ fn same_segment(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) ->
 /// Compare geometry across bins. A color or linetype change can be
 /// reported after alignment without invalidating its spatial evidence.
 /// Stream hits instead of allocating a second pair list.
-fn alignment_support(a: &[DiffEnt], b: &[DiffEnt], tol: f64) -> usize {
+fn alignment_support(
+    a: &[DiffEnt], b: &[DiffEnt], tol: f64,
+) -> Result<usize, crate::CadError> {
     let (mut used, mut matched_b, pairs, _) = match_exact_diff_entities(a, b, tol);
     let mut count = pairs.len();
     if count == a.len().min(b.len()) {
-        return count;
+        return Ok(count);
     }
-    let tree = unmatched_diff_index(a, &used);
-    for (bi, e) in b.iter().enumerate() {
-        if matched_b[bi] {
-            continue;
-        }
-        let bounds = AABB::from_corners(
-            [e.bbox.0 - tol, e.bbox.1 - tol],
-            [e.bbox.2 + tol, e.bbox.3 + tol],
-        );
-        for item in tree.locate_in_envelope_intersecting(bounds) {
-            let ai = item.data;
-            if !used[ai] && diff_geom_within_tol(&a[ai], e, tol, false) {
-                used[ai] = true;
-                matched_b[bi] = true;
-                count += 1;
-                break;
-            }
-        }
-    }
-    drop(tree);
+    drop(pairs);
+    count += alignment::match_remaining(a, b, tol, &mut used, &mut matched_b)?;
     if count < a.len().min(b.len()) {
         count += exploded_support(a, &used, b, &mut matched_b, tol);
         count += exploded_support(b, &matched_b, a, &mut used, tol);
     }
-    count
+    Ok(count)
 }
 
 fn improves_alignment(
@@ -2409,13 +2367,13 @@ fn improves_alignment(
     target: &[DiffEnt],
     tol: f64,
     info: &mut DiffAlignmentInfo,
-) -> bool {
-    let baseline = alignment_support(original, target, tol);
-    let support = alignment_support(aligned, target, tol);
+) -> Result<bool, crate::CadError> {
+    let baseline = alignment_support(original, target, tol)?;
+    let support = alignment_support(aligned, target, tol)?;
     // A two-point similarity interpolates its defining pair exactly. Those
     // two correspondences alone cannot confirm a drawing-wide transformation.
     if support > baseline && (info.inliers != 2 || support > 2) {
-        return true;
+        return Ok(true);
     }
     *info = DiffAlignmentInfo {
         requested: true,
@@ -2428,7 +2386,7 @@ fn improves_alignment(
         total_landmarks: info.total_landmarks,
         rms_error: 0.0,
     };
-    false
+    Ok(false)
 }
 
 fn estimate_diff_alignment_ransac(
@@ -2914,12 +2872,62 @@ fn hash_polygon_canonical_dn(pts: &[[f64; 2]], q: &impl Fn(f64) -> i64) -> (usiz
     hash_polyline_canonical_dn(&qpts, true)
 }
 
+/// Each vertex owns the bulge and widths of its outgoing edge. Keep the last
+/// vertex of a run of duplicates, before projection or fingerprint rounding:
+/// even a real arc can have coincident projected endpoints on a tilted plane.
+///
+/// `widths` is read from the entity ([`diff_widths`]) apart from `spec`, so it is
+/// aligned to the vertices here, before both are compacted in lockstep: an absent
+/// entry is a zero width, the default [`hash_directed_polyline`] already reads.
+/// The result always holds exactly one width per kept vertex, the invariant the
+/// [`DiffGeom::Polyline`] comparisons index by.
+fn compact_diff_polyline(
+    spec: &mut cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
+    widths: &mut Vec<[f64; 2]>,
+) {
+    let vertices = &mut spec.raw_vertices;
+    let n = vertices.len();
+    debug_assert!(
+        widths.is_empty() || widths.len() == n,
+        "per-vertex widths ({}) out of step with polyline vertices ({n})",
+        widths.len(),
+    );
+    widths.resize(n, [0.; 2]);
+    if n == 0 {
+        return;
+    }
+    let first = vertices[0].0;
+    let mut kept = 0;
+    for i in 0..n {
+        if i + 1 < n || spec.closed {
+            let ((x, y), _) = vertices[i];
+            let (u, v) = if i + 1 < n { vertices[i + 1].0 } else { first };
+            if (x - u).hypot(y - v) <= cad_kernel::ScaleContext::segment_zero_eps([x, y], [u, v]) {
+                continue;
+            }
+        }
+        vertices[kept] = vertices[i];
+        widths[kept] = widths[i];
+        kept += 1;
+    }
+    // Preserve the position of a collapsed closed path. Neither that point
+    // nor the end of an open path has a drawn outgoing edge.
+    if kept == 0 || !spec.closed {
+        kept = kept.max(1);
+        vertices[kept - 1].1 = 0.;
+        widths[kept - 1] = [0.; 2];
+    }
+    vertices.truncate(kept);
+    widths.truncate(kept);
+}
+
 fn extract_diff_planar_polyline(
-    spec: cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
-    widths: Vec<[f64; 2]>,
+    mut spec: cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
+    mut widths: Vec<[f64; 2]>,
     q: &impl Fn(f64) -> i64,
     tag: &'static str,
 ) -> (DiffGeom, String) {
+    compact_diff_polyline(&mut spec, &mut widths);
     let [a, b, c, d, _, _] = spec.plane.to_affine2d();
     let mirrored = (a * d - b * c) < 0.0;
     let mut cpts = Vec::with_capacity(spec.raw_vertices.len());
@@ -3189,10 +3197,6 @@ fn hash_entity_local_content(
     if let Some(key) = crate::presentation::digest(doc, e, 1., q_step) {
         hash_bytes(&mut h, &key.to_le_bytes());
     }
-    let poly_hash = |pts: &[(i64, i64, i64)], closed| {
-        let widths: Vec<_> = diff_widths(e, 1.).into_iter().map(|w| w.map(q)).collect();
-        hash_directed_polyline(pts, closed, &widths).1
-    };
     match e {
         EntityType::Line(ln) => {
             if let Some(ex) =
@@ -3249,9 +3253,12 @@ fn hash_entity_local_content(
                 ),
                 _ => None,
             };
-            if let Some(spec) = spec {
+            if let Some(mut spec) = spec {
+                let mut widths = diff_widths(e, 1.);
+                compact_diff_polyline(&mut spec, &mut widths);
                 let qpts = hash_planar_polyline_spec(&spec, &q);
-                let ph = poly_hash(&qpts, spec.closed);
+                let widths: Vec<_> = widths.into_iter().map(|w| w.map(q)).collect();
+                let ph = hash_directed_polyline(&qpts, spec.closed, &widths).1;
                 hash_bytes(&mut h, &ph.to_le_bytes());
             }
         }
@@ -4234,7 +4241,7 @@ pub fn diff_impl_opts_with_theme(
             let evidence_tol = explicit_tol.unwrap_or_else(|| {
                 base_unchanged_tol.max(residual_tol.min(candidate_tol))
             });
-            if improves_alignment(&ents_a, &aligned_a, &ents_b, evidence_tol, &mut info) {
+            if improves_alignment(&ents_a, &aligned_a, &ents_b, evidence_tol, &mut info)? {
                 eff_unchanged_tol = candidate_tol;
                 ents_a = aligned_a;
                 unresolved_a = unresolved;
@@ -4483,34 +4490,43 @@ pub fn diff_impl_opts_with_theme(
                 })
                 .collect();
             let b_tree = RTree::bulk_load(b_items);
-            let mut used_b_seg = vec![false; b_segs.len()];
-            let mut pairs: Vec<(usize, usize)> = Vec::new(); // (ai, bi)
             let tol_seg = eff_unchanged_tol.max(scale_b.geom_eps());
 
-            for &(ai, p0, p1) in &a_segs {
+            // Pair segments with the same distinct matching as `exploded_support`, one A entity
+            // at a time: an earlier segment gives up a line a later one needs when it has
+            // another, and an A entity that cannot be covered whole keeps no B segment. A
+            // first-fit scan depended on R-tree order and could reject the very outline the
+            // auto-align evidence accepted (#1665).
+            let (seg_a, seg_b, side_a, side_b) = (&a_segs[..], &b_segs[..], &ents_a[..], &ents_b[..]);
+            let candidates = |si: usize| {
+                let (ai, p0, p1) = seg_a[si];
                 let env = AABB::from_corners(
                     [p0[0].min(p1[0]) - tol_seg, p0[1].min(p1[1]) - tol_seg],
                     [p0[0].max(p1[0]) + tol_seg, p0[1].max(p1[1]) + tol_seg],
                 );
-                let mut chosen: Option<usize> = None;
-                for it in b_tree.locate_in_envelope_intersecting(env) {
+                b_tree.locate_in_envelope_intersecting(env).filter_map(move |it| {
                     let sbi = it.data;
-                    if used_b_seg[sbi] {
-                        continue;
-                    }
-                    let (bi, q0, q1) = b_segs[sbi];
-                    if ents_a[ai].attribute_change(&ents_b[bi], eff_unchanged_tol).is_none()
-                        && same_segment(p0, p1, q0, q1, tol_seg)
-                    {
-                        chosen = Some(sbi);
-                        break;
-                    }
-                }
-                if let Some(sbi) = chosen {
-                    used_b_seg[sbi] = true;
-                    pairs.push((ai, b_segs[sbi].0));
-                }
+                    let (bi, q0, q1) = seg_b[sbi];
+                    (side_a[ai].attribute_change(&side_b[bi], eff_unchanged_tol).is_none()
+                        && same_segment(p0, p1, q0, q1, tol_seg))
+                    .then_some(sbi)
+                })
+            };
+            let mut matching = outline::DistinctMatching::new(seg_a.len());
+            let mut start = 0;
+            while start < seg_a.len() {
+                let ai = seg_a[start].0;
+                let end = seg_a[start..]
+                    .iter()
+                    .position(|&(other, ..)| other != ai)
+                    .map_or(seg_a.len(), |len| start + len);
+                matching.cover_group(start..end, &candidates);
+                start = end;
             }
+            // (ai, bi), in A segment order as before.
+            let mut pairs: Vec<(usize, usize)> = (0..seg_a.len())
+                .filter_map(|si| matching.mate(si).map(|sbi| (seg_a[si].0, seg_b[sbi].0)))
+                .collect();
             if pairs.is_empty() {
                 continue;
             }
@@ -4703,6 +4719,8 @@ pub fn diff_impl_opts_with_theme(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod redundant_vertices;
 
     #[test]
     fn att_offset_quantizer_maps_offsets_like_apply_r_without_translation() {
@@ -5576,6 +5594,101 @@ mod tests {
         let schematic = audit.schematic_dim_notes.iter().find(|a| a.shown == "3.0~4.0m");
         assert_eq!(schematic.map(|a| a.anomaly_class), Some("schematic_or_range_note"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn override_ratio_uses_the_inclusive_snap_band_on_the_raw_ratio() {
+        // Both band endpoints around a valid scale agree with snapping (1.95 / 2 rounds past 2.5%).
+        for r in [1.95, 2.05, 195.0 / 100.0, 205.0 / 100.0] {
+            assert_eq!(crate::scale_consensus::snap_dimension_scale_ratio(r), Some(2.0));
+            assert!(override_ratio_matches_valid_scale(r, &[2.0]), "r={r}");
+        }
+        assert!(override_ratio_matches_valid_scale(3.9, &[4.0]));
+        assert!(!override_ratio_matches_valid_scale(1.9499, &[2.0]));
+        assert!(!override_ratio_matches_valid_scale(2.0501, &[2.0]));
+        // Identity uses the same inclusive band as every other scale.
+        assert!(override_ratio_matches_valid_scale(0.975, &[]));
+        assert!(override_ratio_matches_valid_scale(1.025, &[]));
+        assert!(!override_ratio_matches_valid_scale(1.0251, &[]));
+        // Enlargements: 0.0145 is 45% off 0.01, and 0.001 is exactly the valid scale.
+        assert!(!override_ratio_matches_valid_scale(0.0145, &[0.01]));
+        assert!(override_ratio_matches_valid_scale(0.001, &[0.001]));
+        assert!(!override_ratio_matches_valid_scale(0.0014, &[0.001]));
+        // Degenerate inputs never match.
+        assert!(!override_ratio_matches_valid_scale(f64::NAN, &[1.0]));
+        assert!(!override_ratio_matches_valid_scale(0.0, &[0.0]));
+        assert!(!override_ratio_matches_valid_scale(-2.0, &[2.0]));
+    }
+
+    #[test]
+    fn audit_override_match_agrees_with_the_snapped_scale_at_band_edges() {
+        const C: &str = "*LayerNameForDynamicConstraint";
+        // (layer, shown, span): constraint dimensions vote the scale; the rest are overrides.
+        fn audit(tag: &str, dims: &[(&str, &str, f64)]) -> AuditOutcome {
+            let p = temp_dxf_path(tag);
+            let _guard = TempGuard(vec![p.clone()]);
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            let mut constraint_layer = acadrust::tables::Layer::new(C);
+            constraint_layer.handle = doc.allocate_handle();
+            doc.layers.add(constraint_layer).unwrap();
+            for (i, &(layer, shown, span)) in dims.iter().enumerate() {
+                let y = 100.0 * i as f64;
+                let mut d = acadrust::entities::DimensionLinear::horizontal(
+                    Vector3::new(0.0, y, 0.0),
+                    Vector3::new(span, y, 0.0),
+                );
+                d.definition_point = Vector3::new(0.0, y + 20.0, 0.0);
+                d.base.actual_measurement = span;
+                d.base.text = shown.to_string();
+                d.base.common.layer = layer.into();
+                doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(d)))).unwrap();
+            }
+            DxfWriter::new(&doc).write_to_file(&p).unwrap();
+            audit_impl_ex(p.to_str().unwrap(), "Model", false, 0.5).unwrap()
+        }
+        let shown_flagged = |out: &AuditOutcome| {
+            let mut v: Vec<String> = out.dim_anomalies.iter().map(|a| a.shown.clone()).collect();
+            v.sort();
+            v
+        };
+
+        // Scale 2: 195 / 100 and 205 / 100 are the band edges; 194 / 100 is 3% off.
+        let reduced = audit(
+            "snap_band_edges",
+            &[
+                (C, "200", 100.0),
+                (C, "200", 100.0),
+                (C, "200", 100.0),
+                ("0", "195", 100.0),
+                ("0", "205", 100.0),
+                ("0", "194", 100.0),
+            ],
+        );
+        assert_eq!(reduced.inferred_scale, Some(2.0));
+        assert_eq!(shown_flagged(&reduced), vec!["194".to_string()]);
+        assert_eq!(reduced.dim_anomalies[0].kind, "manual_override_mismatch");
+        assert_eq!(reduced.dim_anomalies[0].ratio, Some(1.94));
+
+        // Scale 0.01: 1.45 / 100 = 0.0145 was rounded to 0.01 before the match.
+        let enlarged = audit(
+            "snap_band_enlarged",
+            &[(C, "1", 100.0), (C, "1", 100.0), ("0", "1.45", 100.0), ("0", "1.02", 100.0)],
+        );
+        assert_eq!(enlarged.inferred_scale, Some(0.01));
+        assert_eq!(shown_flagged(&enlarged), vec!["1.45".to_string()]);
+        // The emitted ratio keeps its significant digits: 2 decimals printed the mismatch as 0.01,
+        // i.e. exactly the valid scale it was reported against.
+        assert_eq!(enlarged.dim_anomalies[0].ratio, Some(0.0145));
+
+        // Scale 0.001: every ratio near it used to round to 0.0 and always mismatch.
+        let tiny = audit(
+            "snap_band_tiny",
+            &[(C, "0.1", 100.0), (C, "0.1", 100.0), ("0", "0.1", 100.0), ("0", "0.2", 100.0)],
+        );
+        assert_eq!(tiny.inferred_scale, Some(0.001));
+        assert_eq!(shown_flagged(&tiny), vec!["0.2".to_string()]);
+        assert_eq!(tiny.dim_anomalies[0].ratio, Some(0.002));
     }
 
     #[test]

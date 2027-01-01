@@ -423,7 +423,10 @@ pub fn effective_dim(
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let override_raw = decode_ctx.decode_text(&base.text, "").trim().to_string();
     let override_clean = decode_ctx.strip_mtext(&base.text, "").trim().to_string();
-    let has_assoc = override_raw.contains("<>") || override_clean.contains("<>");
+    // `<>` is the measurement token as typed in the stored text or as the MTEXT shows it. The
+    // plain-string decode in `override_raw` reads `\\U+003C>` (an escaped backslash, then text)
+    // as `\<>`, so it never decides association.
+    let has_assoc = base.text.contains("<>") || override_clean.contains("<>");
     let is_explicit_override = !override_clean.is_empty() && !has_assoc;
 
     let mut blk_shown = String::new();
@@ -1400,14 +1403,33 @@ pub fn derive_area_m2_unavailable_reason(
         .unwrap_or_else(|| "net_area_unavailable".to_string())
 }
 
+/// Scale source used when a non-identity `--scale` factor scales geometry against an
+/// unverified non-zero `$INSUNITS` header without calibrating dimensions or `--unit`.
+pub const SCALE_SOURCE_MANUAL_HEADER_UNVERIFIED: &str = "manual_scale_header_unverified";
+
 /// Unified `area_m2_confidence` label shared across `measure` and `measure --loops`.
 #[inline]
 pub fn area_m2_confidence_label(
     total_net_area_m2: Option<f64>,
     header_insunits_area_m2: Option<f64>,
 ) -> String {
+    area_m2_confidence_for_source(total_net_area_m2, header_insunits_area_m2, "")
+}
+
+/// Like [`area_m2_confidence_label`], but never claims `"verified"` when `--scale`
+/// merely scaled an unverified `$INSUNITS` header without calibrating dimensions or `--unit`.
+#[inline]
+pub fn area_m2_confidence_for_source(
+    total_net_area_m2: Option<f64>,
+    header_insunits_area_m2: Option<f64>,
+    scale_source: &str,
+) -> String {
     if total_net_area_m2.is_some() {
-        "verified".to_string()
+        if scale_source == SCALE_SOURCE_MANUAL_HEADER_UNVERIFIED {
+            "header_declared_unverified".to_string()
+        } else {
+            "verified".to_string()
+        }
     } else if header_insunits_area_m2.is_some() {
         "header_declared_unverified".to_string()
     } else {
@@ -1449,9 +1471,15 @@ pub fn with_manual_scale(
                 Some("unit_note_conflicts_with_insunits".into()), true,
             );
         }
-        // Preserve the existing header-only conversion when no other evidence applies.
+        // A dimensionless identity factor (`--scale 1`) adds no unit evidence; never
+        // escalate an uncalibrated drawing's declared header to verified confidence.
+        if factor == 1.0 {
+            return (resolved, cal, source, reason, warn);
+        }
+        // A non-identity factor scales geometry against the declared header without
+        // proving the header itself is correct; keep confidence unverified until `--unit`.
         let reason = header.is_none().then(|| "unitless_header_requires_explicit_unit".into());
-        return (header, cal, "explicit_override".into(), reason, false);
+        return (header, cal, SCALE_SOURCE_MANUAL_HEADER_UNVERIFIED.into(), reason, false);
     }
     if resolved.is_some_and(|m| manual_scale_stacks(factor, m, header)) {
         return (
@@ -1959,4 +1987,38 @@ pub struct DynamicFieldItem {
     pub value: String,
     #[serde(default)]
     pub referenced_handles: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::{Dimension, DimensionLinear};
+    use acadrust::types::Vector3;
+
+    fn linear_with_text(text: &str) -> (CadDocument, Dimension) {
+        let mut dim = DimensionLinear::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(80.0, 0.0, 0.0));
+        dim.base.definition_point = Vector3::new(80.0, -15.0, 0.0);
+        dim.base.text_middle_point = Vector3::new(40.0, -15.0, 0.0);
+        dim.base.text = text.to_string();
+        (CadDocument::new(), Dimension::Linear(dim))
+    }
+
+    /// `<>` typed in the override, or shown by its MTEXT, keeps the dimension associative; an
+    /// escaped backslash followed by the text `U+003C>` is a literal override (#1032).
+    #[test]
+    fn override_association_reads_the_token_as_typed_or_shown() {
+        for (text, associative) in [
+            ("<>", true),
+            ("<> mm", true),
+            (r"{\H2x;<>}", true),
+            (r"\\<>", true),
+            (r"\U+003C>", true),
+            (r"\\U+003C>", false),
+            ("R5", false),
+        ] {
+            let (doc, dim) = linear_with_text(text);
+            let eff = effective_dim(&doc, &dim, 1.0);
+            assert_eq!(eff.is_explicit_override, !associative, "{text:?}: {eff:?}");
+        }
+    }
 }

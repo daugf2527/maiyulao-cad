@@ -1035,6 +1035,8 @@ pub struct ClosedLoopsResult {
     pub total_net_area_lower_bound: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_gross_area_lower_bound: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_area_scope: Option<String>,
     #[serde(default)]
     pub hatch_area: f64,
     #[allow(dead_code)]
@@ -1387,6 +1389,7 @@ pub struct NormalizedScene {
     pub missing_xrefs_count: usize,
     pub missing_xref_blocks: Vec<String>,
     pub unresolved_blocks: cad_kernel::expander::UnresolvedBlocks,
+    pub(super) view_inputs: model_vp_cache::ViewInputGates,
     pub(super) xref_issues: Vec<XrefIssue>,
     pub occluded_entities_count: usize,
     pub include_hidden_layers: bool,
