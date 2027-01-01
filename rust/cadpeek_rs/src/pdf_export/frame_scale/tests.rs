@@ -140,13 +140,129 @@ fn assert_detail_extents(pdf: &std::path::Path) {
             .as_dict()
             .unwrap();
         let k = unit.get(b"C").unwrap().as_float_f64().unwrap();
-        spans.push((width * k, height * k));
+        // ISO 32000-1/2 §12.9 Table 262: /D is relative to /X[0] and /A to /X[0]^2.
+        let dist = measure.get(b"D").unwrap().as_array().unwrap()[0]
+            .as_dict()
+            .unwrap();
+        let area = measure.get(b"A").unwrap().as_array().unwrap()[0]
+            .as_dict()
+            .unwrap();
+        assert_eq!(dist.get(b"U").unwrap().as_str().unwrap(), b"mm");
+        assert_eq!(area.get(b"U").unwrap().as_str().unwrap(), b"sq mm");
+        let c_d = dist.get(b"C").unwrap().as_float_f64().unwrap();
+        let c_a = area.get(b"C").unwrap().as_float_f64().unwrap();
+        assert!((c_d - 1.0).abs() < 1e-12, "expected /D C=1, got {c_d}");
+        assert!((c_a - 1.0).abs() < 1e-12, "expected /A C=1, got {c_a}");
+        spans.push((width * k * c_d, height * k * c_d));
     }
     spans.sort_by(|a, b| a.0.total_cmp(&b.0));
     for ((width, height), (w, h)) in spans.into_iter().zip([(48000., 40000.), (120000., 80000.)]) {
         assert!((width - w).abs() < 1., "{width}");
         assert!((height - h).abs() < 1., "{height}");
     }
+}
+
+#[test]
+fn sheet_scale_uses_the_millimetres_measure_reads_under_a_template_inch_header() {
+    let fixture = super::super::tests::fake_inch_fixture();
+    let (mut doc, _) = crate::doc_loader::load_cad_doc(&fixture).unwrap();
+    assert_eq!(doc.header.insertion_units, 1);
+    let mut vp = Viewport::with_size(Vector3::new(420., 300., 0.), 600., 400.);
+    vp.id = 2;
+    vp.view_center = Vector3::new(2500., 1500., 0.);
+    vp.view_height = 8000.;
+    doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("fake_inch_sheet.dxf");
+    let pdf = tmp.path().join("fake_inch_sheet.pdf");
+    DxfWriter::new(&doc).write_to_file(&src).unwrap();
+    super::super::export_pdf_frames(
+        src.to_str().unwrap(),
+        pdf.to_str().unwrap(),
+        "Layout1",
+        false,
+        "color",
+        &[("sheet".to_string(), (0., 0., 841., 594.))],
+        None,
+        None,
+    )
+    .unwrap();
+    let back =
+        load_single_pdf_page_for_export(&pdf, 1, PdfScaleMode::Auto, PdfCurveMode::Native).unwrap();
+    assert_eq!(back.scale_source, "pdf_vp_measure");
+    assert_eq!(back.doc.header.insertion_units, 4);
+    // The 5000 mm wall, not 127 000 mm as the inch header would make it.
+    let mut lengths = Vec::new();
+    for entity in back.doc.entities() {
+        match entity {
+            EntityType::Line(l) => lengths.push((l.end.x - l.start.x).hypot(l.end.y - l.start.y)),
+            EntityType::LwPolyline(p) => lengths.extend(p.vertices.windows(2).map(|w| {
+                (w[1].location.x - w[0].location.x).hypot(w[1].location.y - w[0].location.y)
+            })),
+            _ => {}
+        }
+    }
+    assert!(lengths.iter().any(|l| (l - 5000.).abs() < 1.), "{lengths:?}");
+    assert!(lengths.iter().all(|l| *l < 10000.), "{lengths:?}");
+}
+
+#[test]
+fn pdf_vp_measure_rejects_anisotropic_y_and_d_only_fallback() {
+    let build = |measure: &str| {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"%PDF-1.6\n");
+        let objs = [
+            "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".to_owned(),
+            "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n".to_owned(),
+            format!(
+                "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+                 /VP [<< /Type /Viewport /BBox [0 0 200 200] /Measure {measure} >>] >> endobj\n"
+            ),
+            "4 0 obj << /Length 14 >> stream\n0 0 m 10 0 l S\nendstream endobj\n".to_owned(),
+        ];
+        let mut offs = vec![0usize];
+        for o in &objs {
+            offs.push(buf.len());
+            buf.extend_from_slice(o.as_bytes());
+        }
+        let xref = buf.len();
+        buf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for off in &offs[1..] {
+            buf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        buf.extend_from_slice(
+            format!("trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1)
+                .as_bytes(),
+        );
+        buf
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let aniso = tmp.path().join("aniso_y.pdf");
+    std::fs::write(
+        &aniso,
+        build(
+            "<< /Type /Measure /Subtype /RL /R (1:1) \
+             /X [<< /Type /NumberFormat /U (mm) /C 1.0 >>] \
+             /Y [<< /Type /NumberFormat /U (mm) /C 2.0 >>] >>",
+        ),
+    )
+    .unwrap();
+    let imp_aniso = load_single_pdf_page_for_export(&aniso, 1, PdfScaleMode::Auto, PdfCurveMode::Native).unwrap();
+    assert_eq!(imp_aniso.scale_source, "anisotropic_vp_uncalibrated");
+    assert_eq!(imp_aniso.scale_ratio, None);
+
+    let d_only = tmp.path().join("d_only.pdf");
+    std::fs::write(
+        &d_only,
+        build(
+            "<< /Type /Measure /Subtype /RL /R (1:1) \
+             /D [<< /Type /NumberFormat /U (mm) /C 1.0 >>] >>",
+        ),
+    )
+    .unwrap();
+    let imp_d = load_single_pdf_page_for_export(&d_only, 1, PdfScaleMode::Auto, PdfCurveMode::Native).unwrap();
+    assert_ne!(imp_d.scale_source, "pdf_vp_measure");
 }
 
 #[test]
