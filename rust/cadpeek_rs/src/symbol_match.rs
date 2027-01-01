@@ -26,10 +26,6 @@ const MAX_TEMPLATE_SAMPLES: usize = 180;
 const MAX_CANDIDATE_HYPOTHESES: usize = 4_000;
 const DEFAULT_MATCH_WORK_BUDGET: usize = 250_000;
 const MAX_RETURNED_MATCHES: usize = 2_000;
-/// Two template circle centers closer than this fraction of the template diagonal are treated
-/// as concentric, so drafting noise on a near-concentric ring cannot pick a circle-only
-/// template's orientation.
-const CONCENTRIC_CENTER_REL_TOL: f64 = 1e-3;
 
 /// Lock-free geometric evaluation budget shared across sequential or parallel `rayon` template
 /// matching calls, replacing ad-hoc per-density magic thresholds.
@@ -231,6 +227,9 @@ impl Sim2D {
         [rx + self.tx, ry + self.ty]
     }
 
+    /// Minimum center/endpoint separation accepted by `from_segment_pair`.
+    const MIN_PAIR_LEN: f64 = 1e-9;
+
     /// Solve exact 2D similarity mapping segment `(p0 -> p1)` onto `(q0 -> q1)`.
     fn from_segment_pair(
         p0: [f64; 2],
@@ -245,13 +244,11 @@ impl Sim2D {
         let vy = p1m[1] - p0m[1];
         let wx = q1[0] - q0[0];
         let wy = q1[1] - q0[1];
-        let lv2 = vx * vx + vy * vy;
-        let lw2 = wx * wx + wy * wy;
-        if lv2 < 1e-18 || lw2 < 1e-18 {
+        let lv = vx.hypot(vy);
+        let lw = wx.hypot(wy);
+        if lv < Self::MIN_PAIR_LEN || lw < Self::MIN_PAIR_LEN {
             return None;
         }
-        let lv = lv2.sqrt();
-        let lw = lw2.sqrt();
         let scale = lw / lv;
         // Exact algebraic complex division `(wx + i*wy) / (vx + i*vy)` normalized:
         // replaces 2x `atan2` + `cos` + `sin` with 4 muls + 1 div + optional `atan2`.
@@ -877,13 +874,22 @@ pub(crate) fn match_template_from_geoms_with_budget(
     if let Some(&anchor_c) = local_circs.first() {
         // Circle-anchored proposal (fastest & highest discriminability for valves/sprinklers/lights!)
         let anchor_seg_opt = local_segs.first().copied();
-        // Radius order can put several concentric rings first. For a circle-only
-        // template, the first distinct center supplies the direction of the pair.
-        let concentric_tol = tpl_diag * CONCENTRIC_CENTER_REL_TOL;
-        let offset_circle = local_circs.iter().skip(1).find_map(|&c| {
-            let distance = (c.c[0] - anchor_c.c[0]).hypot(c.c[1] - anchor_c.c[1]);
-            (distance > concentric_tol).then_some((c, distance))
-        });
+        // Radius order can put concentric rings before the orientation-bearing feature.
+        // Pick the non-degenerate circle with the largest center-to-anchor lever arm
+        // to minimize angular error amplification without a hardcoded diagonal cutoff.
+        // Ties keep the earlier (larger-radius) circle.
+        let offset_circle = local_circs
+            .iter()
+            .skip(1)
+            .filter_map(|&c| {
+                let distance = (c.c[0] - anchor_c.c[0]).hypot(c.c[1] - anchor_c.c[1]);
+                (distance.is_finite() && distance >= Sim2D::MIN_PAIR_LEN)
+                    .then_some((c, distance))
+            })
+            .fold(None::<(Circ2, f64)>, |best, (c, d)| match best {
+                Some((_, bd)) if d <= bd => best,
+                _ => Some((c, d)),
+            });
         for dc in all_circs {
             let s = dc.r / anchor_c.r;
             if s < scale_min || s > scale_max {
@@ -1510,6 +1516,45 @@ mod tests {
         assert!(result.matches.iter().any(|m| {
             m.center == [200., 12.] && m.rotation_deg == 90. && m.score >= 0.99
         }), "{:?}", result.matches);
+    }
+
+    #[test]
+    fn circle_template_keeps_small_real_offset_on_large_radius_anchor() {
+        // R=1000 gives tpl_diag > 2828, so a diagonal-fraction cutoff of 1e-3 (> 2.8)
+        // dropped the real 0.5 center offset. Max lever arm preserves exact 90° matching.
+        let mut doc = CadDocument::new();
+        for (ox, oy, dx, dy) in [(0., 0., 0.5, 0.), (3000., 0., 0., 0.5)] {
+            doc.add_entity(EntityType::Circle(Circle::from_coords(ox, oy, 0., 1000.)))
+                .unwrap();
+            doc.add_entity(EntityType::Circle(Circle::from_coords(
+                ox + dx,
+                oy + dy,
+                0.,
+                5.,
+            )))
+            .unwrap();
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let result = match_symbol_in_ir(
+            &ir,
+            [-1005., -1005., 1005., 1005.],
+            0.99,
+            false,
+            false,
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(result.total_matches, 2, "{:?}", result.matches);
+        assert!(
+            result
+                .matches
+                .iter()
+                .any(|m| (m.center[0] - 3000.).abs() < 1.0 && m.rotation_deg == 90. && m.score >= 0.99),
+            "{:?}",
+            result.matches
+        );
     }
 
     #[test]
