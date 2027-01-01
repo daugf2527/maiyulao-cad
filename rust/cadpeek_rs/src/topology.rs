@@ -2312,6 +2312,11 @@ fn diff_ent_canonical_cmp(a: &DiffEnt, b: &DiffEnt) -> std::cmp::Ordering {
 /// with cost-ordered roots, not an exact minimum-weight LSAP (e.g. Jonker-Volgenant) when
 /// edge costs cross globally. Returns the pairs as `(b, a)`.
 fn max_bipartite_matching(n_b: usize, n_a: usize, edges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    // No edge, no pair. A self-diff pairs every entity in Tier 1 and brings none here: it must
+    // not pay for adjacency, mates and stamps sized to the whole drawing (#1239).
+    if edges.is_empty() {
+        return Vec::new();
+    }
     // Compressed adjacency: the A of `b` are `adj[start[b]..start[b + 1]]`, in edge order. One
     // flat list sized exactly to `edges`, with no per-B `Vec` header or growth slack: stacked
     // copies within tolerance can bring O(n²) edges.
@@ -5680,6 +5685,75 @@ mod tests {
         for &(_, a) in &pairs {
             assert!(!std::mem::replace(&mut used_a[a], true));
         }
+    }
+
+    #[test]
+    fn diff_self_of_stacked_copies_leaves_tier2_without_candidates() {
+        // Positive: a drawing against itself is paired whole by signature (Tier 1), stacked
+        // copies included, so Tier 2 collects no candidate and locks nothing. This is the path a
+        // golden-bench self-diff of a large drawing takes; Tier 2 must add no work to it (#1239).
+        let mut doc = CadDocument::new();
+        for _ in 0..40 {
+            doc.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 50.0))).unwrap();
+            doc.add_entity(EntityType::Line(Line::from_coords(-60.0, 0.0, 0.0, 60.0, 0.0, 0.0)))
+                .unwrap();
+        }
+        for i in 0..20 {
+            for j in 0..20 {
+                let (x, y) = (200.0 + 30.0 * i as f64, 30.0 * j as f64);
+                doc.add_entity(EntityType::Circle(Circle::from_coords(x, y, 0.0, 10.0))).unwrap();
+            }
+        }
+        let q_step = 1000.0;
+        let (_, ents, _, _) =
+            extract_diff_entities_aligned(&doc, None, "Model", false, None, q_step).unwrap();
+        assert!(ents.len() >= 440, "stacked copies must each stay an entity: {}", ents.len());
+        let tol = 1.0;
+        let (matched_a, matched_b, pairs, _) = match_exact_diff_entities(&ents, &ents, tol);
+        assert_eq!(pairs.len(), ents.len(), "self-diff must pair every entity in Tier 1");
+        let cand = collect_diff_candidates(
+            [&ents, &ents], [&matched_a, &matched_b], 10.0, 10.0, tol,
+        );
+        assert!(cand.is_empty(), "self-diff reached Tier 2 with {} candidates", cand.len());
+        let (mut ma, mut mb) = (matched_a.clone(), matched_b.clone());
+        let mut listed = Vec::new();
+        let counts = lock_diff_pairs_within_tol(
+            [&ents, &ents], &cand, tol, [&mut ma, &mut mb], &mut listed,
+        );
+        assert_eq!(counts, [0, 0]);
+        assert!(listed.is_empty());
+
+        // Negative: every stacked copy resized within tolerance changes its signature, so Tier 1
+        // leaves the copies to Tier 2, where each still finds an in-tolerance partner and the
+        // maximum matching locks all of them as unchanged.
+        let mut resized = CadDocument::new();
+        for _ in 0..40 {
+            resized
+                .add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 50.4)))
+                .unwrap();
+        }
+        let mut stacked = CadDocument::new();
+        for _ in 0..40 {
+            stacked.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 50.0))).unwrap();
+        }
+        let (_, ents_a, _, _) =
+            extract_diff_entities_aligned(&stacked, None, "Model", false, None, q_step).unwrap();
+        let (_, ents_b, _, _) =
+            extract_diff_entities_aligned(&resized, None, "Model", false, None, q_step).unwrap();
+        let (matched_a, matched_b, pairs, _) = match_exact_diff_entities(&ents_a, &ents_b, tol);
+        assert!(pairs.is_empty(), "a resize must not pass the signature tier: {pairs:?}");
+        let cand = collect_diff_candidates(
+            [&ents_a, &ents_b], [&matched_a, &matched_b], 10.0, 10.0, tol,
+        );
+        assert_eq!(cand.len(), 40 * 40, "each resized copy sees every stacked copy");
+        assert!(cand.iter().all(|c| c.6), "a 0.4 resize is within tol 1");
+        let (mut ma, mut mb) = (matched_a, matched_b);
+        let mut listed = Vec::new();
+        let [locked, _] = lock_diff_pairs_within_tol(
+            [&ents_a, &ents_b], &cand, tol, [&mut ma, &mut mb], &mut listed,
+        );
+        assert_eq!(locked, 40);
+        assert!(ma.iter().chain(mb.iter()).all(|&m| m));
     }
 
     #[test]
