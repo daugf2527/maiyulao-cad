@@ -2,10 +2,12 @@
 //! #1302: `decompile()` keeps the effective width of a classic 2D `POLYLINE`
 //! (the renderer's wide view: default 40/41 inherited when a vertex sets none,
 //! per-vertex `[start, end]` widths otherwise) in both the generated script and
-//! the `entities` record, and counts a width it cannot write as `POLYLINE_WIDTH`.
+//! the `entities` record, and counts a width it cannot write as `POLYLINE_WIDTH`,
+//! in model space and inside blocks alike.
 
 use acadrust::entities::polyline::Vertex2D;
-use acadrust::entities::{LwPolyline, LwVertex, Polyline2D, VertexFlags};
+use acadrust::entities::{Insert, LwPolyline, LwVertex, Polyline2D, VertexFlags};
+use acadrust::tables::BlockRecord;
 use acadrust::types::{Vector2, Vector3};
 use acadrust::{CadDocument, DwgWriter, DxfReader, EntityType};
 use serde_json::{json, Value};
@@ -229,4 +231,96 @@ return { code: dec.code, loss: dec.loss_report };"#,
     assert_eq!(loss["skipped_count"], json!(2), "loss={loss}");
     let code = dec["code"].as_str().expect("code");
     assert!(!code.contains("d.polyline("), "code={code}");
+}
+
+/// The block path (`emit_block_member`) writes and counts widths the same way as the
+/// model-space path: an inherited default 40/41 and tapered vertex widths reach the
+/// block body and replay, a misaligned width is one `POLYLINE_WIDTH`, and a refused
+/// wide polyline is counted once under its own reason.
+#[test]
+fn decompile_keeps_polyline2d_widths_inside_blocks() {
+    let td = tempfile::tempdir().unwrap();
+    let ws = td.path();
+    let mut doc = CadDocument::new();
+    let mut block = BlockRecord::new("WIDE");
+    block.handle = doc.allocate_handle();
+    block.block_entity_handle = doc.allocate_handle();
+    block.block_end_handle = doc.allocate_handle();
+    let owner = block.handle;
+    doc.block_records.add(block).unwrap();
+    let mut tilted = classic((0., 0.), &[(0., 400., 10., 20.), (0., 400., 30., 40.), (40., 400., 5., 5.)]);
+    tilted.normal = Vector3::new(1., 0., 0.);
+    let members = [
+        // Default 40/41 as the reader models it: each vertex carries its effective width.
+        EntityType::Polyline2D(classic((50., 50.), &[(0., 0., 50., 50.), (40., 0., 50., 50.), (40., 30., 50., 50.)])),
+        EntityType::Polyline2D(classic(
+            (0., 0.),
+            &[(0., 100., 20., 120.), (40., 100., 120., 0.), (40., 130., 0., 0.)],
+        )),
+        // Consecutive duplicate vertices `polyline` merges: the widths no longer line up.
+        EntityType::Polyline2D(classic(
+            (0., 0.),
+            &[(0., 200., 10., 20.), (0., 200., 30., 40.), (40., 200., 0., 0.), (40., 230., 5., 5.)],
+        )),
+        EntityType::LwPolyline(lwpolyline(50., &[(0., 300.), (40., 300.), (40., 330.)])),
+        // Refused for its plane; its misaligned widths add no second count.
+        EntityType::Polyline2D(tilted),
+    ];
+    for mut member in members {
+        member.common_mut().owner_handle = owner;
+        doc.add_entity(member).unwrap();
+    }
+    doc.add_entity(EntityType::Insert(Insert::new("WIDE", Vector3::new(1000., 0., 0.)))).unwrap();
+    let source = ws.join("source.dwg");
+    DwgWriter::write_to_file(&source, &doc).expect("write fixture");
+
+    let dec = eval(
+        ws,
+        r#"const dec = cad.open("source.dwg").decompile({ include_code: true });
+return { code: dec.code, loss: dec.loss_report };"#,
+    );
+    let code = dec["code"].as_str().expect("code");
+    assert!(code.contains("d.block(\"WIDE\""), "code={code}");
+    assert!(!code.contains("d.polyline("), "block members stay in the block: {code}");
+    let lines: Vec<&str> = code.lines().map(str::trim_start).filter(|l| l.starts_with("b.polyline(")).collect();
+    assert_eq!(lines.len(), 4, "code={code}");
+    assert!(lines[0].contains("width: 50 }"), "default 40/41 inherited: {}", lines[0]);
+    assert!(
+        lines[1].contains("widths: [[20, 120], [120, 0], [0, 0]]"),
+        "vertex widths kept in order: {}",
+        lines[1]
+    );
+    assert!(!lines[2].contains("width"), "misaligned widths are left out: {}", lines[2]);
+    assert!(lines[3].contains("width: 50 }"), "LWPOLYLINE control: {}", lines[3]);
+
+    let loss = &dec["loss"];
+    assert_eq!(loss["lossy"], json!(true), "loss={loss}");
+    assert_eq!(
+        loss["skipped_by_type"],
+        json!({ "POLYLINE_WIDTH": 1, "Polyline2D(tilted_ocs)": 1 }),
+        "loss={loss}"
+    );
+    assert_eq!(loss["skipped_count"], json!(2), "loss={loss}");
+
+    let replay = format!("{code}\nd.save(\"replayed.dxf\");\nreturn true;");
+    eval(ws, &replay);
+    let saved = DxfReader::from_file(ws.join("replayed.dxf")).unwrap().read().unwrap();
+    let wide = saved.block_records.get("WIDE").expect("replayed block");
+    let polys: Vec<&LwPolyline> = wide
+        .entity_handles
+        .iter()
+        .filter_map(|&h| match saved.get_entity(h) {
+            Some(EntityType::LwPolyline(lp)) => Some(lp),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(polys.len(), 4);
+    let pairs = |lp: &LwPolyline| -> Vec<[f64; 2]> {
+        lp.vertices.iter().map(|v| [v.start_width, v.end_width]).collect()
+    };
+    assert_eq!(polys[0].constant_width, 50.0);
+    assert_eq!(pairs(polys[1]), [[20., 120.], [120., 0.], [0., 0.]]);
+    assert_eq!(polys[2].constant_width, 0.0);
+    assert!(polys[2].vertices.iter().all(|v| v.start_width == 0. && v.end_width == 0.));
+    assert_eq!(polys[3].constant_width, 50.0);
 }
