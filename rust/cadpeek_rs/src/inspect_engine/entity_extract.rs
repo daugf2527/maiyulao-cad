@@ -239,34 +239,34 @@ pub(crate) fn extract_block_const_attdef(
     meta: EntityStyleMeta,
     placement: &EntityPlacement<'_>,
     target: &mut TextExtractTarget<'_>,
-) {
+) -> Result<(), crate::CadError> {
     let sc = placement.mat.scale_est();
     // AutoCAD protocol: constant ATTDEF inside a block definition (depth > 0) renders
     // once per INSERT (no companion ATTRIB entity is emitted by AutoCAD for constant attributes).
     if !(placement.depth > 0 && attdef.flags.constant && !attdef.flags.invisible) {
-        return;
+        return Ok(());
     }
-    let txt = ctx.decode_ctx.extract_attdef_text(
-        ctx.doc,
-        attdef,
-        ctx.primary_decode_font(&attdef.text_style),
-        &attdef.default_value,
-    );
-    if txt.is_empty() {
-        return;
-    }
+    let sfont = ctx.primary_decode_font(&attdef.text_style);
     // A constant ATTDEF draws as the ATTRIB AutoCAD would make from it: anchor it with the
-    // same OCS rule render and query use, an explicit origin alignment point included (#1233).
-    let placed =
-        acadrust::entities::AttributeEntity::from_definition(attdef, Some(attdef.default_value.clone()));
+    // same OCS rule render and query use, an explicit origin alignment point included (#1233),
+    // and lay a multiline one out as that ATTRIB's MTEXT, as render and scene IR do.
+    let placed = crate::decode_ctx::attdef_as_attrib(attdef, &attdef.default_value);
+    if let Some(m) = ctx.decode_ctx.attrib_mtext(ctx.doc, &placed, sfont) {
+        let anchor = crate::decode_ctx::DocDecodeCtx::attrib_mtext_anchor_xy(&placed, &m);
+        return extract_mtext_entity(ctx, MTextHost::Attribute(&m, anchor), meta, placement, target.texts);
+    }
+    let txt = ctx.decode_ctx.extract_attdef_text(ctx.doc, attdef, sfont, &attdef.default_value);
+    if txt.is_empty() {
+        return Ok(());
+    }
     let (ox, oy) = attrib_anchor_xy(&placed);
     let (wx, wy) = placement.mat.apply(ox, oy);
     if !placement.in_clip(wx, wy) {
-        return;
+        return Ok(());
     }
     let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
     let vb = visual_corners_aabb_xf(
-        attrib_visual_corners_2d_with_font(&placed, &ctx.decode_ctx, ctx.primary_decode_font(&attdef.text_style)),
+        attrib_visual_corners_2d_with_font(&placed, &ctx.decode_ctx, sfont),
         placement.mat_opt(),
         placement.rotation.do_rot,
         placement.rotation.cos_a,
@@ -297,6 +297,7 @@ pub(crate) fn extract_block_const_attdef(
         handle: meta.handle,
         visual_bbox: Some(vb),
     });
+    Ok(())
 }
 
 /// Extract `MULTILEADER` text & anchor through the single canonical
@@ -748,5 +749,43 @@ mod tests {
         att.embedded_mtext = Some(Box::new(MText::with_value(r"C\PD", Vector3::new(10., 20., 0.))));
         let embedded = item(&att);
         assert_eq!((embedded.x, embedded.y), (10., 20.));
+    }
+
+    /// A constant multiline ATTDEF is the text item of the ATTRIB it makes: its
+    /// rows laid out as that MTEXT, not the single-line box of its value.
+    #[test]
+    fn constant_multiline_attdef_text_item_matches_its_attrib() {
+        let doc = acadrust::CadDocument::new();
+        let ctx = DocViewContext::new(&doc, None);
+        let placement = EntityPlacement {
+            mat: SceneMat2D::identity(),
+            rotation: Rotation2D::identity(),
+            clips: &[],
+            depth: 1,
+        };
+        let meta = || EntityStyleMeta { layer: "0".into(), aci: 7, rgb: None, handle: None };
+        let mut def = acadrust::entities::AttributeDefinition::constant("NOTE", r"AB\PCD");
+        def.height = 2.5;
+        def.insertion_point = Vector3::new(1., 7., 0.);
+        let extract = |def: &acadrust::entities::AttributeDefinition| {
+            let mut texts = Vec::new();
+            let mut banners = ProxyBanners::default();
+            let mut target = TextExtractTarget { texts: &mut texts, proxy_banners_filtered: &mut banners };
+            extract_block_const_attdef(&ctx, def, meta(), &placement, &mut target).unwrap();
+            assert_eq!(texts.len(), 1);
+            texts.pop().unwrap()
+        };
+        let single = extract(&def);
+        def.is_multiline = true;
+        let got = extract(&def);
+        let att = crate::decode_ctx::attdef_as_attrib(&def, &def.default_value);
+        let mut want = Vec::new();
+        extract_attrib_entity(&ctx, &att, meta(), &placement, &mut want).unwrap();
+        let want = want.pop().unwrap();
+        assert_eq!(got.text, "AB\nCD");
+        assert_eq!(got.etype, "ATTRIB");
+        assert_eq!((got.x, got.y, got.cx, got.cy), (want.x, want.y, want.cx, want.cy));
+        assert_eq!(got.visual_bbox, want.visual_bbox);
+        assert_ne!(got.visual_bbox, single.visual_bbox, "two rows, not the one-line box");
     }
 }

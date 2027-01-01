@@ -226,6 +226,59 @@ fn multiline_attrib_flag_without_payload_keeps_its_own_width_factor() {
 }
 
 #[test]
+fn multiline_attrib_flag_without_payload_clamps_its_width_factor_like_the_single_line_text() {
+    for wf in [0.2, 5.0] {
+        let (mut single, mut multi) = flag_only("AB", H::Left, V::Baseline);
+        single.width_factor = wf;
+        multi.width_factor = wf;
+        multi.value = r"AB\PCD".into();
+        let single = labels(EntityType::AttributeEntity(single));
+        let multi = labels(EntityType::AttributeEntity(multi));
+        assert_eq!(run_texts(&multi), ["AB", "CD"], "{wf}");
+        for run in &multi {
+            assert!(
+                (run.width_factor - single[0].width_factor).abs() < 1e-6,
+                "{wf}: {} vs {}",
+                run.width_factor,
+                single[0].width_factor
+            );
+        }
+    }
+}
+
+/// A multiline ATTDEF draws as the MTEXT of the ATTRIB it makes, under its own
+/// identity and type; a single-line one keeps its literal `\P`.
+#[test]
+fn multiline_attdef_draws_like_the_attrib_it_makes() {
+    use acadrust::entities::AttributeDefinition;
+    let mut def = AttributeDefinition::constant("NOTE", r"AB\PCD");
+    def.common.handle = Handle::new(0xCB);
+    def.height = 2.5;
+    def.insertion_point = Vector3::new(1., 7., 0.);
+    def.width_factor = 0.7;
+    let single = labels(EntityType::AttributeDefinition(def.clone()));
+    assert_eq!(run_texts(&single), [r"AB\PCD"]);
+    def.is_multiline = true;
+    let got = labels(EntityType::AttributeDefinition(def.clone()));
+    let attrib = crate::decode_ctx::attdef_as_attrib(&def, &def.default_value);
+    let expected = labels(EntityType::AttributeEntity(attrib));
+    assert_eq!(run_texts(&got), ["AB", "CD"]);
+    assert_eq!(got.len(), expected.len());
+    assert!(got[0].anchor_world[1] > got[1].anchor_world[1]);
+    for (run, control) in got.iter().zip(&expected) {
+        assert_eq!(run.etype, "ATTDEF");
+        assert_eq!(run.handle.as_deref(), Some("CB"));
+        assert_eq!(run.clip_id, Some(3));
+        assert_eq!(run.anchor_world, control.anchor_world);
+        assert_eq!(run.width_factor, control.width_factor);
+        assert_eq!(run.height_world, control.height_world);
+        assert_eq!(run.rotation_rad, control.rotation_rad);
+    }
+    def.flags.invisible = true;
+    assert!(labels(EntityType::AttributeDefinition(def)).is_empty());
+}
+
+#[test]
 fn multiline_attrib_flag_without_payload_keeps_the_aligned_and_fit_span() {
     // AutoCAD has no Aligned/Fit multiline attribute: such a record keeps the
     // single-line text stretched from the insertion point to the alignment point.

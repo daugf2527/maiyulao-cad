@@ -1119,6 +1119,10 @@ fn conservative_leaf_bounds(entity: &EntityType, mat: &Mat4) -> ConservativeBoun
             }
         }
         EntityType::AttributeEntity(att) => conservative_attrib_bounds(att, mat),
+        // A multiline ATTDEF draws as the MTEXT of its ATTRIB, as unbounded as that one.
+        EntityType::AttributeDefinition(def) if HostTextSyntax::of_attdef(def) == HostTextSyntax::MText => {
+            ConservativeBounds::Unbounded
+        }
         // Render draws a justified ATTDEF at its alignment point, so cull with both points
         // whenever groups 72/74 make the alignment point meaningful.
         EntityType::AttributeDefinition(def) => conservative_attribute_text_bounds(

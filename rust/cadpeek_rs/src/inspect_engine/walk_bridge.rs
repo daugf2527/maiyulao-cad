@@ -383,7 +383,10 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
                     texts: &mut self.accum.texts,
                     proxy_banners_filtered: &mut self.accum.proxy_banners_filtered,
                 };
-                extract_block_const_attdef(self.ctx, attdef, meta, &placement, &mut target);
+                if let Err(error) = extract_block_const_attdef(self.ctx, attdef, meta, &placement, &mut target) {
+                    self.layout_status = Err(error);
+                    return WalkControl::Stop;
+                }
             }
             EntityType::MultiLeader(ml) => {
                 let mut target = TextExtractTarget {
@@ -657,7 +660,10 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
                     texts: &mut self.ps.texts,
                     proxy_banners_filtered: &mut self.ps.banners_filtered,
                 };
-                extract_block_const_attdef(self.ctx, attdef, meta, &placement, &mut target);
+                if let Err(error) = extract_block_const_attdef(self.ctx, attdef, meta, &placement, &mut target) {
+                    self.layout_status = Err(error);
+                    return WalkControl::Stop;
+                }
             }
             EntityType::MultiLeader(ml) if !is_top => {
                 let mut target = TextExtractTarget {

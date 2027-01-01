@@ -73,6 +73,17 @@ impl HostTextSyntax {
     }
 }
 
+/// The ATTRIB an ATTDEF draws as, showing `value` (see [`crate::scene_ir::attdef_value`]).
+/// It keeps the ATTDEF's handle and extension dictionary, so a multiline one resolves
+/// its field and identity through [`DocDecodeCtx::attrib_mtext`] exactly as render,
+/// scene IR, query and extents each expect.
+pub fn attdef_as_attrib(def: &AttributeDefinition, value: &str) -> AttributeEntity {
+    let mut att = AttributeEntity::from_definition(def, Some(value.to_owned()));
+    att.common.handle = def.common.handle;
+    att.common.xdictionary_handle = def.common.xdictionary_handle;
+    att
+}
+
 /// Optional domain-registered hook for translating private-use font escape codes
 /// (e.g. structural rebar `.shx` glyphs `%%130..134`) without kernel-to-domain imports.
 pub type PrivatePuaDecoderFn = fn(
@@ -421,11 +432,26 @@ impl DocDecodeCtx {
         }
         // MTEXT has no entity width factor: the ATTRIB's own one (which wins over
         // its style's, as for the single-line text) becomes the opening `\W`.
-        let wf = att.width_factor;
-        if flag_only && wf.is_finite() && wf > 0.1 && (wf - 1.0).abs() >= 1e-3 {
-            m.value.insert_str(0, &format!("\\W{wf};"));
+        if flag_only {
+            if let Some(wf) = Self::flag_only_width_factor(doc, att) {
+                m.value.insert_str(0, &format!("\\W{wf};"));
+            }
         }
         Some(m)
+    }
+
+    /// The `\W` a flag-only multiline ATTRIB opens with, or `None` when its
+    /// MTEXT frame already lays out at that width. Resolved and clamped by the
+    /// rule of the single-line text ([`crate::text_decode::resolve_wf_h`]), so
+    /// an out-of-range factor is no wider or narrower than that text would be;
+    /// the MTEXT base is what the layout resolves for the same style.
+    fn flag_only_width_factor(doc: &CadDocument, att: &AttributeEntity) -> Option<f64> {
+        use crate::mtext_layout::MTEXT_DEFAULT_WIDTH;
+        use crate::text_decode::{entity_text_style_name, resolve_wf_h, text_style_wf_h};
+        let style = doc.text_styles.get(entity_text_style_name(&att.text_style)).map(text_style_wf_h);
+        let (own, _) = resolve_wf_h(style, Some(att.width_factor), att.height, MTEXT_DEFAULT_WIDTH);
+        let (base, _) = resolve_wf_h(style, None, att.height, MTEXT_DEFAULT_WIDTH);
+        (own != base).then_some(own)
     }
 
     /// The MTEXT frame of a flag-only multiline ATTRIB (no embedded MTEXT): the
@@ -748,6 +774,20 @@ mod host_text_syntax_tests {
         let m = c.attrib_mtext(&doc, &att, "").unwrap();
         assert_eq!(m.value, r"\W0.7;A\PB");
         assert_eq!(c.strip_mtext(&m.value, ""), c.extract_attrib_text(&doc, &att, ""));
+        // Out of range it is clamped as the single-line text clamps it
+        // (`resolve_wf_h`); an unusable one leaves the style's, as there.
+        for (wf, want) in [
+            (5.0, r"\W2;A\PB"),
+            (0.2, r"\W0.3;A\PB"),
+            (0.05, r"A\PB"),
+            (-0.7, r"A\PB"),
+            (f64::NAN, r"A\PB"),
+            (1.0, r"A\PB"),
+        ] {
+            att.width_factor = wf;
+            assert_eq!(c.attrib_mtext(&doc, &att, "").unwrap().value, want, "{wf}");
+        }
+        att.width_factor = 0.7;
 
         // An embedded MTEXT keeps its own frame, value and anchor.
         let embedded = acadrust::entities::MText::with_value(r"C\PD", Vector3::new(10., 20., 0.));

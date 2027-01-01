@@ -963,7 +963,7 @@ fn attdef_corners(
     let Ok(value) = crate::scene_ir::attdef_value(def, nested) else {
         return Ok(None);
     };
-    let att = acadrust::entities::AttributeEntity::from_definition(def, Some(value.to_owned()));
+    let att = crate::decode_ctx::attdef_as_attrib(def, value);
     checked_attribute_corners_2d(&att, source)
 }
 

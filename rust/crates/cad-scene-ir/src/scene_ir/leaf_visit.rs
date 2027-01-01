@@ -587,17 +587,20 @@ impl<'a> BuildCtx<'a> {
             Err(_) => return None,
         };
         let font = resolve_style_font(self.style_fonts, &attdef.text_style);
+        let etype = if emit_const { "ATTRIB" } else { "ATTDEF" };
+        // Anchor and box follow the ATTRIB rule render uses for the same ATTDEF (#1233).
+        // A multiline one is that ATTRIB's MTEXT, as render and extents lay it out.
+        let placed = crate::decode_ctx::attdef_as_attrib(attdef, raw_val);
+        if let Some(m) = self.decode_ctx.attrib_mtext(self.doc, &placed, font) {
+            let anchor = crate::decode_ctx::DocDecodeCtx::attrib_mtext_anchor_xy(&placed, &m);
+            return self.visit_mtext(&m, anchor, LeafVisitCtx { etype: etype.to_string(), ..leaf });
+        }
         let txt = self
             .decode_ctx
             .extract_attdef_text(self.doc, attdef, font, raw_val);
         if txt.is_empty() {
             return None;
         }
-        // Anchor and box follow the ATTRIB rule render uses for the same ATTDEF (#1233).
-        let placed = acadrust::entities::AttributeEntity::from_definition(
-            attdef,
-            Some(raw_val.to_owned()),
-        );
         let (ox, oy) = crate::geometry_core::attrib_anchor_xy(&placed);
         let (wx, wy) = leaf.mat.apply(ox, oy);
         let corners = crate::attrib_visual_corners_2d_with_font(&placed, &self.decode_ctx, font)
@@ -626,7 +629,7 @@ impl<'a> BuildCtx<'a> {
                 representation: Representation::TextAnchor,
                 handle: leaf.handle,
                 handle_hex: leaf.handle_hex,
-                etype: if emit_const { "ATTRIB" } else { "ATTDEF" }.to_string(),
+                etype: etype.to_string(),
                 layer: leaf.layer,
                 space: leaf.space.to_string(),
                 block_path: Arc::clone(leaf.block_path),
@@ -1664,6 +1667,44 @@ mod tests {
         // The insert maps local Z to world X and scales the elevation by four.
         assert_eq!([row.bbox[0], row.bbox[2]], [20., 20.]);
         assert_eq!(<[f64; 4]>::from(bounds), row.bbox);
+    }
+
+    /// A multiline ATTDEF row is laid out as the MTEXT of the ATTRIB it makes:
+    /// the box extents measure for it and that ATTRIB's anchor, flag-only or embedded.
+    #[test]
+    fn multiline_attdef_row_uses_the_box_extents_measure() {
+        use crate::geometry_core::{leaf_entity_bbox_mat4_scaled, TextSource};
+        use acadrust::{entities::{AttributeDefinition, MText}, Vector3};
+        let flag_only = |value: &str| {
+            let mut def = AttributeDefinition::new("NOTE".into(), String::new(), value.into());
+            def.insertion_point = Vector3::new(3., 4., 0.);
+            def.height = 2.5;
+            def.is_multiline = true;
+            def
+        };
+        let mut embedded = flag_only("AB");
+        let label = MText::with_value(r"C\PD", Vector3::new(10., 20., 0.)).with_height(2.5);
+        embedded.embedded_mtext = Some(Box::new(label));
+        for (def, text) in [(flag_only(r"AB\PCD"), "AB\nCD"), (embedded, "C\nD")] {
+            let mut doc = CadDocument::new();
+            let entity = EntityType::AttributeDefinition(def.clone());
+            doc.add_entity(entity.clone()).expect("attdef");
+            let decode = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
+            let source = TextSource { doc: &doc, decode: &decode };
+            let (x0, y0, x1, y1) = leaf_entity_bbox_mat4_scaled(&entity, &Mat4::IDENTITY, true, source, 1.0)
+                .expect("complete")
+                .expect("box");
+            let scene = build_normalized_scene(&doc, "Model", &[]).expect("scene");
+            let row = scene.entities.iter().find(|e| e.etype == "ATTDEF").expect("attdef row");
+            assert_eq!(row.text.as_deref(), Some(text));
+            let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * (1.0 + b.abs());
+            let want = [x0, y0, x1, y1];
+            assert!(row.bbox.iter().zip(want).all(|(&a, b)| close(a, b)), "{text:?}: {:?} vs {want:?}", row.bbox);
+            let placed = crate::decode_ctx::attdef_as_attrib(&def, &def.default_value);
+            let m = decode.attrib_mtext(&doc, &placed, "").expect("multiline");
+            let (ax, ay) = crate::decode_ctx::DocDecodeCtx::attrib_mtext_anchor_xy(&placed, &m);
+            assert_eq!(row.points, vec![[ax, ay]], "{text:?}");
+        }
     }
 
     fn make_decoded(dxf_class: &str, kind: CustomEntityKind, label: Option<&str>) -> DecodedCustomEntity {

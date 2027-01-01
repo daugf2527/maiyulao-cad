@@ -3838,7 +3838,7 @@ impl<'a> RichBuildCtx<'a> {
         let font = self.style_font_name(&att.text_style);
         if let Some(m) = self.decode_ctx.attrib_mtext(self.doc, att, font) {
             let anchor = crate::decode_ctx::DocDecodeCtx::attrib_mtext_anchor_xy(att, &m);
-            return Some(AttributeContent::Multiline(Box::new(m), anchor));
+            return Some(AttributeContent::Multiline(Box::new(m), anchor, "ATTRIB"));
         }
         let text = self.decode_ctx.extract_attrib_text(self.doc, att, font);
         if text.is_empty() {
@@ -3871,9 +3871,9 @@ impl<'a> RichBuildCtx<'a> {
     ) {
         let label = match content {
             AttributeContent::Single(label) => label,
-            AttributeContent::Multiline(m, anchor) => {
+            AttributeContent::Multiline(m, anchor, etype) => {
                 let Some(base) = self.styles.get(style) else {
-                    return self.skipped(m.common.handle.value(), "ATTRIB", "missing_style");
+                    return self.skipped(m.common.handle.value(), etype, "missing_style");
                 };
                 let layer = base.layer_name.clone();
                 let paint = MTextPaint {
@@ -3886,7 +3886,7 @@ impl<'a> RichBuildCtx<'a> {
                     alpha_u8: base.alpha,
                     style_id: style,
                     clip_id,
-                    etype: "ATTRIB",
+                    etype,
                     anchor,
                 };
                 return self.emit_mtext_entity(&m, &paint);
@@ -5198,46 +5198,55 @@ impl<'a> RichBuildCtx<'a> {
                 // Standalone template ATTDEF (depth == 0) OR constant ATTDEF instantiated inside an INSERT
                 // (`flags.constant && !flags.invisible`, where AutoCAD never emits a separate ATTRIB).
                 let is_const_inst = depth > 0;
-                let raw_val = match crate::scene_ir::attdef_value(attdef, is_const_inst) {
-                    Ok(value) => value,
-                    Err(reason) => return self.skip_entity(e, reason),
-                };
-                let underlined = cad_text_has_underline(raw_val);
-                let txt = if is_const_inst || !attdef.default_value.trim().is_empty() || attdef.embedded_mtext.is_some() {
-                    self.decode_ctx.extract_attdef_text(
-                        self.doc,
-                        attdef,
-                        self.style_font_name(&attdef.text_style),
-                        raw_val,
-                    )
-                } else {
-                    self.decode_ctx
-                        .decode_text(&attdef.tag, self.style_font_name(&attdef.text_style))
-                        .trim()
-                        .to_string()
-                };
-                if txt.is_empty() {
-                    return self.skip_entity(e, "empty_text");
+                let label = crate::scene_ir::attdef_value(attdef, is_const_inst)
+                    .and_then(|raw_val| self.attdef_label(attdef, raw_val, is_const_inst));
+                match label {
+                    Ok(label) => self.emit_attribute_label(label, mat, mat_scale, style_id, clip_id),
+                    Err(reason) => self.skip_entity(e, reason),
                 }
-                let label = AttributeLabel {
-                    text: txt,
-                    underlined,
-                    text_style: &attdef.text_style,
-                    width_factor: attdef.width_factor,
-                    height: attdef.height,
-                    horizontal_alignment: attdef.horizontal_alignment,
-                    vertical_alignment: attdef.vertical_alignment,
-                    alignment_point: attdef.alignment_point,
-                    insertion_point: attdef.insertion_point,
-                    normal: attdef.normal,
-                    rotation: attdef.rotation,
-                    handle: attdef.common.handle,
-                    etype: "ATTDEF",
-                };
-                self.emit_attribute_label(AttributeContent::Single(label), mat, mat_scale, style_id, clip_id);
             }
             _ => {}
         }
+    }
+
+    /// What an ATTDEF showing `raw_val` ([`crate::scene_ir::attdef_value`]) draws, or
+    /// why it draws nothing. A multiline one draws as the MTEXT of the ATTRIB it makes:
+    /// the layout scene IR, query and extents measure for the same ATTDEF.
+    fn attdef_label<'b>(
+        &self,
+        attdef: &'b acadrust::entities::AttributeDefinition,
+        raw_val: &str,
+        is_const_inst: bool,
+    ) -> Result<AttributeContent<'b>, &'static str> {
+        let font = self.style_font_name(&attdef.text_style);
+        let placed = crate::decode_ctx::attdef_as_attrib(attdef, raw_val);
+        if let Some(m) = self.decode_ctx.attrib_mtext(self.doc, &placed, font) {
+            let anchor = crate::decode_ctx::DocDecodeCtx::attrib_mtext_anchor_xy(&placed, &m);
+            return Ok(AttributeContent::Multiline(Box::new(m), anchor, "ATTDEF"));
+        }
+        let txt = if is_const_inst || !attdef.default_value.trim().is_empty() || attdef.embedded_mtext.is_some() {
+            self.decode_ctx.extract_attdef_text(self.doc, attdef, font, raw_val)
+        } else {
+            self.decode_ctx.decode_text(&attdef.tag, font).trim().to_string()
+        };
+        if txt.is_empty() {
+            return Err("empty_text");
+        }
+        Ok(AttributeContent::Single(AttributeLabel {
+            text: txt,
+            underlined: cad_text_has_underline(raw_val),
+            text_style: &attdef.text_style,
+            width_factor: attdef.width_factor,
+            height: attdef.height,
+            horizontal_alignment: attdef.horizontal_alignment,
+            vertical_alignment: attdef.vertical_alignment,
+            alignment_point: attdef.alignment_point,
+            insertion_point: attdef.insertion_point,
+            normal: attdef.normal,
+            rotation: attdef.rotation,
+            handle: attdef.common.handle,
+            etype: "ATTDEF",
+        }))
     }
 
     fn emit_mtext_entity(&mut self, m: &acadrust::entities::MText, ctx: &MTextPaint<'_>) {
@@ -6245,8 +6254,9 @@ fn fit_span_metrics(text: &str, span: f64, aligned: bool, base_wf: f64, eff_h: f
 
 enum AttributeContent<'a> {
     Single(AttributeLabel<'a>),
-    /// The laid-out MTEXT and the ATTRIB's anchor in its parent coordinates.
-    Multiline(Box<acadrust::entities::MText>, (f64, f64)),
+    /// The laid-out MTEXT, the ATTRIB's anchor in its parent coordinates, and
+    /// the entity type it is drawn for (an ATTDEF draws as the ATTRIB it makes).
+    Multiline(Box<acadrust::entities::MText>, (f64, f64), &'static str),
 }
 
 /// Style and parent transform shared by MTEXT and embedded ATTRIB runs.
