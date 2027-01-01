@@ -25,6 +25,12 @@ const CASES: &[(&str, &str)] = &[
     (r"\U+005CU+0041", r"\U+0041"),
     (r"\U+007B\C1;x\U+007D", "{x}"),
     (r"\U+D83Dz", r"\U+D83Dz"),
+    // 堆叠文字里转义出的 `;` `/` `#` `^` 是字面字符：既不提前结束堆叠，也不拆分它。
+    (r"\S1\U+003B2^3;", "1;2/3"),
+    (r"\S1\;2^3;", "1;2/3"),
+    (r"\S1\U+002F2/3;", "1/2/3"),
+    // 转义出的 `%` 是字面字符，不和后面的 `%` 拼成 `%%d`。
+    (r"\U+0025\U+0025d", "%%d"),
 ];
 
 #[test]
@@ -66,19 +72,19 @@ fn mtext_span_is_never_decoded_twice_while_text_keeps_its_escapes() {
     assert_eq!(ctx.decode_text(r"5\u+00b0", ""), "5\u{00B0}");
 }
 
-/// CLI 黑盒：DWG 里的 MTEXT 经 `query --json` 读出时，转义反斜杠后的文字一个都不丢。
+/// 把 CASES 写成 `ext` 格式、`version` 版本的图纸，用 `query --json` 读回每条 MTEXT 的文字。
 #[cfg(feature = "cli")]
-#[test]
-fn cli_query_keeps_text_after_escaped_backslash() {
+fn cli_query_cases(ext: &str, version: acadrust::DxfVersion) -> Vec<String> {
     use acadrust::entities::MText;
     use acadrust::types::Vector3;
-    use acadrust::{CadDocument, DwgWriter, EntityType};
+    use acadrust::{CadDocument, DwgWriter, DxfWriter, EntityType};
     use std::process::Command;
 
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join(".git")).unwrap();
-    let src = dir.path().join("mtext_1032.dwg");
+    let src = dir.path().join(format!("mtext_1032.{ext}"));
     let mut doc = CadDocument::new();
+    doc.version = version;
     for (i, (raw, _)) in CASES.iter().enumerate() {
         let mut m = MText::new();
         m.value = (*raw).to_string();
@@ -86,7 +92,11 @@ fn cli_query_keeps_text_after_escaped_backslash() {
         m.insertion_point = Vector3::new(0.0, i as f64 * 20.0, 0.0);
         doc.add_entity(EntityType::MText(Box::new(m))).unwrap();
     }
-    DwgWriter::write_to_file(&src, &doc).unwrap();
+    if ext == "dwg" {
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+    } else {
+        DxfWriter::new(&doc).write_to_file(&src).unwrap();
+    }
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_maiyulao-cad"));
     for (key, _) in std::env::vars_os() {
@@ -100,26 +110,47 @@ fn cli_query_keeps_text_after_escaped_backslash() {
         .current_dir(dir.path())
         .output()
         .expect("run maiyulao-cad query");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{ext}: {}", String::from_utf8_lossy(&out.stderr));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("query json");
     let ents = v["entities"].as_array().expect("entities");
-    assert_eq!(ents.len(), CASES.len(), "{v}");
-    let mut dwg_failures = Vec::new();
+    assert_eq!(ents.len(), CASES.len(), "{ext}: {v}");
+    let mut failures = Vec::new();
     for e in ents {
         let (lo, hi) = (e["bbox"][1].as_f64().expect("bbox"), e["bbox"][3].as_f64().expect("bbox"));
         let i = ((lo + hi) / 2.0 / 20.0).round() as usize;
         let (raw, expected) = CASES[i];
-        // Upstream daugf2527/acadrust bit_reader.rs:1811 (`decode_mif`) decodes `\M+` globally on
-        // R2007+ DWG strings before cadpeek sees MText.value, so `\\M+5B0A1` arrives as `\啊`.
-        // Keep that case tracked separately rather than weakening any other DWG assertion.
+        // 上游 daugf2527/acadrust 读 R2007+ DWG（bit_reader.rs `decode_mif`）和各版本 DXF
+        // （text_reader.rs / binary_reader.rs `decode_legacy_escapes_in`）时整串解 `\M+`，
+        // `\\M+5B0A1` 在 cadpeek 拿到 MText.value 之前已是 `\啊`；单独用 #[ignore] 跟踪，
+        // 不放宽其他断言。
         if raw.contains(r"\\M+") {
             continue;
         }
         if e["text"].as_str() != Some(expected) || e["degraded"] == serde_json::Value::Bool(true) {
-            dwg_failures.push(format!("{raw:?}: got {:?}, want {expected:?} ({e})", e["text"]));
+            failures.push(format!("{raw:?}: got {:?}, want {expected:?} ({e})", e["text"]));
         }
     }
-    assert!(dwg_failures.is_empty(), "DWG CLI failures:\n{}", dwg_failures.join("\n"));
+    failures
+}
+
+/// CLI 黑盒：R2018 DWG 里的 MTEXT 经 `query --json` 读出时，转义反斜杠后的文字一个都不丢。
+#[cfg(feature = "cli")]
+#[test]
+fn cli_query_keeps_text_after_escaped_backslash() {
+    let failures = cli_query_cases("dwg", acadrust::DxfVersion::AC1032);
+    assert!(failures.is_empty(), "DWG CLI failures:\n{}", failures.join("\n"));
+}
+
+/// CLI 黑盒：R2007+ DXF 是 UTF-8 文本，读取时不整串解 CIF `\U+`，所以 `\\U+XXXX` 原样到达
+/// MTEXT 分词，结果与 DWG 相同。pre-R2007 DXF/DWG 由上游按 AutoCAD 传输语义整串解 `\U+`，
+/// `C:\\U+0041` 进 cadpeek 前已是 `C:\A`，不在 #1032 的覆盖范围内。
+#[cfg(feature = "cli")]
+#[test]
+fn cli_query_keeps_text_after_escaped_backslash_in_r2007_dxf() {
+    for version in [acadrust::DxfVersion::AC1021, acadrust::DxfVersion::AC1032] {
+        let failures = cli_query_cases("dxf", version);
+        assert!(failures.is_empty(), "DXF {version:?} CLI failures:\n{}", failures.join("\n"));
+    }
 }
 
 /// Blocked upstream in `daugf2527/acadrust` (`bit_reader.rs:1811` `decode_mif`,

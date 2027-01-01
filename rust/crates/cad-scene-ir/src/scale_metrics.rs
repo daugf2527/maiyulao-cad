@@ -423,7 +423,10 @@ pub fn effective_dim(
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let override_raw = decode_ctx.decode_text(&base.text, "").trim().to_string();
     let override_clean = decode_ctx.strip_mtext(&base.text, "").trim().to_string();
-    let has_assoc = override_raw.contains("<>") || override_clean.contains("<>");
+    // `<>` is the measurement token as typed in the stored text or as the MTEXT shows it. The
+    // plain-string decode in `override_raw` reads `\\U+003C>` (an escaped backslash, then text)
+    // as `\<>`, so it never decides association.
+    let has_assoc = base.text.contains("<>") || override_clean.contains("<>");
     let is_explicit_override = !override_clean.is_empty() && !has_assoc;
 
     let mut blk_shown = String::new();
@@ -1959,4 +1962,38 @@ pub struct DynamicFieldItem {
     pub value: String,
     #[serde(default)]
     pub referenced_handles: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::{Dimension, DimensionLinear};
+    use acadrust::types::Vector3;
+
+    fn linear_with_text(text: &str) -> (CadDocument, Dimension) {
+        let mut dim = DimensionLinear::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(80.0, 0.0, 0.0));
+        dim.base.definition_point = Vector3::new(80.0, -15.0, 0.0);
+        dim.base.text_middle_point = Vector3::new(40.0, -15.0, 0.0);
+        dim.base.text = text.to_string();
+        (CadDocument::new(), Dimension::Linear(dim))
+    }
+
+    /// `<>` typed in the override, or shown by its MTEXT, keeps the dimension associative; an
+    /// escaped backslash followed by the text `U+003C>` is a literal override (#1032).
+    #[test]
+    fn override_association_reads_the_token_as_typed_or_shown() {
+        for (text, associative) in [
+            ("<>", true),
+            ("<> mm", true),
+            (r"{\H2x;<>}", true),
+            (r"\\<>", true),
+            (r"\U+003C>", true),
+            (r"\\U+003C>", false),
+            ("R5", false),
+        ] {
+            let (doc, dim) = linear_with_text(text);
+            let eff = effective_dim(&doc, &dim, 1.0);
+            assert_eq!(eff.is_explicit_override, !associative, "{text:?}: {eff:?}");
+        }
+    }
 }

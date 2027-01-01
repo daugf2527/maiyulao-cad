@@ -302,18 +302,127 @@ pub fn decode_mtext_mif_escape_at(chars: &[char]) -> Option<(String, usize)> {
 }
 
 /// Append a character a `\U+` / `\M+` escape decoded to as MTEXT text: it is a literal, so a
-/// backslash or a brace is written escaped and never starts a format code or a group, and a line
-/// feed is the paragraph break it stands for.
+/// backslash or a brace is written escaped and never starts a format code or a group, a percent
+/// sign is held so it never pairs into a `%%` code, and a line feed is the paragraph break it
+/// stands for.
 fn push_decoded_mtext_char(out: &mut String, ch: char) {
     match ch {
         '\\' | '{' | '}' => {
             out.push('\\');
             out.push(ch);
         }
+        '%' => out.push(HELD_PERCENT),
         '\n' => out.push_str("\\P"),
         '\r' => {}
         _ => out.push(ch),
     }
+}
+
+// Stand-ins, from the noncharacters Unicode keeps for internal use, for a literal that a parser
+// downstream would otherwise read as syntax. The preprocessor writes them and the parse restores
+// them, so none reaches a caller.
+
+/// A caret that is text while `acadrust` parses (see [`parse_mtext_keeping_carets`]).
+const HELD_CARET: char = '\u{FDD0}';
+/// A percent sign a `\U+` / `\M+` escape decoded to. `%%d`, `%%c`, `%%p` and `%%nnn` are typed
+/// codes; an escaped `%` is a literal and never pairs into one, as in TEXT, which decodes `%%`
+/// before its escapes. Restored after the span decoder has run.
+const HELD_PERCENT: char = '\u{FDD6}';
+/// Stacked text `\S...;`: a literal `;` (which would end it) or `/`, `#`, `^`, `~` (which would
+/// split it), written by an escape (`\;`, `\/`, `\#`, `\^`, `\~`, `\U+003B`, ...). `acadrust`
+/// reads the stack up to the first `;` and splits at the first separator, escaped or not.
+const HELD_STACK_LITERALS: [(char, char); 5] = [
+    ('\u{FDD1}', ';'),
+    ('\u{FDD2}', '/'),
+    ('\u{FDD3}', '#'),
+    ('\u{FDD4}', '^'),
+    ('\u{FDD5}', '~'),
+];
+
+/// The stand-in for `ch` inside stacked text, when `ch` is a stack terminator or separator.
+fn held_stack_literal(ch: char) -> Option<char> {
+    HELD_STACK_LITERALS
+        .iter()
+        .find(|(_, literal)| *literal == ch)
+        .map(|(held, _)| *held)
+}
+
+/// Whether `ch` is a stand-in [`parse_mtext_keeping_carets`] restores.
+fn is_held_parse_literal(ch: char) -> bool {
+    ch == HELD_CARET || HELD_STACK_LITERALS.iter().any(|(held, _)| *held == ch)
+}
+
+/// Restore the caret and stacked-text stand-ins in parsed text.
+fn restore_held_parse_literals(text: &mut String) {
+    if text.contains(is_held_parse_literal) {
+        *text = text
+            .chars()
+            .map(|ch| match ch {
+                HELD_CARET => '^',
+                _ => HELD_STACK_LITERALS
+                    .iter()
+                    .find(|(held, _)| *held == ch)
+                    .map_or(ch, |(_, literal)| *literal),
+            })
+            .collect();
+    }
+}
+
+/// Restore the held percent sign in text the span decoder has already read.
+fn restore_held_percent(text: String) -> String {
+    if text.contains(HELD_PERCENT) {
+        text.replace(HELD_PERCENT, "%")
+    } else {
+        text
+    }
+}
+
+/// Copy the value of stacked text `\S...;` that starts at `chars[start]` (just after `\S`), with
+/// its escapes resolved to literals: returns the value, the index after it, and whether a `;`
+/// ended it (without one `acadrust` reads to the end of the string, and so does this).
+///
+/// `acadrust` takes the value verbatim up to the first `;` and splits it at the first `/`, `#`,
+/// `^` or `~`. An escaped `\;` does not end the value and an escaped separator does not split it
+/// (ezdxf reads stacked text this way); `\\`, `\{` and `\}` are the literal character. A `\U+`
+/// / `\M+` escape decodes to a literal the same way. Any other backslash stays as it is.
+fn copy_mtext_stack_value(chars: &[char], start: usize) -> (String, usize, bool) {
+    let mut value = String::new();
+    let push_literal = |value: &mut String, ch: char| match ch {
+        '%' => value.push(HELD_PERCENT),
+        '\r' | '\n' => value.push(' '),
+        _ => value.push(held_stack_literal(ch).unwrap_or(ch)),
+    };
+    let mut j = start;
+    while let Some(&c) = chars.get(j) {
+        if c == ';' {
+            return (value, j + 1, true);
+        }
+        if c == '\\' {
+            match chars.get(j + 1) {
+                Some(&nx @ (';' | '/' | '#' | '^' | '~' | '\\' | '{' | '}')) => {
+                    push_literal(&mut value, nx);
+                    j += 2;
+                    continue;
+                }
+                Some('U' | 'u' | 'M' | 'm') if chars.get(j + 2) == Some(&'+') => {
+                    if let Some((ch, used)) = decode_mtext_unicode_escape_at(&chars[j..]) {
+                        push_literal(&mut value, ch);
+                        j += used;
+                        continue;
+                    }
+                    if let Some((text, used)) = decode_mtext_mif_escape_at(&chars[j..]) {
+                        text.chars().for_each(|ch| push_literal(&mut value, ch));
+                        j += used;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        value.push(c);
+        j += 1;
+    }
+    (value, j, false)
 }
 
 /// Pure syntax-level single-pass MTEXT pre-adapter before `acadrust::entities::mtext_format::parse_mtext`:
@@ -328,6 +437,9 @@ fn push_decoded_mtext_char(out: &mut String, ch: char) {
 ///    (AutoCAD and ezdxf read `C:\\U+0041` as `C:\U+0041`). The decoded character is written as a
 ///    literal (`\U+005C` is a backslash, never the start of a code), so nothing after this stage may
 ///    decode escapes again: span text from the parser is final text.
+/// 6. Copies stacked text `\S...;` with its escapes resolved, so a literal `;` (`\;`, `\U+003B`)
+///    never ends the stack early and a literal `/`, `#`, `^`, `~` never splits it
+///    (`\S1\U+003B2^3;` stacks `1;2` over `3`).
 pub fn preprocess_mtext_syntax(raw: &str) -> String {
     let chars: Vec<char> = raw.chars().collect();
     let n = chars.len();
@@ -357,6 +469,17 @@ pub fn preprocess_mtext_syntax(raw: &str) -> String {
                 'X' => {
                     pre.push_str("\\P");
                     i += 2;
+                    continue;
+                }
+                'S' | 's' => {
+                    let (value, next, terminated) = copy_mtext_stack_value(&chars, i + 2);
+                    pre.push('\\');
+                    pre.push(nx);
+                    pre.push_str(&value);
+                    if terminated {
+                        pre.push(';');
+                    }
+                    i = next;
                     continue;
                 }
                 'U' | 'u' | 'M' | 'm' if chars.get(i + 2) == Some(&'+') => {
@@ -442,6 +565,10 @@ pub fn preprocess_mtext_syntax(raw: &str) -> String {
 /// which decodes the escapes token by token and exactly once. Decoding the whole string first, as a
 /// plain string, turned the `U+0041` after an escaped backslash into a format code `\A` that
 /// swallowed the text after it (#1032).
+///
+/// `legacy_encoding` is no longer read. It stays in the signature only so existing callers
+/// (`parse_mtext_spans_with_*`, `cad_scene_ir::decode_ctx`) keep compiling; new code should call
+/// [`preprocess_mtext_syntax`].
 pub fn preprocess_mtext_for_acadrust(raw: &str, legacy_encoding: LegacyEncoding) -> String {
     let _ = legacy_encoding;
     preprocess_mtext_syntax(raw)
@@ -524,18 +651,35 @@ pub fn format_stacking_text(
     )
 }
 
-/// Stands for a caret that is text while `acadrust` parses. Unicode keeps it for internal use.
-const HELD_CARET: char = '\u{FDD0}';
-
 /// Parse MTEXT content and keep a stored `^I`, `^J` or `^M` as text.
 ///
 /// Only a DXF file writes control characters with a caret, and its reader has decoded them.
 /// `acadrust` would decode the pair once more. In stacked text, `\S...^...;`, the caret separates
 /// the two parts, and a font name is not text.
+///
+/// It also restores the stacked-text stand-ins [`preprocess_mtext_syntax`] writes for an escaped
+/// `;`, `/`, `#`, `^` or `~`, in span text and in both halves of a stack.
 pub fn parse_mtext_keeping_carets(raw: &str) -> MTextDocument {
-    if !["^I", "^J", "^M"].iter().any(|pair| raw.contains(pair)) {
-        return parse_mtext(raw, false);
+    let has_carets = ["^I", "^J", "^M"].iter().any(|pair| raw.contains(pair));
+    let mut doc = if has_carets {
+        parse_mtext(&hold_carets(raw), false)
+    } else {
+        parse_mtext(raw, false)
+    };
+    if has_carets || raw.contains(is_held_parse_literal) {
+        for span in doc.paragraphs.iter_mut().flat_map(|p| &mut p.spans) {
+            restore_held_parse_literals(&mut span.text);
+            if let Some(stack) = &mut span.stacking {
+                restore_held_parse_literals(&mut stack.numerator);
+                restore_held_parse_literals(&mut stack.denominator);
+            }
+        }
     }
+    doc
+}
+
+/// `raw` with each stored `^I`, `^J` or `^M` caret outside a code value held as [`HELD_CARET`].
+fn hold_carets(raw: &str) -> String {
     let mut held = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     let mut in_value = false;
@@ -554,20 +698,7 @@ pub fn parse_mtext_keeping_carets(raw: &str) -> MTextDocument {
             }
         }
     }
-    let restore = |text: &mut String| {
-        if text.contains(HELD_CARET) {
-            *text = text.replace(HELD_CARET, "^");
-        }
-    };
-    let mut doc = parse_mtext(&held, false);
-    for span in doc.paragraphs.iter_mut().flat_map(|p| &mut p.spans) {
-        restore(&mut span.text);
-        if let Some(stack) = &mut span.stacking {
-            restore(&mut stack.numerator);
-            restore(&mut stack.denominator);
-        }
-    }
-    doc
+    held
 }
 
 /// Parse AutoCAD MTEXT into structured paragraphs/spans, applying `decode_span(piece, effective_font)`
@@ -576,7 +707,8 @@ pub fn parse_mtext_keeping_carets(raw: &str) -> MTextDocument {
 /// The MTEXT escapes (`\\`, `\{`, `\}`, `\U+XXXX`, `\M+nXXXX`) are all resolved before
 /// `decode_span` runs, so a piece is literal text: a backslash in it is a character the drawing
 /// shows. `decode_span` may map fonts, `%%` codes or private glyphs, but must not decode `\U+` /
-/// `\M+` again, or `C:\\U+0041` would read `C:A` (#1032).
+/// `\M+` again, or `C:\\U+0041` would read `C:A` (#1032). A percent sign an escape decoded to
+/// reaches `decode_span` held, so `\U+0025\U+0025d` reads `%%d` rather than `°`.
 pub fn parse_mtext_spans_with_mappers(
     raw: &str,
     default_font: &str,
@@ -601,8 +733,8 @@ pub fn parse_mtext_spans_with_mappers(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(default_font);
             if let Some(ref st) = span.stacking {
-                let nt_raw = decode_span(&st.numerator, eff_font);
-                let dt_raw = decode_span(&st.denominator, eff_font);
+                let nt_raw = restore_held_percent(decode_span(&st.numerator, eff_font));
+                let dt_raw = restore_held_percent(decode_span(&st.denominator, eff_font));
                 let cleaned =
                     format_stacking_text_with_mappers(st.stacking_type, &nt_raw, &dt_raw, mappers);
                 span.text = if previous_digit
@@ -613,7 +745,7 @@ pub fn parse_mtext_spans_with_mappers(
                     cleaned
                 };
             } else {
-                span.text = decode_span(&span.text, eff_font);
+                span.text = restore_held_percent(decode_span(&span.text, eff_font));
             }
             if let Some(ch) = span.text.chars().next_back() {
                 previous_digit = ch.is_ascii_digit();
@@ -936,6 +1068,54 @@ mod tests {
         let pair: Vec<char> = r"\U+D83D\U+DE00".chars().collect();
         assert_eq!(decode_mtext_unicode_escape_at(&pair), Some(('\u{1F600}', 14)));
         assert_eq!(decode_mtext_unicode_escape_at(&pair[..7]), None);
+    }
+
+    /// A literal `;`, `/`, `#`, `^` or `~` in stacked text, typed as an escape, neither ends the
+    /// stack nor splits it; an escaped `%` never pairs into a `%%` code.
+    #[test]
+    fn mtext_escaped_literals_keep_stacks_and_percent_codes_whole() {
+        let cases: &[(&str, &str)] = &[
+            // Decoded terminator and separators stay inside the half they were typed in.
+            (r"\S1\U+003B2^3;", "1;2/3"),
+            (r"\S1\U+002F2/3;", "1/2/3"),
+            (r"\S1\U+00232#3;", "1#2/3"),
+            (r"\S1\U+005E2/3;", "1^2/3"),
+            (r"\s1\u+003b2^3;", "1;2/3"),
+            // Escaped terminator and separators, as AutoCAD and ezdxf write them.
+            (r"\S1\;2^3;", "1;2/3"),
+            (r"\S1\/2/3;", "1/2/3"),
+            (r"\S1\#2#3;", "1#2/3"),
+            (r"\Sa\\b/c;", r"a\b/c"),
+            // A stack without its `;` still reads to the end of the string.
+            (r"\S1\U+003B2^3", "1;2/3"),
+            // Plain stacks are unchanged.
+            (r"\S1/4;", "1/4"),
+            (r"\S+0.1^-0.1;", "±0.1"),
+            (r"\S2^;", "²"),
+            (r"x\S1#2;y", "x1/2y"),
+            // Outside a stack the decoded literals are ordinary text.
+            (r"a\U+003Bb\U+005EJc", "a;b^Jc"),
+            // An escaped percent sign is a literal; a typed `%%d` is still the degree sign.
+            (r"\U+0025\U+0025d", "%%d"),
+            (r"\U+0025%d", "%%d"),
+            (r"\S\U+0025\U+0025d/2;", "%%d/2"),
+            (r"%%d", "\u{00B0}"),
+            (r"50%", "50%"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(plain_under_every_code_page(raw), *expected, "{raw:?}");
+        }
+        // No stand-in ever reaches a caller.
+        for (raw, _) in cases {
+            let doc = parse_mtext_spans_with_decoder(raw, "", None, |piece, _| piece.to_string());
+            for span in doc.paragraphs.iter().flat_map(|p| &p.spans) {
+                assert!(
+                    !span.text.contains(|c| is_held_parse_literal(c) || c == HELD_PERCENT),
+                    "{raw:?}: {:?}",
+                    span.text
+                );
+            }
+        }
     }
 
     #[test]
