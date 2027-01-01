@@ -6,20 +6,15 @@
 //! 3. [`Civil3dEnabler`]: AutoCAD Civil 3D (`AECC_*`) TIN surfaces, alignments, profiles, pipes.
 //! 4. [`Map3dEnabler`]: AutoCAD Map 3D (`DMMAP*`, `ADE_OBJECTDATA`, `ACMAP*`) GIS feature entities.
 
-use acadrust::classes::{aec, map3d, toolset_of, Toolset};
+use crate::vertical_classes::is_architecture_name;
+use acadrust::classes::aec;
 use acadrust::classes::aec::arch::ArchKind;
 use acadrust::classes::aec::civil::CivilKind;
 use acadrust::classes::aec::{arch, civil};
+use acadrust::classes::map3d;
 use acadrust::entities::proxy_graphics::{
     CheckedProxyGraphicRecord, CheckedProxyGraphics, ProxyGraphicCommand,
 };
-
-fn is_architecture_name(dxf_name: &str) -> bool {
-    matches!(
-        toolset_of(dxf_name, "", ""),
-        Some(Toolset::Aec | Toolset::Arch | Toolset::Mep)
-    )
-}
 use acadrust::entities::{EntityType, ExtendedEntityData};
 use acadrust::objects::ObjectDataValue;
 use acadrust::CadDocument;
@@ -1475,7 +1470,7 @@ mod tests {
 
         let reg = default_enabler_registry();
 
-        // 1. Civil 3D must NOT be hijacked by AcadArch even though `toolset_of` matches `AEC*`
+        // 1. Civil 3D must NOT be hijacked by AcadArch even though `is_architecture_name` matches `AEC*`
         assert_eq!(
             reg.lookup_all("AECC_TIN_SURFACE", "AeccDbSurfaceTin"),
             vec!["enabler-civil3d"]

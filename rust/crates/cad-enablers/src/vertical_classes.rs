@@ -6,17 +6,23 @@
 //! - Civil 3D (`AECC_*` TIN surfaces, alignments, profiles, corridors, pipe networks, parcels)
 //! - AutoCAD Map 3D (`DMMAP*` / `MAP*` display management and feature-source schemas)
 
-use acadrust::classes::{aec, map3d, toolset_of, Toolset};
+use acadrust::classes::aec;
 use acadrust::classes::aec::{arch, civil};
+use acadrust::classes::map3d;
 use acadrust::entities::{EntityType, ExtendedEntityData};
 use acadrust::objects::ObjectType;
 use acadrust::CadDocument;
 
-fn is_architecture_name(dxf_name: &str) -> bool {
-    matches!(
-        toolset_of(dxf_name, "", ""),
-        Some(Toolset::Aec | Toolset::Arch | Toolset::Mep)
-    )
+/// Whether a DXF class name is of the AEC family: `AEC*`, `AAEC*` or `ABST_*`,
+/// trimmed and case-insensitive.
+///
+/// Broader than `acadrust::classes::toolset_of` on purpose: it also takes the
+/// `AECC_*` (Civil) and `AECIDB*` (Raster) names, so every caller rules Civil
+/// out on its own first. Shared by the class inspection here and
+/// [`crate::enablers_impl::AcadArchEnabler`].
+pub(crate) fn is_architecture_name(dxf_name: &str) -> bool {
+    let upper = dxf_name.trim().to_ascii_uppercase();
+    upper.starts_with("AEC") || upper.starts_with("AAEC") || upper.starts_with("ABST_")
 }
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -647,6 +653,35 @@ pub fn inspect_vertical_classes(doc: &CadDocument) -> VerticalClassesReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_architecture_name_keeps_the_whole_aec_prefix_family() {
+        // Narrower `toolset_of` would call these Raster, Civil and Mep; the
+        // class inspection and the AcadArch enabler still take them as AEC.
+        for name in [
+            "AEC_WALL",
+            "AECS_MEMBER",
+            "AECB_DUCT",
+            "ABST_PIPE",
+            "AAEC_BASE",
+            "AECIDBIMAGEDEF",
+            "AECC_TIN_SURFACE",
+            "AEC_VENDOR_UNKNOWN",
+            "  aec_wall \t",
+            "abst_x",
+        ] {
+            assert!(is_architecture_name(name), "{name:?} is of the AEC family");
+        }
+        for name in ["", "   ", "AE", "ABST", "ABSTX", "TCH_WALL", "ACPP_PIPE", "XAEC_WALL"] {
+            assert!(!is_architecture_name(name), "{name:?} is not of the AEC family");
+        }
+        // Civil is ruled out by the callers, not here.
+        let arch = crate::enablers_impl::AcadArchEnabler;
+        use cad_plugin_api::CustomObjectEnabler;
+        assert!(arch.matches_dxf_class("AECIDBIMAGEDEF", ""));
+        assert!(arch.matches_dxf_class("ABST_PIPE", ""));
+        assert!(!arch.matches_dxf_class("AECC_TIN_SURFACE", ""));
+    }
 
     #[test]
     fn test_stage3_arch_continuous_wall() {
