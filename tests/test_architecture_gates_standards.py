@@ -589,6 +589,62 @@ class TestGovernanceGateP2(unittest.TestCase):
     def test_live_repository_is_consistent(self) -> None:
         self.assertEqual(vag.check_governance(REPO_ROOT), [])
 
+    def test_p2_anti_drift_ratchets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Definitions (incl. multiline/whitespace), comments, and strings must not match.
+            _write(
+                root,
+                "rust/crates/cad-scene-ir/src/geometry_core.rs",
+                "// entity_bbox_rotated_indexed(comment)\n"
+                "let _s = \"entity_bbox_rotated_indexed(str)\";\n"
+                "pub fn\n    entity_bbox_rotated_indexed() {}\n",
+            )
+            _write(
+                root,
+                "rust/crates/cad-kernel/src/request_ctx.rs",
+                "// set_allow_external_xrefs(true)\n"
+                "let _s = \"set_allow_external_xrefs(true)\";\n"
+                "pub fn  set_allow_external_xrefs(allow: bool) { let _ = allow; }\n",
+            )
+            _write(
+                root,
+                "rust/crates/cad-scene-ir/src/scale_consensus.rs",
+                "pub fn infer_sheet_scale() {}\nlet std_scales = [1.0];\n",
+            )
+            self.assertEqual(vag.check_no_new_unlayered_bbox(root, {}), [])
+            self.assertEqual(vag.check_no_new_global_xref(root, {}), [])
+            self.assertEqual(vag.check_no_new_scale_heuristic(root, {}), [])
+
+            _write(
+                root,
+                "rust/cadpeek_rs/src/drift.rs",
+                "fn f() {\n"
+                "    let _ = entity_bbox_rotated_indexed(a);\n"
+                "    set_allow_external_xrefs(true);\n"
+                "}\n"
+                "fn infer_custom_scale() {}\n"
+                "const std_scales: [f64; 1] = [1.0];\n"
+                "static std_scales: [f64; 1] = [1.0];\n"
+                "fn g() { let mut std_scales = [1.0, 2.0]; let _ = std_scales; }\n",
+            )
+            self.assertIn(
+                "[P2-NO-NEW-UNLAYERED-BBOX]",
+                "\n".join(vag.check_no_new_unlayered_bbox(root, {})),
+            )
+            self.assertIn(
+                "[P2-NO-NEW-GLOBAL-XREF]",
+                "\n".join(vag.check_no_new_global_xref(root, {})),
+            )
+            scale_errs = "\n".join(vag.check_no_new_scale_heuristic(root, {}))
+            self.assertIn("[P2-NO-NEW-SCALE-HEURISTIC]", scale_errs)
+            self.assertIn("4 > 0", scale_errs)
+
+            # Live repo must pass with 0 violations.
+            self.assertEqual(vag.check_no_new_unlayered_bbox(REPO_ROOT), [])
+            self.assertEqual(vag.check_no_new_global_xref(REPO_ROOT), [])
+            self.assertEqual(vag.check_no_new_scale_heuristic(REPO_ROOT), [])
+
 
 if __name__ == "__main__":
     unittest.main()
