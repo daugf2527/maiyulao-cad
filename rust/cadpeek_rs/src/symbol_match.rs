@@ -740,6 +740,18 @@ pub(crate) fn match_bbox_in_index(
     match_template_from_geoms_with_budget(index, sb, tpl_segs, tpl_circs, opts, &budget)
 }
 
+/// Center offset, as a fraction of the smaller radius, below which two circles count as
+/// concentric: drafting noise on a ring, not an orientation mark.
+const CONCENTRIC_REL_TOL: f64 = 1e-3;
+
+/// Whether `a` and `b` share a center up to [`CONCENTRIC_REL_TOL`]. The smaller radius is the
+/// yardstick so a real small offset mark inside a large ring still counts as eccentric.
+fn circles_concentric(a: &Circ2, b: &Circ2) -> bool {
+    let distance = (b.c[0] - a.c[0]).hypot(b.c[1] - a.c[1]);
+    let tol = (CONCENTRIC_REL_TOL * a.r.abs().min(b.r.abs())).max(Sim2D::MIN_PAIR_LEN);
+    distance < tol
+}
+
 /// Core geometric template matcher operating on explicit template geometry `(tpl_segs, tpl_circs)`
 /// against a pre-indexed [`SceneGeomIndex`] with an explicit shared lock-free [`MatchWorkBudget`].
 pub(crate) fn match_template_from_geoms_with_budget(
@@ -878,12 +890,14 @@ pub(crate) fn match_template_from_geoms_with_budget(
         // Pick the non-degenerate circle with the largest center-to-anchor lever arm
         // to minimize angular error amplification without a hardcoded diagonal cutoff.
         // Ties keep the earlier (larger-radius) circle.
+        // Centers within drafting noise of the anchor (see `circles_concentric`) carry no
+        // angle; when every circle is such a ring, fall through to the rotation-invariant seed.
         let offset_circle = local_circs
             .iter()
             .skip(1)
             .filter_map(|&c| {
                 let distance = (c.c[0] - anchor_c.c[0]).hypot(c.c[1] - anchor_c.c[1]);
-                (distance.is_finite() && distance >= Sim2D::MIN_PAIR_LEN)
+                (distance.is_finite() && !circles_concentric(&anchor_c, &c))
                     .then_some((c, distance))
             })
             .fold(None::<(Circ2, f64)>, |best, (c, d)| match best {
@@ -944,6 +958,11 @@ pub(crate) fn match_template_from_geoms_with_budget(
                     }
                     let dc1 = all_circs[node.data];
                     if (dc1.r - c1.r * s).abs() > c1.r * s * 0.12 {
+                        continue;
+                    }
+                    // A ring sharing `dc`'s center (including `dc` itself) cannot stand in for
+                    // the template's eccentric circle and would only give a degenerate pair.
+                    if circles_concentric(dc, &dc1) {
                         continue;
                     }
                     for &mir in mirror_modes {
@@ -1459,6 +1478,20 @@ mod tests {
         doc.add_entity(EntityType::Circle(c)).unwrap();
     }
 
+    /// Tolerant comparisons for match outputs that go through trig and scoring.
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1e-6
+    }
+
+    fn near_deg(a: f64, b: f64) -> bool {
+        let d = (a - b).rem_euclid(360.);
+        d.min(360. - d) <= 1e-6
+    }
+
+    fn near_pt(a: [f64; 2], b: [f64; 2]) -> bool {
+        near(a[0], b[0]) && near(a[1], b[1])
+    }
+
     #[test]
     fn circle_template_uses_an_offset_center_beyond_concentric_rings() {
         for offset in [true, false] {
@@ -1483,10 +1516,10 @@ mod tests {
             assert!(!result.truncated);
             if offset {
                 assert!(result.matches.iter().any(|m| {
-                    m.center == [200., 12.] && m.rotation_deg == 90. && m.score == 1.
-                }));
+                    near_pt(m.center, [200., 12.]) && near_deg(m.rotation_deg, 90.) && near(m.score, 1.)
+                }), "{:?}", result.matches);
             } else {
-                assert!(result.matches.iter().all(|m| m.rotation_deg == 0.));
+                assert!(result.matches.iter().all(|m| near_deg(m.rotation_deg, 0.)), "{:?}", result.matches);
             }
         }
     }
@@ -1514,8 +1547,52 @@ mod tests {
         assert_eq!(result.total_matches, 3, "{:?}", result.matches);
         assert!(!result.truncated);
         assert!(result.matches.iter().any(|m| {
-            m.center == [200., 12.] && m.rotation_deg == 90. && m.score >= 0.99
+            near_pt(m.center, [200., 12.]) && near_deg(m.rotation_deg, 90.) && m.score >= 0.99
         }), "{:?}", result.matches);
+    }
+
+    #[test]
+    fn circle_template_of_near_concentric_rings_stays_rotation_invariant() {
+        // Template rings drift 1e-5 apart with no real offset mark; one instance is exactly
+        // concentric and one drifts 1e-3 the other way. None of these offsets carries an angle,
+        // so every instance must come from the rotation-invariant seed instead of a circle pair.
+        let mut doc = CadDocument::new();
+        for (x, dx, dy) in [(0., 1e-5, 0.), (100., 0., 0.), (200., 0., 1e-3)] {
+            for (cx, cy, radius) in [(x, 0., 10.), (x + dx, dy, 9.)] {
+                let ring = Circle::from_coords(cx, cy, 0., radius);
+                doc.add_entity(EntityType::Circle(ring)).unwrap();
+            }
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let result = match_symbol_in_ir(
+            &ir, [-11., -11., 11., 11.], 0.99, false, false, &[], 0,
+        ).unwrap();
+        assert_eq!(result.total_matches, 3, "{:?}", result.matches);
+        assert!(!result.truncated);
+        for x in [0., 100., 200.] {
+            assert!(
+                result.matches.iter().any(|m| (m.center[0] - x).abs() < 0.01 && m.center[1].abs() < 0.01),
+                "{x}: {:?}",
+                result.matches
+            );
+        }
+    }
+
+    #[test]
+    fn concentric_tolerance_scales_with_the_smaller_radius() {
+        let circle = |x: f64, r: f64| Circ2 { c: [x, 0.], r, entity_idx: None, in_block: false };
+        // Drafting noise on a ring: 1e-5 and 1e-3 against r9.
+        assert!(circles_concentric(&circle(0., 10.), &circle(1e-5, 9.)));
+        assert!(circles_concentric(&circle(0., 10.), &circle(1e-3, 9.)));
+        // A real 0.5 offset mark of r5 inside an r1000 ring is eccentric.
+        assert!(!circles_concentric(&circle(0., 1000.), &circle(0.5, 5.)));
+        // Around the boundary of 1e-3 of the smaller radius (9e-3 for r9).
+        assert!(!circles_concentric(&circle(0., 10.), &circle(9.1e-3, 9.)));
+        assert!(circles_concentric(&circle(0., 10.), &circle(8.9e-3, 9.)));
+        // Degenerate radii fall back to the absolute pair floor.
+        assert!(circles_concentric(&circle(0., 0.), &circle(0., 0.)));
+        assert!(!circles_concentric(&circle(0., 0.), &circle(1e-6, 0.)));
     }
 
     #[test]
@@ -1551,7 +1628,7 @@ mod tests {
             result
                 .matches
                 .iter()
-                .any(|m| (m.center[0] - 3000.).abs() < 1.0 && m.rotation_deg == 90. && m.score >= 0.99),
+                .any(|m| (m.center[0] - 3000.).abs() < 1.0 && near_deg(m.rotation_deg, 90.) && m.score >= 0.99),
             "{:?}",
             result.matches
         );
