@@ -222,8 +222,8 @@ impl Replay {
                 ()
             }
             "trace.step" if d["stage"].is_string() => (),
-            "trace.end" if d["ok"].is_boolean() || d["ok"].is_null() => {
-                request.outcome = TraceOutcome::from_json(&d["ok"]);
+            "trace.end" if d.get("ok").is_some_and(|v| v.is_boolean() || v.is_null()) => {
+                request.outcome = d.get("ok").and_then(TraceOutcome::from_json);
                 if let Some(stages) = d["trace_entity_suppressed_by_stage"].as_object() {
                     for (stage, count) in stages {
                         let count = count
@@ -678,6 +678,17 @@ mod tests {
         let all = replay(f.path(), None, None, 0, 10)?;
         assert_eq!(all["complete"], false);
         assert_eq!(all["incomplete_traces"], 1);
+
+        // Missing `ok` key must be rejected as malformed, never silently coerced to Unset.
+        let mut missing_ok = NamedTempFile::new()?;
+        write!(
+            missing_ok,
+            "{}{}",
+            begin(A),
+            row(A, 2, "trace.end", json!({"error_code": "RUNTIME_ERROR"}))
+        )?;
+        let err = replay(missing_ok.path(), None, None, 0, 10).expect_err("missing ok key");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         Ok(())
     }
 }

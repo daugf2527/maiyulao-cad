@@ -263,16 +263,10 @@ fn serve_connection(
             app,
             limits,
         };
-        let (req_path, _) = head.path_and_query();
-        let req_is_api = is_api_path(req_path);
-        // Keep the span open through `write_http_response` so disconnects and write failures
-        // are captured as failed server outcomes.
-        let trace = if req_is_api && cad_runtime::cad_trace::is_enabled() {
-            cad_runtime::cad_trace::IdentityTrace::begin("web", routes::trace_verb(req_path))
-        } else {
-            None
-        };
-        let resp = process_single_request(&mut ctx, &head, trace.is_some());
+        // `process_single_request` begins the request span only after authorization passes,
+        // and returns it so the span stays open through `write_http_response` to capture
+        // disconnects and write failures as failed server outcomes.
+        let (resp, trace) = process_single_request(&mut ctx, &head);
         let close = resp.close_connection || head.wants_close() || shutdown_flag.load(Ordering::Acquire);
         let final_resp = HttpResponse {
             close_connection: close,
@@ -299,8 +293,7 @@ fn serve_connection(
 fn process_single_request(
     ctx: &mut ConnCtx<'_>,
     head: &ParsedHead,
-    traced: bool,
-) -> HttpResponse {
+) -> (HttpResponse, Option<cad_runtime::cad_trace::IdentityTrace>) {
     let (path, _) = head.path_and_query();
     let is_api = is_api_path(path);
     let caller = CallerMeta {
@@ -317,16 +310,25 @@ fn process_single_request(
         ctx.app.guard.is_asset_allowed(caller)
     };
     if !guard_ok {
-        return HttpResponse::error(
-            &WebError::forbidden("Only the local page can use this server."),
-            true,
+        return (
+            HttpResponse::error(
+                &WebError::forbidden("Only the local page can use this server."),
+                true,
+            ),
+            None,
         );
     }
 
+    let trace = if is_api && cad_runtime::cad_trace::is_enabled() {
+        cad_runtime::cad_trace::IdentityTrace::begin("web", routes::trace_verb(path))
+    } else {
+        None
+    };
     let response = dispatch_authorized(ctx, head, is_api);
-    if traced && response.status >= 400 {
-        // OpenTelemetry HTTP server spans: 5xx is Error (`ok=false`), while 4xx is Unset
-        // (`ok=null`) and keeps the stable error code as the outcome note.
+    if trace.is_some() && response.status >= 400 {
+        // Legacy `ok: true` is kept for 2xx/3xx wire compatibility. For failures, 5xx (and
+        // response write errors in `serve_connection`) record `ok=false`, while authorized 4xx
+        // records `ok=null` (OTel server span `Unset`) with the stable error code.
         let code = response_error_code(&response);
         let code = code.as_deref().unwrap_or("HTTP_ERROR");
         if response.status >= 500 {
@@ -335,7 +337,7 @@ fn process_single_request(
             cad_runtime::cad_trace::mark_outcome_unset(code);
         }
     }
-    response
+    (response, trace)
 }
 
 /// Stable `code` of a JSON error body, such as `NOT_FOUND` or `SERVER_ERROR`. Anything else
