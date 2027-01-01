@@ -406,3 +406,44 @@ return {
   offset: refused({offset: 0}),
 };
 "#;
+
+#[test]
+fn measure_instances_pages_the_selected_layout_on_both_script_entry_points() {
+    let got = eval_plan(
+        r#"
+const opts = {instances:true, block:"DOOR", limit:1};
+const first = cad.measure("plan.dxf", opts);
+const second = doc.measure({...opts, layout:"Model", offset:1});
+const missing = doc.measure({instances:true, block:"ABSENT"});
+const window = cad.measure("plan.dxf", {instances:true, bbox:[4900,-100,6000,1000]});
+return [
+  [first.ok, second.ok, missing.ok],
+  [typeof first.doc_id, first.doc_id === second.doc_id, missing.doc_id === first.doc_id],
+  [typeof first.snapshot_version, first.snapshot_version === doc.query({instances:true}).snapshot_version,
+   second.snapshot_version === first.snapshot_version, missing.snapshot_version === first.snapshot_version],
+  [first.active_layout, first.total, first.returned, first.truncated, first.next_offset],
+  [first.layout_selection_reason, first.overlapping_block_duplicates_count,
+   "dynamic_bom_variants" in first, "dynamic_bom_variants" in missing],
+  [second.total, second.offset, second.returned, second.truncated, second.instances[0].x],
+  [missing.total, missing.instances.length],
+  [window.total, window.instances[0].x],
+  doc.measure().total_inserts
+];
+"#,
+    )
+    .expect("measure instances");
+    assert_eq!(
+        got,
+        json!([
+            [true, true, true],
+            ["string", true, true],
+            ["string", true, true, true],
+            ["Model", 2, 1, true, 1],
+            ["measure_defaults_to_model_space", 0, false, false],
+            [2, 1, 1, false, 5000],
+            [0, 0],
+            [1, 5000],
+            3
+        ])
+    );
+}

@@ -57,7 +57,7 @@ To add a language, copy `en.ts`, translate it, add it to `src/i18n/languages.ts`
 |---|---|
 | `shared/` | Types and small maths that both the page and the helper use |
 | `server/` | The helper: it runs the CLI and answers `/api`. `routes/` only reads the request and calls the other folders. `editing/` makes every change to a drawing |
-| `server/assistant/` | The chat with an AI. `adapter.ts` is the shape that every AI program has, and `claude/` is the first one. Its tools are in `tools.ts`. Each answer goes on in a copy of the AI's memory (`memory.ts`), so the person can go back to an earlier question. Code from Kinemate keeps its Apache-2.0 notice |
+| `server/assistant/` | The chat with an AI. `adapter.ts` is the shape that every AI program has, and `claude/` is the first one. Its tools are in `tools.ts`. `show.ts` finds what the AI points at, and `src/features/workspace/useShow.ts` goes there without taking the view from the person. Each answer goes on in a copy of the AI's memory (`memory.ts`), so the person can go back to an earlier question. Code from Kinemate keeps its Apache-2.0 notice |
 | `src/features/<name>/` | One folder for each feature, with its parts, hooks and tests |
 | `src/features/viewer/` | Everything drawn on or done to the drawing: `canvas/`, `points/`, `selection/`, `notes/` |
 | `src/features/commands/` | The running command, the keyboard and the command line. A new command starts in `src/lib/commands.ts`. The first drawing commands are in `draft.ts`. Every other command is written as the questions it asks: those that change objects in `changes/`, and those that draw in `objects/`. Write new ones that way. Its button is one line in `src/features/viewer/tools.ts` |

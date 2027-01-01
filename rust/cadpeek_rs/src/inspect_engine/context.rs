@@ -243,6 +243,9 @@ pub(crate) struct ExtractionAccum {
     pub box_is_text: Vec<bool>,
     pub minsert_cells_truncated: usize,
     pub table_non_finite_bbox_count: usize,
+    /// Dangling `INSERT` references of every walk whose content reaches the output (the active
+    /// layout, plus PaperSpace layouts merged by hybrid inspect); published once in diagnostics.
+    pub unresolved_blocks: cad_kernel::expander::UnresolvedBlocks,
     pub entity_rows: Vec<EntityRow>,
     pub entity_rows_total: usize,
     pub geom_anchors: Vec<GeomAnchorEntry>,
@@ -273,10 +276,25 @@ impl ExtractionAccum {
             box_is_text: Vec::with_capacity(ent_count),
             minsert_cells_truncated: 0,
             table_non_finite_bbox_count: 0,
+            unresolved_blocks: Default::default(),
             entity_rows: Vec::with_capacity(if retain_rows { ent_count } else { 0 }),
             entity_rows_total: 0,
             geom_anchors: Vec::with_capacity(ent_count.min(8192)),
             spline_error_counts: BTreeMap::new(),
         }
+    }
+
+    /// Publish the merged dangling-`INSERT` diagnostics (reference count + bounded name samples)
+    /// into the warning maps and return the matching degraded reason, if any.
+    pub(crate) fn publish_unresolved_blocks(&mut self) -> Option<String> {
+        const KEY: &str = "unresolved_block_refs";
+        let count = self.unresolved_blocks.count;
+        if count == 0 {
+            return None;
+        }
+        self.warning_counts.insert(KEY.to_string(), count);
+        self.warning_samples
+            .insert(KEY.to_string(), self.unresolved_blocks.names.clone());
+        Some(crate::DegradedReasonKind::UnresolvedBlockRefs.format_with_count(count))
     }
 }

@@ -20,7 +20,8 @@ use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, Color, EntityType, Handle, Layer};
 use cad_scene_ir::decode_ctx::DocDecodeCtx;
 use cad_scene_ir::geometry_core::{
-    attribute_corners_2d, dimension_bounds_2d, leaf_entity_bbox_mat4_scaled, TextSource,
+    attribute_corners_2d, block_multileader_bounds, dimension_bounds_2d,
+    leaf_entity_bbox_mat4_scaled, TextSource,
 };
 use cad_scene_ir::scene_ir::{build_xclip_index, ActiveClip, XClipIndex, XClipPoly};
 use cad_scene_ir::transform::Mat4;
@@ -338,7 +339,7 @@ fn add_attribute_extents(
     depth: usize,
 ) {
     for att in &ins.attributes {
-        let hidden = ctx.layer_states.is_some() && att.common.invisible;
+        let hidden = !cad_kernel::attrib_display_visible(att, ctx.doc.header.attribute_visibility);
         if hidden || layer_effect_for_extents(&att.common.layer, ctx, depth + 1).1 {
             continue;
         }
@@ -389,10 +390,72 @@ fn visit_extent_entity(
     if !matches!(ent, EntityType::Point(_)) {
         acc.any_non_point = true;
     }
-    if let Some(b) = clipped_leaf_extent(ent, world, is_identity, ctx).map_err(|e| e.to_string())? {
+    if let EntityType::AttributeDefinition(def) = ent {
+        // A cached block also uses the identity matrix. Only depth distinguishes
+        // its empty constant defaults and variable templates from standalone tags.
+        if depth > 0 && cad_scene_ir::scene_ir::attdef_instance_value(def).is_none() {
+            return Ok(());
+        }
+    }
+    let bounds = visible_leaf_extent(ent, world, is_identity, ctx, acc, depth);
+    if let Some(b) = bounds.map_err(|e| e.to_string())? {
         union_bbox(&mut acc.bbox, b);
     }
     Ok(())
+}
+
+/// A block MULTILEADER frames its content through this walk; any other leaf frames itself.
+/// Either is cut by the active clips.
+fn visible_leaf_extent(
+    ent: &EntityType,
+    world: &Mat4,
+    is_identity: bool,
+    ctx: &mut ExtentsCtx<'_>,
+    acc: &mut BlockExtent,
+    depth: usize,
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
+    let doc = ctx.doc;
+    match cad_scene_ir::entity_geom::leader::placed_block_leader(doc, ent) {
+        Some((ml, content)) => Ok(block_leader_extent(ml, content, world, ctx, acc, depth)?
+            .and_then(|b| ctx.clips.iter().try_fold(b, |b, clip| clip.clamp_box(b)))),
+        None => clipped_leaf_extent(ent, world, is_identity, ctx),
+    }
+}
+
+/// Frame of a block MULTILEADER placed by `world`. Its content block is measured by this walk,
+/// like the block of an INSERT: with the walk's layer states, the XCLIPs of inserts nested in
+/// it, and the shared block memo. Layer "0" of the content follows the leader, which is shown.
+/// A content block that cannot be expanded (a cycle, the depth limit, an XREF) leaves the
+/// leader lines alone, as the scene measure does.
+fn block_leader_extent(
+    ml: &acadrust::entities::MultiLeader,
+    content: &str,
+    world: &Mat4,
+    ctx: &mut ExtentsCtx<'_>,
+    acc: &mut BlockExtent,
+    depth: usize,
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
+    let expandable = cad_kernel::check_block_expand(depth, content, &ctx.stack)
+        == cad_kernel::BlockExpandGuard::Allow;
+    let record = cad_kernel::resolve_block_record(ctx.doc, content)
+        .filter(|br| expandable && !crate::fidelity_ext::is_xref_block(br));
+    let mut content_box = None;
+    if let Some(br) = record {
+        let outer = std::mem::replace(&mut ctx.zero_hidden, false);
+        let local = get_or_compute_block_extent(br, &content.to_ascii_lowercase(), ctx, depth);
+        ctx.zero_hidden = outer;
+        let local = local?;
+        if depth.saturating_add(1).saturating_add(local.max_subdepth) <= cad_kernel::MAX_BLOCK_DEPTH {
+            acc.max_subdepth = acc.max_subdepth.max(local.max_subdepth.saturating_add(1));
+            acc.visited = acc.visited.saturating_add(local.visited);
+            content_box = local.bbox.map(|[x0, y0, x1, y1]| (x0, y0, x1, y1));
+        }
+    }
+    // Without layer states every layer counts, as for the attributes of an INSERT.
+    let all_layers = HashMap::new();
+    let layer_states = Some(ctx.layer_states.unwrap_or(&all_layers));
+    let source = TextSource { doc: ctx.doc, decode: ctx.decode };
+    Ok(block_multileader_bounds(source, ml, content_box, layer_states, world))
 }
 
 fn walk_extents_recursive(
@@ -461,19 +524,41 @@ pub(super) fn extents_of(doc: &CadDocument, handles: &[Handle]) -> Result<Option
     Ok(acc.bbox.filter(|b| b.iter().all(|v| v.is_finite())))
 }
 
+fn paper_viewport_bounds(doc: &CadDocument, vp: &acadrust::entities::Viewport) -> Option<[f64; 4]> {
+    if let Some(clip) = cad_scene_ir::scene_ir::extract_vp_clip_polygon_paper(doc, vp) {
+        return cad_kernel::geom2d::bbox_from_points(&clip);
+    }
+    let (x, y) = (vp.center.x, vp.center.y);
+    let (w, h) = (vp.width / 2., vp.height / 2.);
+    cad_kernel::geom2d::bbox_from_points(&[[x - w, y - h], [x + w, y + h]])
+}
+
 /// Compute visible extents for any active layout (Model or PaperSpace) honoring layer
 /// visibility/frozen rules without allocating a `NormalizedScene`.
 pub(crate) fn fast_visible_layout_extents(
     doc: &CadDocument,
+    active_layout: &str,
     top_ents: &[&EntityType],
     layer_states: &HashMap<String, cad_kernel::expander::LayerState>,
 ) -> Result<[f64; 4], String> {
     let decode = DocDecodeCtx::from_doc(doc, None);
     let mut ctx = ExtentsCtx::new(doc, &decode, Some(layer_states));
     let mut acc = BlockExtent::default();
+    let paper = !cad_scene_ir::geometry_core::is_model_layout(doc, active_layout);
     for &ent in top_ents {
         if acc.visited % 2048 == 0 {
             crate::cache_version::check_cancelled()?;
+        }
+        // Like the expander's pre-visibility pass, include the projection even
+        // when the border is hidden. Never expand Model into these paper units.
+        if let (true, EntityType::Viewport(vp)) = (paper, ent) {
+            acc.visited = acc.visited.saturating_add(1);
+            if cad_scene_ir::scene_ir::is_renderable_ps_viewport(vp) {
+                let [l, b, r, t] = paper_viewport_bounds(doc, vp).ok_or("invalid paper viewport bounds")?;
+                union_bbox(&mut acc.bbox, (l, b, r, t));
+                acc.any_non_point = true;
+            }
+            continue;
         }
         visit_extent_entity(ent, &Mat4::IDENTITY, &mut ctx, &mut acc, 0)?;
     }
@@ -493,7 +578,7 @@ fn has_snap_expr(v: &Value) -> bool {
     }
 }
 
-fn is_deferred_raw(raw: &Value) -> bool {
+pub(super) fn is_deferred_raw(raw: &Value) -> bool {
     let Some(obj) = raw.as_object() else {
         return true;
     };
@@ -558,6 +643,8 @@ pub(crate) struct NativeDrawingBuilder {
     deferred: Arc<Vec<Value>>,
     /// Number of immediate items preceding each deferred item across all chunks.
     deferred_after: Arc<Vec<usize>>,
+    /// The fewest Model objects the deferred items add at save (a center mark is several lines).
+    deferred_objects: usize,
     operations: Vec<Value>,
     /// Operation lines are relative to the final number of model entities.
     operation_lines: Vec<(usize, u64)>,
@@ -573,6 +660,13 @@ pub(crate) struct NativeDrawingBuilder {
 
 fn source_line(lines: Option<&Value>, n: usize) -> Option<u64> {
     lines?.get(n)?.as_u64()
+}
+
+fn entity_error(index: usize, line: Option<u64>, error: impl std::fmt::Display) -> String {
+    match line {
+        Some(line) => format!("entities[{index}]: {error} (script line {line})"),
+        None => format!("entities[{index}]: {error}"),
+    }
 }
 
 impl NativeDrawingBuilder {
@@ -629,6 +723,7 @@ impl NativeDrawingBuilder {
             layouts: Vec::new(),
             deferred: Arc::default(),
             deferred_after: Arc::default(),
+            deferred_objects: 0,
             operations: Vec::new(),
             operation_lines: Vec::new(),
             font_file: opts.get("font_file").and_then(Value::as_str).map(str::to_owned),
@@ -899,7 +994,7 @@ impl NativeDrawingBuilder {
         self.push_chunk_from(items, None)
     }
 
-    /// `lines` has the script line of each item, or nothing when the run is not traced.
+    /// `lines` has the script line of each item when supplied by the VM.
     pub(crate) fn push_chunk_from(
         &mut self,
         items: Vec<Value>,
@@ -926,17 +1021,24 @@ impl NativeDrawingBuilder {
                             .is_none_or(|b| !self.batch.costs.contains_key(&b.to_lowercase()))
                 });
             let idx = self.entity_count();
-            if idx.saturating_add(self.block_entity_count).saturating_add(1) > self.max_entities {
+            // Requests kept with block contents, and the Model objects `save` counts
+            // (`Batch::reserve`): a request may add several, such as a center mark.
+            let objects = super::center_mark::planned_objects(&raw);
+            let model = self.immediate_count.saturating_add(self.deferred_objects);
+            if idx.saturating_add(self.block_entity_count).saturating_add(1) > self.max_entities
+                || model.saturating_add(objects) > self.max_entities
+            {
                 return Err(format!("drawing exceeds max_entities ({})", self.max_entities));
             }
             if is_deferred_raw(&raw) || deferred_insert {
+                self.deferred_objects += objects;
                 self.batch.source_lines.extend(line.map(|line| (idx, line)));
                 Arc::make_mut(&mut self.deferred_after).push(self.immediate_count);
                 Arc::make_mut(&mut self.deferred).push(raw);
                 continue;
             }
             let item: Item =
-                serde_json::from_value(raw).map_err(|e| format!("entity: {e}"))?;
+                serde_json::from_value(raw).map_err(|e| entity_error(self.immediate_count, line, e))?;
             let weight = match &item.shape {
                 Shape::Insert { block, .. } => self
                     .batch
@@ -950,11 +1052,13 @@ impl NativeDrawingBuilder {
             self.batch.reserve(1, weight)?;
             let h = entities::add_item(&mut self.doc, item, None, 0).map_err(|e| {
                 self.batch.give_back(1, weight);
-                format!("entities[{idx}]: {e}")
+                entity_error(idx, line, e)
             })?;
             self.record_entity_obstacles(h);
             self.batch.record_immediate(idx, kind, h);
-            self.batch.source_lines.extend(line.map(|line| (idx, line)));
+            if crate::cad_trace::is_enabled() {
+                self.batch.source_lines.extend(line.map(|line| (idx, line)));
+            }
             self.immediate_count += 1;
         }
         if crate::cad_trace::is_enabled() {
@@ -1123,27 +1227,36 @@ impl NativeDrawingBuilder {
         );
     }
 
-    /// Each item appends one Model handle. Merge the two ordered runs before
-    /// operations, so an explicit draw_order still sees the script's initial stack.
-    fn restore_model_order(&mut self) -> Result<(), CadError> {
+    /// Each immediate item appends one Model handle; deferred item `i` appended
+    /// `counts[i]` (a center mark is up to six lines). Merge the two ordered runs
+    /// before operations, so an explicit draw_order still sees the script's initial stack.
+    fn restore_model_order(&mut self, counts: &[usize]) -> Result<(), CadError> {
         let n = self.immediate_count;
+        if counts.len() != self.deferred_after.len() {
+            return Err(CadError::runtime("unexpected deferred item count while restoring draw order"));
+        }
         if self.deferred_after.first().is_none_or(|&at| at == n) {
             return Ok(());
         }
         let model = self.doc.block_records.get_mut("*Model_Space")
             .ok_or_else(|| CadError::runtime("missing Model"))?;
         let handles = &mut model.entity_handles;
-        if handles.len() != n + self.deferred_after.len() {
+        let total: usize = counts.iter().sum();
+        if handles.len() != n + total {
             return Err(CadError::runtime("unexpected Model handle count while restoring draw order"));
         }
         // Move each intervening run only once. Copy just the deferred suffix,
         // leaving all entity handles, references and source-line indices intact.
+        // A deferred item's handles stay together as one contiguous run.
         self.batch.restore_input_order();
         let deferred = handles[n..].to_vec();
         let mut end = n;
-        for (i, &start) in self.deferred_after.iter().enumerate().rev() {
-            handles.copy_within(start..end, start + i + 1);
-            handles[start + i] = deferred[i];
+        let mut before = total;
+        for (&start, &count) in self.deferred_after.iter().zip(counts).rev() {
+            before -= count;
+            let at = start + before;
+            handles.copy_within(start..end, at + count);
+            handles[at..at + count].copy_from_slice(&deferred[before..before + count]);
             end = start;
         }
         Ok(())
@@ -1170,17 +1283,26 @@ impl NativeDrawingBuilder {
             properties::linetypes(&mut self.doc, lts)?;
         }
         let deferred = std::mem::take(&mut self.deferred);
+        let model_len = |doc: &CadDocument| {
+            doc.block_records.get("*Model_Space").map_or(0, |m| m.entity_handles.len())
+        };
+        let mut counts = Vec::with_capacity(deferred.len());
         for (i, item) in deferred.iter().cloned().enumerate() {
             crate::cache_version::check_cancelled()?;
             // Dimension references use the input index, including earlier immediate items.
             let idx = self.deferred_after[i] + i;
+            let len = model_len(&self.doc);
             self.batch
                 .add(&mut self.doc, item, idx)
-                .map_err(|e| format!("entities[{idx}]: {e}"))?;
+                .map_err(|e| {
+                    let line = self.batch.source_lines.get(&idx).copied();
+                    entity_error(idx, line, e)
+                })?;
+            counts.push(model_len(&self.doc).saturating_sub(len));
         }
-        self.restore_model_order().map_err(String::from)?;
+        self.restore_model_order(&counts).map_err(String::from)?;
         let operation_lines = std::mem::take(&mut self.operation_lines);
-        let base_op = self.batch.created_count();
+        let base_op = self.batch.next_input_index();
         self.batch
             .source_lines
             .extend(operation_lines.into_iter().map(|(i, line)| (base_op + i, line)));
@@ -1307,6 +1429,145 @@ mod tests {
         }
     }
 
+    /// Model draw order as (kind, start x, start y), so each center-mark line is told apart.
+    fn model_order(path: &str) -> Vec<(&'static str, i64, i64)> {
+        let doc = acadrust::DxfReader::from_file(path).unwrap().read().unwrap();
+        doc.block_records.get("*Model_Space").unwrap().entity_handles.iter()
+            .map(|h| match doc.get_entity(*h).unwrap() {
+                EntityType::Line(l) => ("line", l.start.x.round() as i64, l.start.y.round() as i64),
+                EntityType::Circle(c) => ("circle", c.center.x.round() as i64, c.center.y.round() as i64),
+                EntityType::LwPolyline(_) => ("polyline", 0, 0),
+                EntityType::Dimension(_) => ("dimension", 0, 0),
+                _ => ("other", 0, 0),
+            }).collect()
+    }
+
+    /// #1270: a center mark is one deferred item with up to six Model handles.
+    /// Every line stays together at the script position, before later immediates.
+    #[test]
+    fn streamed_save_keeps_multi_handle_center_mark_between_immediates() {
+        let cases = [
+            // The center mark sits between immediate entities (six lines: radius > |size|).
+            json!([
+                {"type":"polyline", "closed":true, "points":[[0,0],[6000,0],[6000,4000],[0,4000]]},
+                {"type":"circle", "center":[1500,2000], "radius":300},
+                {"type":"center_mark", "center":[1500,2000], "radius":300, "size":-60},
+                {"type":"line", "from":[0,2000], "to":[6000,2000]}
+            ]),
+            // A dimension forces the merge and a two-line center mark ends the script.
+            json!([
+                {"type":"line", "from":[0,0], "to":[6000,0]},
+                {"type":"dimension", "axis":"x", "from":[0,0], "to":[6000,0], "offset":-500},
+                {"type":"line", "from":[0,100], "to":[6000,100]},
+                {"type":"center_mark", "center":[3000,2000], "radius":300, "size":60}
+            ]),
+            // Two center marks and a dimension interleaved with immediates.
+            json!([
+                {"type":"center_mark", "center":[100,100], "radius":50, "size":-5},
+                {"type":"line", "from":[0,1], "to":[9,1]},
+                {"type":"dimension", "axis":"x", "from":[0,1], "to":[9,1], "offset":5},
+                {"type":"line", "from":[0,2], "to":[9,2]},
+                {"type":"center_mark", "center":[200,200], "radius":50, "size":5},
+                {"type":"circle", "center":[7,7], "radius":3}
+            ]),
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+        for (c, entities) in cases.iter().enumerate() {
+            let spec = json!({"units":"mm", "entities": entities});
+            let ordinary = path(&format!("ordinary{c}.dxf"));
+            super::super::create(&spec, &ordinary).unwrap();
+            let expected = model_order(&ordinary);
+            for size in [1, 2, entities.as_array().unwrap().len()] {
+                let mut b = NativeDrawingBuilder::new(&Map::new()).unwrap();
+                for chunk in entities.as_array().unwrap().chunks(size) {
+                    b.push_chunk(chunk.to_vec()).unwrap();
+                }
+                let out = path(&format!("streamed{c}_{size}.dxf"));
+                b.save(&out, None).unwrap_or_else(|e| panic!("case {c} chunk {size}: {e}"));
+                assert_eq!(model_order(&out), expected, "case {c} chunk {size}");
+            }
+        }
+        // The first case writes all six center-mark lines between the circle and the last line.
+        let first = model_order(&path("streamed0_1.dxf"));
+        assert_eq!(first.len(), 9);
+        assert_eq!(first[1], ("circle", 1500, 2000));
+        assert!(first[2..8].iter().all(|e| e.0 == "line" && *e != ("line", 0, 2000)));
+        assert_eq!(first[8], ("line", 0, 2000));
+    }
+
+    #[test]
+    fn restore_model_order_rejects_counts_that_do_not_match_model() {
+        let mut b = NativeDrawingBuilder::new(&Map::new()).unwrap();
+        b.push_chunk(vec![
+            json!({"type":"center_mark", "center":[0,0], "radius":10, "size":-1}),
+            json!({"type":"line", "from":[0,0], "to":[1,0]}),
+        ])
+        .unwrap();
+        // The deferred item was not added: the Model holds only the immediate line.
+        let err = b.restore_model_order(&[6]).unwrap_err();
+        assert!(err.message().contains("unexpected Model handle count"), "{}", err.message());
+        let err = b.restore_model_order(&[]).unwrap_err();
+        assert!(err.message().contains("unexpected deferred item count"), "{}", err.message());
+        let model = |b: &NativeDrawingBuilder| b.doc.block_records.get("*Model_Space").unwrap().entity_handles.clone();
+        let before = model(&b);
+        assert!(b.restore_model_order(&[6]).is_err());
+        assert_eq!(model(&b), before);
+    }
+
+    /// The Model limit counts each center-mark line, when pushed and when saved alike.
+    #[test]
+    fn max_entities_counts_center_mark_lines_at_push_and_save() {
+        let builder = |max: usize| {
+            NativeDrawingBuilder::new(json!({"max_entities": max}).as_object().unwrap()).unwrap()
+        };
+        let line = json!({"type":"line", "from":[0,0], "to":[10,0]});
+        let mark = |size: f64| json!({"type":"center_mark", "center":[0,0], "radius":300, "size": size});
+        let tmp = tempfile::tempdir().unwrap();
+        let out = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+        // Exactly at the limit: a line and two mark lines fit three; with four center lines, seven.
+        for (max, size, name) in [(3, 60., "two.dxf"), (7, -60., "six.dxf")] {
+            let mut b = builder(max);
+            b.push_chunk(vec![line.clone(), mark(size)]).unwrap();
+            let res = b.save(&out(name), None).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(res["entities_created"], max, "{name}");
+        }
+        // One over: refused when pushed, not only after the whole session was built.
+        for (max, size) in [(2, 60.), (6, -60.)] {
+            let mut b = builder(max);
+            let err = b.push_chunk(vec![line.clone(), mark(size)]).unwrap_err();
+            assert_eq!(err, format!("drawing exceeds max_entities ({max})"));
+            assert_eq!((b.immediate_count, b.deferred.len()), (1, 0));
+        }
+        // A mark that takes its radius from `of` counts only its two mark lines when
+        // pushed; save, which knows the radius, stays the authority for its center lines.
+        let of = vec![
+            json!({"type":"circle", "id":"c", "center":[0,0], "radius":300}),
+            json!({"type":"center_mark", "of":"c", "size":-60}),
+        ];
+        let mut b = builder(3);
+        b.push_chunk(of.clone()).unwrap();
+        let err = b.save(&out("of3.dxf"), None).unwrap_err();
+        assert!(err.contains("maximum 3 generated Model entities"), "{err}");
+        let mut b = builder(7);
+        b.push_chunk(of).unwrap();
+        assert_eq!(b.save(&out("of7.dxf"), None).unwrap()["entities_created"], 7);
+    }
+
+    #[test]
+    fn planned_objects_never_exceed_what_a_center_mark_draws() {
+        use super::super::center_mark::planned_objects as planned;
+        assert_eq!(planned(&json!({"type":"line", "from":[0,0], "to":[1,0]})), 1);
+        assert_eq!(planned(&json!({"type":"center_mark", "radius":300, "size":-60})), 6);
+        // No room for center lines inside a circle no larger than the mark.
+        assert_eq!(planned(&json!({"type":"center_mark", "radius":60, "size":-60})), 2);
+        assert_eq!(planned(&json!({"type":"center_mark", "radius":300, "size":60})), 2);
+        // Unknown until save: the radius of `of`, or the size from the style.
+        assert_eq!(planned(&json!({"type":"center_mark", "of":"c", "size":-60})), 2);
+        assert_eq!(planned(&json!({"type":"center_mark", "radius":300})), 2);
+        assert_eq!(planned(&json!({"type":"center_mark", "radius":f64::MAX, "size":f64::MIN})), 2);
+    }
+
     #[test]
     fn streamed_save_includes_dimension_graphics_in_header_and_view() {
         let spec = json!({
@@ -1337,7 +1598,7 @@ mod tests {
         let layers = cad_kernel::expander::build_layer_states(doc);
         for actual in [
             fast_model_extents(doc).unwrap(),
-            fast_visible_layout_extents(doc, &top, &layers).unwrap(),
+            fast_visible_layout_extents(doc, "Model", &top, &layers).unwrap(),
             extents_of(doc, handles).unwrap().unwrap(),
         ] {
             for (a, b) in actual.into_iter().zip(expected) {
@@ -1679,7 +1940,7 @@ mod tests {
         let states = cad_kernel::expander::build_layer_states(&doc);
         let model = doc.block_records.get("*Model_Space").unwrap();
         let top: Vec<_> = model.entity_handles.iter().filter_map(|h| doc.get_entity(*h)).collect();
-        fast_visible_layout_extents(&doc, &top, &states).unwrap()
+        fast_visible_layout_extents(&doc, "Model", &top, &states).unwrap()
     }
 
     #[test]
@@ -1696,6 +1957,70 @@ mod tests {
         let far = [-10.0, -37398010.0, 200.0, -37397990.0];
         assert_eq!(clipped_extents("*Model_Space", far, true), [98.0, -2.0, 210.0, 40.0]);
         assert_eq!(clipped_extents("TOP", far, true), [98.0, -2.0, 210.0, 40.0]);
+    }
+
+    /// Visible extents of a TAG leader in block HOST, which is inserted at (100, 0), and of
+    /// the same leader at the top level. TAG draws a symbol from (2, 2) to (4, 4) on layer 0,
+    /// and a stroke to (60, 4) and a value at (21, 4) on NOTES; the leader places it at
+    /// (10, 20). `hide` marks NOTES hidden in the states, as a viewport freeze does.
+    fn block_leader_extents(hide: bool) -> ([f64; 4], [f64; 4]) {
+        use acadrust::entities::{AttributeDefinition, BlockAttribute, Insert, Line, MultiLeader};
+        use acadrust::tables::BlockRecord;
+        use acadrust::types::Vector3;
+        fn member(doc: &mut CadDocument, e: EntityType) -> Handle {
+            let h = doc.add_entity(e).unwrap();
+            doc.block_records.get_mut("*Model_Space").unwrap().entity_handles.retain(|&x| x != h);
+            h
+        }
+        let mut doc = CadDocument::new();
+        doc.layers.add(Layer::new("NOTES")).unwrap();
+        let mut tag = BlockRecord::new("TAG");
+        tag.handle = doc.allocate_handle();
+        let symbol = Line::from_coords(2., 2., 0., 4., 4., 0.);
+        tag.entity_handles.push(member(&mut doc, EntityType::Line(symbol)));
+        let mut far = Line::from_coords(2., 2., 0., 60., 4., 0.);
+        far.common.layer = "NOTES".into();
+        tag.entity_handles.push(member(&mut doc, EntityType::Line(far)));
+        let mut def = AttributeDefinition::simple("ID");
+        def.insertion_point = Vector3::new(21., 4., 0.);
+        def.height = 1.5;
+        def.common.layer = "NOTES".into();
+        let def_h = member(&mut doc, EntityType::AttributeDefinition(def));
+        tag.entity_handles.push(def_h);
+        let mut ml = MultiLeader::new();
+        ml.set_block_content(tag.handle, Vector3::new(10., 20., 0.));
+        let mut attr = BlockAttribute::new("T42");
+        attr.attribute_definition_handle = Some(def_h);
+        ml.block_attributes.push(attr);
+        doc.block_records.add(tag).unwrap();
+        let leader = EntityType::MultiLeader(Box::new(ml));
+        let mut host = BlockRecord::new("HOST");
+        host.handle = doc.allocate_handle();
+        host.entity_handles.push(member(&mut doc, leader.clone()));
+        doc.block_records.add(host).unwrap();
+        let mut states = cad_kernel::expander::build_layer_states(&doc);
+        if hide {
+            states.get_mut("notes").unwrap().visible = false;
+        }
+        let hosted = EntityType::Insert(Insert::new("HOST", Vector3::new(100., 0., 0.)));
+        let measure = |e: &EntityType| fast_visible_layout_extents(&doc, "Model", &[e], &states).unwrap();
+        (measure(&hosted), measure(&leader))
+    }
+
+    #[test]
+    fn visible_extents_measure_block_leader_content_with_the_walk_states() {
+        let close = |a: [f64; 4], b: [f64; 4]| {
+            assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9), "{a:?} != {b:?}");
+        };
+        // NOTES is shown: the stroke reaches x 70 and the value y 25.5, nested or not.
+        let (hosted, top) = block_leader_extents(false);
+        close(top, [12., 22., 70., 25.5]);
+        close(hosted, [112., 22., 170., 25.5]);
+        // Hidden by the states, as a viewport freeze hides it from the render walk, only the
+        // symbol on layer 0 is left. The content used to be measured with the document table.
+        let (hosted, top) = block_leader_extents(true);
+        close(top, [12., 22., 14., 24.]);
+        close(hosted, [112., 22., 114., 24.]);
     }
 
     /// Visible extents of a block reference in block TOP, which is inserted at the origin. Its
@@ -1723,7 +2048,7 @@ mod tests {
         let states = cad_kernel::expander::build_layer_states(&doc);
         let model = doc.block_records.get("*Model_Space").unwrap();
         let top: Vec<_> = model.entity_handles.iter().filter_map(|h| doc.get_entity(*h)).collect();
-        fast_visible_layout_extents(&doc, &top, &states)
+        fast_visible_layout_extents(&doc, "Model", &top, &states)
     }
 
     #[test]

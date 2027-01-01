@@ -18,10 +18,14 @@ use std::collections::HashSet;
 use std::path::Path;
 
 const MAX_SPEC_FINDINGS: usize = 256;
-const ILLEGAL_SYMBOL_CHARS: &str = r#"<>/\":;?*|,=`'"#;
-const MTEXT_SPACING_MIN: f64 = 0.25;
-const MTEXT_SPACING_MAX: f64 = 4.00;
-const SYMBOL_LEN_EXTNAMES: usize = 255;
+/// Characters Autodesk forbids in extended (EXTNAMES=1, R2000+) symbol-table names:
+/// exactly the characters of the AutoLISP `snvalid` table, plus the control
+/// characters that `is_illegal_symbol_char` adds. The apostrophe is legal (the ObjectARX
+/// `DBDictionary` naming rules list it as allowed), so `Owner's` is a valid name.
+/// Every writer that names a symbol record must sanitize against this set.
+pub(crate) const ILLEGAL_SYMBOL_CHARS: &str = r#"<>/\":;?*|,=`"#;
+/// Extended symbol-name length limit, counted in UTF-16 code units.
+pub(crate) const SYMBOL_LEN_EXTNAMES: usize = 255;
 const SYMBOL_LEN_LEGACY: usize = 31;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -166,6 +170,11 @@ fn check_symbol_name(
             message: format!("{section} name '{name}' contains illegal character '{ch}'"),
         });
     }
+}
+
+/// True when `c` may not appear in an extended symbol-table name.
+pub(crate) fn is_illegal_symbol_char(c: char) -> bool {
+    c.is_control() || ILLEGAL_SYMBOL_CHARS.contains(c)
 }
 
 fn has_name_ci<'a>(mut iter: impl Iterator<Item = &'a str>, target: &str) -> bool {
@@ -455,9 +464,7 @@ fn check_entities(doc: &CadDocument, app_ids: &HashSet<String>, report: &mut Spe
                         message: format!("MTEXT height {} must be finite and > 0", m.height),
                     });
                 }
-                if !m.line_spacing_factor.is_finite()
-                    || !(MTEXT_SPACING_MIN..=MTEXT_SPACING_MAX).contains(&m.line_spacing_factor)
-                {
+                if !cad_kernel::is_valid_mtext_line_spacing_factor(m.line_spacing_factor) {
                     report.push(SpecFinding {
                         code: "mtext_line_spacing_out_of_range",
                         severity: SpecSeverity::Error,
@@ -820,6 +827,26 @@ mod tests {
             "object_orphan_null_owner",
         ] {
             assert!(codes.contains(expected), "missing {expected} in {codes:?}");
+        }
+    }
+
+    #[test]
+    fn mtext_line_spacing_audit_accepts_both_range_ends_and_flags_one_step_beyond() {
+        let flagged = |factor: f64| {
+            let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+            let mut mt = MText::new();
+            mt.common.handle = doc.allocate_handle();
+            mt.height = 2.5;
+            mt.line_spacing_factor = factor;
+            doc.add_entity(EntityType::MText(Box::new(mt))).expect("add mtext");
+            audit_dxf_spec(&doc).findings.iter().any(|f| f.code == "mtext_line_spacing_out_of_range")
+        };
+        let (lo, hi) = (cad_kernel::mtext::MTEXT_LINE_SPACING_FACTOR_MIN, cad_kernel::mtext::MTEXT_LINE_SPACING_FACTOR_MAX);
+        for ok in [lo, 0.5, 1.0, 2.0, hi] {
+            assert!(!flagged(ok), "{ok} is a valid DXF 44");
+        }
+        for bad in [lo.next_down(), hi.next_up(), 0.0, -1.0, 1e300, f64::NAN, f64::INFINITY] {
+            assert!(flagged(bad), "{bad} is outside [0.25, 4.00]");
         }
     }
 

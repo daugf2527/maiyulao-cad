@@ -228,8 +228,7 @@ pub(crate) fn push_geom_anchors_for_entity(
             push_poly_pts("LWPOLYLINE", &pts, lp.is_closed);
         }
         EntityType::Polyline2D(p2) => {
-            let pts: Vec<[f64; 2]> = p2
-                .vertices
+            let pts: Vec<[f64; 2]> = cad_kernel::entity_geom::polyline::polyline2d_curve(p2)
                 .iter()
                 .filter_map(|v| {
                     let (ox, oy) = cad_kernel::ocs_to_wcs_2d(
@@ -666,16 +665,21 @@ pub(crate) fn find_table_title_rs(texts: &[TextItem], bbox: [f64; 4], row_h: f64
     best.map(|(_, s)| s)
 }
 
+/// An angular dimension shows an angle, not a length, so it never witnesses a
+/// length scale. The subtype is the protocol fact; the degree glyph covers rows
+/// whose subtype was not recovered.
+pub(crate) fn is_angular_dim(d: &DimItem) -> bool {
+    d.dim_type
+        .as_deref()
+        .is_some_and(|dt| dt.to_ascii_lowercase().contains("angular"))
+        || d.shown.contains('°')
+        || d.shown.to_ascii_lowercase().contains("%%d")
+}
+
 pub(crate) fn compute_calibrated_scale_from_dims(dims: &[DimItem]) -> Option<CalibratedScale> {
     let mut ratios = Vec::new();
     for d in dims {
-        if d.dim_type
-            .as_deref()
-            .is_some_and(|dt| dt.to_ascii_lowercase().contains("angular"))
-        {
-            continue;
-        }
-        if d.shown.contains('°') || d.shown.to_ascii_lowercase().contains("%%d") {
+        if is_angular_dim(d) {
             continue;
         }
         let ov = d.override_txt.trim();
@@ -701,8 +705,7 @@ pub(crate) fn append_render_doc_degraded_reasons(
     xref_status: &[fidelity_ext::XrefStatusItem],
     shx_dir: Option<&str>,
     drawing_path: Option<&std::path::Path>,
-    cycle_refs_count: usize,
-    depth_truncated_count: usize,
+    skipped: crate::rich_ir::BlockSkips,
 ) {
     append_doc_degraded_reasons(reasons, probe, xref_status);
     let mut push_unique = |tag: String| {
@@ -725,11 +728,14 @@ pub(crate) fn append_render_doc_degraded_reasons(
     if degen_dropped > 0 {
         push_unique(format!("degenerate_entities_dropped({degen_dropped})"));
     }
-    if cycle_refs_count > 0 {
-        push_unique(format!("block_cycle_refs({cycle_refs_count})"));
+    if skipped.cycles > 0 {
+        push_unique(format!("block_cycle_refs({})", skipped.cycles));
     }
-    if depth_truncated_count > 0 {
-        push_unique(format!("block_depth_truncated({depth_truncated_count})"));
+    if skipped.depth > 0 {
+        push_unique(format!("block_depth_truncated({})", skipped.depth));
+    }
+    if skipped.unresolved > 0 {
+        push_unique(crate::DegradedReasonKind::UnresolvedBlockRefs.format_with_count(skipped.unresolved));
     }
     let shx_reg = crate::render::cached_shx_registry_for_drawing(
         shx_dir.filter(|s| !s.trim().is_empty()).map(std::path::Path::new),
@@ -872,12 +878,13 @@ pub(crate) fn emit_entity_straight_segs(
             }
         }
         EntityType::Polyline2D(p2) => {
-            let n = p2.vertices.len();
+            let curve = cad_kernel::entity_geom::polyline::polyline2d_curve(p2);
+            let n = curve.len();
             if n >= 2 && max_poly_verts.is_none_or(|cap| n <= cap) {
                 let count = if p2.flags.is_closed() { n } else { n - 1 };
                 for i in 0..count {
-                    let va = &p2.vertices[i];
-                    let vb = &p2.vertices[(i + 1) % n];
+                    let va = &curve[i];
+                    let vb = &curve[(i + 1) % n];
                     if va.bulge.abs() <= bulge_tol {
                         f(
                             mat.apply_ocs_xy(p2.normal, va.location.x, va.location.y, p2.elevation),
@@ -1262,6 +1269,8 @@ pub struct StatsOutput {
     pub depth_truncated_count: usize,
     #[serde(default)]
     pub cycle_refs_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_block_names: Vec<String>,
     #[serde(default)]
     pub invalid_entities_skipped: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
