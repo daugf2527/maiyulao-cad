@@ -154,6 +154,18 @@ fn leader_kernel_extractor_matches_scene_ir_and_handles_overrides() {
     assert_eq!(sg.attachment_point, k_ex.geom.attachment_point);
     assert_eq!(sg.roots.len(), k_ex.geom.roots.len());
     assert_eq!(sg.arrowheads.len(), k_ex.geom.arrowheads.len());
+    let projected = _rust_core::scene_ir::model_vp_cache::transform_scene_entity_similarity(
+        ml_ent, 2., 5., -3., "Paper",
+    );
+    let heads = projected.multileader.unwrap().arrowheads;
+    assert_eq!(heads[1].tip, [5., 37.]);
+    assert_eq!(heads[1].next, [25., 37.]);
+    assert_eq!(heads[1].direction, [1., 0.]);
+    assert_eq!(heads[1].size, 7.);
+    assert_eq!(
+        serde_json::to_value(&heads[1]).unwrap(),
+        serde_json::json!({"tip": [5., 37.], "direction": [1., 0.], "size": 7.})
+    );
 
     // Block-content multileader emits empty text and block_content_location anchor
     let mut blk_ml = MultiLeader::new();

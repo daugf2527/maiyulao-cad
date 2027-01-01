@@ -30,6 +30,11 @@ export const applyTo = (matrix: Matrix, { x, y }: Point): Point => {
  * The change that puts everything back, or `null` when there is none: a change that squeezes everything onto a line or a
  * point (`grow` by 0) cannot be put back. `size` counts as nothing when it is no larger than the rounding error of the
  * subtraction that gives it, so a change that only looks like it keeps some size does not give a matrix of Infinity.
+ *
+ * Today the only caller is `sourceWindow`, and it only gets a change that keeps sizes (|size| = 1: MOVE, COPY, ROTATE,
+ * MIRROR, or a SCALE by exactly 1 or -1), because `Objects` hands a change to the selection canvas only when `keepsSize`
+ * holds. Any other SCALE is drawn as copies and never comes here, so the `null` branch only guards against a future
+ * caller. It does not mean that the canvas already previews SCALE.
  */
 export function invert([a, b, c, d, e, f]: Matrix): Matrix | null {
   const [ad, bc] = [a * d, b * c]
