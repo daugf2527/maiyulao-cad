@@ -288,3 +288,212 @@ fn unix_backslash_directory_does_not_collide_with_nested_path() {
         assert_eq!(doc_ids, ids, "{name}: project_graph doc_ids != catalog doc_ids");
     }
 }
+
+#[test]
+fn native_table_hint_replays_cells_even_when_wipeout_hides_them() {
+    use acadrust::{entities::Wipeout, types::Vector2};
+
+    let tmp = hermetic_tempdir();
+    eval_script(
+        tmp.path(),
+        r#"
+const d = new cad.Drawing({units:"mm"});
+const grid = Array.from({length:5}, (_,i) => Array.from({length:5}, (_,j) => "M"+i+j));
+d.table([50,140], grid, {row_height:10,column_width:25});
+return d.save("seed.dxf").ok;
+"#,
+    );
+    let seed = tmp.path().join("seed.dxf");
+    let run = |args: &[&str]| {
+        let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        run_json(&args, tmp.path())
+    };
+    for (right, visible) in [(40.0, 25), (100.0, 15), (185.0, 0)] {
+        let mut doc = DxfReader::from_file(&seed).unwrap().read().unwrap();
+        let mask = Wipeout::polygonal(
+            &[
+                Vector2::new(35.0, 65.0),
+                Vector2::new(right, 65.0),
+                Vector2::new(right, 160.0),
+                Vector2::new(35.0, 160.0),
+            ],
+            0.0,
+        );
+        doc.add_entity(EntityType::Wipeout(mask)).unwrap();
+        DxfWriter::new(&doc)
+            .write_to_file(tmp.path().join("mask.dxf"))
+            .unwrap();
+
+        let query = run(&["query", "mask.dxf", "--type", "ACAD_TABLE_CELL", "--json"]);
+        assert_eq!(query["total"], visible, "right={right}");
+        let inspect = [
+            "inspect",
+            "mask.dxf",
+            "--layout",
+            "Model",
+            "--fields",
+            "native_tables",
+            "--json",
+        ];
+        let full = run(&[&inspect[..], &["--full"]].concat());
+        let cells = full["inspect"]["native_tables"][0]["cells"]
+            .as_array()
+            .unwrap();
+        assert_eq!(cells.len(), 25);
+        for flags in [&[][..], &["--include-occluded"][..]] {
+            let part = run(&[&inspect[..], &["--budget-tokens", "300"], flags].concat());
+            let hint = part["inspect"]["retrieval_hints"]["native_tables"]
+                .as_str()
+                .expect("replay hint");
+            assert_eq!(hint.matches("--include-occluded").count(), 1, "{hint}");
+            let replay = run_json(&split_hint_argv(hint), tmp.path());
+            assert_eq!(replay["doc_id"], full["doc_id"]);
+            assert_eq!(replay["total"], cells.len(), "right={right} {hint}");
+            let values = |rows: &[Value]| {
+                let mut texts: Vec<_> = rows
+                    .iter()
+                    .map(|r| r["text"].as_str().unwrap().to_owned())
+                    .collect();
+                texts.sort();
+                texts
+            };
+            assert_eq!(
+                values(replay["entities"].as_array().unwrap()),
+                values(cells)
+            );
+        }
+    }
+}
+
+#[test]
+fn xclip_hidden_native_table_cells_stay_out_of_full_and_replay() {
+    use acadrust::{
+        entities::Insert,
+        objects::{Dictionary, SpatialFilter},
+        tables::BlockRecord,
+        types::Vector2,
+    };
+
+    let tmp = hermetic_tempdir();
+    eval_script(
+        tmp.path(),
+        r#"
+const d = new cad.Drawing({units:"mm"});
+const grid = Array.from({length:5}, (_,i) => Array.from({length:5}, (_,j) => "M"+i+j));
+d.table([50,140], grid, {row_height:10,column_width:25});
+return d.save("seed.dxf").ok;
+"#,
+    );
+    let seed = tmp.path().join("seed.dxf");
+    let run = |args: &[&str]| {
+        let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        run_json(&args, tmp.path())
+    };
+    // Columns span x = 50..175 in steps of 25; a cell survives XCLIP when its centre does.
+    for (right, visible) in [(300.0, 25usize), (100.0, 10), (40.0, 0)] {
+        let mut doc = DxfReader::from_file(&seed).unwrap().read().unwrap();
+        let table_h = doc
+            .entities()
+            .find(|e| matches!(e, EntityType::Table(_)))
+            .expect("ACAD_TABLE")
+            .common()
+            .handle;
+        let mut blk = BlockRecord::new("CLIPPED_TABLE");
+        let bh = doc.allocate_handle();
+        blk.handle = bh;
+        blk.block_entity_handle = doc.allocate_handle();
+        blk.block_end_handle = doc.allocate_handle();
+        blk.entity_handles.push(table_h);
+        doc.block_records.add(blk).unwrap();
+        if let Some(model_br) = doc.block_records.get_mut("*Model_Space") {
+            model_br.entity_handles.retain(|h| *h != table_h);
+        }
+        doc.get_entity_mut(table_h).unwrap().common_mut().owner_handle = bh;
+        let ins_h = doc
+            .add_entity(EntityType::Insert(Insert::new(
+                "CLIPPED_TABLE",
+                Vector3::new(0.0, 0.0, 0.0),
+            )))
+            .unwrap();
+
+        let sf_h = doc.allocate_handle();
+        let filter_h = doc.allocate_handle();
+        let root_h = doc.allocate_handle();
+        let mut sf = SpatialFilter::new();
+        sf.handle = sf_h;
+        sf.owner = filter_h;
+        sf.boundary_points = vec![Vector2::new(0.0, 0.0), Vector2::new(right, 300.0)];
+        sf.display_enabled = true;
+        let mut filter_dic = Dictionary::new();
+        filter_dic.handle = filter_h;
+        filter_dic.owner = root_h;
+        filter_dic.add_entry("SPATIAL", sf_h);
+        let mut root_dic = Dictionary::new();
+        root_dic.handle = root_h;
+        root_dic.owner = ins_h;
+        root_dic.add_entry("ACAD_FILTER", filter_h);
+        doc.get_entity_mut(ins_h).unwrap().common_mut().xdictionary_handle = Some(root_h);
+        doc.objects.insert(sf_h, ObjectType::SpatialFilter(Box::new(sf)));
+        doc.objects.insert(filter_h, ObjectType::Dictionary(filter_dic));
+        doc.objects.insert(root_h, ObjectType::Dictionary(root_dic));
+        DxfWriter::new(&doc)
+            .write_to_file(tmp.path().join("clip.dxf"))
+            .unwrap();
+
+        let query = run(&["query", "clip.dxf", "--type", "ACAD_TABLE_CELL", "--json"]);
+        assert_eq!(query["total"], visible, "right={right}");
+        let inspect = [
+            "inspect",
+            "clip.dxf",
+            "--layout",
+            "Model",
+            "--fields",
+            "native_tables",
+            "--json",
+        ];
+        let full = run(&[&inspect[..], &["--full"]].concat());
+        let tables = full["inspect"]["native_tables"].as_array().cloned().unwrap_or_default();
+        let cell_texts = |t: &Value| -> Vec<String> {
+            t["cells"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["text"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let mut full_texts: Vec<String> = tables.iter().flat_map(cell_texts).collect();
+        full_texts.sort();
+        assert_eq!(full_texts.len(), visible, "right={right} {full}");
+        for t in &tables {
+            assert_eq!(t["cell_count"], t["cells"].as_array().unwrap().len(), "right={right}");
+            let grid_cells = t["grid"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|r| r.as_array().unwrap().iter())
+                .filter(|s| !s.as_str().unwrap().is_empty())
+                .count();
+            assert_eq!(grid_cells, visible, "right={right} grid={}", t["grid"]);
+        }
+        if visible == 0 {
+            continue;
+        }
+        let part = run(&[&inspect[..], &["--budget-tokens", "300"]].concat());
+        let hint = part["inspect"]["retrieval_hints"]["native_tables"].as_str();
+        if visible == 25 {
+            assert!(hint.is_some(), "right={right} {part}");
+        }
+        if let Some(hint) = hint {
+            let replay = run_json(&split_hint_argv(hint), tmp.path());
+            assert_eq!(replay["total"], visible, "right={right} {hint}");
+            let mut replay_texts: Vec<String> = replay["entities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["text"].as_str().unwrap().to_owned())
+                .collect();
+            replay_texts.sort();
+            assert_eq!(replay_texts, full_texts, "right={right}");
+        }
+    }
+}

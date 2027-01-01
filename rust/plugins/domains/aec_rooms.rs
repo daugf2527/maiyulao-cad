@@ -173,6 +173,10 @@ fn is_zero_usize(v: &usize) -> bool {
 pub struct VirtualRoomsReport {
     pub unit_to_mm: f64,
     pub unit_inferred: bool,
+    /// Scale source from `scale_consensus` (or `"insunits"` / `"inferred"`), kept off the wire
+    /// so `measure --rooms` can exclude `explicit_override` from `base_unit` elicitation.
+    #[serde(skip)]
+    pub scale_source: String,
     pub area_m2_unavailable_reason: Option<&'static str>,
     pub wall_pairs_detected: usize,
     pub virtual_bridges_inserted: usize,
@@ -985,7 +989,7 @@ fn resolve_scene_unit_to_mm(
     scene: &NormalizedScene,
     pack: Option<&cad_plugin_api::RulePack>,
     units: MeasureUnits,
-) -> (f64, bool) {
+) -> (f64, bool, String) {
     let context_to_m = pack
         .and_then(|p| crate::rule_pack_ctx::context_unit_to_mm(&p.context))
         .map(|mm| mm / 1000.0);
@@ -1001,7 +1005,7 @@ fn resolve_scene_unit_to_mm(
     let scene_evidence =
         scene.host_scale_evidence(None, false)
             .with_rule_pack(pack);
-    let (resolved_to_m, _cal, _source, reason, emit_conflict) =
+    let (resolved_to_m, _cal, source, reason, emit_conflict) =
         crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             units.to_m.or(context_to_m),
             units.scale,
@@ -1014,7 +1018,7 @@ fn resolve_scene_unit_to_mm(
             &scene_evidence,
         );
     if let Some(m) = resolved_to_m.filter(|v| v.is_finite() && *v > 0.0) {
-        return (m * 1000.0 * units.scale.unwrap_or(1.0), false);
+        return (m * 1000.0 * units.scale.unwrap_or(1.0), false, source);
     }
     // Synthetic / dimension-free drawings with an explicit non-zero `$INSUNITS` header and
     // zero unit-note conflicts remain calibrated via `$INSUNITS` (while drawings with conflicting
@@ -1029,11 +1033,11 @@ fn resolve_scene_unit_to_mm(
         if let Some(hm) = scene.units.to_meters.filter(|v| v.is_finite() && *v > 0.0) {
             let note_conflicts = note_to_m.is_some_and(|nm| (nm - hm).abs() / hm > 0.02);
             if !note_conflicts {
-                return (hm * 1000.0, false);
+                return (hm * 1000.0, false, "insunits".to_string());
             }
         }
     }
-    (estimate_geometric_unit_to_mm(scene, note_to_m), true)
+    (estimate_geometric_unit_to_mm(scene, note_to_m), true, "inferred".to_string())
 }
 
 type RoomSegment<'a> = ([f64; 2], [f64; 2], bool, Option<usize>, Option<&'a RawSeg>);
@@ -2781,6 +2785,7 @@ fn extract_rooms_on_layers_with_budget(
         return Ok(VirtualRoomsReport {
             unit_to_mm,
             unit_inferred,
+            scale_source: String::new(),
             area_m2_unavailable_reason,
             wall_pairs_detected: 0,
             virtual_bridges_inserted: 0,
@@ -3345,6 +3350,7 @@ fn extract_rooms_on_layers_with_budget(
             return Ok(VirtualRoomsReport {
                 unit_to_mm,
                 unit_inferred,
+                scale_source: String::new(),
                 area_m2_unavailable_reason,
                 wall_pairs_detected: 0,
                 virtual_bridges_inserted: 0,
@@ -4199,6 +4205,7 @@ fn extract_rooms_on_layers_with_budget(
         VirtualRoomsReport {
             unit_to_mm,
             unit_inferred,
+            scale_source: String::new(),
             area_m2_unavailable_reason: Some("incomplete_obstacle_graph"),
             wall_pairs_detected,
             virtual_bridges_inserted: virtual_bridges.len(),
@@ -4907,6 +4914,7 @@ fn extract_rooms_on_layers_with_budget(
     Ok(VirtualRoomsReport {
         unit_to_mm,
         unit_inferred,
+        scale_source: String::new(),
         area_m2_unavailable_reason,
         wall_pairs_detected,
         virtual_bridges_inserted: virtual_bridges.len(),
