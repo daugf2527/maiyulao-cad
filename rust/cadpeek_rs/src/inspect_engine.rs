@@ -312,8 +312,10 @@ fn inspect_and_detect_frames(
         opts.single_layout && (wants("paper_layouts_summary") || wants("other_layouts"));
     let need_callouts = wants("callout_clusters");
     let need_degraded = wants("degraded") || wants("degraded_reasons");
-    let need_notes =
-        wants("design_notes") || need_callouts || wants("calibrated_scale") || need_degraded;
+    let need_notes = selected.as_ref().is_none_or(crate::json_projection::wants_design_notes)
+        || need_callouts
+        || wants("calibrated_scale")
+        || need_degraded;
     let need_title_block = wants("title_block") || need_notes;
     let need_ole = wants("ole_tables") || need_notes || need_degraded;
     let need_grid_tables = wants("grid_tables")

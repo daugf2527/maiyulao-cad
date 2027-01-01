@@ -577,7 +577,20 @@ pub struct BlockInstanceRow {
     pub minsert_row: u16,
     pub minsert_col: u16,
     pub bbox: [f64; 4],
+    /// Tag to value; a repeated tag keeps its first ATTRIB ([`cad_kernel::fold_insert_attribs`]).
+    /// The complete list, when a tag repeats, is [`InsertFields::attrib_entries`].
     pub attribs: Arc<BTreeMap<String, String>>,
+}
+
+fn attrib_entries_is_empty(entries: &Arc<[cad_kernel::AttribEntry]>) -> bool {
+    entries.is_empty()
+}
+
+impl BlockInstanceRow {
+    /// True when this INSERT repeats an ATTRIB tag, so `attribs` cannot hold every value.
+    pub fn has_duplicate_attrib_tags(&self) -> bool {
+        !self.definition.attrib_entries.is_empty()
+    }
 }
 
 /// Immutable within one expansion, including its inherited layer and space.
@@ -595,6 +608,11 @@ pub struct InsertFields {
     pub is_dynamic_block: bool,
     pub layer: String,
     pub space: String,
+    /// Every ATTRIB in order with its handle, present only when a tag repeats in this INSERT
+    /// (#1360). It belongs to the INSERT, so every array cell shares it here instead of each
+    /// row carrying its own pointer: rows are budgeted per cell and repeated tags are rare.
+    #[serde(skip_serializing_if = "attrib_entries_is_empty")]
+    pub attrib_entries: Arc<[cad_kernel::AttribEntry]>,
 }
 
 impl std::ops::Deref for BlockInstanceRow {

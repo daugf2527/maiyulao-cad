@@ -1465,12 +1465,16 @@ fn collect_prepared_xref_insert_boxes(
 // Helper Filters
 // ============================================================================
 
+/// `text_only` (labels-json) pre-filter. It must admit every entity `emit_placed_entity` can turn
+/// into a label, or labels-json silently drops text a full render draws (#1286); whether an ATTDEF
+/// actually emits is still decided by `attdef_value` (constant / visible).
 fn can_emit_text(e: &EntityType) -> bool {
     matches!(
         e,
         EntityType::Text(_)
             | EntityType::MText(_)
             | EntityType::AttributeEntity(_)
+            | EntityType::AttributeDefinition(_)
             | EntityType::Dimension(_)
             | EntityType::Table(_)
             | EntityType::MultiLeader(_)
@@ -3843,24 +3847,20 @@ impl<'a> RichBuildCtx<'a> {
             }
             None => (width_factor, height),
         };
-        let (align_x, align_y, use_ap) = match label.horizontal_alignment {
-            AttHAlign::Center => (0.5f32, v_align, true),
-            AttHAlign::Middle => (0.5f32, 0.5f32, true),
-            AttHAlign::Right => (1.0f32, v_align, true),
-            AttHAlign::Aligned | AttHAlign::Fit => (0.0f32, v_align, false),
-            _ => (
-                0.0f32,
-                v_align,
-                matches!(label.vertical_alignment, AttVAlign::Top | AttVAlign::Middle),
-            ),
+        let (align_x, align_y) = match label.horizontal_alignment {
+            AttHAlign::Center => (0.5f32, v_align),
+            AttHAlign::Middle => (0.5f32, 0.5f32),
+            AttHAlign::Right => (1.0f32, v_align),
+            _ => (0.0f32, v_align),
         };
-        let ap_ok = use_ap
-            && (label.alignment_point.x.abs() > 1e-6 || label.alignment_point.y.abs() > 1e-6);
-        let pt = if ap_ok {
-            label.alignment_point
-        } else {
-            label.insertion_point
-        };
+        // The same anchor query and extents use: an explicit origin alignment point is a
+        // real anchor, not a missing one (#1233).
+        let pt = crate::geometry_core::attribute_anchor_ocs_point(
+            label.horizontal_alignment,
+            label.vertical_alignment,
+            label.insertion_point,
+            label.alignment_point,
+        );
         let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(label.normal, pt.x, pt.y, pt.z);
         let (wx, wy) = mat.apply(ox, oy);
         let (primary_font, big_font) = self.style_font_pair(label.text_style);
@@ -4727,8 +4727,7 @@ impl<'a> RichBuildCtx<'a> {
                             }
                         }
                         for ah in &ex.geom.arrowheads {
-                            let nxt = [ah.tip[0] + ah.direction[0], ah.tip[1] + ah.direction[1]];
-                            self.emit_leader_head(ah.tip, nxt, ah.size, style_id, clip_id);
+                            self.emit_leader_head(ah.tip, ah.next, ah.size, style_id, clip_id);
                         }
                     }
                     if ex.has_text && !ex.text.is_empty() {
@@ -4739,28 +4738,57 @@ impl<'a> RichBuildCtx<'a> {
                             if mat.a * mat.d - mat.b * mat.c < 0.0 {
                                 align_y = 1.0 - align_y;
                             }
-                            self.primitives.push(RichPrimitive::PositionedText(Box::new(
-                                crate::rich_ir::PositionedTextData {
-                                    text: ex.text,
-                                    anchor_world,
-                                    height_world: ex.text_height,
-                                    width_factor: 0.78,
-                                    rotation_rad: turned,
-                                    align_x: align_x as f32,
-                                    align_y: align_y as f32,
-                                    underlined: false,
-                                    primary_font: String::new(),
-                                    big_font: String::new(),
-                                    etype: "MULTILEADER",
-                                    handle: handle_hex(),
-                                    is_label: true,
-                                    label_group: None,
-                                    group_full_text: None,
-                                    group_anchor_world: None,
-                                    style: style_id,
-                                    clip_id,
-                                },
-                            )));
+                            // Every backend draws a PositionedText as one line, so each line of
+                            // the note gets its own. They step down the text's up axis by the
+                            // leader's own MTEXT line pitch, which the query box counts too, and
+                            // the stored point keeps its place on the whole block, as it does on
+                            // a single line (#1353).
+                            let lines: Vec<&str> = ex.text.lines().collect();
+                            let offsets = cad_kernel::entity_geom::leader::leader_text_line_offsets(
+                                ml,
+                                align_y,
+                                lines.len(),
+                            );
+                            let h = ex.text_height.abs();
+                            let (up_x, up_y) = (-turned.sin(), turned.cos());
+                            let drawn = lines.iter().filter(|l| !l.trim().is_empty()).count();
+                            let grp = (drawn > 1).then(|| {
+                                self.next_label_group = self.next_label_group.wrapping_add(1);
+                                self.next_label_group
+                            });
+                            let mut head = grp.is_some();
+                            for (line, off) in lines.iter().zip(offsets) {
+                                if line.trim().is_empty() {
+                                    continue;
+                                }
+                                let up = off * h;
+                                self.primitives.push(RichPrimitive::PositionedText(Box::new(
+                                    crate::rich_ir::PositionedTextData {
+                                        text: (*line).to_string(),
+                                        anchor_world: [
+                                            anchor_world[0] + up * up_x,
+                                            anchor_world[1] + up * up_y,
+                                        ],
+                                        height_world: ex.text_height,
+                                        width_factor: 0.78,
+                                        rotation_rad: turned,
+                                        align_x: align_x as f32,
+                                        align_y: align_y as f32,
+                                        underlined: false,
+                                        primary_font: String::new(),
+                                        big_font: String::new(),
+                                        etype: "MULTILEADER",
+                                        handle: handle_hex(),
+                                        is_label: true,
+                                        label_group: grp,
+                                        group_full_text: head.then(|| ex.text.clone()),
+                                        group_anchor_world: head.then_some(anchor_world),
+                                        style: style_id,
+                                        clip_id,
+                                    },
+                                )));
+                                head = false;
+                            }
                         }
                     }
                 }
@@ -5019,11 +5047,9 @@ impl<'a> RichBuildCtx<'a> {
                     crate::decode_ctx::HostTextSyntax::SingleLine,
                 );
                 let underlined = cad_text_has_underline(field_txt.as_deref().unwrap_or(&t.value));
-                let txt = field_txt
-                    .unwrap_or_else(|| self.decode_ctx.decode_text(&t.value, sfont))
-                    .trim()
-                    .to_string();
-                if !txt.is_empty() {
+                let decoded = field_txt.unwrap_or_else(|| self.decode_ctx.decode_text(&t.value, sfont));
+                if let Some(txt) = crate::decode_ctx::single_line_visible_text(&decoded) {
+                    let txt = txt.to_string();
                     let v_align_default = match t.vertical_alignment {
                         TextVerticalAlignment::Top => 1.0f32,
                         TextVerticalAlignment::Middle => 0.5f32,
@@ -5322,79 +5348,29 @@ impl<'a> RichBuildCtx<'a> {
             ..
         } = ctx;
         let handle_hex = || ctx.handle_hex();
-                let gdt_rows = crate::protocol::parse_gdt_tolerance_with_ctx(&self.decode_ctx, &tol.text);
-                let base_rot = tol.direction.y.atan2(tol.direction.x);
-                let cr = base_rot.cos();
-                let sr = base_rot.sin();
-                let rot =
-                    effective_text_rot_wcs(base_rot, acadrust::types::Vector3::UNIT_Z, &mat);
-                // Scale-adaptive FCF text height from $DIMTXT * $DIMSCALE (zero hardcoded mm clamp)
-                let text_h = crate::tolerance_text_height_world(self.doc);
-                if !gdt_rows.is_empty() {
-                    let box_h = text_h * 1.95;
-                    let ix = tol.insertion_point.x;
-                    let iy = tol.insertion_point.y;
+                let frame = crate::geometry_core::tolerance::Layout::new(
+                    tol, crate::geometry_core::TextSource { doc: self.doc, decode: &self.decode_ctx },
+                );
+                let rot = effective_text_rot_wcs(frame.rotation, acadrust::types::Vector3::UNIT_Z, &mat);
+                let text_h = frame.text_h;
+                if !frame.rows.is_empty() {
                     let local_to_world = |lx: f64, ly: f64| -> [f64; 2] {
-                        let gx = ix + lx * cr - ly * sr;
-                        let gy = iy + lx * sr + ly * cr;
+                        let (gx, gy) = frame.to_owner(lx, ly);
                         let (wx, wy) = mat.apply(gx, gy);
                         [wx, wy]
                     };
-                    for (ri, row) in gdt_rows.iter().enumerate() {
-                        let y_top = -(ri as f64) * box_h + 0.5 * box_h;
-                        let y_bot = y_top - box_h;
+                    for (ri, row) in frame.rows.iter().enumerate() {
+                        let layout = frame.row(ri, row);
+                        let (y_top, y_bot) = (layout.y_top, layout.y_bot);
                         let y_mid = 0.5 * (y_top + y_bot);
-
-                        let mut cells: Vec<String> = Vec::with_capacity(2 + row.datums.len());
-                        cells.push(row.symbol.clone());
-                        let tol_str = if let Some(v) = row.tolerance_value {
-                            let mut value = String::new();
-                            if row.diameter_zone {
-                                value.push('⌀');
-                            }
-                            let s = format!("{v:.4}");
-                            value.push_str(s.trim_end_matches('0').trim_end_matches('.'));
-                            match row.material_modifier.as_deref() {
-                                Some("MMC") => value.push('Ⓜ'),
-                                Some("LMC") => value.push('Ⓛ'),
-                                Some("RFS") => value.push('Ⓢ'),
-                                Some("P") => value.push('Ⓟ'),
-                                _ => {}
-                            }
-                            value
-                        } else {
-                            // A compound value already includes its diameter and modifier.
-                            row.raw_tolerance.clone()
-                        };
-                        cells.push(tol_str);
-                        for d in &row.datums {
-                            cells.push(d.clone());
-                        }
-
-                        // Compute cell widths: symbol box is square (~box_h), others sized to content
-                        let mut xs = Vec::with_capacity(cells.len() + 1);
-                        xs.push(0.0f64);
-                        for (ci, cell) in cells.iter().enumerate() {
-                            let w = if ci == 0 {
-                                box_h * 1.05
-                            } else {
-                                let cw = crate::estimate_cad_text_width(cell, text_h, 0.85)
-                                    .max(text_h * 0.5);
-                                (cw + text_h * 0.85).max(box_h * 0.95)
-                            };
-                            let prev = *xs.last().unwrap_or(&0.0);
-                            xs.push(prev + w);
-                        }
-                        let total_w = *xs.last().unwrap_or(&box_h);
+                        let cells = &layout.cells;
+                        let xs = &layout.xs;
 
                         // Outer rectangle + vertical compartment dividers
                         if !self.text_only {
-                            let p0 = local_to_world(0.0, y_bot);
-                            let p1 = local_to_world(total_w, y_bot);
-                            let p2 = local_to_world(total_w, y_top);
-                            let p3 = local_to_world(0.0, y_top);
+                            let corners = layout.corners().map(|(x, y)| local_to_world(x, y));
                             self.primitives.push(RichPrimitive::StrokePolyline {
-                                pts: vec![p0, p1, p2, p3],
+                                pts: corners.to_vec(),
                                 closed: true,
                                 style: style_id,
                                 width_mul: 0.95,
@@ -5615,11 +5591,7 @@ impl<'a> RichBuildCtx<'a> {
                         }
                     }
                 } else {
-                    let txt = self
-                        .decode_ctx
-                        .strip_tolerance(&tol.text)
-                        .replace("%%v", " | ")
-                        .replace("%%V", " | ");
+                    let txt = &frame.fallback;
                     if !txt.trim().is_empty() {
                         let (wx, wy) = mat.apply(tol.insertion_point.x, tol.insertion_point.y);
                         self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
@@ -8081,6 +8053,8 @@ mod tests {
         assert_eq!([closed[2][0], closed[2][3]], [[15., 3.], [0., 0.]]);
     }
 
+    mod leader_head;
+
     fn test_context(doc: &CadDocument) -> RichBuildCtx<'_> {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::default_western();
         let parent_path = Path::new("test.dxf");
@@ -8300,6 +8274,7 @@ mod tests {
     }
 
     mod proxy_labels;
+    mod attdef_labels;
 
     #[test]
     fn attribute_definition_and_instance_share_placement_and_keep_visibility() {
@@ -8336,11 +8311,60 @@ mod tests {
                 None
             }
         }).collect();
+        // An explicit origin alignment point is still the anchor of a justified ATTRIB (#1233).
         assert_eq!(labels, [
             ("ATTDEF", "DEFAULT", [40.0, 320.0]),
             ("ATTRIB", "VALUE", [40.0, 320.0]),
-            ("ATTRIB", "VALUE", [98.0, 206.0]),
+            ("ATTRIB", "VALUE", [100.0, 200.0]),
         ]);
+    }
+
+    #[test]
+    fn attributes_draw_at_the_query_anchor_when_aligned_to_the_origin_1233() {
+        let doc = CadDocument::new();
+        let walk = WalkCtx {
+            mat: &Mat4::translation(100.0, 50.0, 0.0),
+            parent_color: ResolvedColor::Aci(7),
+            parent_lt: "continuous",
+            parent_layer: "0",
+            clip_id: None,
+            depth: 0,
+        };
+        let (ins, origin) = (Vector3::new(-1000.0, 0.0, 0.0), Vector3::ZERO);
+        for (h, v, want_x) in [
+            (AttHAlign::Center, AttVAlign::Baseline, 100.0),
+            (AttHAlign::Right, AttVAlign::Baseline, 100.0),
+            (AttHAlign::Middle, AttVAlign::Middle, 100.0),
+            (AttHAlign::Left, AttVAlign::Top, 100.0),
+            (AttHAlign::Left, AttVAlign::Baseline, -900.0),
+        ] {
+            let mut att = AttributeEntity::default();
+            att.value = "HHH".into();
+            att.height = 10.0;
+            att.width_factor = 1.0;
+            att.horizontal_alignment = h;
+            att.vertical_alignment = v;
+            att.insertion_point = ins;
+            att.alignment_point = origin;
+            let (qx, qy) = crate::geometry_core::attrib_anchor_xy(&att);
+            let mut def = acadrust::entities::AttributeDefinition::new("TAG".into(), "TAG".into(), "HHH".into());
+            def.height = 10.0;
+            def.width_factor = 1.0;
+            def.horizontal_alignment = h;
+            def.vertical_alignment = v;
+            def.insertion_point = ins;
+            def.alignment_point = origin;
+            let mut ctx = test_context(&doc);
+            let mut stack = Vec::new();
+            ctx.visit_entity(&EntityType::AttributeEntity(att), walk, &mut stack);
+            ctx.visit_entity(&EntityType::AttributeDefinition(def), walk, &mut stack);
+            let anchors: Vec<_> = ctx.primitives.iter().filter_map(|p| match p {
+                RichPrimitive::PositionedText(l) => Some((l.etype, l.anchor_world)),
+                _ => None,
+            }).collect();
+            assert_eq!(anchors, [("ATTRIB", [want_x, 50.0]), ("ATTDEF", [want_x, 50.0])], "{h:?}/{v:?}");
+            assert_eq!([qx + 100.0, qy + 50.0], [want_x, 50.0], "{h:?}/{v:?}: render == query");
+        }
     }
 
     #[test]

@@ -391,10 +391,8 @@ impl<'a> BuildCtx<'a> {
                 crate::decode_ctx::HostTextSyntax::SingleLine,
             )
             .filter(|s| s != "####")
-            .unwrap_or_else(|| self.decode_ctx.decode_text(&t.value, font).trim().to_string());
-        if txt.is_empty() {
-            return None;
-        }
+            .unwrap_or_else(|| self.decode_ctx.decode_text(&t.value, font));
+        let txt = crate::decode_ctx::single_line_visible_text(&txt)?.to_string();
         let (ox, oy) = crate::text_anchor_ocs(t);
         let (wx, wy) = leaf.mat.apply(ox, oy);
         if !wx.is_finite() || !wy.is_finite() {
@@ -586,18 +584,31 @@ impl<'a> BuildCtx<'a> {
         if txt.is_empty() {
             return None;
         }
-        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
-            attdef.normal,
-            attdef.insertion_point.x,
-            attdef.insertion_point.y,
-            attdef.insertion_point.z,
+        // Anchor and box follow the ATTRIB rule render uses for the same ATTDEF (#1233).
+        let placed = acadrust::entities::AttributeEntity::from_definition(
+            attdef,
+            Some(raw_val.to_owned()),
         );
+        let (ox, oy) = crate::geometry_core::attrib_anchor_xy(&placed);
         let (wx, wy) = leaf.mat.apply(ox, oy);
-        // Keep the approximate axis-aligned box separate from the reported glyph height.
-        let box_height = attdef.height.abs() * leaf.mat.scale_est().max(1e-9);
-        let h_eff = box_height.max(1e-12);
-        let w = cad_kernel::estimate_cad_text_width(&txt, h_eff, attdef.width_factor.abs().max(0.1));
-        let bbox = [wx, wy, wx + w.max(box_height * 0.5), wy + h_eff];
+        let corners = crate::attrib_visual_corners_2d_with_font(&placed, &self.decode_ctx, font)
+            .and_then(|corners| {
+                let wpts: Vec<[f64; 2]> = corners
+                    .into_iter()
+                    .map(|(cx, cy)| {
+                        let (x, y) = leaf.mat.apply(cx, cy);
+                        [x, y]
+                    })
+                    .collect();
+                bbox_from_points(&wpts)
+            });
+        let bbox = corners.unwrap_or_else(|| {
+            // Keep the approximate axis-aligned box separate from the reported glyph height.
+            let box_height = attdef.height.abs() * leaf.mat.scale_est().max(1e-9);
+            let h_eff = box_height.max(1e-12);
+            let w = cad_kernel::estimate_cad_text_width(&txt, h_eff, attdef.width_factor.abs().max(0.1));
+            [wx, wy, wx + w.max(box_height * 0.5), wy + h_eff]
+        });
         let attdef_rot_deg =
             effective_text_rotation_wcs_rad(&leaf.mat, attdef.normal, attdef.rotation).to_degrees();
         let h = effective_text_height_wcs(&leaf.mat, attdef.normal, attdef.rotation, attdef.height);
@@ -667,14 +678,16 @@ impl<'a> BuildCtx<'a> {
         if !wx.is_finite() || !wy.is_finite() {
             return None;
         }
-        let h = (crate::tolerance_text_height_world(self.doc) * leaf.mat.scale_est()).max(1e-12);
-        let est_w = cad_kernel::estimate_cad_text_width(&txt, h, 0.85).max(h);
+        let source = crate::TextSource { doc: self.doc, decode: &self.decode_ctx };
+        let frame = crate::geometry_core::tolerance::Layout::new(tol, source);
+        let h = (frame.text_h * leaf.mat.scale_est()).max(1e-12);
         let rot_rad = effective_text_rotation_wcs_rad(
             &leaf.mat,
             acadrust::types::Vector3::UNIT_Z,
-            tol.direction.y.atan2(tol.direction.x),
+            frame.rotation,
         );
-        let bbox = [wx, wy - 0.5 * h, wx + est_w, wy + 0.5 * h];
+        let (x0, y0, x1, y1) = frame.bounds(|x, y| leaf.mat.apply(x, y))?;
+        let bbox = [x0, y0, x1, y1];
         let raw_text = (!tol.text.is_empty()).then(|| tol.text.as_str().into());
         self.push_entity(
             SceneEntity {
