@@ -2257,6 +2257,21 @@ impl<'a> OffInsertFrame<'a> {
         ins: &acadrust::entities::Insert,
         anno_mat: cad_kernel::KernelMat2D,
     ) -> Option<(f64, f64, f64, f64)> {
+        self.of_nested_insert(ins, "", 0, anno_mat)
+    }
+
+    /// The frame of the members of `ins` met at nesting `depth`, where layer-"0" content draws on
+    /// `parent_layer`, placed through `anno_mat`; `None` when none shows. An external drawing frames
+    /// this way a reference of its own Model space on an OFF layer, or a layer-"0" one that takes
+    /// the OFF layer of the host reference: `ins` still expands and only its members that draw on
+    /// a visible layer count. `of_insert` is the top-level case (`""`, depth 0).
+    pub fn of_nested_insert(
+        &self,
+        ins: &acadrust::entities::Insert,
+        parent_layer: &str,
+        depth: usize,
+        anno_mat: cad_kernel::KernelMat2D,
+    ) -> Option<(f64, f64, f64, f64)> {
         let (cos_a, sin_a, do_rot) = self.rotation;
         let decode = crate::decode_ctx::DocDecodeCtx::from_doc(self.doc, None);
         let leaf = BlockLeafBounds { decode: &decode, shown: None };
@@ -2266,12 +2281,12 @@ impl<'a> OffInsertFrame<'a> {
             &leaf,
             ins,
             self.layer_states,
-            "",
+            parent_layer,
             anno_mat,
             cos_a,
             sin_a,
             do_rot,
-            0,
+            depth,
             &mut Vec::new(),
             &mut members,
         );
@@ -4058,6 +4073,139 @@ mod leaf_bbox_tests {
         assert!((bb.3 - 200_080.0).abs() < 1e-9);
     }
 
+    /// A nested reference on a layer that is off still draws its contents on their own visible
+    /// layers, as the scene walker and `expand_insert_boxes_rec` draw them: block boxes and the
+    /// exact insert box count them, while layer-0 content inheriting the off layer stays out at
+    /// every depth, and a nested reference on a frozen layer still draws nothing. The same blocks
+    /// keep their whole box where they are referenced on a visible layer.
+    #[test]
+    fn nested_off_reference_keeps_its_visible_leaves_in_block_and_exact_boxes() {
+        use acadrust::entities::Insert;
+        use acadrust::tables::Layer;
+        fn line(doc: &mut CadDocument, to: (f64, f64), layer: &str) -> Handle {
+            let mut l = Line::from_coords(0.0, 0.0, 0.0, to.0, to.1, 0.0);
+            l.common.layer = layer.to_owned();
+            doc.add_entity(EntityType::Line(l)).expect("add line")
+        }
+        fn reference(doc: &mut CadDocument, block: &str, layer: &str) -> Handle {
+            let mut ins = Insert::new(block, Vector3::new(0.0, 0.0, 0.0));
+            ins.common.layer = layer.to_owned();
+            doc.add_entity(EntityType::Insert(ins)).expect("add insert")
+        }
+        // OUTER holds a short ON line and INNER on `nested`. INNER holds an ON line, a long
+        // layer-0 line and LEAF on layer 0, which holds a long layer-0 line and a tall ON line.
+        let build = |nested: &str| {
+            let mut doc = CadDocument::new();
+            for name in ["ON", "OFF", "FROZEN"] {
+                let mut l = Layer::new(name);
+                l.flags.off = name == "OFF";
+                l.flags.frozen = name == "FROZEN";
+                doc.layers.add(l).expect("add layer");
+            }
+            let mut leaf = BlockRecord::new("LEAF");
+            leaf.entity_handles.push(line(&mut doc, (-9000.0, 0.0), "0"));
+            leaf.entity_handles.push(line(&mut doc, (0.0, 70.0), "ON"));
+            doc.block_records.add(leaf).expect("add LEAF");
+            let mut inner = BlockRecord::new("INNER");
+            inner.entity_handles.push(line(&mut doc, (300.0, 50.0), "ON"));
+            inner.entity_handles.push(line(&mut doc, (5000.0, 0.0), "0"));
+            inner.entity_handles.push(reference(&mut doc, "LEAF", "0"));
+            doc.block_records.add(inner).expect("add INNER");
+            let mut outer = BlockRecord::new("OUTER");
+            outer.entity_handles.push(line(&mut doc, (20.0, 30.0), "ON"));
+            outer.entity_handles.push(reference(&mut doc, "INNER", nested));
+            doc.block_records.add(outer).expect("add OUTER");
+            doc
+        };
+        let whole_inner = (-9000.0, 0.0, 5000.0, 70.0);
+        for (nested, expected) in [
+            ("ON", whole_inner),
+            ("OFF", (0.0, 0.0, 300.0, 70.0)),
+            ("FROZEN", (0.0, 0.0, 20.0, 30.0)),
+        ] {
+            let doc = build(nested);
+            let layer_states = build_layer_states(&doc);
+            let blk = compute_block_bboxes(&doc, &layer_states);
+            assert_eq!(blk.get("OUTER").copied(), Some(expected), "{nested}");
+            assert_eq!(blk.get("INNER").copied(), Some(whole_inner), "{nested}");
+            assert_eq!(blk.get("LEAF").copied(), Some((-9000.0, 0.0, 0.0, 70.0)), "{nested}");
+            let ins = Insert::new("OUTER", Vector3::new(0.0, 0.0, 0.0));
+            for states in [Some(&layer_states), None] {
+                let exact = exact_insert_bbox_mat4_with_clips(
+                    &doc,
+                    &ins,
+                    &crate::transform::Mat4::IDENTITY,
+                    states,
+                    None,
+                    &[],
+                    &mut Vec::new(),
+                    &mut 64,
+                    0,
+                    false,
+                );
+                assert_eq!(exact, ExactInsertBbox::Computed(Some(expected)), "{nested} {}", states.is_some());
+            }
+        }
+    }
+
+    /// A constant ATTDEF default is a block member like any other leaf: inside a nested reference
+    /// on an OFF layer it still shows on its own visible layer, while a layer-0 one inherits the
+    /// OFF layer and stays out, in the block box, the per-leaf boxes and the exact insert box.
+    #[test]
+    fn constant_attdef_in_nested_off_reference_follows_the_leaf_rule() {
+        use acadrust::entities::{AttributeDefinition, Insert};
+        use acadrust::tables::Layer;
+        let build = |nested: &str| {
+            let mut doc = CadDocument::new();
+            for name in ["ON", "OFF", "FROZEN"] {
+                let mut l = Layer::new(name);
+                l.flags.off = name == "OFF";
+                l.flags.frozen = name == "FROZEN";
+                doc.layers.add(l).expect("add layer");
+            }
+            let mut label = BlockRecord::new("LABEL");
+            for (layer, y) in [("0", -40.0), ("ON", 100.0)] {
+                let mut def = AttributeDefinition::constant("KEY", "CONSTVAL");
+                def.insertion_point = Vector3::new(0.0, y, 0.0);
+                def.height = 2.5;
+                def.common.layer = layer.to_owned();
+                label.entity_handles.push(doc.add_entity(EntityType::AttributeDefinition(def)).unwrap());
+            }
+            doc.block_records.add(label).expect("add LABEL");
+            let mut outer = BlockRecord::new("OUTER");
+            let mut l = Line::from_coords(0.0, 0.0, 0.0, 20.0, 30.0, 0.0);
+            l.common.layer = "ON".to_owned();
+            outer.entity_handles.push(doc.add_entity(EntityType::Line(l)).unwrap());
+            let mut ins = Insert::new("LABEL", Vector3::ZERO);
+            ins.common.layer = nested.to_owned();
+            outer.entity_handles.push(doc.add_entity(EntityType::Insert(ins)).unwrap());
+            doc.block_records.add(outer).expect("add OUTER");
+            doc
+        };
+        let union = |boxes: &[(f64, f64, f64, f64)]| {
+            boxes.iter().copied().reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+        };
+        for (nested, expected) in [
+            ("ON", (0.0, -40.0, 20.0, 102.5)),
+            ("OFF", (0.0, 0.0, 20.0, 102.5)),
+            ("FROZEN", (0.0, 0.0, 20.0, 30.0)),
+        ] {
+            let doc = build(nested);
+            let layers = build_layer_states(&doc);
+            let blk = compute_block_bboxes(&doc, &layers);
+            assert_eq!(blk.get("OUTER").copied(), Some(expected), "{nested}");
+            let ins = Insert::new("OUTER", Vector3::ZERO);
+            let mut smart = Vec::new();
+            expand_insert_boxes_for_smart_bbox(&doc, &ins, &layers, 1.0, 0.0, false, 0, &mut smart);
+            assert_eq!(union(&smart), Some(expected), "{nested}: {smart:?}");
+            let exact = exact_insert_bbox_mat4_with_clips(
+                &doc, &ins, &crate::transform::Mat4::IDENTITY, Some(&layers), None,
+                &[], &mut Vec::new(), &mut 64, 0, false,
+            );
+            assert_eq!(exact, ExactInsertBbox::Computed(Some(expected)), "{nested}");
+        }
+    }
+
     /// Visible PARENT holding an ON line and MARK placed on `inner`; MARK holds a far layer-0
     /// line and an ON line (#1452). An off `inner` hides only what inherits it, a frozen one
     /// hides the whole reference, so every bounds path agrees with the drawn lines.
@@ -4158,6 +4306,32 @@ mod leaf_bbox_tests {
         // Without a layer table the document's own layer flags decide the same way.
         assert_eq!(block_child_shown(&doc, &common("INNER"), true, None, false), Some(true));
         assert_eq!(block_child_shown(&frozen, &common("INNER"), true, None, false), None);
+    }
+
+    /// `OffInsertFrame::of_nested_insert` frames a layer-"0" reference by the layer it inherits:
+    /// under an OFF parent layer its layer-"0" members take that layer and stay out, while its
+    /// members on their own visible layers count; under a visible parent, and at the top level
+    /// (`of_insert`, where layer "0" is its own), every member counts.
+    #[test]
+    fn off_insert_frame_of_nested_insert_follows_the_inherited_layer() {
+        use acadrust::entities::Insert;
+        let doc = nested_hidden_insert_doc(false, false);
+        let ls = build_layer_states(&doc);
+        let frame = OffInsertFrame::new(&doc, &ls, None, (1.0, 0.0, false));
+        let mut zero = Insert::new("MARK", Vector3::ZERO);
+        zero.common.layer = "0".to_owned();
+        let id = cad_kernel::KernelMat2D::identity();
+        let whole = Some((-50_000.0, 0.0, 900.0, 300.0));
+        assert_eq!(frame.of_nested_insert(&zero, "INNER", 1, id), Some((0.0, 0.0, 900.0, 300.0)));
+        assert_eq!(frame.of_nested_insert(&zero, "ON", 1, id), whole);
+        assert_eq!(frame.of_insert(&zero, id), whole);
+        assert_eq!(frame.of_nested_insert(&zero, "", 0, id), frame.of_insert(&zero, id));
+        // A reference on its own OFF layer keeps that layer whatever its parent hands down.
+        let mut own = Insert::new("MARK", Vector3::new(10.0, 0.0, 0.0));
+        own.common.layer = "INNER".to_owned();
+        let shifted = Some((10.0, 0.0, 910.0, 300.0));
+        assert_eq!(frame.of_nested_insert(&own, "ON", 1, id), shifted);
+        assert_eq!(frame.of_insert(&own, id), shifted);
     }
 
     #[test]

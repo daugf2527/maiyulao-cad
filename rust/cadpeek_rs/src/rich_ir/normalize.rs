@@ -335,12 +335,28 @@ impl<'a> PreparedLayout<'a> {
 
         let anno_scale = cad_enablers::document_annotation_scale(doc).name;
         let off = OffInsertFrame::new(doc, &layer_states, Some(&xclip_index), (cos_a, sin_a, do_rot));
+        let xref_walk = XrefBoxWalk {
+            parent_doc: doc,
+            parent_xclip_index: Some(&xclip_index),
+            xref_map: &prepared_xref_boxes,
+            rot: Rotation2D { do_rot, cos_a, sin_a },
+        };
         for &e in &ordered_ents {
             if !entity_is_visible(e, &layer_states) {
                 // Kernel rule: an OFF (unfrozen) INSERT still draws its visible-layer members.
-                if let Some(frame) = need_bbox.then(|| off.of_entity(e, &anno_scale)).flatten() {
-                    boxes.push(frame);
-                    box_is_text.push(false);
+                // It is not a visible entity itself, whatever it draws.
+                if need_bbox {
+                    if let Some(frame) = off.of_entity(e, &anno_scale) {
+                        boxes.push(frame);
+                        box_is_text.push(false);
+                    }
+                    // An XREF on an OFF layer is entered like one on a visible layer: the walker
+                    // draws its external drawing, whose layer-0 content takes that OFF layer.
+                    if let Some(ins) = entered_off_xref(e, &layer_states, &prepared_xref_boxes) {
+                        if let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(doc, e, &anno_scale) {
+                            push_prepared_xref_boxes(&xref_walk, ins, &anno, &mut boxes, &mut box_is_text);
+                        }
+                    }
                 }
                 continue;
             }
@@ -368,24 +384,7 @@ impl<'a> PreparedLayout<'a> {
                             boxes.push(att_bb);
                             box_is_text.push(false);
                         }
-                        let mut xboxes = Vec::new();
-                        collect_prepared_xref_insert_boxes(
-                            &XrefBoxWalk {
-                                parent_doc: doc,
-                                parent_xclip_index: Some(&xclip_index),
-                                xref_map: &prepared_xref_boxes,
-                                rot,
-                            },
-                            ins,
-                            anno.embedded(),
-                            &[],
-                            0,
-                            &mut xboxes,
-                        );
-                        if !xboxes.is_empty() {
-                            box_is_text.resize(box_is_text.len() + xboxes.len(), false);
-                            boxes.extend(xboxes);
-                        }
+                        push_prepared_xref_boxes(&xref_walk, ins, &anno, &mut boxes, &mut box_is_text);
                         continue;
                     }
                 }
@@ -659,6 +658,7 @@ fn expand_sparse_inserts_into_boxes(
     } = *ctx;
     let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let leaf = crate::geometry_core::BlockLeafBounds { decode: &decode, shown };
+    let off = OffInsertFrame::new(doc, layer_states, Some(xclip_index), (cos_a, sin_a, do_rot));
     let mut expanded = Vec::new();
     let mut replaced = Vec::new();
     let scale = cad_enablers::document_annotation_scale(doc).name;
@@ -674,11 +674,23 @@ fn expand_sparse_inserts_into_boxes(
             if xref_names_lower.contains(&ins.block_name.to_ascii_lowercase()) {
                 continue;
             }
-            if !crate::scene_ir::evaluate_entity_annotative_mat2d(doc, e, &scale)
-                .is_some_and(|mat| mat.is_identity()) {
+            let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(doc, e, &scale)
+                .filter(|mat| mat.is_identity())
+            else {
                 continue;
-            }
+            };
             if xclip_index.get(ins).is_none() {
+                // The layout walk framed an INSERT on an OFF layer by the `OffInsertFrame` of its
+                // drawn members, not by its block box; that frame is the box its leaves replace.
+                // With no drawn member it added no box and adds no leaves.
+                let framed = if entity_is_visible(e, layer_states) {
+                    entity_bbox_rotated_indexed(doc, e, blk_bboxes, Some(xclip_index), cos_a, sin_a, do_rot)
+                } else {
+                    let Some(frame) = off.of_insert(ins, anno) else {
+                        continue;
+                    };
+                    Some(frame)
+                };
                 let before = expanded.len();
                 crate::geometry_core::expand_insert_boxes_rec(
                     doc,
@@ -695,9 +707,7 @@ fn expand_sparse_inserts_into_boxes(
                     &mut expanded,
                 );
                 if expanded.len() > before {
-                    replaced.extend(entity_bbox_rotated_indexed(
-                        doc, e, blk_bboxes, Some(xclip_index), cos_a, sin_a, do_rot,
-                    ));
+                    replaced.extend(framed);
                 }
             }
         }
@@ -890,6 +900,12 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
     box_is_text: &mut Vec<bool>,
 ) -> Vec<&'a acadrust::entities::Viewport> {
     let mut ps_viewports: Vec<&'a acadrust::entities::Viewport> = Vec::new();
+    let xref_walk = XrefBoxWalk {
+        parent_doc: ctx.doc,
+        parent_xclip_index: Some(ctx.xclip_index),
+        xref_map: ctx.prepared_xref_boxes,
+        rot: ctx.rot,
+    };
     for &e in ents {
         if is_ps {
             if let EntityType::Viewport(vpe) = e {
@@ -898,12 +914,23 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
                 }
             }
         }
-        if !entity_is_visible(e, ctx.layer_states) {
+        // The scene walker enters an external reference on an OFF layer and draws its drawing. The
+        // layout walk framed what the reference itself shows (its attributes) through
+        // `OffInsertFrame`, and never counted it, so only its drawing is added here.
+        let off_xref = if entity_is_visible(e, ctx.layer_states) {
+            None
+        } else if let Some(ins) = entered_off_xref(e, ctx.layer_states, ctx.prepared_xref_boxes) {
+            Some(ins)
+        } else {
             continue;
-        }
+        };
         let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(ctx.doc, e, ctx.anno_scale) else {
             continue;
         };
+        if let Some(ins) = off_xref {
+            push_prepared_xref_boxes(&xref_walk, ins, &anno, boxes, box_is_text);
+            continue;
+        }
         if let Some(page_box) = underlay::shown_bounds(ctx.underlay_pages, ctx.doc, e, ctx.path, |x, y| {
             let (x, y) = anno.apply(x, y);
             if ctx.rot.do_rot { rot_xy(x, y, ctx.rot.cos_a, ctx.rot.sin_a) } else { (x, y) }
@@ -936,24 +963,7 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
                 boxes.push(att_bb);
                 box_is_text.push(false);
             }
-            let mut xboxes = Vec::new();
-            collect_prepared_xref_insert_boxes(
-                &XrefBoxWalk {
-                    parent_doc: ctx.doc,
-                    parent_xclip_index: Some(ctx.xclip_index),
-                    xref_map: ctx.prepared_xref_boxes,
-                    rot: ctx.rot,
-                },
-                ins,
-                anno.embedded(),
-                &[],
-                0,
-                &mut xboxes,
-            );
-            if !xboxes.is_empty() {
-                box_is_text.resize(box_is_text.len() + xboxes.len(), false);
-                boxes.extend(xboxes);
-            }
+            push_prepared_xref_boxes(&xref_walk, ins, &anno, boxes, box_is_text);
         } else if !ctx.underlay_pages.is_empty() {
             let old_view = crate::geometry_core::BboxViewCtx { doc: ctx.doc, blk_bboxes: ctx.blk_bboxes, layer_states: ctx.layer_states, xclip_index: ctx.xclip_index };
             let new_view = crate::geometry_core::BboxViewCtx { doc: ctx.doc, blk_bboxes: ctx.eff_blk_bboxes, layer_states: ctx.layer_states, xclip_index: ctx.xclip_index };
@@ -1138,11 +1148,26 @@ enum XrefModelBboxEntry<'a> {
     Box((f64, f64, f64, f64)),
 }
 
+/// How the layer of a Model-space object of an external drawing decides whether the scene
+/// walker draws it.
+#[derive(Clone, Copy)]
+enum EntryLayer<'a> {
+    /// On a visible layer of its own.
+    Shown,
+    /// A block reference on an OFF layer of its own, with its annotative matrix: the walker still
+    /// draws its contents on their own visible layers.
+    OffInsert(&'a acadrust::entities::Insert, Mat4),
+    /// On layer "0", so drawn on the layer of the reference that places the external drawing,
+    /// looked up in this drawing's layer table. A block reference keeps its annotative matrix
+    /// for when that layer is off.
+    Inherited(Option<(&'a acadrust::entities::Insert, Mat4)>),
+}
+
 struct PreparedXrefBboxNode<'a> {
     xref: &'a ResolvedXref,
     eff_layer_states: HashMap<String, LayerState>,
     xclip_index: crate::scene_ir::XClipIndex,
-    local_entries: Vec<XrefModelBboxEntry<'a>>,
+    local_entries: Vec<(EntryLayer<'a>, XrefModelBboxEntry<'a>)>,
     children: HashMap<String, PreparedXrefBboxNode<'a>>,
 }
 
@@ -1171,7 +1196,17 @@ impl<'a> PreparedXrefBboxNode<'a> {
             let mut local_entries = Vec::new();
             if let Some(model) = xr.doc.block_records.get("*Model_Space") {
                 for xe in model.entity_handles.iter().filter_map(|h| xr.doc.get_entity(*h)) {
-                    if !entity_is_visible(xe, &eff_layer_states) {
+                    // Layer-0 content takes the layer of each reference to this drawing, so it is
+                    // judged per reference. A frozen layer hides a block reference whole, an OFF
+                    // one only what is drawn on it.
+                    let raw_layer = xe.common().layer.as_str();
+                    let inherits = raw_layer.is_empty() || raw_layer == "0";
+                    let own = if inherits { None } else { crate::doc_loader::get_ascii_ci(&eff_layer_states, raw_layer) };
+                    let off_insert = cad_kernel::is_insert(xe) && own.is_some_and(cad_kernel::expander::layer_hides_leaf);
+                    if xe.common().invisible
+                        || own.is_some_and(cad_kernel::expander::layer_blocks_container)
+                        || (!off_insert && own.is_some_and(cad_kernel::expander::layer_hides_leaf))
+                    {
                         continue;
                     }
                     // XREF model space has instance semantics (SceneIR walks it with a
@@ -1189,9 +1224,18 @@ impl<'a> PreparedXrefBboxNode<'a> {
                     ) else {
                         continue;
                     };
+                    let layer = match cad_kernel::as_insert(xe) {
+                        Some(sub_ins) if off_insert => EntryLayer::OffInsert(sub_ins, anno.embedded()),
+                        sub_ins if inherits => EntryLayer::Inherited(sub_ins.map(|i| (i, anno.embedded()))),
+                        _ => EntryLayer::Shown,
+                    };
                     if let Some(sub_ins) = cad_kernel::as_insert(xe) {
                         if children.contains_key(&sub_ins.block_name.to_ascii_lowercase()) {
-                            local_entries.push(XrefModelBboxEntry::ChildXref(sub_ins));
+                            local_entries.push((layer, XrefModelBboxEntry::ChildXref(sub_ins)));
+                            continue;
+                        }
+                        if off_insert {
+                            local_entries.push((layer, XrefModelBboxEntry::LocalInsert { ins: sub_ins, unclipped_box: None }));
                             continue;
                         }
                         if anno.is_identity() {
@@ -1206,21 +1250,18 @@ impl<'a> PreparedXrefBboxNode<'a> {
                                     0.0,
                                     false,
                                 );
-                            local_entries.push(XrefModelBboxEntry::LocalInsert {
-                                ins: sub_ins,
-                                unclipped_box,
-                            });
+                            local_entries.push((layer, XrefModelBboxEntry::LocalInsert { ins: sub_ins, unclipped_box }));
                             continue;
                         }
                     }
                     if anno.is_identity() {
                         match xe {
                             EntityType::Line(ln) => {
-                                local_entries.push(XrefModelBboxEntry::Segment(ln));
+                                local_entries.push((layer, XrefModelBboxEntry::Segment(ln)));
                                 continue;
                             }
                             EntityType::Point(pt) => {
-                                local_entries.push(XrefModelBboxEntry::Point(pt.location));
+                                local_entries.push((layer, XrefModelBboxEntry::Point(pt.location)));
                                 continue;
                             }
                             _ => {}
@@ -1247,7 +1288,7 @@ impl<'a> PreparedXrefBboxNode<'a> {
                         crate::geometry_core::estimated_bounds(crate::geometry_core::annotated_entity_bbox(&view, xe, &anno, (1.0, 0.0, false)))
                     };
                     if let Some(bb) = bb_opt {
-                        local_entries.push(XrefModelBboxEntry::Box(bb));
+                        local_entries.push((layer, XrefModelBboxEntry::Box(bb)));
                     }
                 }
             }
@@ -1269,6 +1310,7 @@ impl<'a> PreparedXrefBboxNode<'a> {
 fn collect_prepared_xref_insert_boxes(
     walk: &XrefBoxWalk<'_, '_>,
     ins: &acadrust::entities::Insert,
+    ins_layer: &str,
     parent_mat: Mat4,
     clips: &[crate::scene_ir::ActiveClip],
     depth: usize,
@@ -1326,6 +1368,14 @@ fn collect_prepared_xref_insert_boxes(
         cad_kernel::expand_insert_cells_se3(ins, base_pt, None, cad_kernel::MAX_MINSERT_DIM)
     };
 
+    // `ins_layer` is the layer `ins` is drawn on; layer-0 content of the external drawing takes
+    // it, and the scene walker looks it up in that drawing's own layer table.
+    let inherited = crate::doc_loader::get_ascii_ci(
+        &node.eff_layer_states,
+        cad_kernel::effective_child_layer("0", ins_layer, 1),
+    );
+    // Frames already placed and rotated by `rx_mat`, in the external drawing's own layer states.
+    let off = OffInsertFrame::new(&node.xref.doc, &node.eff_layer_states, Some(&node.xclip_index), (1.0, 0.0, false));
     let mut next_clips = clips.to_vec();
     for cell in cells {
         let child_world = parent_mat.mul(&cell.mat4);
@@ -1342,35 +1392,34 @@ fn collect_prepared_xref_insert_boxes(
         let x_mat = child_world.mul(&Mat4::translation(-insbase.x, -insbase.y, -insbase.z));
         let rx_mat = rot_mat.mul(&x_mat);
 
-        for entry in &node.local_entries {
+        for &(layer, ref entry) in &node.local_entries {
+            let Some(hidden) = entry_drawn_part(layer, inherited) else {
+                continue;
+            };
+            // A block reference on a layer that is off: only its contents on their own visible
+            // layers (and of a nested external reference, its own drawing) are drawn. Its layer-0
+            // content takes its own OFF layer, or for a layer-0 reference the host's `ins_layer`.
+            if let Some((sub_ins, anno)) = hidden {
+                let placed = cad_kernel::KernelMat2D::projected(rx_mat.mul(&anno));
+                if let Some(frame) = off.of_nested_insert(sub_ins, ins_layer, depth + 1, placed) {
+                    out.extend(clamp_to_clips(frame, &next_clips).filter(|&wb| is_finite_box(wb)));
+                }
+                if !matches!(entry, XrefModelBboxEntry::ChildXref(_)) {
+                    continue;
+                }
+            }
             match *entry {
                 XrefModelBboxEntry::ChildXref(sub_ins) => {
-                    if let Some(att_bb) = xref_insert_attrib_only_bbox(
+                    let att_bb = hidden.is_none().then(|| xref_insert_attrib_only_bbox(
                         &node.xref.doc,
                         sub_ins,
                         &node.eff_layer_states,
                         &node.xclip_index,
                         &crate::scene_ir::SceneMat2D::identity(),
                         Rotation2D::IDENTITY,
-                    ) {
-                        let corners = [
-                            (att_bb.0, att_bb.1),
-                            (att_bb.2, att_bb.1),
-                            (att_bb.2, att_bb.3),
-                            (att_bb.0, att_bb.3),
-                        ];
-                        let (mut x0, mut y0, mut x1, mut y1) =
-                            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-                        for (cx, cy) in corners {
-                            let (rx, ry) = rx_mat.apply_xy(cx, cy);
-                            x0 = x0.min(rx);
-                            y0 = y0.min(ry);
-                            x1 = x1.max(rx);
-                            y1 = y1.max(ry);
-                        }
-                        if let Some(wb) = clamp_to_clips((x0, y0, x1, y1), &next_clips) {
-                            out.push(wb);
-                        }
+                    ));
+                    if let Some(att_bb) = att_bb.flatten() {
+                        out.extend(clamp_to_clips(placed_corners_box(&rx_mat, att_bb), &next_clips));
                     }
                     collect_prepared_xref_insert_boxes(
                         &XrefBoxWalk {
@@ -1380,6 +1429,7 @@ fn collect_prepared_xref_insert_boxes(
                             rot,
                         },
                         sub_ins,
+                        cad_kernel::effective_child_layer(&sub_ins.common.layer, ins_layer, 1),
                         x_mat,
                         &next_clips,
                         depth + 1,
@@ -1413,20 +1463,8 @@ fn collect_prepared_xref_insert_boxes(
                             crate::geometry_core::ExactInsertBbox::Fallback => {}
                         }
                     }
-                    if let Some((bx0, by0, bx1, by1)) = unclipped_box {
-                        let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
-                        let (mut x0, mut y0, mut x1, mut y1) =
-                            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-                        for (cx, cy) in corners {
-                            let (rx, ry) = rx_mat.apply_xy(cx, cy);
-                            x0 = x0.min(rx);
-                            y0 = y0.min(ry);
-                            x1 = x1.max(rx);
-                            y1 = y1.max(ry);
-                        }
-                        if let Some(wb) = clamp_to_clips((x0, y0, x1, y1), &next_clips) {
-                            out.push(wb);
-                        }
+                    if let Some(bb) = unclipped_box {
+                        out.extend(clamp_to_clips(placed_corners_box(&rx_mat, bb), &next_clips));
                     }
                 }
                 XrefModelBboxEntry::Segment(ln) => {
@@ -1454,24 +1492,69 @@ fn collect_prepared_xref_insert_boxes(
                         out.push((rx, ry, rx, ry));
                     }
                 }
-                XrefModelBboxEntry::Box((bx0, by0, bx1, by1)) => {
-                    let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
-                    let (mut xmin, mut ymin, mut xmax, mut ymax) =
-                        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-                    for (cx, cy) in corners {
-                        let (rx, ry) = rx_mat.apply_xy(cx, cy);
-                        xmin = xmin.min(rx);
-                        ymin = ymin.min(ry);
-                        xmax = xmax.max(rx);
-                        ymax = ymax.max(ry);
-                    }
-                    if let Some(wb) = clamp_to_clips((xmin, ymin, xmax, ymax), &next_clips) {
-                        out.push(wb);
-                    }
+                XrefModelBboxEntry::Box(bb) => {
+                    out.extend(clamp_to_clips(placed_corners_box(&rx_mat, bb), &next_clips));
                 }
             }
         }
     }
+}
+
+/// The box around `b` after its corners are placed by `m`.
+fn placed_corners_box(m: &Mat4, (x0, y0, x1, y1): (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+    let init = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].into_iter().fold(init, |b, (cx, cy)| {
+        let (x, y) = m.apply_xy(cx, cy);
+        (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y))
+    })
+}
+
+/// What the scene walker draws of a local entry of an external drawing, given the layer its
+/// layer-0 content inherits there: `None` when nothing, `Some(None)` when the entry as prepared,
+/// and `Some(Some((reference, annotative matrix)))` for a block reference on a layer that is off,
+/// of which only the contents on their own visible layers are drawn.
+fn entry_drawn_part<'e>(
+    layer: EntryLayer<'e>,
+    inherited: Option<&LayerState>,
+) -> Option<Option<(&'e acadrust::entities::Insert, Mat4)>> {
+    match layer {
+        EntryLayer::Shown => Some(None),
+        EntryLayer::OffInsert(ins, anno) => Some(Some((ins, anno))),
+        EntryLayer::Inherited(insert) => match inherited {
+            Some(ls) if cad_kernel::expander::layer_blocks_container(ls) => None,
+            Some(ls) if cad_kernel::expander::layer_hides_leaf(ls) => insert.map(Some),
+            _ => Some(None),
+        },
+    }
+}
+
+/// The external reference `e` when it sits on a layer that is off but neither frozen nor
+/// invisible and its drawing was resolved: the scene walker still enters it and draws that
+/// drawing like a reference on a visible layer.
+fn entered_off_xref<'e>(
+    e: &'e EntityType,
+    layer_states: &HashMap<String, LayerState>,
+    prepared_xref_boxes: &HashMap<String, PreparedXrefBboxNode<'_>>,
+) -> Option<&'e acadrust::entities::Insert> {
+    let ins = cad_kernel::as_insert(e)?;
+    (!crate::doc_loader::entity_blocks_container(e, layer_states)
+        && prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()))
+    .then_some(ins)
+}
+
+/// Push the boxes of the external drawing `ins` places through `anno`, its layer-0 content on
+/// the layer of `ins`.
+fn push_prepared_xref_boxes(
+    walk: &XrefBoxWalk<'_, '_>,
+    ins: &acadrust::entities::Insert,
+    anno: &crate::scene_ir::SceneMat2D,
+    boxes: &mut Vec<(f64, f64, f64, f64)>,
+    box_is_text: &mut Vec<bool>,
+) {
+    let mut xboxes = Vec::new();
+    collect_prepared_xref_insert_boxes(walk, ins, &ins.common.layer, anno.embedded(), &[], 0, &mut xboxes);
+    box_is_text.resize(box_is_text.len() + xboxes.len(), false);
+    boxes.extend(xboxes);
 }
 
 // ============================================================================
