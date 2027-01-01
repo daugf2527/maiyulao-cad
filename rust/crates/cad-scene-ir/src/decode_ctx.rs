@@ -118,13 +118,32 @@ pub fn parent_dir_or_dot(path: &Path) -> Option<&Path> {
 impl DocDecodeCtx {
     /// Build a fresh per-document decode context from `doc` and its optional on-disk `source_path`.
     pub fn from_doc(doc: &CadDocument, source_path: Option<&Path>) -> Arc<Self> {
+        Self::from_doc_with_shx_dir(doc, source_path, None)
+    }
+
+    /// Use the drawing's own fonts and the optional search directory of this render.
+    pub fn from_doc_with_shx_dir(
+        doc: &CadDocument,
+        source_path: Option<&Path>,
+        shx_dir: Option<&Path>,
+    ) -> Arc<Self> {
+        let shx_registry = crate::shx_font::cached_shx_registry_for_drawing(shx_dir, source_path);
+        Self::from_doc_with_shx_registry(doc, source_path, shx_registry)
+    }
+
+    /// Build a decode context using a caller-supplied [`ShxFontRegistry`] snapshot so cache
+    /// keying and measurement share the exact same `Arc` without a second registry lookup.
+    pub fn from_doc_with_shx_registry(
+        doc: &CadDocument,
+        source_path: Option<&Path>,
+        shx_registry: Arc<ShxFontRegistry>,
+    ) -> Arc<Self> {
         let code_page_name = doc.header.code_page.trim().to_string();
         let legacy_encoding = encoding_from_code_page(&code_page_name)
             .unwrap_or_else(|| LegacyEncoding::from(encoding_rs::WINDOWS_1252));
         let doc_dir = source_path
             .and_then(parent_dir_or_dot)
             .map(Path::to_path_buf);
-        let shx_registry = ShxFontRegistry::for_doc_dir(doc_dir.as_deref());
         crate::cad_trace!(
             "text.decode",
             "code_page" => &code_page_name,
@@ -134,6 +153,19 @@ impl DocDecodeCtx {
             code_page_name,
             legacy_encoding,
             doc_dir,
+            shx_registry,
+            undecodable_percent_codes: AtomicUsize::new(0),
+            rebar_font_inferred_by_name: AtomicBool::new(false),
+        })
+    }
+
+    /// Keep this document's code page and folder, but measure and stroke SHX glyphs from
+    /// `shx_registry`: an XREF painted inside a host reads the host's font search path.
+    pub fn with_shx_registry(&self, shx_registry: Arc<ShxFontRegistry>) -> Arc<Self> {
+        Arc::new(Self {
+            code_page_name: self.code_page_name.clone(),
+            legacy_encoding: self.legacy_encoding,
+            doc_dir: self.doc_dir.clone(),
             shx_registry,
             undecodable_percent_codes: AtomicUsize::new(0),
             rebar_font_inferred_by_name: AtomicBool::new(false),

@@ -3055,7 +3055,12 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     };
 
     // Unrotated prepared layout first so geographic-degree detection works cleanly
-    let raw_prepared = PreparedLayout::prepare(&doc, path, layout_arg, false, true)?;
+    let prepare = |auto_rotate| PreparedLayout::prepare_render(
+        &doc, path, layout_arg, crate::rich_ir::normalize::RenderFrame {
+            auto_rotate, need_bbox: true, shx_dir,
+        },
+    );
+    let raw_prepared = prepare(false)?;
     let raw_cad_bbox = raw_prepared.smart_bbox.ok_or_else(|| {
         "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
     })?;
@@ -3072,7 +3077,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let is_geo = mapper.is_some();
 
     let prepared = if !is_geo && auto_rotate {
-        PreparedLayout::prepare(&doc, path, layout_arg, true, true)?
+        prepare(true)?
     } else {
         raw_prepared
     };

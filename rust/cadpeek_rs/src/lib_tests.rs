@@ -3625,7 +3625,7 @@ fn test_issue75_scene_ir_scale_invariance_micro_to_macro() {
 /// `measure`'s `dynamic_bom_variants` groups exactly the placements `by_block` counts
 /// (#1423): the shared scope follows layers, the region, nesting and the `--instances` filter.
 #[test]
-fn measure_insert_handles_follow_the_counted_block_scope() {
+fn measure_placements_follow_the_counted_block_scope() {
     let line = "0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n10\n21\n10\n31\n0\n";
     let insert = |layer: &str, name: &str, x: f64| {
         format!("0\nINSERT\n8\n{layer}\n2\n{name}\n10\n{x}\n20\n0\n30\n0\n")
@@ -3653,18 +3653,23 @@ fn measure_insert_handles_follow_the_counted_block_scope() {
                    instances: bool,
                    block: Option<&str>| {
         let layers: Vec<String> = layers.iter().map(|s| (*s).to_string()).collect();
-        crate::measure_search::measure_insert_handles(
-            p,
+        let scene = crate::scene_ir::load_or_build_scene_with_rotate(p, "Model", false)
+            .expect("scene");
+        let mut handles = Vec::new();
+        let degraded = crate::measure_search::visit_measure_placements(
+            &scene,
             &crate::measure_search::MeasureInsertScope {
                 layout: "Model",
-                auto_rotate: false,
                 layers: &layers,
                 bbox,
                 instances,
                 block,
             },
+            |row| handles.push(row.handle),
         )
-        .expect("insert scope")
+        .expect("insert scope");
+        assert!(degraded.is_empty(), "{degraded:?}");
+        handles
     };
     let counted = |layer: Option<&str>, bbox: Option<(f64, f64, f64, f64)>| {
         stats_impl(p, "Model", false, layer, bbox).expect("stats").total_inserts

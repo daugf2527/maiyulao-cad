@@ -488,6 +488,8 @@ where
                 variant_signature,
                 count: 0,
                 insert_handles: Vec::new(),
+                insert_handle_paths: Vec::new(),
+                insert_spaces: Vec::new(),
             });
         entry.count += placements;
         entry.insert_handles.push(info.insert_handle.clone());

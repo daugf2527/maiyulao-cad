@@ -100,15 +100,6 @@ pub fn listed_dynamic_blocks(
     (!blocks.is_empty()).then_some(blocks)
 }
 
-/// BOM variants over the placements a response already counted (e.g. `measure`'s
-/// `by_block`), counting every placement.
-pub fn dynamic_bom_variants_for_handles(
-    doc: &CadDocument,
-    handles: impl IntoIterator<Item = u64>,
-) -> Vec<DynamicBomVariant> {
-    group_dynamic_bom_variants_from_placements(dynamic_placements(doc, handles))
-}
-
 /// Top-level INSERT handles of every layout (Model and each paper sheet), for
 /// document-wide summaries such as `inspect`.
 fn document_layout_insert_handles(doc: &CadDocument) -> Vec<u64> {
@@ -314,35 +305,39 @@ pub struct MeasureNativeEnrichments {
     pub dynamic_bom_variants: Option<Vec<DynamicBomVariant>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overlapping_block_duplicates_count: Option<usize>,
+    /// Placement-scoped callers only: why the measured scene left host placements unexpanded
+    /// (unresolved block references, block depth or cycle limits, MINSERT cap, entity budget).
+    /// Present only then, when the variant counts and the duplicate count are lower bounds;
+    /// geometry, XREF and document reasons never appear here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_bom_degraded_reasons: Option<Vec<String>>,
 }
 
-/// Build strongly-typed native enrichments for `measure` (automatically scoping smart block
-/// duplicate detection to `region_bbox` when supplied, and skipping block-specific fields for
-/// `measure --only lengths` / `--only layer-areas`, which count no blocks).
+/// Build strongly-typed native enrichments for `measure` responses that counted no block
+/// placements (automatically scoping smart block duplicate detection to `region_bbox` when
+/// supplied, and skipping block-specific fields for `measure --only lengths` /
+/// `--only layer-areas`, which count no blocks).
 ///
-/// `counted_inserts` are the host INSERT placements the response itself counted (its
-/// `by_block`/`instances` scope: layout, layers, region, nesting). Variants are grouped over
-/// exactly those, never over the whole drawing, so `None` reports no variants.
+/// `dynamic_bom_variants` are never reported here: variants describe exactly the placements a
+/// response counted, which only the measure `PlacementScope` knows, never the
+/// whole drawing.
 pub fn build_measure_native_enrichments(
     doc: &CadDocument,
     region_bbox: Option<[f64; 4]>,
     skip_for_lengths: bool,
-    counted_inserts: Option<&[u64]>,
 ) -> MeasureNativeEnrichments {
     if skip_for_lengths {
         return MeasureNativeEnrichments::default();
     }
-    let dynamic_bom_variants = counted_inserts
-        .map(|handles| dynamic_bom_variants_for_handles(doc, handles.iter().copied()))
-        .filter(|variants| !variants.is_empty());
     let region_poly = region_bbox.map(|[x0, y0, x1, y1]| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]);
     let report = match region_poly.as_ref() {
         Some(poly) => run_smart_block_count_in_area(doc, Some(poly.as_slice())),
         None => run_smart_block_count(doc),
     };
     MeasureNativeEnrichments {
-        dynamic_bom_variants,
+        dynamic_bom_variants: None,
         overlapping_block_duplicates_count: Some(report.overlapping_duplicates.len()),
+        dynamic_bom_degraded_reasons: None,
     }
 }
 
@@ -568,13 +563,10 @@ mod tests {
             .add_entity(EntityType::Insert(Insert::new("PLAIN", Vector3::ZERO)))
             .unwrap()
             .value();
-        let none = build_measure_native_enrichments(&doc, None, false, None);
+        let none = build_measure_native_enrichments(&doc, None, false);
         assert!(none.dynamic_bom_variants.is_none());
-        let empty = build_measure_native_enrichments(&doc, None, false, Some(&[]));
-        assert!(empty.dynamic_bom_variants.is_none());
         // Static INSERTs and handles that are not in the drawing are never dynamic placements.
-        assert!(dynamic_bom_variants_for_handles(&doc, [plain, plain, 0xDEAD_BEEF]).is_empty());
-        assert!(dynamic_blocks_for_handles(&doc, [plain]).is_empty());
+        assert!(dynamic_blocks_for_handles(&doc, [plain, plain, 0xDEAD_BEEF]).is_empty());
     }
 
     /// The selected INSERTs are decided by one shared index, not one walk each.
@@ -704,10 +696,10 @@ mod tests {
 
         // 4. Region-scoped smart block count via build_measure_native_enrichments
         let m_enrich =
-            build_measure_native_enrichments(&doc, Some([0.0, 0.0, 100.0, 100.0]), false, Some(&[]));
+            build_measure_native_enrichments(&doc, Some([0.0, 0.0, 100.0, 100.0]), false);
         assert!(m_enrich.overlapping_block_duplicates_count.is_some());
         let m_lengths =
-            build_measure_native_enrichments(&doc, Some([0.0, 0.0, 100.0, 100.0]), true, None);
+            build_measure_native_enrichments(&doc, Some([0.0, 0.0, 100.0, 100.0]), true);
         assert!(m_lengths.overlapping_block_duplicates_count.is_none());
 
         // 5. Legacy multiline ATTRIB stitching in cad_enablers

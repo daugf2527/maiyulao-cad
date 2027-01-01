@@ -2384,15 +2384,14 @@ fn render_all_layouts_into_pdf(
             continue;
         }
         let unused = shows_only_viewports(&ents, &layer_states);
-        let prepared = PreparedLayout::prepare_for_block(
-            ctx.doc,
-            ctx.path,
-            raw_name,
-            br_h,
-            ents,
-            layer_states.clone(),
-            ctx.auto_rotate,
-            true,
+        let block = crate::rich_ir::normalize::LayoutBlock {
+            raw_layout: raw_name, block_record_handle: br_h, ents,
+        };
+        let prepared = PreparedLayout::prepare_render_block(
+            ctx.doc, ctx.path, block, layer_states.clone(),
+            crate::rich_ir::normalize::RenderFrame {
+                auto_rotate: ctx.auto_rotate, need_bbox: true, shx_dir: ctx.shx_dir,
+            },
         )?;
         // Other objects without bounds, such as an XLINE, stay an error: they would be lost.
         // An OFF INSERT whose members all inherit OFF shows nothing either.
@@ -2539,13 +2538,9 @@ fn build_pdf_document_with_scale(
             },
         )?
     } else {
-        let mut prepared = PreparedLayout::prepare(
-            &doc,
-            path,
-            opts.layout,
-            auto_rotate,
-            opts.bbox_opt.is_none(),
-        )?;
+        let mut prepared = PreparedLayout::prepare_render(&doc, path, opts.layout, crate::rich_ir::normalize::RenderFrame {
+            auto_rotate, need_bbox: opts.bbox_opt.is_none(), shx_dir: opts.shx_dir,
+        })?;
         // One sheet: report its own scale even when an all-pages cache entry served it.
         // `all` keeps the book-level probe, which `for_layout("all")` leaves untouched too.
         probe.project_layout(&prepared.raw_layout);
@@ -2805,17 +2800,14 @@ pub(crate) fn export_pdf_frame_crops(
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
     let layer_states = build_layer_states(&doc);
-    let (raw_layout, br_h, ents, _summaries) =
+    let (raw_layout, block_record_handle, ents, _summaries) =
         resolve_active_layout(&doc, opts.layout_arg, &layer_states)?;
-    let prepared = PreparedLayout::prepare_for_block(
-        &doc,
-        path,
-        raw_layout,
-        br_h,
-        ents,
-        layer_states,
-        opts.auto_rotate,
-        false,
+    let block = crate::rich_ir::normalize::LayoutBlock { raw_layout, block_record_handle, ents };
+    let prepared = PreparedLayout::prepare_render_block(
+        &doc, path, block, layer_states,
+        crate::rich_ir::normalize::RenderFrame {
+            auto_rotate: opts.auto_rotate, need_bbox: false, shx_dir: opts.shx_dir,
+        },
     )?;
     probe.project_layout(&prepared.raw_layout);
     let theme = parse_theme(opts.theme_str);

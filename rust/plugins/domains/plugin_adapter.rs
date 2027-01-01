@@ -11,7 +11,7 @@ use cad_plugin_api::{AnalyzerRegistry, EnablerRegistry, RulePack};
 use serde_json::{Map, Value};
 
 use super::{
-    aec, aec_rooms, compute_audit_domain_payload, default_domain_analyzer_registry,
+    aec, aec_rebar, aec_rooms, compute_audit_domain_payload, default_domain_analyzer_registry,
     default_enabler_registry, mcad, project_consistency, room_reconcile, tarch,
     VirtualRoomsMeta,
 };
@@ -496,6 +496,7 @@ pub fn install_plugin_host() {
         execute_pmi: execute_pmi_plugin,
         new_project_facts: new_project_facts_plugin,
         collect_member_facts: collect_member_facts_plugin,
+        measure_rebar_marks: aec_rebar::measure_rebar_marks,
     });
 }
 

@@ -662,7 +662,6 @@ fn measure_in_request(
             calibrated_m_per_unit: None,
             region_bbox: None,
             skip_block_enrichments: true,
-            insert_handles: None,
             unit_from_context,
             source_file: source_file.as_deref(),
             pack: &pack,

@@ -46,7 +46,7 @@ use crate::native_enablers_bridge::{
 };
 use crate::pdf_export::{validate_split_frame_pdf_crop, PdfExportOutcome};
 use crate::render::{
-    compute_robust_bbox_for_doc, overview_window, render_scene, RenderBackend, RenderOutcome,
+    compute_robust_bbox_with_shx_dir, overview_window, render_scene, RenderBackend, RenderOutcome,
     RenderSceneOpts,
 };
 use crate::scene_ir::{extract_closed_loops_rs_with_all_opts, ClosedLoopsResult};
@@ -68,6 +68,8 @@ use crate::{
 
 pub mod query;
 pub mod measure;
+mod measure_bom;
+pub(crate) use measure_bom::PlacementScope;
 pub(crate) mod unit_prior;
 
 /// CLI streams borrowed rows directly. MCP needs an owned JSON result for its transport.
@@ -252,6 +254,28 @@ pub fn resolve_bbox_or_norm_coords(
     norm: Option<(f64, f64, f64, f64)>,
     full_norm_unbounded: bool,
 ) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
+    resolve_render_bbox_or_norm_coords(
+        file,
+        layout,
+        auto_rotate,
+        bbox,
+        norm,
+        full_norm_unbounded,
+        None,
+    )
+}
+
+/// [`resolve_bbox_or_norm_coords`] for a render: `norm` is a fraction of the sheet framed with the
+/// render's own `shx_dir`, the one its text is painted with.
+pub fn resolve_render_bbox_or_norm_coords(
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    bbox: Option<(f64, f64, f64, f64)>,
+    norm: Option<(f64, f64, f64, f64)>,
+    full_norm_unbounded: bool,
+    shx_dir: Option<&str>,
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
     if let Some((x0, y0, x1, y1)) = bbox {
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
             return Err(CadError::invalid_bbox("coordinates must be finite"));
@@ -264,8 +288,13 @@ pub fn resolve_bbox_or_norm_coords(
             return Ok(None);
         }
         let cached = load_cad_doc_cached(file)?;
-        let (xmin, ymin, xmax, ymax) =
-            compute_robust_bbox_for_doc(&cached.doc, Path::new(file), layout, auto_rotate)?;
+        let (xmin, ymin, xmax, ymax) = compute_robust_bbox_with_shx_dir(
+            &cached.doc,
+            Path::new(file),
+            layout,
+            auto_rotate,
+            shx_dir,
+        )?;
         return Ok(Some(overview_window(
             (xmin, ymin, xmax, ymax),
             [u0, v0, u1, v1],
@@ -932,10 +961,6 @@ pub struct MeasureFinalizeOpts<'a> {
     pub calibrated_m_per_unit: Option<f64>,
     pub region_bbox: Option<[f64; 4]>,
     pub skip_block_enrichments: bool,
-    /// Host INSERT placements the response counted (see
-    /// [`crate::measure_search::measure_insert_handles`]); `dynamic_bom_variants` is grouped
-    /// over exactly these.
-    pub insert_handles: Option<&'a [u64]>,
     pub unit_from_context: bool,
     pub source_file: Option<&'a Path>,
     pub pack: &'a RulePack,
@@ -985,13 +1010,25 @@ pub fn apply_measure_context_verified_to_loops(
 pub fn finalize_measure_enrichments(
     opts: &MeasureFinalizeOpts<'_>,
 ) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
+    finalize_scoped_measure(opts, None)
+}
+
+/// [`finalize_measure_enrichments`] for a response that counted block placements: the block
+/// enrichments describe exactly the placements `selection` names (see [`PlacementScope`]).
+/// Without a selection no placements were counted, so no `dynamic_bom_variants` are reported.
+fn finalize_scoped_measure(
+    opts: &MeasureFinalizeOpts<'_>,
+    selection: Option<&PlacementScope<'_>>,
+) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
     let cached = load_cad_doc_cached(opts.file)?;
-    let native = native_enablers_bridge::build_measure_native_enrichments(
-        &cached.doc,
-        opts.region_bbox,
-        opts.skip_block_enrichments,
-        opts.insert_handles,
-    );
+    let native = match selection {
+        Some(scope) if !opts.skip_block_enrichments => scope.native(opts.file, &cached.doc)?,
+        _ => native_enablers_bridge::build_measure_native_enrichments(
+            &cached.doc,
+            opts.region_bbox,
+            opts.skip_block_enrichments,
+        ),
+    };
     let signals = SceneSummarySignals::from_measure_units(
         Some(Path::new(opts.file)),
         opts.active_layout,
@@ -1534,31 +1571,27 @@ fn pyo3_stats_in_request(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), Ca
     decision.report(&mut res.degraded, &mut res.degraded_reasons);
     apply_measure_context_verified_to_stats(&mut res, unit_from_context);
     let vis = res.total_visible_entities;
-    let layers = crate::scene_ir::split_layer_filter_csv(opts.layer_filter);
-    let inserts = crate::measure_search::measure_insert_handles(
-        opts.path,
-        &crate::measure_search::MeasureInsertScope {
-            layout: &res.active_layout,
-            auto_rotate: opts.auto_rotate,
-            layers: &layers,
-            bbox: opts.region_bbox,
-            instances: false,
-            block: None,
-        },
-    )?;
-    let (native, envelope) = finalize_measure_enrichments(&MeasureFinalizeOpts {
+    let finalize = MeasureFinalizeOpts {
         file: opts.path,
         active_layout: Some(&res.active_layout),
         unit_name: Some(&res.units.name),
         calibrated_m_per_unit: res.calibrated_m_per_unit(),
         region_bbox: opts.region_bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
         skip_block_enrichments: false,
-        insert_handles: Some(&inserts),
         unit_from_context: decision.from_context,
         source_file: source_file.as_deref(),
         pack: &pack,
         save_context: false,
-    })?;
+    };
+    let layers = crate::scene_ir::split_layer_filter_csv(opts.layer_filter);
+    let scope = measure_bom::PlacementScope {
+        layouts: &[(&res.active_layout, finalize.region_bbox)],
+        auto_rotate: opts.auto_rotate,
+        layers: &layers,
+        instances: false,
+        block: None,
+    };
+    let (native, envelope) = finalize_scoped_measure(&finalize, Some(&scope))?;
     let doc_id = crate::request_doc_id_or_derive(opts.path);
     let out = pyo3_agent_json(doc_id.as_deref(), &res, Chain2 { a: &native, b: &envelope })?;
     Ok((out, vis))
@@ -2455,13 +2488,14 @@ pub fn execute_raster_render(req: &RasterRenderRequest<'_>) -> Result<RasterRend
         check_split_render(&res)?;
         return Ok(RasterRenderOutput::SplitFrames(res));
     }
-    let resolved_bbox = resolve_bbox_or_norm_coords(
+    let resolved_bbox = resolve_render_bbox_or_norm_coords(
         req.file,
         req.layout,
         req.auto_rotate,
         req.bbox,
         req.norm,
         false,
+        req.shx_dir,
     )?;
     let (outcome, labels) = render_scene(&RenderSceneOpts {
         path: req.file,
@@ -2558,13 +2592,14 @@ pub fn execute_pdf_render(req: &PdfRenderRequest<'_>) -> Result<PdfRenderOutput,
         check_split_render(&res)?;
         return Ok(PdfRenderOutput::SplitFrames(res));
     }
-    let bb = resolve_bbox_or_norm_coords(
+    let bb = resolve_render_bbox_or_norm_coords(
         req.file,
         req.layout,
         req.auto_rotate,
         req.bbox,
         req.norm,
         req.full_norm_unbounded,
+        req.shx_dir,
     )?;
     let res = crate::pdf_export::export_pdf(&crate::pdf_export::PdfExportOpts {
         path: req.file,
@@ -2624,13 +2659,14 @@ impl<'a> SvgRenderRequest<'a> {
 
 pub fn execute_svg_render(req: &SvgRenderRequest<'_>) -> Result<SvgExportOutcome, CadError> {
     req.validate()?;
-    let resolved_bbox = resolve_bbox_or_norm_coords(
+    let resolved_bbox = resolve_render_bbox_or_norm_coords(
         req.file,
         req.layout,
         req.auto_rotate,
         req.bbox,
         req.norm,
         false,
+        req.shx_dir,
     )?;
     crate::svg_labels::export_svg(&crate::svg_labels::SvgExportOpts {
         path: req.file,
@@ -3366,21 +3402,6 @@ pub struct MultiLayoutMeasureAggregator {
     /// Metres per CAD unit each measured layout resolved from drawing evidence
     /// ([`crate::measure_search::drawing_calibrated_m_per_unit`]); PaperSpace layouts report none.
     pub calibrated_scales: Vec<f64>,
-}
-
-impl MeasureFinalizeOpts<'_> {
-    pub fn finish(
-        &self,
-        active_layout: Option<&str>,
-        unit_name: Option<&str>,
-        region_bbox: Option<[f64; 4]>,
-        skip_block_enrichments: bool,
-        insert_handles: Option<&[u64]>,
-    ) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
-        finalize_measure_enrichments(&MeasureFinalizeOpts {
-            active_layout, unit_name, region_bbox, skip_block_enrichments, insert_handles, ..*self
-        })
-    }
 }
 
 pub struct LayoutMeasureRequest<'a> {

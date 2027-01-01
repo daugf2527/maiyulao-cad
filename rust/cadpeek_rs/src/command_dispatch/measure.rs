@@ -1,10 +1,11 @@
 //! Typed measurement requests shared by CLI and MCP after transport-specific validation.
 use super::{
     apply_measure_context_verified_to_loops, apply_measure_context_verified_to_stats, execute_loops,
-    execute_measure_rooms, execute_measure_symbols_at, execute_stats_annotated, finalize_measure_enrichments,
+    execute_measure_rooms, execute_measure_symbols_at, execute_stats_annotated, finalize_scoped_measure,
     JsonOutput, LayoutMeasureRequest, LoopsRequest, MeasureFinalizeOpts, MeasureFlagSpec,
     MeasureRoomsRequest, MeasureSymbolsRequest, MultiLayoutMeasureAggregator, StatsRequest,
 };
+use super::PlacementScope;
 use crate::dimensions_scale::StatsOutput;
 use crate::error_classify::CadError;
 use crate::request_doc_id_or_derive;
@@ -161,40 +162,6 @@ impl<'a> MeasureRequest<'a> {
         }
     }
 
-    /// Host INSERT placements one layout's response counts, so `dynamic_bom_variants`
-    /// shares the scope of `by_block` (or of the `--instances` rows).
-    fn insert_handles(&self, layout: &str, bbox: Bounds, instances: bool) -> Result<Vec<u64>, CadError> {
-        let o = &self.options;
-        crate::measure_search::measure_insert_handles(
-            o.file,
-            &crate::measure_search::MeasureInsertScope {
-                layout,
-                auto_rotate: o.auto_rotate,
-                layers: o.layers,
-                bbox,
-                instances,
-                block: self.block,
-            },
-        )
-    }
-
-    /// Union of every layout's counted placements for `--layout all`.
-    fn all_insert_handles(
-        &self,
-        layouts: &[String],
-        bounds: &impl Fn(&str) -> Result<Bounds, CadError>,
-        instances: bool,
-    ) -> Result<Option<Vec<u64>>, CadError> {
-        if self.finalize.skip_block_enrichments {
-            return Ok(None);
-        }
-        let mut handles = Vec::new();
-        for layout in layouts {
-            handles.extend(self.insert_handles(layout, bounds(layout)?, instances)?);
-        }
-        Ok(Some(handles))
-    }
-
     pub fn instances(&self, region: &MeasureRegion<'_>) -> Result<QueryPage<'a>, CadError> {
         let o = &self.options;
         Ok(QueryPage::load(
@@ -245,6 +212,22 @@ impl<'a> MeasureRequest<'a> {
         })
     }
 
+    /// The placements a response counts: `by_block` (stats, loops, `--only blocks`), or the
+    /// `--instances` rows with their own block filter.
+    fn placements<'b>(
+        &'b self,
+        layouts: &'b [(&'b str, Option<[f64; 4]>)],
+        instances: bool,
+    ) -> PlacementScope<'b> {
+        PlacementScope {
+            layouts,
+            auto_rotate: self.options.auto_rotate,
+            layers: self.options.layers,
+            instances,
+            block: if instances { self.block } else { None },
+        }
+    }
+
     pub fn write_single<O: JsonOutput>(
         &self,
         region: &MeasureRegion<'_>,
@@ -258,9 +241,15 @@ impl<'a> MeasureRequest<'a> {
         // (`drawing_calibrated_m_per_unit`): a calibrated `$INSUNITS = 0` drawing is then not
         // asked for its base unit in the same response that reports its scale (#1312/#1320).
         let finish = |layout: &str, unit: Option<&str>, calibrated: Option<f64>, skip: bool, instances: bool| {
-            let inserts = (!skip).then(|| self.insert_handles(layout, bbox, instances)).transpose();
-            let finalize = MeasureFinalizeOpts { calibrated_m_per_unit: calibrated, ..self.finalize };
-            inserts.and_then(|h| finalize.finish(Some(layout), unit, arr, skip, h.as_deref()))
+            let opts = MeasureFinalizeOpts {
+                active_layout: Some(layout),
+                unit_name: unit,
+                calibrated_m_per_unit: calibrated,
+                region_bbox: arr,
+                skip_block_enrichments: skip,
+                ..self.finalize
+            };
+            finalize_scoped_measure(&opts, Some(&self.placements(&[(layout, arr)], instances)))
         };
         let id = || request_doc_id_or_derive(o.file);
         if self.flags.symbols {
@@ -376,13 +365,18 @@ impl<'a> MeasureRequest<'a> {
         output: O,
     ) -> Result<O::Output, CadError> {
         let o = &self.options;
+        let regions = layouts
+            .iter()
+            .map(|name| Ok((name.as_str(), bounds(name)?.map(Into::into))))
+            .collect::<Result<Vec<_>, CadError>>()?;
         if self.flags.instances && !self.flags.loops {
-            let inserts = self.all_insert_handles(layouts, &bounds, true)?;
-            let val = self.all_instances(layouts, bounds)?;
-            let (a, b) = finalize_measure_enrichments(&MeasureFinalizeOpts {
-                insert_handles: inserts.as_deref(),
-                ..self.finalize
+            let by_layout: std::collections::HashMap<_, _> = regions.iter().copied().collect();
+            let val = self.all_instances(layouts, |name| {
+                by_layout.get(name)
+                    .map(|bbox| bbox.map(Into::into))
+                    .ok_or_else(|| CadError::runtime("missing layout bounds"))
             })?;
+            let (a, b) = finalize_scoped_measure(&self.finalize, Some(&self.placements(&regions, true)))?;
             let doc_id = request_doc_id_or_derive(o.file);
             return output.write(
                 "multi-layout instances",
@@ -392,17 +386,15 @@ impl<'a> MeasureRequest<'a> {
         }
         let mut agg = MultiLayoutMeasureAggregator::new(self.flags.loops);
         let mut data = Vec::with_capacity(layouts.len());
-        for layout in layouts {
-            data.push(agg.measure_layout(o, layout, bounds(layout)?)?);
+        for &(layout, bbox) in &regions {
+            data.push(agg.measure_layout(o, layout, bbox.map(Into::into))?);
         }
         // The summary claims the saved unit only if every layout actually used it.
         let from_context = o.unit_from_context && agg.layouts_used_context;
-        let inserts = self.all_insert_handles(layouts, &bounds, false)?;
-        let (native, context) = finalize_measure_enrichments(&MeasureFinalizeOpts {
-            insert_handles: inserts.as_deref(),
-            calibrated_m_per_unit: agg.calibrated_m_per_unit(),
-            ..self.finalize
-        })?;
+        let (native, context) = finalize_scoped_measure(
+            &MeasureFinalizeOpts { calibrated_m_per_unit: agg.calibrated_m_per_unit(), ..self.finalize },
+            Some(&self.placements(&regions, false)),
+        )?;
         let body = agg.into_body(data).with_measure_finalize(from_context, Some(native));
         output.write(
             "multi-layout measure",

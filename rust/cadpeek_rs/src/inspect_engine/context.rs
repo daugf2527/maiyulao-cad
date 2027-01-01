@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::decode_ctx;
 use crate::dimensions_scale::{DimItem, GeomAnchorEntry, NativeTableItem};
-use crate::geometry_core::{compute_block_bboxes_with_xclip, TextItem};
+use crate::geometry_core::{compute_block_bboxes_with_decode, TextItem};
 use crate::render;
 #[cfg(test)]
 use crate::scene_ir::SceneMat2D;
@@ -134,7 +134,9 @@ impl<'a> DocViewContext<'a> {
         let xclip_index = crate::scene_ir::build_xclip_index(doc);
         let sort_index = crate::rich_ir::SortOrderIndex::build(doc);
         let anno_active_scale_name = cad_enablers::document_annotation_scale(doc).name;
-        let blk_bboxes = compute_block_bboxes_with_xclip(doc, &layer_states, Some(&xclip_index));
+        // Block members are measured with the drawing's fonts, as render frames them.
+        let blk_bboxes =
+            compute_block_bboxes_with_decode(doc, &layer_states, Some(&xclip_index), None, &decode_ctx);
         let proxy_banners = crate::cad_protocol::ProxyBannerRegistry::from_doc(doc);
         Self {
             doc,

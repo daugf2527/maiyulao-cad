@@ -727,7 +727,11 @@ struct QueryArgs {
     /// Comma-separated entity type filter (e.g. LINE,ARC,INSERT, or ANY_TEXT for all text entities)
     #[arg(long = "type")]
     entity_type: Vec<String>,
-    /// Filter entities or block instances by block name
+    /// Filter entities or block instances by block name (ASCII case-insensitive, resolved dynamic
+    /// block name or raw `*U` reference). Entity mode matches exact names by default (anonymous
+    /// `*U12`/`*D3`-style names always match literally) or `*`/`?` globs; empty matches
+    /// nothing; nested children match through any enclosing instance. Instance mode
+    /// (`--instances`) keeps substring matching for backward compatibility.
     #[arg(long)]
     block: Option<String>,
     /// Include full vertex coordinates on each returned entity
@@ -2991,7 +2995,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 rule_pack_ctx::resolve_measure_priors(unit.as_deref(), scale, &pack);
             let finalize = MeasureFinalizeOpts {
                 file: &file, active_layout: Some("all"), unit_name: None, calibrated_m_per_unit: None, region_bbox: None,
-                skip_block_enrichments: false, insert_handles: None, unit_from_context,
+                skip_block_enrichments: false, unit_from_context,
                 source_file: source_file.as_deref(), pack: &pack, save_context,
             };
             let layers = parse_csv_list(&layer);
