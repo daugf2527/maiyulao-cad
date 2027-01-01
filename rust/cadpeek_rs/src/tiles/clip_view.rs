@@ -6,26 +6,35 @@
 //! same chain to vector geometry, so they never carry what the tiles do not show.
 //!
 //! Each region is its polygon filled with the nonzero rule, as the raster mask fills it, and an
-//! inverted region keeps what lies outside. Points are tested boundary-inclusive. Lines are split
-//! where each segment meets the region's boundary (`geo`'s `line_intersection`) and each part is
-//! kept by that same point test at its midpoint, so a visible piece keeps the drawn vertices bit
-//! for bit and only gains the crossing points. Areas are cut with `geo`'s boolean operations
-//! (`i_overlay`). Degenerate regions follow the raster mask builder: one with fewer than three
-//! vertices does not clip, and one whose finite vertices enclose no area hides everything (an
-//! inverted one hides nothing).
+//! inverted region keeps what lies outside. The boundary shows through both: a region keeps its
+//! closed area, an inverted one hides only its interior, so a point, a line or a line's part lying
+//! on the boundary is kept either way, whichever path (the rectangle fast path, the exact DE-9IM
+//! relation or the per-piece cut) decides it. Lines are split where each segment meets the
+//! region's boundary (`geo`'s `line_intersection`) and each part is kept by that same point test
+//! at its midpoint, so a visible piece keeps the drawn vertices bit for bit and only gains the
+//! crossing points. Areas are cut with `geo`'s boolean operations (`i_overlay`), whose output is
+//! snapped to a grid over the operands' bounds; every vertex of the result is then put back on
+//! the exact drawn vertex, region vertex or edge crossing it stands for (see `Exact`), so a fill
+//! keeps its drawn vertices bit for bit as lines do. Degenerate regions follow the raster mask
+//! builder: one with fewer than three vertices does not clip, and one whose finite vertices
+//! enclose no area hides everything (an inverted one hides nothing).
 //!
 //! What is cut follows what the tiles paint: a closed polyline or a circle is a stroked outline,
 //! so it is cut as the closed path it draws, and only a fill (`FilledContours`) is cut as an area.
 //! Cutting an outline as an area would export the region's own edges as if they were drawn.
 
 use std::cell::OnceCell;
+use std::collections::HashMap;
 
 use geo::algorithm::bool_ops::{FillRule, OpType};
+use geo::coordinate_position::CoordPos;
+use geo::dimensions::Dimensions;
 use geo::line_intersection::{line_intersection, LineIntersection};
 use geo::{
     BooleanOps, BoundingRect, Contains, Coord, Intersects, Line, LineString, MultiLineString,
     MultiPolygon, Point, Polygon, Rect, Relate,
 };
+use geo::relate::IntersectionMatrix;
 
 use crate::rich_ir::{clip_chain, ClipRegion, RichPrimitive};
 
@@ -39,10 +48,12 @@ struct Area {
     rect: Option<Rect<f64>>,
     /// Every edge of the area's rings, where a line can enter or leave it.
     edges: Vec<Line<f64>>,
+    /// The region's finite vertices as drawn, before the nonzero union snapped them.
+    drawn: Vec<Coord<f64>>,
 }
 
 impl Area {
-    fn new(shape: MultiPolygon<f64>) -> Self {
+    fn new(shape: MultiPolygon<f64>, drawn: Vec<Coord<f64>>) -> Self {
         let bbox = shape.bounding_rect();
         let rect = bbox.filter(|b| is_rect(&shape, b));
         let edges = shape
@@ -50,10 +61,11 @@ impl Area {
             .flat_map(|poly| std::iter::once(poly.exterior()).chain(poly.interiors()))
             .flat_map(|ring| ring.lines())
             .collect();
-        Self { shape, bbox, rect, edges }
+        Self { shape, bbox, rect, edges, drawn }
     }
 
-    /// Whether a point shows through this region, boundary inclusive.
+    /// Whether a point shows through this region. The boundary shows either way: a region keeps
+    /// its closed area and an inverted one hides only its interior.
     fn shows(&self, inverted: bool, p: Coord<f64>) -> bool {
         let pt = Point::from(p);
         if inverted {
@@ -97,6 +109,15 @@ enum Relation {
     Keeps,
     Drops,
     Crosses,
+}
+
+/// What kind of geometry a region is relating, which decides what its boundary counts as.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// A stroke: a part lying on the boundary shows, as `Area::shows` and `cut_paths` keep it.
+    Line,
+    /// A fill: only where interiors overlap is there anything to paint.
+    Fill,
 }
 
 /// What a primitive's clip chain leaves of it.
@@ -267,8 +288,8 @@ impl<'a> ClipView<'a> {
             let multi = || {
                 MultiLineString::new(current.iter().map(|p| LineString::from(p.clone())).collect())
             };
-            let relation =
-                relate(area, inverted, bounds(current.iter().flatten()), || matrix(area, &multi()));
+            let bbox = bounds(current.iter().flatten());
+            let relation = relate(area, inverted, Kind::Line, bbox, || area.shape.relate(&multi()));
             match relation {
                 Relation::Keeps => {}
                 Relation::Drops => return Visible::Pieces(Vec::new()),
@@ -284,10 +305,11 @@ impl<'a> ClipView<'a> {
         clip_id: Option<u32>,
         polygons: &[Vec<Vec<[f64; 2]>>],
     ) -> Visible<Vec<Vec<Vec<[f64; 2]>>>> {
-        let mut geom: Option<MultiPolygon<f64>> = None;
-        let mut changed = false;
+        let mut source: Option<MultiPolygon<f64>> = None;
+        let mut cut: Option<MultiPolygon<f64>> = None;
+        let mut cut_by: Vec<&Area> = Vec::new();
         for (area, inverted) in self.chain(clip_id) {
-            let g: &mut MultiPolygon<f64> = geom.get_or_insert_with(|| {
+            let drawn = source.get_or_insert_with(|| {
                 MultiPolygon::new(
                     polygons
                         .iter()
@@ -301,32 +323,23 @@ impl<'a> ClipView<'a> {
                         .collect(),
                 )
             });
-            let relation = relate(area, inverted, g.bounding_rect(), || matrix(area, &*g));
-            match relation {
+            let g = cut.as_ref().unwrap_or(&*drawn);
+            match relate(area, inverted, Kind::Fill, g.bounding_rect(), || area.shape.relate(g)) {
                 Relation::Keeps => {}
                 Relation::Drops => return Visible::Pieces(Vec::new()),
                 Relation::Crosses => {
-                    *g = if inverted {
+                    let next = if inverted {
                         g.difference(&area.shape)
                     } else {
                         g.intersection(&area.shape)
                     };
-                    changed = true;
+                    cut = Some(next);
+                    cut_by.push(area);
                 }
             }
         }
-        match geom {
-            Some(g) if changed => Visible::Pieces(
-                g.0.into_iter()
-                    .map(|poly| {
-                        std::iter::once(poly.exterior())
-                            .chain(poly.interiors())
-                            .map(|ring| ring.0.iter().map(|c| [c.x, c.y]).collect::<Vec<_>>())
-                            .collect::<Vec<_>>()
-                    })
-                    .filter(|rings| rings.first().is_some_and(|outer| outer.len() >= 4))
-                    .collect(),
-            ),
+        match (cut, source) {
+            (Some(cut), Some(drawn)) => Visible::Pieces(exact_rings(&cut, &drawn, &cut_by)),
             _ => Visible::Whole,
         }
     }
@@ -346,15 +359,16 @@ fn area_of(region: &ClipRegion) -> Option<Area> {
         .filter(|p| p[0].is_finite() && p[1].is_finite())
         .collect();
     if ring.len() < 3 {
-        return Some(Area::new(MultiPolygon::new(Vec::new())));
+        return Some(Area::new(MultiPolygon::new(Vec::new()), Vec::new()));
     }
+    let drawn = ring.iter().map(|p| Coord { x: p[0], y: p[1] }).collect();
     let raw = MultiPolygon::new(vec![Polygon::new(LineString::from(ring), Vec::new())]);
     let shape = raw.boolean_op_with_fill_rule(
         &MultiPolygon::new(Vec::new()),
         OpType::Union,
         FillRule::NonZero,
     );
-    Some(Area::new(shape))
+    Some(Area::new(shape, drawn))
 }
 
 /// The bounds of a set of points, ignoring non-finite coordinates; `None` when none is finite.
@@ -446,26 +460,30 @@ fn cut_paths(area: &Area, inverted: bool, paths: &[Vec<[f64; 2]>]) -> Vec<Vec<[f
     pieces
 }
 
-/// Whether the area covers a geometry, and whether it meets it at all (DE-9IM, boundary inclusive).
-fn matrix<G: Relate<f64>>(area: &Area, geom: &G) -> (bool, bool) {
-    let m = area.shape.relate(geom);
-    (m.is_covers(), m.is_intersects())
-}
-
-/// How one region treats a geometry with bounds `geom_bbox`. A rectangle covers what lies within
-/// its bounds; otherwise the exact relation `covers_meets` (see `matrix`) is only computed when
-/// the bounding boxes overlap.
+/// How one region treats a geometry with bounds `geom_bbox`, given the lazily computed DE-9IM
+/// matrix of the region against it (`region.relate(geom)`), which is only needed when the
+/// bounding boxes overlap and no rectangle decides it first.
+///
+/// A region keeps a stroke it covers, boundary inclusive, and drops one it does not meet at all.
+/// An inverted region shows its boundary as well (`Area::shows`), so it drops a stroke only when
+/// all of it lies in the interior and keeps it whole when none of it does: a line drawn along the
+/// boundary, as XCLIP edges snapped to existing lines often are, is kept whether it stays on the
+/// edge or runs on outside it. A fill has nothing to paint on a boundary, so only the overlap of
+/// interiors counts: covered is within, interiors apart is outside.
 fn relate(
     area: &Area,
     inverted: bool,
+    kind: Kind,
     geom_bbox: Option<Rect<f64>>,
-    covers_meets: impl FnOnce() -> (bool, bool),
+    matrix: impl FnOnce() -> IntersectionMatrix,
 ) -> Relation {
     let (outside, within) = if inverted {
         (Relation::Keeps, Relation::Drops)
     } else {
         (Relation::Drops, Relation::Keeps)
     };
+    // Only a stroke behind an inverted region needs to lie strictly inside to be within.
+    let interior = inverted && kind == Kind::Line;
     let Some(geom_bbox) = geom_bbox else {
         return Relation::Drops;
     };
@@ -475,17 +493,147 @@ fn relate(
     }
     if let Some(rect) = area.rect {
         let (lo, hi, glo, ghi) = (rect.min(), rect.max(), geom_bbox.min(), geom_bbox.max());
-        if lo.x <= glo.x && lo.y <= glo.y && ghi.x <= hi.x && ghi.y <= hi.y {
+        let before = |a: f64, b: f64| if interior { a < b } else { a <= b };
+        if before(lo.x, glo.x) && before(lo.y, glo.y) && before(ghi.x, hi.x) && before(ghi.y, hi.y) {
             return within;
         }
     }
-    let (covers, meets) = covers_meets();
-    if covers {
+    let m = matrix();
+    let none = |region: CoordPos, geom: CoordPos| m.get(region, geom) == Dimensions::Empty;
+    let (is_within, is_outside) = match kind {
+        Kind::Line if interior => (
+            [CoordPos::OnBoundary, CoordPos::Outside]
+                .iter()
+                .all(|&r| none(r, CoordPos::Inside) && none(r, CoordPos::OnBoundary)),
+            none(CoordPos::Inside, CoordPos::Inside) && none(CoordPos::Inside, CoordPos::OnBoundary),
+        ),
+        Kind::Line => (m.is_covers(), !m.is_intersects()),
+        Kind::Fill => (m.is_covers(), none(CoordPos::Inside, CoordPos::Inside)),
+    };
+    if is_within {
         within
-    } else if !meets {
+    } else if is_outside {
         outside
     } else {
         Relation::Crosses
+    }
+}
+
+/// The rings of a boolean op's result with exact coordinates, dropping repeated vertices and any
+/// ring left too short. `drawn` is the fill as drawn and `cut_by` the regions that cut it.
+fn exact_rings(cut: &MultiPolygon<f64>, drawn: &MultiPolygon<f64>, cut_by: &[&Area]) -> Vec<Vec<Vec<[f64; 2]>>> {
+    let exact = Exact::new(drawn, cut_by);
+    let ring = |ls: &LineString<f64>| {
+        let mut out: Vec<[f64; 2]> = Vec::with_capacity(ls.0.len());
+        for &c in &ls.0 {
+            let c = exact.as_ref().map_or(c, |e| e.restore(c));
+            if out.last() != Some(&[c.x, c.y]) {
+                out.push([c.x, c.y]);
+            }
+        }
+        out
+    };
+    cut.iter()
+        .filter_map(|poly| {
+            let outer = ring(poly.exterior());
+            if outer.len() < 4 {
+                return None;
+            }
+            let mut rings = vec![outer];
+            rings.extend(poly.interiors().iter().map(|r| ring(r)).filter(|r| r.len() >= 4));
+            Some(rings)
+        })
+        .collect()
+}
+
+/// Exact coordinates for the output of `geo`'s boolean ops. `i_overlay` maps its operands onto an
+/// integer grid centred on their bounds, with a step of at most 2^-29 of the larger half-extent,
+/// and returns every vertex rounded to it: about 1e-9 of the extent, which reaches the 1e-4
+/// output precision from extents of about 1e5 (a site plan in mm). Every vertex it returns is a
+/// vertex of an operand or a crossing of two operand edges, so each is put back on the nearest
+/// such exact point within a tolerance well above that grid: the drawn vertex or region vertex,
+/// bit for bit, or the crossing recomputed by `line_intersection`. A vertex with no candidate
+/// within reach is left as returned.
+struct Exact<'a> {
+    tol: f64,
+    origin: Coord<f64>,
+    /// Drawn and region vertices, bucketed into cells `tol` wide.
+    cells: HashMap<(i64, i64), Vec<Coord<f64>>>,
+    /// The fill's own edges.
+    fill_edges: Vec<Line<f64>>,
+    /// The cutting regions' edges, where every crossing lies.
+    region_edges: Vec<&'a Line<f64>>,
+}
+
+impl<'a> Exact<'a> {
+    fn new(drawn: &MultiPolygon<f64>, cut_by: &[&'a Area]) -> Option<Self> {
+        let finite = |c: &Coord<f64>| c.x.is_finite() && c.y.is_finite();
+        let rings = || drawn.iter().flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()));
+        let vertices: Vec<Coord<f64>> = rings()
+            .flat_map(|r| r.0.iter().copied())
+            .chain(cut_by.iter().flat_map(|a| a.drawn.iter().copied().chain(a.edges.iter().map(|e| e.start))))
+            .filter(finite)
+            .collect();
+        let bbox = bounds(vertices.iter().map(|c| [c.x, c.y]).collect::<Vec<_>>().iter())?;
+        let (lo, hi) = (bbox.min(), bbox.max());
+        let magnitude = [lo.x, lo.y, hi.x, hi.y].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        let tol = (hi.x - lo.x).max(hi.y - lo.y) * 1e-8 + magnitude * 4.0 * f64::EPSILON;
+        if !(tol > 0.0 && tol.is_finite()) {
+            return None;
+        }
+        let mut exact = Self {
+            tol,
+            origin: lo,
+            cells: HashMap::new(),
+            fill_edges: rings().flat_map(|r| r.lines()).filter(|l| finite(&l.start) && finite(&l.end)).collect(),
+            region_edges: cut_by.iter().flat_map(|&a| a.edges.iter()).collect(),
+        };
+        for v in vertices {
+            let key = exact.cell(v);
+            exact.cells.entry(key).or_default().push(v);
+        }
+        Some(exact)
+    }
+
+    fn cell(&self, c: Coord<f64>) -> (i64, i64) {
+        let at = |v: f64, o: f64| ((v - o) / self.tol).floor() as i64;
+        (at(c.x, self.origin.x), at(c.y, self.origin.y))
+    }
+
+    /// The exact point `v` was rounded from, or `v` when none lies within reach.
+    fn restore(&self, v: Coord<f64>) -> Coord<f64> {
+        let mut best: Option<(f64, Coord<f64>)> = None;
+        let mut offer = |p: Coord<f64>| {
+            let d = (p.x - v.x).hypot(p.y - v.y);
+            if d <= self.tol && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, p));
+            }
+        };
+        let (i, j) = self.cell(v);
+        for (di, dj) in (-1..=1).flat_map(|di| (-1..=1).map(move |dj| (di, dj))) {
+            for &p in self.cells.get(&(i + di, j + dj)).into_iter().flatten() {
+                offer(p);
+            }
+        }
+        let tol = self.tol;
+        let near = |l: &Line<f64>| {
+            let r = l.bounding_rect();
+            r.min().x - tol <= v.x && v.x <= r.max().x + tol && r.min().y - tol <= v.y && v.y <= r.max().y + tol
+        };
+        // A crossing lies on a region edge; only then are the fill's edges worth a look.
+        let regions: Vec<Line<f64>> = self.region_edges.iter().filter(|&&l| near(l)).map(|&l| *l).collect();
+        if !regions.is_empty() {
+            let others: Vec<Line<f64>> =
+                self.fill_edges.iter().filter(|&l| near(l)).copied().chain(regions.iter().copied()).collect();
+            for r in &regions {
+                for o in others.iter().filter(|o| *o != r) {
+                    if let Some(LineIntersection::SinglePoint { intersection, .. }) = line_intersection(*r, *o) {
+                        offer(intersection);
+                    }
+                }
+            }
+        }
+        best.map_or(v, |(_, p)| p)
     }
 }
 
@@ -785,8 +933,8 @@ mod tests {
         assert!(area(vec![[5.0, 0.0], [10.0, 5.0], [5.0, 10.0], [0.0, 5.0]]).rect.is_none());
         let u = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [6.0, 10.0], [6.0, 5.0], [4.0, 5.0], [4.0, 10.0], [0.0, 10.0]];
         assert!(area(u).rect.is_none());
-        // Boundary inclusive, as the exact relation: a line along the edge is kept, and hidden
-        // behind the inverted region.
+        // A line along the edge is kept by both the region and the inverted one; see
+        // `the_boundary_shows_through_inverted_regions_on_every_path`.
         let regions = [
             region(square(0.0, 0.0, 10.0, 10.0), false, None),
             region(square(0.0, 0.0, 10.0, 10.0), true, None),
@@ -794,7 +942,58 @@ mod tests {
         let view = ClipView::new(&regions);
         let edge = [vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]];
         assert_eq!(view.lines(Some(0), &edge), Visible::Whole);
-        assert_eq!(view.lines(Some(1), &edge), Visible::Pieces(Vec::new()));
+        assert_eq!(view.lines(Some(1), &edge), Visible::Whole);
+    }
+
+    #[test]
+    fn the_boundary_shows_through_inverted_regions_on_every_path() {
+        // The 0..10 square (rectangle fast path) and a trapezoid sharing its bottom and right
+        // edges (exact DE-9IM path), each plain and inverted.
+        let trapezoid = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 12.0]];
+        let regions = [
+            region(square(0.0, 0.0, 10.0, 10.0), false, None),
+            region(square(0.0, 0.0, 10.0, 10.0), true, None),
+            region(trapezoid.clone(), false, None),
+            region(trapezoid, true, None),
+        ];
+        let view = ClipView::new(&regions);
+        assert!(area_of(&regions[2]).is_some_and(|a| a.rect.is_none()));
+        let hidden = Visible::Pieces(Vec::new());
+        let edge = vec![[0.0, 0.0], [10.0, 0.0]];
+        for (plain, inverted) in [(Some(0), Some(1)), (Some(2), Some(3))] {
+            let ctx = format!("{plain:?}/{inverted:?}");
+            // An anchor on the edge shows through both.
+            for p in [[0.0, 0.0], [5.0, 0.0], [10.0, 7.0]] {
+                assert!(view.shows_point(plain, p) && view.shows_point(inverted, p), "{ctx} {p:?}");
+            }
+            // Wholly on the edge: kept by both, whether one segment or two.
+            for path in [vec![[0.0, 0.0], [10.0, 0.0]], vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]] {
+                assert_eq!(view.lines(plain, &[path.clone()]), Visible::Whole, "{ctx} {path:?}");
+                assert_eq!(view.lines(inverted, &[path.clone()]), Visible::Whole, "{ctx} {path:?}");
+            }
+            // On the edge and running on outside: whole behind the inverted region, and the
+            // region keeps exactly the part on its edge.
+            let on_and_out = [vec![[0.0, 0.0], [10.0, 0.0], [20.0, 0.0]]];
+            assert_eq!(view.lines(inverted, &on_and_out), Visible::Whole, "{ctx}");
+            assert_eq!(
+                view.lines(plain, &on_and_out),
+                Visible::Pieces(vec![edge.clone()]),
+                "{ctx}"
+            );
+            // On the edge and turning inside: the inverted region keeps only the edge part.
+            let on_and_in = [vec![[0.0, 0.0], [10.0, 0.0], [5.0, 5.0]]];
+            assert_eq!(view.lines(plain, &on_and_in), Visible::Whole, "{ctx}");
+            assert_eq!(
+                view.lines(inverted, &on_and_in),
+                Visible::Pieces(vec![edge.clone()]),
+                "{ctx}"
+            );
+            // Strictly inside is hidden by the inverted region, and so is a line inside that
+            // only touches the edge at one end (its lone end point is no stroke).
+            assert_eq!(view.lines(inverted, &[vec![[1.0, 1.0], [9.0, 9.0]]]), hidden, "{ctx}");
+            assert_eq!(view.lines(inverted, &[vec![[0.0, 5.0], [5.0, 5.0]]]), hidden, "{ctx}");
+            assert_eq!(view.lines(plain, &[vec![[0.0, 5.0], [5.0, 5.0]]]), Visible::Whole, "{ctx}");
+        }
     }
 
     #[test]
@@ -818,6 +1017,69 @@ mod tests {
         let Visible::Pieces(pieces) = view.lines(Some(2), &line) else { panic!() };
         assert_eq!(pieces.len(), 1, "{pieces:?}");
         assert_piece(&pieces[0], &[[0.0, 5.0], [10.0, 5.0]], &[false, false]);
+    }
+
+    #[test]
+    fn fills_touching_the_edge_are_not_cut() {
+        let regions = [
+            region(square(0.0, 0.0, 10.0, 10.0), false, None),
+            region(square(0.0, 0.0, 10.0, 10.0), true, None),
+        ];
+        let view = ClipView::new(&regions);
+        let closed = |mut r: Vec<[f64; 2]>| {
+            r.push(r[0]);
+            vec![r]
+        };
+        // Sharing the right edge from outside: no interior overlaps, nothing to cut.
+        let outside = [closed(square(10.0, 2.0, 15.0, 8.0))];
+        assert_eq!(view.areas(Some(0), &outside), Visible::Pieces(Vec::new()));
+        assert_eq!(view.areas(Some(1), &outside), Visible::Whole);
+        // Inside and sharing the edge: covered.
+        let inside = [closed(square(5.0, 2.0, 10.0, 8.0))];
+        assert_eq!(view.areas(Some(0), &inside), Visible::Whole);
+        assert_eq!(view.areas(Some(1), &inside), Visible::Pieces(Vec::new()));
+    }
+
+    #[test]
+    fn cut_fills_keep_their_drawn_vertices_bit_for_bit_at_large_extents() {
+        // A fill some 2e7 across through a 10-unit window: `i_overlay` rounds its output to a
+        // grid of about 1e-2 there, far beyond the 4-decimal output.
+        let regions = [
+            region(square(0.0, 0.0, 10.0, 10.0), false, None),
+            region(square(0.0, 0.0, 10.0, 10.0), true, None),
+        ];
+        let view = ClipView::new(&regions);
+        let (far_l, near_b, near_d, far_r) =
+            ([-9_876_543.21, -9_876_543.21], [3.123456789, 1.987654321], [7.000000123, 2.5], [9_876_543.21, -9_876_543.21]);
+        let polys = [vec![vec![far_l, near_b, near_d, far_r, far_l]]];
+        // Where the two slanted edges cross the window's bottom edge y = 0.
+        let cross = |a: [f64; 2], b: [f64; 2]| {
+            let hit = line_intersection(
+                Line::new(Coord { x: a[0], y: a[1] }, Coord { x: b[0], y: b[1] }),
+                Line::new(Coord { x: 0.0, y: 0.0 }, Coord { x: 10.0, y: 0.0 }),
+            );
+            match hit {
+                Some(LineIntersection::SinglePoint { intersection: c, .. }) => [c.x, c.y],
+                other => panic!("{other:?}"),
+            }
+        };
+        let (c1, c2) = (cross(far_l, near_b), cross(near_d, far_r));
+        let has = |rings: &[Vec<[f64; 2]>], p: [f64; 2]| rings[0].iter().any(|q| *q == p);
+        let near = |rings: &[Vec<[f64; 2]>], p: [f64; 2]| {
+            rings[0].iter().any(|q| (q[0] - p[0]).abs() < 1e-9 && (q[1] - p[1]).abs() < 1e-9)
+        };
+        let Visible::Pieces(inside) = view.areas(Some(0), &polys) else { panic!() };
+        assert_eq!(inside.len(), 1, "{inside:?}");
+        assert_eq!(inside[0][0].len(), 5, "{inside:?}");
+        assert!(has(&inside[0], near_b) && has(&inside[0], near_d), "{inside:?}");
+        assert!(near(&inside[0], c1) && near(&inside[0], c2), "{inside:?}");
+        let Visible::Pieces(outside) = view.areas(Some(1), &polys) else { panic!() };
+        assert_eq!(outside.len(), 1, "{outside:?}");
+        assert!(has(&outside[0], far_l) && has(&outside[0], far_r), "{outside:?}");
+        assert!(near(&outside[0], c1) && near(&outside[0], c2), "{outside:?}");
+        for q in &outside[0][0] {
+            assert!(*q == far_l || *q == far_r || q[1].abs() < 1e-9, "{outside:?}");
+        }
     }
 
     #[test]
