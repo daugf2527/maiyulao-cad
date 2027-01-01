@@ -190,3 +190,48 @@ def test_unremovable_stale_tile_is_a_registered_degradation(work):
     codes = [h["reason_code"] for h in second["degraded_hints"]]
     assert codes == ["stale_tile_outputs_not_purged"], "must not fall back to unclassified"
     assert (squatter / "keep").read_text() == "never descended into"
+
+
+def _stale_reasons(result):
+    return [r for r in result.get("degraded_reasons", []) if r.startswith("stale_tile_outputs_not_purged")]
+
+
+def test_unreadable_tilemap_is_reported_then_replaced(work):
+    out = work / "tiles"
+    out.mkdir()
+    (out / "tilemap.json").write_text("not json")
+    first = _render(_corners(work / "b.dxf"), out, "--max-zoom", "1")
+    assert _stale_reasons(first) == ["stale_tile_outputs_not_purged(manifest_unreadable)"]
+    codes = {h["reason_code"] for h in first["degraded_hints"]}
+    assert "stale_tile_outputs_not_purged" in codes, "must not fall back to unclassified"
+    # The run published a real manifest in its place, so the next re-export is clean again.
+    assert set(_files(out, ".png")) == _listed(out)
+    second = _render(_corners(work / "b.dxf"), out, "--max-zoom", "1")
+    assert _stale_reasons(second) == []
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs POSIX permissions as non-root")
+def test_failed_manifest_publish_purges_nothing(work):
+    out = work / "tiles"
+    _render(_grid(work / "a.dxf"), out, "--max-zoom", "2")
+    manifest_before = (out / "tilemap.json").read_bytes()
+    tiles_before = _files(out, ".png")
+    probe = work / "probe"
+    _render(_corners(work / "b.dxf"), probe, "--max-zoom", "2")
+    culled = set(tiles_before) - _listed(probe)
+    assert culled, "the corner drawing must cull a tile the grid drawing wrote"
+    # Tile directories stay writable, but no new tilemap.json can be published in the root.
+    out.chmod(0o555)
+    try:
+        run = subprocess.run(
+            [_binary(), "render", str(work / "b.dxf"), "--layout", "Model", "--no-rotate", "--tiles",
+             "-o", str(out), "--json", "--max-zoom", "2"],
+            capture_output=True, timeout=60,
+        )
+    finally:
+        out.chmod(0o755)
+    assert run.returncode != 0
+    assert (out / "tilemap.json").read_bytes() == manifest_before
+    survivors = _files(out, ".png")
+    for rel in culled:
+        assert survivors.get(rel) == tiles_before[rel], f"{rel} was purged before the manifest was published"
