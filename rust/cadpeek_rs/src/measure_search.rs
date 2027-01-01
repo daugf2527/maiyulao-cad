@@ -365,7 +365,7 @@ fn resolve_length_units(
     scene: &scene_ir::NormalizedScene,
     bounds: Option<[f64; 4]>,
     explicit_to_m: Option<f64>,
-    manual_scale: bool,
+    manual_scale: Option<f64>,
     include_occluded: bool,
 ) -> (Option<f64>, String, Option<String>, bool) {
     if explicit_to_m.is_some() {
@@ -382,7 +382,7 @@ fn resolve_length_units(
         });
     let header = scene.units.to_meters;
     let scene_evidence = scene.host_scale_evidence(bounds, include_occluded);
-    let (to_m, _, source, mut reason, mut conflict) =
+    let (to_m, cal, source, mut reason, mut conflict) =
         crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             None,
             None,
@@ -405,17 +405,18 @@ fn resolve_length_units(
             reason = Some("dimension_evidence_not_isolated".into());
         }
     }
-    if manual_scale && to_m.is_some_and(|resolved| {
-        header.is_none_or(|declared| (resolved - declared).abs() > declared * (16.0 * f64::EPSILON))
-    }) {
-        // Do not stack a user-specified scale with an independently inferred one.
-        return (
-            None,
-            "uncalibrated".into(),
-            Some("manual_scale_requires_explicit_unit".into()),
-            false,
-        );
-    }
+    let baseline = (to_m, cal, source, reason, conflict);
+    // Share full `measure`'s manual-scale rule: an identity factor keeps the
+    // calibrated unit, a header-only drawing keeps its declared header, and only a
+    // factor that would stack on independent evidence needs `--unit`. The
+    // lengths-only guards above (note conflicts, unisolated dimensions) already
+    // replaced `no_calibrating_dimensions`, so they still fail closed here.
+    let (to_m, _, source, reason, conflict) = match manual_scale {
+        Some(factor) => {
+            cad_scene_ir::scale_metrics::with_manual_scale(baseline, factor, header, None, &vote)
+        }
+        None => baseline,
+    };
     (to_m, source, reason, conflict)
 }
 
@@ -522,7 +523,7 @@ pub fn measure_only_typed(
             })
             .transpose()?;
         let (to_m, source, unavailable, conflict) =
-            resolve_length_units(&scene, bounds, explicit_to_m, scale.is_some(), occluded);
+            resolve_length_units(&scene, bounds, explicit_to_m, scale, occluded);
         if let Some(ref reason) = unavailable {
             if conflict {
                 reasons.push(reason.clone());
