@@ -355,6 +355,94 @@ fn a_center_mark_id_names_every_line_for_edits() {
     }
 }
 
+#[test]
+fn continue_and_baseline_from_use_input_index_after_center_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let linear_dims = |path: &Path| -> Vec<(f64, f64, f64)> {
+        let doc = read_native(path);
+        doc.entities()
+            .filter_map(|e| match e {
+                EntityType::Dimension(dim) => match dim.as_ref() {
+                    acadrust::entities::Dimension::Linear(d) => {
+                        Some((d.first_point.x, d.second_point.x, d.definition_point.y))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    let receipt_indices = |out: &Output| -> Vec<u64> {
+        let v: Value = serde_json::from_slice(&out.stdout).expect("create JSON");
+        v["entities"]
+            .as_array()
+            .expect("entities array")
+            .iter()
+            .map(|row| row["index"].as_u64().expect("entity index"))
+            .collect()
+    };
+    for (name, size, mark_lines, third_op, expected_third) in [
+        (
+            "cont_pos",
+            1.0,
+            2,
+            json!({"op": "add", "type": "dimension", "continue_from": 2, "to": [500, 0]}),
+            (400.0, 500.0, 30.0),
+        ),
+        (
+            "cont_neg",
+            -1.0,
+            6,
+            json!({"op": "add", "type": "dimension", "continue_from": 2, "to": [500, 0]}),
+            (400.0, 500.0, 30.0),
+        ),
+        (
+            "base_pos",
+            1.0,
+            2,
+            json!({"op": "add", "type": "dimension", "baseline_from": 2, "to": [500, 0], "offset": 60}),
+            (300.0, 500.0, 60.0),
+        ),
+    ] {
+        let spec = json!({
+            "units": "mm",
+            "entities": [{"type": "center_mark", "center": [0, 0], "radius": 10, "size": size}],
+            "operations": [
+                {"op": "add", "type": "dimension", "axis": "x", "from": [0, 0], "to": [100, 0], "offset": 20},
+                {"op": "add", "type": "dimension", "axis": "x", "from": [300, 0], "to": [400, 0], "offset": 30},
+                third_op,
+            ],
+        });
+        let (out, result) = create(dir.path(), &format!("{name}.dxf"), &spec);
+        assert!(
+            result.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let mut expected_indices = vec![0; mark_lines];
+        expected_indices.extend([1, 2, 3]);
+        assert_eq!(receipt_indices(&result), expected_indices, "{name}");
+        assert_eq!(
+            linear_dims(&out),
+            vec![(0.0, 100.0, 20.0), (300.0, 400.0, 30.0), expected_third],
+            "{name}"
+        );
+    }
+    let bad = json!({
+        "units": "mm",
+        "entities": [{"type": "center_mark", "center": [0, 0], "radius": 10, "size": 1}],
+        "operations": [
+            {"op": "add", "type": "dimension", "axis": "x", "from": [0, 0], "to": [100, 0], "offset": 20},
+            {"op": "add", "type": "dimension", "continue_from": 0, "to": [500, 0]},
+        ],
+    });
+    let (bad_out, bad_res) = create(dir.path(), "bad_ref.dxf", &bad);
+    let stderr = String::from_utf8_lossy(&bad_res.stderr);
+    assert!(!bad_res.status.success(), "referencing center_mark index 0 must fail");
+    assert!(stderr.contains("no preceding dimension to continue"), "{stderr}");
+    assert!(!bad_out.exists());
+}
+
 fn edit(src: &Path, operations: Value, out: &str) -> (std::path::PathBuf, Output) {
     let src_str = src.to_str().unwrap();
     let query = run_json(&["query", src_str, "--limit", "1", "--json"]);

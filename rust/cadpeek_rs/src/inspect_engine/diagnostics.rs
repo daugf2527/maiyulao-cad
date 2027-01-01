@@ -127,7 +127,7 @@ pub(crate) fn build_other_layout_hints(
         .map(|l| OtherLayoutHint {
             name: l.name.clone(),
             entities: l.entities,
-            texts: l.annotations,
+            texts: l.direct_texts,
             direct_native_tables: l.direct_native_tables,
             drawing_title: paper_titles.get(l.name.as_str()).copied().cloned(),
             hint: format!("Re-run with --layout \"{}\"", l.name),
@@ -511,6 +511,7 @@ pub(crate) fn collect_inspect_diagnostics(
     if cycle_refs_count > 0 {
         degraded_reasons.push(format!("block_cycle_refs({cycle_refs_count})"));
     }
+    degraded_reasons.extend(accum.publish_unresolved_blocks());
     if !missing_shx_fonts.is_empty() {
         degraded_reasons.push(format!("missing_shx_fonts({})", missing_shx_fonts.len()));
     }

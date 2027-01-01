@@ -1,0 +1,84 @@
+name: GC Audit (read-only)
+
+# 每周一次只读架构 GC 审计：scripts/audit/gc_scan.py 产出热度×体量、精确克隆（jscpd）、
+# 语义近重复函数名三路信号与 Top-3 GC 候选模板。合同见 docs/GC_AUDIT_CONTRACT.md。
+# 本工作流只读：不改代码、不提交、不开 PR；结果只进 artifact 与 Step Summary。
+# 所有 Action 均钉到 40 位 commit SHA（经 GitHub API list_tags 核对），注释为对应 tag。
+
+on:
+  schedule:
+    - cron: "23 2 * * 1" # 每周一 02:23 UTC
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Signal A 回看天数（以 HEAD 提交时间为锚点）"
+        type: string
+        default: "14"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gc-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gc-audit:
+    name: Architecture GC scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Signal A 需要完整提交历史；浅克隆会让 commits 计数失真（扫描器也会在报告里告警）。
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # jscpd 是可选依赖：装不上时扫描器把 Signal B 标为结构化 skipped，其余信号照常产出。
+      # 说明：这里用 runner 自带的 npm 安装钉死版本的 jscpd（v5 为预编译二进制包），
+      # 版本号固定但 npm 包没有 lockfile 级的完整性锁定；它只读扫描 rust/，不接触任何凭据。
+      - name: Install jscpd 5.5.0 (optional)
+        continue-on-error: true
+        run: |
+          npm install --global --no-audit --no-fund jscpd@5.5.0
+          jscpd --version
+
+      - name: Run read-only GC scan
+        env:
+          DAYS: ${{ inputs.days || '14' }}
+          OUT_DIR: ${{ runner.temp }}/gc-audit
+        run: |
+          if ! [[ "${DAYS}" =~ ^[1-9][0-9]{0,3}$ ]]; then
+            echo "::error::days must be a positive integer, got '${DAYS}'"
+            exit 2
+          fi
+          mkdir -p "${OUT_DIR}"
+          {
+            echo "# Weekly Architecture GC Audit"
+            echo
+            echo "只读审计：本工作流从不修改或提交代码。完整报告见 artifact \`gc-audit-${GITHUB_RUN_ID}\`。"
+            echo
+          } >> "${GITHUB_STEP_SUMMARY}"
+          python3 scripts/audit/gc_scan.py \
+            --days "${DAYS}" \
+            --json-out "${OUT_DIR}/gc_scan.json" \
+            --md-out "${OUT_DIR}/gc_scan.md" \
+            --summary-out "${GITHUB_STEP_SUMMARY}"
+
+      - name: Assert the scan left the checkout untouched
+        run: |
+          git diff --exit-code
+          test -z "$(git status --porcelain --untracked-files=all)"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gc-audit-${{ github.run_id }}
+          path: ${{ runner.temp }}/gc-audit/
+          if-no-files-found: error
+          retention-days: 30
