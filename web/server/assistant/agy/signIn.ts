@@ -1,4 +1,5 @@
 import os from 'node:os'
+import type { SignIn } from '../../../shared/chat.ts'
 import { CliError } from '../../cli/run.ts'
 import { AiError } from '../adapter.ts'
 import { cleanAgyEnv } from './env.ts'
@@ -12,7 +13,7 @@ let last: { stop: AbortController; ended: Promise<unknown> } | undefined
  * Starts Antigravity's own interactive Google OAuth sign-in (`agy acp --login`).
  * Never reads or logs credentials; cancels cleanly when aborted or superseded.
  */
-export async function signInAgy(program: string, signal: AbortSignal, limit = LIMIT_MS) {
+export async function signInAgy(program: string, way: SignIn, signal: AbortSignal, limit = LIMIT_MS) {
   const before = last
   const stop = new AbortController()
   let done = () => {}
@@ -21,7 +22,7 @@ export async function signInAgy(program: string, signal: AbortSignal, limit = LI
   try {
     before?.stop.abort()
     await before?.ended
-    await run(program, AbortSignal.any([signal, stop.signal]), limit)
+    await run(program, way, AbortSignal.any([signal, stop.signal]), limit)
   } catch (error) {
     throw stop.signal.aborted ? new CliError('CANCELLED', 'Another sign-in took over.') : error
   } finally {
@@ -30,8 +31,10 @@ export async function signInAgy(program: string, signal: AbortSignal, limit = LI
   }
 }
 
-async function run(program: string, signal: AbortSignal, limit: number) {
+async function run(program: string, way: SignIn, signal: AbortSignal, limit: number) {
   signal.throwIfAborted()
+  // Antigravity signs in with Google only.
+  if (way !== 'google') throw new AiError('AI_SIGN_IN_FAILED', 'Unsupported sign-in option for Antigravity.')
   const env = cleanAgyEnv()
   // What it starts stays when it ends: that can be the person's browser.
   const child = startAgyProgram(program, ['acp', '--login'], { cwd: os.tmpdir(), env }, { reap: false })

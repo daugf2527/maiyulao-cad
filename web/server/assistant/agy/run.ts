@@ -24,16 +24,16 @@ const INIT_MS = 20_000
 
 const missing = () => new AiError('AI_MISSING', 'Antigravity is not installed.')
 
-async function signIn(_way: SignIn, signal: AbortSignal) {
+async function signIn(way: SignIn, signal: AbortSignal) {
   const program = await findAgy()
   if (!program) throw missing()
-  await signInAgy(program, signal)
+  await signInAgy(program, way, signal)
 }
 
-/** A new session, or a copy of the one before, with our tools and words. */
-async function openSession(client: AcpClient, { session, folder, instructions, tools }: Turn) {
+/** A new session, or a copy of the one before, with our tools and words. `signal` also stops the wait for the tool server. */
+async function openSession(client: AcpClient, { session, folder, instructions, tools }: Turn, signal: AbortSignal) {
   const mcpServers = [{ name: AGY_MCP_SERVER, type: 'http', url: tools.url, headers: [{ name: 'Authorization', value: `Bearer ${tools.key}` }] }]
-  const about = { cwd: folder, mcpServers, _meta: { antigravity: { systemPrompt: { append: `${instructions}\n\n${await toolGuide(tools)}` } } } }
+  const about = { cwd: folder, mcpServers, _meta: { antigravity: { systemPrompt: { append: `${instructions}\n\n${await toolGuide(tools, signal)}` } } } }
   if (!session) return client.rpc('session/new', about, INIT_MS)
   return client.rpc('session/fork', { sessionId: session.id, ...about }, INIT_MS).catch((error: unknown) => {
     // Quota, sign-out or the network must not cost the chat its memory.
@@ -74,10 +74,13 @@ async function answer(turn: Turn) {
   let stopped: AiError | undefined
   /** Why `agy` says, in the words of the answer, that it failed. */
   let failed: AiError | undefined
+  /** Stops what the answer waits for besides the program, such as the tool server, when we stop it. */
+  const halt = new AbortController()
   const watch = toolWatch(tools.names)
   const notSealed = (name: string) => new AiError('AI_NOT_SEALED', `Antigravity ran a tool that it must not have here (${name}).`)
   const stop = (why: AiError) => {
     stopped ??= why
+    halt.abort(why)
     void client.close()
   }
   const args = [...acpArgs(sandbox), '--agent', AGY_AGENT, '--log-file', sandboxFiles(sandbox).log]
@@ -116,7 +119,7 @@ async function answer(turn: Turn) {
     if (isTooOld(version)) throw new AiError('AI_TOO_OLD', 'This Antigravity is too old.')
     if (isTooNew(version)) throw new AiError('AI_TOO_NEW', 'This version of Antigravity has not been checked yet.')
     const own = rawModelsOf(await checkSeal(client, sandbox, turn.folder, word)).current
-    const sess = await openSession(client, turn)
+    const sess = await openSession(client, turn, AbortSignal.any([signal, halt.signal]))
     await checkAgent(sandbox)
     sessionId = typeof sess.sessionId === 'string' ? sess.sessionId : undefined
     if (!sessionId) throw new AiError('AI_FAILED', 'Antigravity did not return a session ID.')
@@ -132,7 +135,8 @@ async function answer(turn: Turn) {
     if (stopped) throw stopped
     signal.throwIfAborted()
     if ((client.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') throw missing()
-    throw problemOf(error, client.lastStderr)
+    // What `agy` already told in the answer, such as a quota or an account to verify, says more than its error does.
+    throw failed ?? problemOf(error, client.lastStderr)
   } finally {
     clock.stop()
     signal.removeEventListener('abort', onAbort)

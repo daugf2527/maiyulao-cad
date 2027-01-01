@@ -107,6 +107,25 @@ test('a call that is not ours counts as run unless agy says that it did not run'
   assert.equal(toolWatch(ALLOWED).see({ ...ours, status: 'completed' }), undefined)
 })
 
+test('a later update of our call may leave out its name and input, and still counts as ours by its id', () => {
+  for (const mine of [ours, oneByOne]) {
+    const watch = toolWatch(ALLOWED)
+    assert.equal(watch.see({ ...mine, status: 'in_progress' }), undefined)
+    assert.equal(watch.see({ toolCallId: '1', status: 'in_progress' }), undefined)
+    assert.equal(watch.see({ toolCallId: '1', status: 'completed', rawOutput: {} }), undefined)
+    assert.equal(watch.unfinished(), undefined)
+  }
+  const watch = toolWatch(ALLOWED)
+  watch.see({ ...ours, status: 'in_progress' })
+  // Another call, or one that names another tool under the same id, is not ours.
+  assert.equal(watch.see({ toolCallId: '2', status: 'completed' }), 'unknown')
+  assert.equal(watch.see({ ...call('run_command', {}), status: 'completed' }), 'run_command')
+  // Without an id, nothing is known to be ours.
+  const blank = toolWatch(ALLOWED)
+  blank.see({ ...ours, toolCallId: undefined, status: 'in_progress' })
+  assert.equal(blank.see({ status: 'completed' }), 'unknown')
+})
+
 test('only the words of a missing sign-in count as signed out, and only an older version as too old', () => {
   assert.ok(isSignedOut(new Error('you are not signed in')))
   for (const words of ['failed to reach the author service', 'invalid author', 'login page timed out', 'could not load credential helper']) {
@@ -115,6 +134,10 @@ test('only the words of a missing sign-in count as signed out, and only an older
   assert.deepEqual(['1.5.24', '1.4.99', '0.9', '', undefined].map(isTooOld), [true, true, true, true, true])
   assert.deepEqual(['1.5.25', '1.6.0', '2.0.0'].map(isTooOld), [false, false, false])
   assert.deepEqual(['1.5.25', '1.5.99', '1.6.0', '2.0.0'].map(isTooNew), [false, false, true, true])
+  // A `v` before it, or a pre-release or build after it, does not make it too old.
+  assert.deepEqual(['1.5.26-rc1', 'v1.5.25', 'V1.5.26', '1.5.25+build.7', ' 1.5.25 \n', '1.6.0-beta.2'].map(isTooOld), [false, false, false, false, false, false])
+  assert.deepEqual(['1.5.24-rc1', 'v1.4.99', 'version 1.5.25', '1.5.x', 'v'].map(isTooOld), [true, true, true, true, true])
+  assert.deepEqual(['1.5.26-rc1', 'v1.5.25', '1.6.0-beta.2', 'v2.0.0'].map(isTooNew), [false, false, true, true])
 })
 
 test('the environment is an allowlist', () => {

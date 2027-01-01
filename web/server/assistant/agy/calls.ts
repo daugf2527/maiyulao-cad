@@ -20,12 +20,20 @@ const NOT_RUN = ['tool call denied by pre-tool hook', 'permission check failed',
 export function toolWatch(allowed: readonly AiTool[]) {
   /** Calls that are not ours and have not ended. */
   const open = new Map<string, string>()
+  /** Calls that were ours when `agy` named them. A later update may send only what changed, without the name or input. */
+  const ours = new Set<string>()
   return {
     /** Gives the name of the tool when it ran and must not have. */
     see(update: Json): string | undefined {
-      const id = String(update.toolCallId ?? '')
-      const name = typeof update.name === 'string' && update.name ? update.name : open.get(id)
-      if (isOurs(update, allowed)) return undefined
+      const id = typeof update.toolCallId === 'string' ? update.toolCallId : ''
+      const named = typeof update.name === 'string' && update.name !== ''
+      if (isOurs(update, allowed)) {
+        if (id) ours.add(id)
+        return undefined
+      }
+      // Only an update that names no tool goes by its id: one that names another tool is told as that tool.
+      if (id && !named && ours.has(id)) return undefined
+      const name = named ? (update.name as string) : open.get(id)
       if (name === undefined) return update.status === 'completed' ? 'unknown' : undefined
       const { status, rawOutput } = update
       if (status === 'completed') return name

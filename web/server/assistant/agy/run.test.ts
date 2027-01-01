@@ -269,6 +269,17 @@ test('a failure that agy puts into the answer is shown as a problem, and the wor
   }
 })
 
+test('a failure that agy put into the answer is shown also when the turn then ends with an error', async () => {
+  for (const [line, code] of [
+    ['Verification Required', 'AI_VERIFY'],
+    ['Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h0m0s.', 'AI_LIMIT'],
+  ] as const) {
+    const { ask } = await chatAbout()
+    const events = await ask(`${thenSay(`\n⚠ ${line}\n`)} THEN_FAIL`)
+    assert.equal(problemOf(events)?.code, code, line)
+  }
+})
+
 test('a warning that the model writes stays in the answer', async () => {
   const { ask } = await chatAbout()
   const events = await ask(thenSay('\n⚠ Check the door widths.\n'))

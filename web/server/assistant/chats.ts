@@ -323,7 +323,7 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { turn: id, after, program
   const answerAfter = async (from: Memory | undefined): Promise<void> => {
     const turn = {
       question: wordsFor(question, { changed: from !== undefined && from.seen !== seen, selected: selected.length, decided, search, canSearch: can.search, files: files.length }),
-      files, service, askedUntil: () => (chat.requests.size > 0 ? Date.now() : chat.askedUntil), instructions: instructionsFor(draws), model, effort, search, allowSearch: person.allowSearch, session: from?.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
+      files, service, askedUntil: () => (chat.requests.size > 0 ? Date.now() : chat.askedUntil), instructions: instructionsFor(draws), model, effort, search, session: from?.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
       onSearch: (words: string) => begin({ tool: 'search', title: shortTitle(words) }),
       onCost,
       onInput: (tool: AiTool, use: string, piece: string) => tool === 'draw' && drawing.onPiece(use, piece),

@@ -13,15 +13,19 @@ export function promptBlocksOf({ question, files }: Pick<Turn, 'question' | 'fil
   return [...blocks, { type: 'text', text: question }]
 }
 
+/** How long the tool server on this computer may take to list its tools. */
+const GUIDE_MS = 20_000
+
 /**
  * Our agent has one tool for every tool server, so the model learns from these words what it can call and how.
- * The list comes from the tool server itself.
+ * The list comes from the tool server itself. `signal` stops the wait, and so does `limit`.
  */
-export async function toolGuide({ url, key, names }: ToolDoor): Promise<string> {
+export async function toolGuide({ url, key, names }: ToolDoor, signal: AbortSignal, limit = GUIDE_MS): Promise<string> {
   const answer = await fetch(url, {
     method: 'POST',
     headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(limit)]),
   })
   const tools = list(object(((await answer.json()) as Json).result).tools).filter(({ name }) => (names as string[]).includes(String(name)))
   return [

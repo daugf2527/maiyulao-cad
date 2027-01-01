@@ -27,8 +27,6 @@ export type Turn = {
   effort?: string
   /** Allows web search, and nothing else of the web. Without it, the program must not have any. Each search has to ask the person first. */
   search: boolean
-  /** Asks the person before a web search runs. Absent when web search is off. */
-  allowSearch?: (words: string, gone: AbortSignal) => Promise<boolean>
   /** What the earlier answers left behind. It must stay as it is, because the person can go back to it: the answer goes into a copy. */
   session?: Session
   /** An empty folder that belongs to this chat. The AI program starts there. */

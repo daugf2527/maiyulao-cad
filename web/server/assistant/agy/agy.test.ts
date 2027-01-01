@@ -78,6 +78,14 @@ test('multi-harness status reports claude and agy, handles signed-out/missing, a
   const signedOut = (await (await request('/assistant?program=agy')).json()) as AiStatus
   assert.equal(signedOut.state, 'signed-out')
   const signIn = async () => eventsOf(await (await post('/assistant/sign-in', { way: 'google', program: 'agy' })).text()).at(-1)
+  // Only Google: a way of Claude Code starts nothing.
+  const logins = () => readFileSync(LOG, 'utf8').split('\n').filter((line) => line.includes('"agyLogin"')).length
+  const before = logins()
+  for (const way of ['plan', 'console']) {
+    const other = eventsOf(await (await post('/assistant/sign-in', { way, program: 'agy' })).text()).at(-1)
+    assert.ok(other?.type === 'end' && other.problem?.code === 'AI_SIGN_IN_FAILED', way)
+  }
+  assert.equal(logins(), before)
   process.env.STAND_IN_AGY_LOGIN_FAIL = '1'
   const failed = await signIn()
   assert.ok(failed?.type === 'end' && failed.problem?.code === 'AI_SIGN_IN_FAILED')

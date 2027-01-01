@@ -244,5 +244,7 @@ async function handle(msg) {
   // What `agy` adds as a piece of its own when something failed: the question gives it as a JSON string.
   const piece = /THEN_SAY ("(?:[^"\\]|\\.)*")/.exec(text)?.[1]
   if (piece) send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.parse(piece) } } } })
+  // The turn can also end with an error of its own after that piece.
+  if (text.includes('THEN_FAIL')) return fail(-32603, 'agent executor error: turn ended')
   return ok({ stopReason: 'end_turn' })
 }

@@ -7,8 +7,17 @@ import { AcpRpcError } from './acp.ts'
  */
 const OLDEST = [1, 5, 25] as const
 
+/**
+ * The numbers of a version, without a `v` before them or a pre-release or build after them, such as `-rc1` or `+abc`.
+ * Nothing for words that are not a version, which then count as too old.
+ */
+export function versionParts(version: unknown): number[] {
+  const numbers = typeof version === 'string' ? /^\s*v?(\d+(?:\.\d+)*)(?:[-+][0-9A-Za-z.+-]*)?\s*$/i.exec(version)?.[1] : undefined
+  return numbers ? numbers.split('.').map(Number) : []
+}
+
 export function isTooOld(version: unknown): boolean {
-  const parts = typeof version === 'string' ? version.split('.').map(Number) : []
+  const parts = versionParts(version)
   const at = OLDEST.findIndex((least, i) => parts[i] !== least)
   return at >= 0 && !((parts[at] ?? 0) > OLDEST[at]!)
 }
@@ -18,7 +27,7 @@ export function isTooOld(version: unknown): boolean {
  * own that the hook before a tool still holds. A newer third number of the same line is taken.
  */
 export function isTooNew(version: unknown): boolean {
-  const [major = 0, minor = 0] = typeof version === 'string' ? version.split('.').map(Number) : []
+  const [major = 0, minor = 0] = versionParts(version)
   return major > OLDEST[0] || (major === OLDEST[0] && minor > OLDEST[1])
 }
 
