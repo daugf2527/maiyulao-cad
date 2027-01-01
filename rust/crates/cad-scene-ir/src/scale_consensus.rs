@@ -37,12 +37,68 @@ const DOOR_MAX_M: f64 = 1.35;
 /// Above this implied door leaf width (m) under a suspect `$INSUNITS` header, the header is suspect.
 const DOOR_IMPLAUSIBLE_HEADER_M: f64 = 2.5;
 
+/// Standard enlargement factors (`< 1`, e.g. `2:1` detail = `0.5`, `10:1` = `0.1`).
+pub const STANDARD_ENLARGEMENTS: &[f64] = &[0.001, 0.01, 0.1, 0.5];
+
+/// Unified relative tolerance for grouping snapped dimension scale ratios (`batch_frames` &
+/// `topology` share this exact value so `60/500` and `61.22/500` group while `60/500` and
+/// `61.5/500` stay separate per #1626).
+pub const DIMENSION_SCALE_CLUSTER_TOL: f64 = 0.02;
+
 /// ISO 5455 preferred metric & common AEC/imperial scale denominators (`1:N`).
-const PREFERRED_SCALE_DENOMS: &[f64] = &[
+pub const PREFERRED_SCALE_DENOMS: &[f64] = &[
     1.0, 2.0, 4.0, 5.0, 8.0, 10.0, 12.0, 16.0, 20.0, 24.0, 25.0, 48.0, 50.0, 64.0, 75.0, 96.0,
     100.0, 120.0, 128.0, 150.0, 192.0, 200.0, 240.0, 250.0, 300.0, 360.0, 400.0, 480.0, 500.0,
     600.0, 750.0, 1000.0, 1200.0, 1250.0, 1500.0, 2000.0, 2500.0, 5000.0,
 ];
+
+/// Snap a finite positive dimension ratio (`shown / measured_cad`) to the nearest standard
+/// enlargement or reduction scale within 2.5%; otherwise preserve precision with `round_sig12`.
+/// Returns `None` for non-finite or non-positive inputs.
+pub fn snap_dimension_scale_ratio(ratio: f64) -> Option<f64> {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return None;
+    }
+    let rel_err = |s: f64| (ratio - s).abs() / s;
+    let snapped = STANDARD_ENLARGEMENTS
+        .iter()
+        .chain(PREFERRED_SCALE_DENOMS)
+        .copied()
+        .filter(|&s| rel_err(s) <= 0.025)
+        .min_by(|&a, &b| rel_err(a).total_cmp(&rel_err(b)))
+        .unwrap_or_else(|| round_sig12(ratio));
+    Some(snapped)
+}
+
+/// Cluster raw dimension scale ratios deterministically (order-independent).
+///
+/// Snapped values are sorted ascending before grouping, and pairwise membership uses the
+/// symmetric denominator `max(|sn|, |rep|, 1e-6)` against [`DIMENSION_SCALE_CLUSTER_TOL`] so
+/// swapping two dimensions can never change the cluster assignment or winning scale (#1626).
+/// Diameter-bounded greedy assignment around the sorted seed is intentional: single-linkage
+/// transitive chaining would collapse distinct scales (`1.00`, `1.019`, `1.038`, ...) into one
+/// cluster. Vote ties break by ascending representative scale.
+pub fn cluster_scale_ratios(ratios: &[f64]) -> Vec<(f64, usize)> {
+    let mut snapped: Vec<f64> = ratios
+        .iter()
+        .copied()
+        .filter_map(snap_dimension_scale_ratio)
+        .collect();
+    snapped.sort_by(f64::total_cmp);
+    let mut clusters: Vec<(f64, usize)> = Vec::new();
+    for sn in snapped {
+        if let Some(entry) = clusters.iter_mut().find(|(rep, _)| {
+            let denom = sn.abs().max(rep.abs()).max(1e-6);
+            (sn - *rep).abs() / denom <= DIMENSION_SCALE_CLUSTER_TOL
+        }) {
+            entry.1 += 1;
+        } else {
+            clusters.push((sn, 1));
+        }
+    }
+    clusters.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.total_cmp(&b.0)));
+    clusters
+}
 
 #[derive(Debug, Clone)]
 pub struct GraphicScaleBarVote {
@@ -1348,6 +1404,41 @@ mod tests {
     }
 
     #[test]
+    fn manual_scale_keeps_identity_and_header_but_not_caller_guards() {
+        use crate::scale_metrics::with_manual_scale;
+        let vote = DeclaredUnitVote::Unspecified;
+        let mm = Some(0.001);
+        let calibrated = || -> crate::scale_metrics::ScaleResolution {
+            (Some(0.05), None, "insunits×dimlfac_local".to_string(), None, false)
+        };
+        // Identity keeps a DIMLFAC conversion and its source; a real factor would stack.
+        let (m, _, src, rsn, _) = with_manual_scale(calibrated(), 1.0, mm, None, &vote);
+        assert_eq!((m, src.as_str(), rsn), (Some(0.05), "insunits×dimlfac_local", None));
+        let (m, _, _, rsn, _) = with_manual_scale(calibrated(), 2.0, mm, None, &vote);
+        assert!(m.is_none());
+        assert_eq!(rsn.as_deref(), Some("manual_scale_requires_explicit_unit"));
+        // A drawing with no other evidence multiplies its declared header.
+        let bare = |reason: &str| -> crate::scale_metrics::ScaleResolution {
+            (None, None, "uncalibrated".to_string(), Some(reason.to_string()), false)
+        };
+        for factor in [1.0, 2.0] {
+            let (m, _, src, rsn, _) = with_manual_scale(bare("no_calibrating_dimensions"), factor, mm, None, &vote);
+            assert_eq!((m, src.as_str(), rsn), (mm, "explicit_override", None));
+        }
+        let (m, _, _, rsn, _) = with_manual_scale(bare("no_calibrating_dimensions"), 2.0, None, None, &vote);
+        assert!(m.is_none());
+        assert_eq!(rsn.as_deref(), Some("unitless_header_requires_explicit_unit"));
+        // A guard a caller already raised (e.g. unisolated dimensions) is not reopened.
+        for factor in [1.0, 2.0] {
+            let (m, _, src, rsn, _) =
+                with_manual_scale(bare("dimension_evidence_not_isolated"), factor, mm, None, &vote);
+            assert!(m.is_none());
+            assert_eq!(src, "uncalibrated");
+            assert_eq!(rsn.as_deref(), Some("dimension_evidence_not_isolated"));
+        }
+    }
+
+    #[test]
     fn directional_case_b_preserves_v5_guardrail_and_unlocks_cm_note_on_mm_header() {
         let samples = vec![
             DimScaleSample {
@@ -1749,5 +1840,47 @@ mod tests {
         assert!(resolve_m_per_cad_with_scene_evidence(
             None, None, 0, None, None, &vote_mm, &[], None, &bad_paper,
         ).0.is_none());
+    }
+
+    #[test]
+    fn cluster_scale_ratios_is_order_independent_1626() {
+        // #1626: 500/500 = 1.0, 60/500 = 0.12, 61.22/500 = 0.12244.
+        // Symmetric diff = 0.00244 / 0.12244 = 0.01993 <= 0.02 -> grouped in every order.
+        let perms = [
+            [1.0, 0.12, 0.12244],
+            [1.0, 0.12244, 0.12],
+            [0.12, 1.0, 0.12244],
+            [0.12, 0.12244, 1.0],
+            [0.12244, 1.0, 0.12],
+            [0.12244, 0.12, 1.0],
+        ];
+        for p in perms {
+            let clusters = cluster_scale_ratios(&p);
+            assert_eq!(clusters.first(), Some(&(0.12, 2)), "perm={p:?} got={clusters:?}");
+        }
+        // Control 1: 60 and 61 group together.
+        assert_eq!(cluster_scale_ratios(&[60.0 / 500.0, 61.0 / 500.0]), vec![(0.12, 2)]);
+        // Control 2: 60 and 61.5 stay separate (0.003 / 0.123 = 0.0244 > 0.02), deterministic tie-break.
+        assert_eq!(
+            cluster_scale_ratios(&[61.5 / 500.0, 60.0 / 500.0]),
+            vec![(0.12, 1), (0.123, 1)]
+        );
+        // Enlargements preserve precision instead of rounding to 0.0.
+        assert_eq!(snap_dimension_scale_ratio(0.002), Some(0.002));
+        // Non-finite, zero, and negative inputs are rejected at the public API boundary.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            assert_eq!(snap_dimension_scale_ratio(bad), None, "bad={bad:?}");
+        }
+        assert!(cluster_scale_ratios(&[f64::NAN, 0.0, -5.0, f64::INFINITY]).is_empty());
+        assert_eq!(snap_dimension_scale_ratio(49.0), Some(50.0)); // 49 is 2.0% from 50 vs 2.08% from 48
+        assert_eq!(snap_dimension_scale_ratio(1e12), Some(1e12));
+        // Diameter-bounded clustering: chain 1.00 / 1.019 / 1.038 does not transitively collapse;
+        // note 1.00 and 1.019 snap to 1.0 (within 2.5%), while 1.038 stays distinct.
+        assert_eq!(cluster_scale_ratios(&[1.038, 1.0, 1.019]), vec![(1.0, 2), (1.038, 1)]);
+        // Outside snap range: 0.12 / 0.1224 / 0.12485 -> 0.12 & 0.1224 group, 0.12485 stays distinct.
+        assert_eq!(
+            cluster_scale_ratios(&[0.12485, 0.12, 0.1224]),
+            vec![(0.12, 2), (0.12485, 1)]
+        );
     }
 }

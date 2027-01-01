@@ -371,18 +371,20 @@ fn frames_file(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", auto_rotate=true, gap_tol=None))]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true, gap_tol=None, *, spec=false))]
 fn audit_file(
-    py: Python<'_>,
-    path: String,
+    path: &Bound<'_, PyAny>,
     layout: &str,
     auto_rotate: bool,
     gap_tol: Option<f64>,
+    spec: bool,
 ) -> PyResult<String> {
+    let py = path.py();
+    let path = path.extract::<String>()?;
     let layout_owned = layout.to_string();
     let out = compute_typed(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            command_dispatch::pyo3_audit_json(&path, &layout_owned, auto_rotate, gap_tol)
+            command_dispatch::pyo3_audit_json_with_spec(&path, &layout_owned, auto_rotate, gap_tol, spec)
         }));
         match res {
             Err(_) => Err(CadError::runtime(
@@ -492,9 +494,11 @@ fn eval_cad_json(
     allow_external_xrefs: bool,
     max_instructions: Option<usize>,
 ) -> PyResult<String> {
-    if allow_external_xrefs {
-        crate::fidelity_ext::set_allow_external_xrefs(true);
-    }
+    // Reject a forked child before touching the lock-backed XREF slot.
+    check_process().map_err(map_err)?;
+    // Install both true and false before compute captures the request context.
+    // Dropping this guard restores the caller's policy, including on errors.
+    let _xrefs = crate::fidelity_ext::enter_allow_external_xrefs(allow_external_xrefs);
     let out = compute(py, move || {
         let mut opts = crate::compiler_host::CompilerEvalOpts {
             workspace: workspace.map(std::path::PathBuf::from),
@@ -569,7 +573,7 @@ fn annotate_review_dxf_json(
         }));
         match res {
             Err(_) => Err("Rust annotate_review_dxf panicked safely inside catch_unwind".to_string()),
-            Ok(Err(e)) => Err(e),
+            Ok(Err(e)) => Err(e.into()),
             Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
         }
     });

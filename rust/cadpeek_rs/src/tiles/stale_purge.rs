@@ -7,10 +7,15 @@
 //! numeric `tiles_index` z/x/y plus its `format`, and the fixed `features.geojson` /
 //! `index.html` names. Nothing is deleted recursively and no other file is touched.
 //! The manifest is read only when it is a regular file and through a byte cap, so a FIFO or an
-//! oversized file at that name can neither block the export nor exhaust memory.
+//! oversized file at that name can neither block the export nor exhaust memory. Its tile list is
+//! kept only up to `MAX_TILES_HARD_CAP` in-range entries while it streams in, so a forged list
+//! can never turn into millions of allocations or `remove_file` calls.
 
+use super::{MAX_EXPORT_ZOOM, MAX_TILES_HARD_CAP};
+use serde::de::{Deserializer, SeqAccess, Visitor};
 use serde::Deserialize;
 use std::collections::HashSet;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{BufReader, ErrorKind, Read};
 use std::path::Path;
@@ -21,8 +26,6 @@ const MANIFEST_FILE: &str = "tilemap.json";
 /// Byte cap for the previous manifest. A tile export lists at most `MAX_TILES_HARD_CAP` (4096)
 /// tiles with up to 12 labels each, far below this; a larger file is never read to its end.
 const MAX_PRIOR_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
-/// Deepest zoom a tile export can emit (`generate_tiles_*` clamps `max_zoom` to 22).
-const MAX_EXPORT_ZOOM: u32 = 22;
 
 #[derive(Deserialize)]
 struct PriorTileEntry {
@@ -31,12 +34,52 @@ struct PriorTileEntry {
     y: u32,
 }
 
+/// `tiles_index` as it streams in: entries deeper than `MAX_EXPORT_ZOOM` are dropped one by one
+/// (an export never writes them), and only the first `MAX_TILES_HARD_CAP` in-range entries are
+/// kept. A real export lists at most that many tiles, so anything beyond is only counted.
+#[derive(Default)]
+struct PriorTiles {
+    kept: Vec<(u32, u32, u32)>,
+    over_cap: usize,
+}
+
+struct PriorTilesVisitor;
+
+impl<'de> Visitor<'de> for PriorTilesVisitor {
+    type Value = PriorTiles;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a list of tile coordinates")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<PriorTiles, A::Error> {
+        let mut tiles = PriorTiles::default();
+        while let Some(t) = seq.next_element::<PriorTileEntry>()? {
+            if t.z > MAX_EXPORT_ZOOM {
+                continue;
+            }
+            if tiles.kept.len() < MAX_TILES_HARD_CAP {
+                tiles.kept.push((t.z, t.x, t.y));
+            } else {
+                tiles.over_cap = tiles.over_cap.saturating_add(1);
+            }
+        }
+        Ok(tiles)
+    }
+}
+
+impl<'de> Deserialize<'de> for PriorTiles {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(PriorTilesVisitor)
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct PriorManifest {
     #[serde(default)]
     format: Option<String>,
     #[serde(default)]
-    tiles_index: Vec<PriorTileEntry>,
+    tiles_index: PriorTiles,
     #[serde(default)]
     geojson_path: Option<String>,
     #[serde(default)]
@@ -61,6 +104,8 @@ pub(super) struct PriorExport {
     index_html: bool,
     /// The manifest exceeded `MAX_PRIOR_MANIFEST_BYTES`, so what it lists is unknown.
     manifest_too_large: bool,
+    /// In-range tiles listed past `MAX_TILES_HARD_CAP`; they were neither kept nor purged.
+    tiles_over_cap: usize,
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -69,20 +114,26 @@ pub(super) struct PurgeReport {
     pub failed_files: usize,
     /// The previous manifest was too large to read; its outputs were left in place.
     pub manifest_too_large: bool,
+    /// The previous manifest listed more tiles than an export can write; the excess was left in place.
+    pub tiles_over_cap: usize,
 }
 
 impl PurgeReport {
-    /// Degradation reason when stale outputs could not be removed and may still be served.
-    pub(super) fn degraded_reason(&self) -> Option<String> {
+    /// Degradation reasons, one per cause, when stale outputs may still be served.
+    pub(super) fn degraded_reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
         if self.failed_files > 0 {
-            Some(format!("stale_tile_outputs_not_purged({})", self.failed_files))
-        } else if self.manifest_too_large {
-            Some(format!(
-                "stale_tile_outputs_not_purged(manifest_over_{MAX_PRIOR_MANIFEST_BYTES}_bytes)"
-            ))
-        } else {
-            None
+            reasons.push(format!("stale_tile_outputs_not_purged({})", self.failed_files));
         }
+        if self.manifest_too_large {
+            reasons.push(format!(
+                "stale_tile_outputs_not_purged(manifest_over_{MAX_PRIOR_MANIFEST_BYTES}_bytes)"
+            ));
+        }
+        if self.tiles_over_cap > 0 {
+            reasons.push(format!("stale_tile_outputs_not_purged(manifest_tiles_over_{MAX_TILES_HARD_CAP})"));
+        }
+        reasons
     }
 }
 
@@ -131,15 +182,11 @@ impl PriorExport {
             Some("jpg") => Some("jpg"),
             _ => None,
         };
-        let tiles = if tile_ext.is_some() {
-            manifest
-                .tiles_index
-                .iter()
-                .filter(|t| t.z <= MAX_EXPORT_ZOOM)
-                .map(|t| (t.z, t.x, t.y))
-                .collect()
-        } else {
-            Vec::new()
+        // Without a raster format nothing in the list names a file, so it is neither purged nor
+        // reported as left behind.
+        let (tiles, tiles_over_cap) = match tile_ext {
+            Some(_) => (manifest.tiles_index.kept, manifest.tiles_index.over_cap),
+            None => (Vec::new(), 0),
         };
         Self {
             tiles,
@@ -147,12 +194,17 @@ impl PriorExport {
             geojson: manifest.geojson_path.as_deref() == Some(GEOJSON_FILE),
             index_html: manifest.index_html_path.as_deref() == Some(INDEX_HTML_FILE),
             manifest_too_large: false,
+            tiles_over_cap,
         }
     }
 
     /// Remove every previously listed output the new export does not rewrite.
     pub(super) fn purge_superseded(&self, out_root: &Path, next: &NewExport<'_>) -> PurgeReport {
-        let mut report = PurgeReport { manifest_too_large: self.manifest_too_large, ..PurgeReport::default() };
+        let mut report = PurgeReport {
+            manifest_too_large: self.manifest_too_large,
+            tiles_over_cap: self.tiles_over_cap,
+            ..PurgeReport::default()
+        };
         let mut touched_dirs: HashSet<(u32, u32)> = HashSet::new();
         if let Some(ext) = self.tile_ext {
             let same_ext = next.tile_ext == Some(ext);
@@ -248,7 +300,7 @@ mod tests {
         let kept: HashSet<_> = [(1, 0, 0)].into_iter().collect();
         let next = NewExport { tiles: &kept, tile_ext: Some("png"), writes_geojson: false, writes_index_html: true };
         let report = prior.purge_superseded(&root, &next);
-        assert_eq!(report, PurgeReport { removed_files: 2, failed_files: 0, manifest_too_large: false });
+        assert_eq!(report, PurgeReport { removed_files: 2, ..PurgeReport::default() });
         assert!(root.join("1/0/0.png").exists());
         assert!(!root.join("1/0/1.png").exists());
         assert!(!root.join("2").exists(), "emptied zoom dir is pruned");
@@ -288,10 +340,76 @@ mod tests {
             r#"{"format":"../png","geojson_path":"../features.geojson","tiles_index":[{"z":0,"x":0,"y":0}]}"#,
         );
         assert_eq!(PriorExport::read(&root).purge_superseded(&root, &next), PurgeReport::default());
-        manifest(&root, r#"{"format":"png","tiles_index":[{"z":99,"x":0,"y":0},{"z":-1,"x":0,"y":0}]}"#);
+        // A negative coordinate is not a u32: the whole manifest is unusable, so nothing is purged.
+        manifest(&root, r#"{"format":"png","tiles_index":[{"z":0,"x":0,"y":0},{"z":-1,"x":0,"y":0}]}"#);
         assert_eq!(PriorExport::read(&root).purge_superseded(&root, &next), PurgeReport::default());
         assert!(root.join("0/0/0.png").exists());
         assert!(root.join("features.geojson").exists());
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn out_of_range_zoom_is_dropped_per_entry() {
+        let root = scratch("zoom_filter");
+        put(&root, "0/0/0.png", "old");
+        put(&root, "22/0/0.png", "old");
+        put(&root, "23/0/0.png", "not an export output");
+        put(&root, "99/0/0.png", "not an export output");
+        manifest(
+            &root,
+            r#"{"format":"png","tiles_index":[
+                {"z":99,"x":0,"y":0},{"z":0,"x":0,"y":0},{"z":23,"x":0,"y":0},{"z":22,"x":0,"y":0}]}"#,
+        );
+        let prior = PriorExport::read(&root);
+        assert_eq!(prior.tiles, vec![(0, 0, 0), (MAX_EXPORT_ZOOM, 0, 0)], "only the deep entries are dropped");
+        let kept: HashSet<_> = HashSet::new();
+        let next = NewExport { tiles: &kept, tile_ext: Some("png"), writes_geojson: false, writes_index_html: true };
+        let report = prior.purge_superseded(&root, &next);
+        assert_eq!(report, PurgeReport { removed_files: 2, ..PurgeReport::default() });
+        assert!(report.degraded_reasons().is_empty());
+        assert!(!root.join("0").exists());
+        assert!(!root.join("22").exists());
+        assert!(root.join("23/0/0.png").exists());
+        assert!(root.join("99/0/0.png").exists());
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    fn tile_list(n: usize, z: u32) -> String {
+        (0..n).map(|i| format!(r#"{{"z":{z},"x":0,"y":{i}}}"#)).collect::<Vec<_>>().join(",")
+    }
+
+    #[test]
+    fn tile_list_is_capped_while_it_streams_in() {
+        let root = scratch("tile_cap");
+        // Exactly at the cap: everything is kept and nothing is reported.
+        manifest(&root, &format!(r#"{{"format":"png","tiles_index":[{}]}}"#, tile_list(MAX_TILES_HARD_CAP, 5)));
+        let at_cap = PriorExport::read(&root);
+        assert_eq!((at_cap.tiles.len(), at_cap.tiles_over_cap), (MAX_TILES_HARD_CAP, 0));
+        // Out-of-range entries do not use up the cap, and one entry past it is counted, not kept.
+        manifest(
+            &root,
+            &format!(
+                r#"{{"format":"png","tiles_index":[{},{}]}}"#,
+                tile_list(3, 30),
+                tile_list(MAX_TILES_HARD_CAP + 1, 5)
+            ),
+        );
+        let over = PriorExport::read(&root);
+        assert_eq!((over.tiles.len(), over.tiles_over_cap), (MAX_TILES_HARD_CAP, 1));
+        assert_eq!(over.tiles.last(), Some(&(5, 0, MAX_TILES_HARD_CAP as u32 - 1)));
+        put(&root, "5/0/0.png", "old");
+        let kept: HashSet<_> = HashSet::new();
+        let next = NewExport { tiles: &kept, tile_ext: Some("png"), writes_geojson: false, writes_index_html: true };
+        let report = over.purge_superseded(&root, &next);
+        assert_eq!(report, PurgeReport { removed_files: 1, tiles_over_cap: 1, ..PurgeReport::default() });
+        assert_eq!(
+            report.degraded_reasons(),
+            vec![format!("stale_tile_outputs_not_purged(manifest_tiles_over_{MAX_TILES_HARD_CAP})")]
+        );
+        // Without a raster format the list names no file: nothing kept, nothing reported.
+        manifest(&root, &format!(r#"{{"format":"geojson","tiles_index":[{}]}}"#, tile_list(MAX_TILES_HARD_CAP + 1, 5)));
+        let no_raster = PriorExport::read(&root);
+        assert_eq!((no_raster.tiles.len(), no_raster.tiles_over_cap), (0, 0));
         fs::remove_dir_all(&root).expect("cleanup");
     }
 
@@ -302,7 +420,7 @@ mod tests {
         let body = r#"{"format":"png","tiles_index":[{"z":0,"x":0,"y":0}]}"#;
         let len = body.len() as u64;
         fs::write(&path, body).expect("write manifest");
-        assert!(matches!(read_prior_manifest(&path, len), ManifestRead::Parsed(m) if m.tiles_index.len() == 1));
+        assert!(matches!(read_prior_manifest(&path, len), ManifestRead::Parsed(m) if m.tiles_index.kept.len() == 1));
         assert!(matches!(read_prior_manifest(&path, len - 1), ManifestRead::TooLarge));
         // Valid JSON followed by padding past the cap is still too large, not silently parsed.
         fs::write(&path, format!("{body}{}", " ".repeat(64))).expect("write padded manifest");
@@ -328,7 +446,7 @@ mod tests {
         let ManifestRead::Parsed(m) = read_prior_manifest(&path, body.len() as u64) else {
             panic!("manifest with long labels must parse within its own size");
         };
-        assert_eq!(m.tiles_index.iter().map(|t| (t.z, t.x, t.y)).collect::<Vec<_>>(), vec![(3, 1, 2)]);
+        assert_eq!(m.tiles_index.kept, vec![(3, 1, 2)]);
         fs::remove_dir_all(&root).expect("cleanup");
     }
 
@@ -340,13 +458,17 @@ mod tests {
         let kept: HashSet<_> = HashSet::new();
         let next = NewExport { tiles: &kept, tile_ext: Some("png"), writes_geojson: false, writes_index_html: true };
         let report = prior.purge_superseded(&root, &next);
-        assert_eq!(report, PurgeReport { removed_files: 0, failed_files: 0, manifest_too_large: true });
-        let reason = report.degraded_reason().expect("an unread manifest is a degradation");
-        assert!(reason.starts_with("stale_tile_outputs_not_purged("), "{reason}");
+        assert_eq!(report, PurgeReport { manifest_too_large: true, ..PurgeReport::default() });
+        let reasons = report.degraded_reasons();
+        assert_eq!(reasons.len(), 1, "an unread manifest is one degradation: {reasons:?}");
+        assert!(reasons[0].starts_with("stale_tile_outputs_not_purged("), "{reasons:?}");
         assert!(root.join("0/0/0.png").exists());
-        assert_eq!(PurgeReport::default().degraded_reason(), None);
-        let failed = PurgeReport { removed_files: 1, failed_files: 2, manifest_too_large: false };
-        assert_eq!(failed.degraded_reason().as_deref(), Some("stale_tile_outputs_not_purged(2)"));
+        assert!(PurgeReport::default().degraded_reasons().is_empty());
+        let failed = PurgeReport { removed_files: 1, failed_files: 2, ..PurgeReport::default() };
+        assert_eq!(failed.degraded_reasons(), vec!["stale_tile_outputs_not_purged(2)".to_string()]);
+        // Independent causes are each reported rather than one hiding the other.
+        let both = PurgeReport { failed_files: 1, tiles_over_cap: 7, ..PurgeReport::default() };
+        assert_eq!(both.degraded_reasons().len(), 2);
         fs::remove_dir_all(&root).expect("cleanup");
     }
 

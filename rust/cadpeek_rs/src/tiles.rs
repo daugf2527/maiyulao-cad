@@ -36,6 +36,9 @@ const EARTH_RADIUS_M: f64 = 6_378_137.0;
 const EARTH_HALF_CIRC_M: f64 = PI * EARTH_RADIUS_M;
 const MAX_MERCATOR_LAT: f64 = 85.0511287798066;
 const MAX_TILES_HARD_CAP: usize = 4096;
+/// Deepest zoom a tile export emits; `min_zoom`/`max_zoom` are clamped to it and a previous
+/// export's manifest is trusted only up to it (#1293).
+const MAX_EXPORT_ZOOM: u32 = 22;
 const MAX_TILE_CLIP_MASKS: usize = 16;
 const MAX_TILE_GLYPH_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -2904,8 +2907,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         }
     };
     let tile_size = tile_size.clamp(128, 1024);
-    let min_z = min_zoom.min(22);
-    let max_z = max_zoom.max(min_z).min(22);
+    let min_z = min_zoom.min(MAX_EXPORT_ZOOM);
+    let max_z = max_zoom.max(min_z).min(MAX_EXPORT_ZOOM);
 
     let path = Path::new(path_str);
     let (doc, probe, _hit) = load_cached_doc(path)?;
@@ -2990,7 +2993,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let font = load_tile_font(font_path);
     let fallback_fonts = crate::render::load_fallback_fonts(font_path);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
-    ir.check_text_layout()?;
+    ir.check_publish_limits()?;
     let mut tile_degraded_reasons: Vec<String> = mapper
         .as_ref()
         .map(|m| m.degraded_reasons.clone())
@@ -3039,7 +3042,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             writes_geojson: true,
             writes_index_html: false,
         };
-        degradation.extend(prior_export.purge_superseded(out_root, &next).degraded_reason());
+        degradation.extend(prior_export.purge_superseded(out_root, &next).degraded_reasons());
         let outcome = TilePyramidOutcome {
             ok: true,
             out_dir: out_dir.to_string(),
@@ -3468,7 +3471,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         writes_geojson: false,
         writes_index_html: true,
     };
-    tile_degraded_reasons.extend(prior_export.purge_superseded(out_root, &next).degraded_reason());
+    tile_degraded_reasons.extend(prior_export.purge_superseded(out_root, &next).degraded_reasons());
     let tile_count = generated_tiles.len();
     let tiles_index = build_tiles_index(&label_points, &label_rtree, &generated_tiles, fmt);
 

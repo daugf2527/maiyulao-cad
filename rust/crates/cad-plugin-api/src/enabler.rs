@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Canonical 2D geometry primitive emitted by a [`CustomObjectEnabler`] or carried
 /// as pre-cached proxy graphics on a [`CustomEntityRawView`].
@@ -418,6 +418,13 @@ pub struct DynamicBlockInstanceInfo {
     pub visibility_state: Option<String>,
     pub available_visibility_states: Vec<String>,
     pub parameters: BTreeMap<String, DynamicParamValue>,
+    /// Names in `parameters` whose value is a point parameter's grip coordinate.
+    /// A grip position says where the grip sits on this instance, not what size
+    /// the instance is, so BOM variant grouping leaves these keys out. Recorded at
+    /// extraction from the definition's parameter objects, so grouping needs only
+    /// the instances and every grouping path draws the same line.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub point_grip_parameters: BTreeSet<String>,
     pub lookup_matches: Vec<DynamicLookupMatch>,
     pub attributes: BTreeMap<String, String>,
 }
