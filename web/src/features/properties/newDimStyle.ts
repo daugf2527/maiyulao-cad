@@ -6,7 +6,7 @@ export const STANDARD: DimStyle = { name: 'Standard', height: 0.18, decimals: 4,
 
 /**
  * The style that new dimensions get: the one chosen, else the one the drawing uses (its `$DIMSTYLE`). Both are found in any
- * case, as the CLI and `textHeightIn` on the server find them, so the page and the AI write sizes with the same style.
+ * case, as the CLI finds them (`normalize_name`) and as `textHeightIn` on the server does, so the page and the AI write sizes with the same style.
  */
 export function newDimStyle(dimStyles: readonly DimStyle[], chosen: string | null | undefined, inUse: string | undefined): DimStyle {
   return byName(dimStyles, chosen) ?? byName(dimStyles, inUse) ?? dimStyles[0] ?? STANDARD

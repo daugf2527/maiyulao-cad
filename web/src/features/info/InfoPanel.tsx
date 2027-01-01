@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useI18n } from '../../i18n/useI18n'
-import { count, fileSize, oneLine } from '../../lib/format'
+import { count, countAtLeast, fileSize, oneLine } from '../../lib/format'
 import { queries } from '../../lib/queries'
 import type { Inspect } from '../../lib/types'
 import { Fact } from '../../ui/Fact'
@@ -40,7 +40,8 @@ function FileSection({ data }: { data: Inspect['inspect'] }) {
     <Section title={info.file}>
       <Fact name={info.format} value={release ? `AutoCAD ${release}` : data.probe.version_code} />
       <Fact name={info.size} value={fileSize(data.probe.file_size_bytes)} />
-      <Fact name={info.objects} value={count(data.visible_entities)} />
+      {/* The deferred opening counts top-level objects only (an array INSERT is 1) until the detail expands them. */}
+      <Fact name={info.objects} value={countAtLeast(data.visible_entities, data.expansion_deferred === true)} />
       {(data.xrefs?.length ?? 0) > 0 && <Fact name={info.linked} value={count(data.xrefs!.length)} />}
       {fonts.length > 0 && <Caution>{info.missingFonts(fonts.join(', '))}</Caution>}
       {data.needs_oda_fallback && <Caution>{info.needsAutocad}</Caution>}

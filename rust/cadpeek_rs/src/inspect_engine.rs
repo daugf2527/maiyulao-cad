@@ -26,6 +26,9 @@ mod entity_extract;
 mod layout_analysis;
 mod table_extract;
 mod walk_bridge;
+#[cfg(test)]
+#[path = "inspect_engine/tests.rs"]
+mod unresolved_insert_tests;
 
 pub(crate) use context::{resolve_primary_style_font, DocViewContext, Rotation2D};
 use context::ExtractionAccum;
@@ -306,7 +309,7 @@ fn inspect_and_detect_frames(
 ) -> Result<(InspectOutput, Option<batch_frames::FramesOutput>), String> {
     let selected = parse_fields_set(opts.fields);
     let wants = |key: &str| selected.as_ref().is_none_or(|set| set.contains(key));
-    let frames = wants("frames");
+    let frames = wants("frames") || wants("sub_views");
     let rows = opts.include_entities && wants("entity_rows");
     let discover_paper =
         opts.single_layout && (wants("paper_layouts_summary") || wants("other_layouts"));
@@ -316,8 +319,8 @@ fn inspect_and_detect_frames(
         || need_callouts
         || wants("calibrated_scale")
         || need_degraded;
-    let need_title_block = wants("title_block") || need_notes;
-    let need_ole = wants("ole_tables") || need_notes || need_degraded;
+    let need_title_block = wants("title_block") || need_notes || frames;
+    let need_ole = wants("ole_tables") || need_notes || need_degraded || frames;
     let need_grid_tables = wants("grid_tables")
         || wants("grid_tables_total")
         || wants("grid_tables_truncated")
@@ -325,7 +328,8 @@ fn inspect_and_detect_frames(
         || wants("diagonal_headers")
         || wants("stitched_tables")
         || need_title_block
-        || need_degraded;
+        || need_degraded
+        || frames;
     // `dims[].bound_targets` is reported by `dims` and carried into the frame sections.
     let need_dim_binding = wants("dims") || frames;
     // Consumers of the deduplicated/stitched text view: the semantic analyzers, the dimension
@@ -475,7 +479,7 @@ fn extract_active_layout_entities<'doc>(
     blk_visit_budget: &mut usize,
     accum: &mut ExtractionAccum,
 ) -> Result<(), String> {
-    walk_bridge::walk_active_layout(
+    let outcome = walk_bridge::walk_active_layout(
         ctx,
         raw_layout,
         br_h,
@@ -484,6 +488,7 @@ fn extract_active_layout_entities<'doc>(
         blk_visit_budget,
         accum,
     )?;
+    accum.unresolved_blocks.extend(outcome.unresolved_blocks);
     Ok(())
 }
 
@@ -519,6 +524,9 @@ fn collect_paper_layouts_summary(
         let ps_boxes = ps.boxes;
         if hybrid {
             accum.proxy_banners_filtered.add(ps_banners_filtered);
+            // Hybrid output merges this layout's content, so its dangling references degrade it
+            // too; explicit Model only lists PaperSpace summaries and keeps its own diagnostics.
+            accum.unresolved_blocks.extend(ps.unresolved_blocks);
         }
         if ps_texts.is_empty() && ps_native_tables.is_empty() {
             continue;
@@ -1777,6 +1785,7 @@ mod tests {
                 raw_name: "Model".to_string(),
                 entities: 100,
                 annotations: 10,
+                direct_texts: 4,
                 direct_native_tables: 0,
                 block_handle: Handle::NULL,
             },
@@ -1785,6 +1794,7 @@ mod tests {
                 raw_name: "Sheet1".to_string(),
                 entities: 25,
                 annotations: 8,
+                direct_texts: 3,
                 direct_native_tables: 1,
                 block_handle: Handle::NULL,
             },
@@ -1793,6 +1803,7 @@ mod tests {
                 raw_name: "Empty".to_string(),
                 entities: 0,
                 annotations: 0,
+                direct_texts: 0,
                 direct_native_tables: 0,
                 block_handle: Handle::NULL,
             },
@@ -1802,6 +1813,7 @@ mod tests {
         assert_eq!(rich[0].name, "Sheet1");
         assert_eq!(other.len(), 1);
         assert_eq!(other[0].name, "Sheet1");
+        assert_eq!(other[0].texts, 3);
         assert_eq!(other[0].hint, "Re-run with --layout \"Sheet1\"");
     }
 }

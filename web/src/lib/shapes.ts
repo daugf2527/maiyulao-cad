@@ -18,7 +18,11 @@ export function bulgeArc(a: Vec, b: Vec, bulge: number): Arc {
   }
 }
 
-/** Less than this is no bend that anybody could see, and the centre of the arc is too far away for exact numbers. */
+/**
+ * Below this bend, a straight line is closer to the true arc than an arc from its centre, for short and long lines alike. The line is off by
+ * `length * bulge / 2`. The centre is `length / (4 * bulge)` away, so its rounding moves the arc by about that times 1e-16.
+ * The two are the same near 1e-8.
+ */
 const STRAIGHT = 1e-8
 
 /** The straight and round parts from one point to the next, and back to the first one when it is closed. */
