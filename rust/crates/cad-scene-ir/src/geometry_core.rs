@@ -692,7 +692,7 @@ pub fn aabb_of_4(pts: &[(f64, f64); 4]) -> Option<(f64, f64, f64, f64)> {
     if is_finite_box(b) { Some(b) } else { None }
 }
 
-fn doc_style_primary_font<'a>(doc: &'a CadDocument, style_name: &str) -> &'a str {
+pub(crate) fn doc_style_primary_font<'a>(doc: &'a CadDocument, style_name: &str) -> &'a str {
     let style_name = entity_text_style_name(style_name);
     doc.text_styles
         .iter()
@@ -1828,6 +1828,15 @@ pub fn transform_insert_local_box_rotated_with_layers(
     if !ins.attributes.is_empty() {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
         if let Some(ins_off) = block_child_shown(doc, &ins.common, true, layer_states, parent_off) {
+            // A MINSERT shows its ATTRIBs in every cell moved by the cell offset (#1371); the
+            // offset is affine in (row, col), so the corner cells bound every cell exactly.
+            let (corner_cells, _) = cad_kernel::expand_insert_corner_cells_se3(
+                ins,
+                acadrust::types::Vector3::ZERO,
+                None,
+                cad_kernel::MAX_MINSERT_DIM,
+            );
+            let offsets = cad_kernel::minsert_attrib_offsets_xy(ins, &corner_cells);
             for att in &ins.attributes {
                 if !attrib_display_visible(att, doc.header.attribute_visibility)
                     || block_child_shown(doc, &att.common, false, layer_states, ins_off).is_none()
@@ -1839,7 +1848,10 @@ pub fn transform_insert_local_box_rotated_with_layers(
                     &decode_ctx,
                     doc_style_primary_font(doc, &att.text_style),
                 ) {
-                    for (ax, ay) in pts {
+                    let shown = pts
+                        .iter()
+                        .flat_map(|&(ax, ay)| offsets.iter().map(move |&(dx, dy)| (ax + dx, ay + dy)));
+                    for (ax, ay) in shown {
                         let (rx, ry) = apply_rot(ax, ay);
                         if rx.is_finite() && ry.is_finite() {
                             xmin = xmin.min(rx);
@@ -2392,6 +2404,7 @@ impl InsertBoxWalk<'_> {
             None,
             cad_kernel::MAX_MINSERT_DIM,
         );
+        let attrib_offsets = cad_kernel::minsert_attrib_offsets_xy(ins, &corner_cells);
         stack.push(ins.block_name.clone());
         for cell in corner_cells {
             let cur = parent_mat.mul(&cell.mat2d());
@@ -2429,7 +2442,10 @@ impl InsertBoxWalk<'_> {
                 self.leaders.leaf.decode,
                 doc_style_primary_font(doc, &att.text_style),
             ) {
-                self.push_placed(corners, &parent_mat, out);
+                // One box per (corner) cell showing the attribute (#1371).
+                for &(dx, dy) in &attrib_offsets {
+                    self.push_placed(corners.map(|(cx, cy)| (cx + dx, cy + dy)), &parent_mat, out);
+                }
             }
         }
         stack.pop();
@@ -3198,6 +3214,50 @@ pub enum ExactInsertBbox {
     Fallback,
 }
 
+/// Boxes of the visible attached `ATTRIB`s of `ins` placed by `parent_mat`, one per displayed
+/// grid cell at its MINSERT offset (#1371), so clipping each box matches what each cell shows.
+/// Each copy keeps the shared attached/constant attribute rules: the style font of
+/// [`attribute_corners_2d`] and the finite-pair rule of [`placed_attribute_bbox`]; `ins_off`
+/// (`ins` hands an OFF layer to its layer-`"0"` children) hides layer-`"0"` copies
+/// ([`block_child_shown`]).
+fn attached_attrib_cell_boxes<'a>(
+    ins: &acadrust::entities::Insert,
+    parent_mat: &crate::transform::Mat4,
+    layer_states: Option<&HashMap<String, LayerState>>,
+    ins_off: bool,
+    source: impl Fn() -> TextSource<'a>,
+) -> Vec<(f64, f64, f64, f64)> {
+    let mut out = Vec::new();
+    if ins.attributes.is_empty() {
+        return out;
+    }
+    let (cells, _) = cad_kernel::expand_insert_cells_se3(
+        ins,
+        acadrust::types::Vector3::ZERO,
+        None,
+        cad_kernel::MAX_MINSERT_DIM,
+    );
+    let offsets = cad_kernel::minsert_attrib_offsets_xy(ins, &cells);
+    for att in &ins.attributes {
+        let src = source();
+        if !attrib_display_visible(att, src.doc.header.attribute_visibility)
+            || block_child_shown(src.doc, &att.common, false, layer_states, ins_off).is_none()
+        {
+            continue;
+        }
+        let Some(pts) = attribute_corners_2d(att, src) else {
+            continue;
+        };
+        for &(dx, dy) in &offsets {
+            let shifted = pts.map(|(x, y)| (x + dx, y + dy));
+            if let Some(b) = placed_attribute_bbox(shifted, parent_mat) {
+                out.push(b);
+            }
+        }
+    }
+    out
+}
+
 /// Exact leaf-level 3D `Mat4` bounding-box evaluator for `INSERT` hierarchies within a leaf budget.
 /// `parent_off`: the owner of `ins` hands an OFF layer to its layer-`"0"` children
 /// (`block_child_shown`); `false` for a top-level `INSERT`, whose own layer still counts.
@@ -3405,19 +3465,10 @@ pub fn exact_insert_bbox_mat4_with_clips(
     if overflowed {
         return ExactInsertBbox::Fallback;
     }
-    // Attached ATTRIB coordinates already live in the parent frame; their layer follows the
-    // block-child rule, so layer "0" inherits an off insert layer via `ins_off` (#1452).
-    for att in &ins.attributes {
-        if !attrib_display_visible(att, doc.header.attribute_visibility)
-            || block_child_shown(doc, &att.common, false, layer_states, ins_off).is_none()
-        {
-            continue;
-        }
-        if let Some(pts) = attribute_corners_2d(att, text_source()) {
-            if let Some(b) = placed_attribute_bbox(pts, parent_mat) {
-                push_clipped_box!(b, clips);
-            }
-        }
+    // Include attached attributes in every cell (in parent space OCS; NOT clipped by local_clip,
+    // only ancestor `clips`), inheriting an off insert layer via `ins_off` (#1371, #1452).
+    for b in attached_attrib_cell_boxes(ins, parent_mat, layer_states, ins_off, text_source) {
+        push_clipped_box!(b, clips);
     }
 
     ExactInsertBbox::Computed(
@@ -3786,6 +3837,47 @@ mod leaf_bbox_tests {
                 assert_eq!((x1, y1), (20.0, 20.0), "{tag}");
             }
         }
+    }
+
+    #[test]
+    fn exact_minsert_bounds_every_cell_attrib_copy_through_attmode() {
+        use acadrust::entities::{AttributeEntity, Insert};
+        // #1371 + the shared attribute rules from main: each MINSERT cell shows its own ATTRIB
+        // copy at the cell offset, and $ATTMODE still decides whether any copy is bounded.
+        let exact_of = |mode: i16, cols: u16| {
+            let mut doc = CadDocument::new();
+            doc.header.attribute_visibility = mode;
+            let line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 1.0, 0.0);
+            let line = doc.add_entity(EntityType::Line(line)).unwrap();
+            let mut br = BlockRecord::new("CELL");
+            br.entity_handles.push(line);
+            doc.block_records.add(br).unwrap();
+            let mut ins = Insert::new("CELL", Vector3::ZERO);
+            ins.column_count = cols;
+            ins.column_spacing = 10.0;
+            let mut att = AttributeEntity::new("REF".into(), "C34".into());
+            att.insertion_point = Vector3::new(50.0, 50.0, 0.0);
+            att.height = 2.5;
+            ins.attributes.push(att);
+            let layers = build_layer_states(&doc);
+            let mut budget = 16;
+            exact_insert_bbox_mat4_with_clips(
+                &doc, &ins, &crate::transform::Mat4::IDENTITY, Some(&layers), None,
+                &[], &mut Vec::new(), &mut budget, 0, false,
+            )
+        };
+        let ExactInsertBbox::Computed(Some(single)) = exact_of(1, 1) else {
+            panic!("single cell must be computed");
+        };
+        assert!(single.2 > 50.0, "{single:?}");
+        // Three cells: the last ATTRIB copy sits 20 units right of the stored one.
+        let ExactInsertBbox::Computed(Some(grid)) = exact_of(1, 3) else {
+            panic!("three cells must be computed");
+        };
+        assert_eq!((grid.0, grid.1, grid.3), (0.0, 0.0, single.3), "{grid:?}");
+        assert!((grid.2 - (single.2 + 20.0)).abs() < 1e-9, "{grid:?} vs {single:?}");
+        // $ATTMODE=0 hides every copy, leaving only the three block cells.
+        assert_eq!(exact_of(0, 3), ExactInsertBbox::Computed(Some((0.0, 0.0, 21.0, 1.0))));
     }
 
     #[test]

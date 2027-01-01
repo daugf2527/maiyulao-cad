@@ -5714,7 +5714,6 @@ impl<'a> RichBuildCtx<'a> {
             e,
             world,
             mat,
-            mat_scale,
             eff_layer,
             eff_color,
             alpha_u8,
@@ -5737,9 +5736,6 @@ impl<'a> RichBuildCtx<'a> {
                     self.skip_entity(e, "array_limit");
                 }
                 let tracing = crate::cad_trace::is_enabled();
-                let attr_cell = se3_cells.first().filter(|_| tracing && !ins.attributes.is_empty())
-                    .map(|cell| cell.instance_key(ins));
-                let mut attr_path = self.origin_path;
                 for cell in se3_cells {
                     let sub_mat = world.mul(&cell.mat4);
                     let child_clip = if let Some((clip, base)) = clip_base
@@ -5762,9 +5758,6 @@ impl<'a> RichBuildCtx<'a> {
                         self.trace_path.push(cell.instance_key(ins));
                     }
                     self.origin_path = parent.enter(&mut self.origins, ins, &cell, &mut self.sources);
-                    if cell.row == 0 && cell.col == 0 {
-                        attr_path = self.origin_path;
-                    }
                     self.visit_block(
                         &ins.block_name,
                         WalkCtx {
@@ -5778,18 +5771,40 @@ impl<'a> RichBuildCtx<'a> {
                         stack,
                     );
                     self.parent_alpha = prev_alpha;
+                    // Attached ATTRIBs are NOT clipped by block XCLIP (matching AutoCAD &
+                    // render.rs); a MINSERT shows them in every cell at its offset (#1371).
+                    if !ins.attributes.is_empty() {
+                        let cell_mat = if cell.row == 0 && cell.col == 0 {
+                            mat
+                        } else {
+                            SceneMat2D::projected(world.minsert_cell_attrib_matrix(ins, cell.row, cell.col))
+                        };
+                        self.emit_legacy_insert_attribs(ins, ctx, cell_mat);
+                    }
                     self.origin_path = parent;
                     if tracing {
                         self.trace_path.pop();
                     }
                 }
+    }
 
-                // Attached ATTRIBs are NOT clipped by block XCLIP (matching AutoCAD & render.rs)
-                let trace_attr = attr_cell.is_some();
-                if let Some(cell) = attr_cell {
-                    self.trace_path.push(cell);
-                }
-                let previous = std::mem::replace(&mut self.origin_path, attr_path);
+    /// Attached `ATTRIB`s of one displayed `INSERT` / `MINSERT` cell on the legacy emit path,
+    /// placed by `mat` (the parent matrix moved by the cell offset) in the parent clip.
+    fn emit_legacy_insert_attribs(
+        &mut self,
+        ins: &acadrust::entities::Insert,
+        ctx: &EmitCtx<'_>,
+        mat: SceneMat2D,
+    ) {
+        let &EmitCtx {
+            mat_scale,
+            eff_layer,
+            eff_color,
+            alpha_u8,
+            clip_id,
+            depth,
+            ..
+        } = ctx;
                 for att in &ins.attributes {
                     if !cad_kernel::attrib_display_visible(att, self.doc.header.attribute_visibility) {
                         self.skipped(att.common.handle.value(), "ATTRIB", "attribute_hidden");
@@ -5839,10 +5854,6 @@ impl<'a> RichBuildCtx<'a> {
                     } else {
                         self.skipped(att.common.handle.value(), "ATTRIB", "empty_text");
                     }
-                }
-                self.origin_path = previous;
-                if trace_attr {
-                    self.trace_path.pop();
                 }
     }
 
@@ -7346,6 +7357,30 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for RichWalkHooks<'a, '_> {
         )
     }
 
+    /// Prune one cell's attached ATTRIBs exactly where [`Self::should_visit_entity`] prunes that
+    /// cell's block children (PaperSpace viewports, outside XREFs), so a MINSERT another
+    /// viewport only grazes does not emit every cell's copy there (#1371).
+    fn should_visit_insert_attribs(
+        &mut self,
+        _doc: &'a CadDocument,
+        ins: &'a acadrust::entities::Insert,
+        cell_mat: &Mat4,
+        _depth: usize,
+        _space: &str,
+    ) -> bool {
+        if self.active_prep.get() != 0 || !self.cull_leaves_at_depth {
+            return true;
+        }
+        let (Some(idx), Some(boxes)) = (self.model_bbox_index, self.cull_boxes) else {
+            return true;
+        };
+        let eval_mat = match self.top_rot_mat {
+            Some(ref rot) => rot.mul(cell_mat),
+            None => *cell_mat,
+        };
+        idx.should_visit_attribs_under(ins, &eval_mat, boxes)
+    }
+
     #[inline]
     fn eval_annotative(
         &mut self,
@@ -7965,6 +8000,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
                 self.ctx.record_hidden_layer_skip(&attrib.common.layer);
                 "layer_hidden"
             }
+            WalkSkipReason::SpatialCulled => "outside_window",
             _ => "attribute_hidden",
         };
         self.ctx

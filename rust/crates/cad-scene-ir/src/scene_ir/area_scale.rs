@@ -89,7 +89,7 @@ impl CachedAllLoops {
             Vec::new()
         };
         let header_insunits_area_m2 = if model && total_net_area_m2.is_none()
-            && explicit_to_m.is_none() && scale_arg.is_none() && units.insunits_code != 0
+            && explicit_to_m.is_none() && scale_arg.is_none_or(|f| f == 1.0) && units.insunits_code != 0
             && unit_mismatch.is_none() && reason.as_deref() == Some("no_calibrating_dimensions")
         {
             to_m2(units.to_meters)
@@ -100,9 +100,12 @@ impl CachedAllLoops {
         let total_net_area_m2_declared = net.zip(unit_mismatch_warning.as_ref())
             .map(|(a, w)| round_sig12(a * w.suggested_area_scale_to_m2));
         AreaCalibration {
-            resolved_to_m, calibrated_scale, scale_source, area_m2_unavailable_reason: reason,
+            resolved_to_m, calibrated_scale, scale_source: scale_source.clone(),
+            area_m2_unavailable_reason: reason,
             total_net_area_m2, header_insunits_area_m2, total_net_area_m2_declared,
-            area_m2_confidence: crate::area_m2_confidence_label(total_net_area_m2, header_insunits_area_m2),
+            area_m2_confidence: crate::scale_metrics::area_m2_confidence_for_source(
+                total_net_area_m2, header_insunits_area_m2, &scale_source,
+            ),
             scale_zones, unit_mismatch_warning,
         }
     }

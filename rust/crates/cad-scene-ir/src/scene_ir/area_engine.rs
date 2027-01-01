@@ -3683,6 +3683,7 @@ pub(super) fn scaled_closed_loops(
         total_gross_area: total_gross_area_out,
         total_net_area_lower_bound: total_net_area_lb_out,
         total_gross_area_lower_bound: total_gross_area_lb_out,
+        total_area_scope: (min_area > 0.0).then(|| "unfiltered_geometry".to_owned()),
         hatch_area: hatch_area_out,
         total_net_area_m2,
         header_insunits_area_m2,
