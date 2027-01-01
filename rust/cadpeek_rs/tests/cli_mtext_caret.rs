@@ -20,7 +20,7 @@ fn query(cad: &Path) -> String {
     found["entities"][0]["text"].as_str().unwrap().to_owned()
 }
 
-/// The pieces of text in the picture. A line without formatting is one piece.
+/// The pieces of text in the picture. A tab starts a new positioned run.
 fn picture(cad: &Path, svg: &Path) -> Vec<String> {
     run(&["render", path_str(cad), "-o", path_str(svg)]);
     let texts = regex::Regex::new("<text[^>]*>([^<]*)</text>").unwrap();
@@ -56,5 +56,21 @@ fn control_characters_of_a_dxf_file_still_count() {
     let controls = dir.path().join("controls.dxf");
     std::fs::write(&controls, file.replace("A^ JB C^ ID", "A^JB C^ID")).unwrap();
     assert_eq!(query(&controls), "A\nB C D");
-    assert_eq!(picture(&controls, &dir.path().join("out.svg")), ["A", "B C D"]);
+    // DXF ^I decodes to a real tab. Plain text normalizes it above, but in
+    // the drawing D starts at the next four-height stop on the same line.
+    let svg = dir.path().join("out.svg");
+    assert_eq!(picture(&controls, &svg), ["A", "B C", "D"]);
+    let source = std::fs::read_to_string(svg).unwrap();
+    let tags = regex::Regex::new(r"<text\b[^>]*>").unwrap();
+    let runs: Vec<_> = tags.find_iter(&source).map(|m| m.as_str()).collect();
+    let attr = |run: &str, name: &str| -> f64 {
+        let (_, tail) = run.split_once(&format!(" {name}=\"")).expect("text attribute");
+        tail.split_once('"').unwrap().0.parse().unwrap()
+    };
+    assert!(attr(runs[0], "y") < attr(runs[1], "y"));
+    assert_eq!(attr(runs[1], "y"), attr(runs[2], "y"));
+    let height = attr(runs[1], "font-size") / 1.28;
+    let offset = attr(runs[2], "x") - attr(runs[1], "x");
+    // SVG coordinates are rounded to hundredths of a pixel.
+    assert!((offset - 4.0 * height).abs() <= 0.02, "{offset} at height {height}");
 }

@@ -55,6 +55,53 @@ impl NormalizedScene {
     ) -> crate::scale_consensus::SceneScaleEvidence {
         crate::scale_consensus::SceneScaleEvidence::extract(&self.entities, bbox, include_occluded, true)
     }
+
+    /// Dimension samples that may speak for the host's unit. A sample does not know which entity
+    /// it came from, so once a host dimension sits under a `WIPEOUT` the set cannot be scoped to
+    /// what is visible, and none of it is used (the flag says so). Measure and exports both take
+    /// the unit from here, so the unit rules see the same evidence on both sides (#1358).
+    pub fn unit_dim_samples(
+        &self,
+        bbox: Option<[f64; 4]>,
+        include_occluded: bool,
+    ) -> (std::borrow::Cow<'_, [crate::DimScaleSample]>, bool) {
+        let samples = self.dim_samples_view(bbox);
+        let unscoped = !include_occluded && !samples.is_empty()
+            && self.entities.iter().any(|e| {
+                e.representation == super::spatial::Representation::Dimension
+                    && e.source_document_id == 0 && e.occluded_by_wipeout
+            });
+        if unscoped {
+            let none: &[crate::DimScaleSample] = &[];
+            (std::borrow::Cow::Borrowed(none), true)
+        } else {
+            (samples, false)
+        }
+    }
+
+    /// Millimetres per host unit for outputs that carry the drawing unit itself, such as a PDF
+    /// `/Measure`. `$INSUNITS` holds unless measure's physical-sanity rule reads it as a template
+    /// header on a millimetre drawing, so an export never contradicts measure (#1358).
+    /// A drawing scale found from dimensions is not a unit, so it stays with the reader.
+    pub fn model_unit_mm(&self) -> Option<f64> {
+        let units = &self.units;
+        let header_mm = units.to_mm;
+        if !crate::scale_consensus::header_may_be_fake_mm(units.insunits_code) {
+            return header_mm;
+        }
+        let vote = crate::detect_declared_unit_vote_from_texts(self.unit_note_texts(false), false);
+        // Measure's default scope: visible text and dimensions only.
+        let (samples, _) = self.unit_dim_samples(None, false);
+        let evidence = self.host_scale_evidence(None, false);
+        let (resolved, _, source, _, _) = crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
+            None, None, units.insunits_code, units.to_meters, None, &vote, &samples,
+            self.pdf_scale_provenance.as_ref(), &evidence,
+        );
+        match resolved {
+            Some(m) if crate::scale_consensus::is_fake_header_mm_source(&source) => Some(m * 1000.),
+            _ => header_mm,
+        }
+    }
 }
 
 impl CachedAllLoops {
@@ -89,7 +136,7 @@ impl CachedAllLoops {
             Vec::new()
         };
         let header_insunits_area_m2 = if model && total_net_area_m2.is_none()
-            && explicit_to_m.is_none() && scale_arg.is_none() && units.insunits_code != 0
+            && explicit_to_m.is_none() && scale_arg.is_none_or(|f| f == 1.0) && units.insunits_code != 0
             && unit_mismatch.is_none() && reason.as_deref() == Some("no_calibrating_dimensions")
         {
             to_m2(units.to_meters)
@@ -100,9 +147,12 @@ impl CachedAllLoops {
         let total_net_area_m2_declared = net.zip(unit_mismatch_warning.as_ref())
             .map(|(a, w)| round_sig12(a * w.suggested_area_scale_to_m2));
         AreaCalibration {
-            resolved_to_m, calibrated_scale, scale_source, area_m2_unavailable_reason: reason,
+            resolved_to_m, calibrated_scale, scale_source: scale_source.clone(),
+            area_m2_unavailable_reason: reason,
             total_net_area_m2, header_insunits_area_m2, total_net_area_m2_declared,
-            area_m2_confidence: crate::area_m2_confidence_label(total_net_area_m2, header_insunits_area_m2),
+            area_m2_confidence: crate::scale_metrics::area_m2_confidence_for_source(
+                total_net_area_m2, header_insunits_area_m2, &scale_source,
+            ),
             scale_zones, unit_mismatch_warning,
         }
     }

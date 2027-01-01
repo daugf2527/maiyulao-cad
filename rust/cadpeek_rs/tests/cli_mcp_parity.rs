@@ -143,6 +143,95 @@ fn cli_measure_lengths_report_unit_conflict() {
 }
 
 #[test]
+fn lengths_only_shares_the_manual_scale_rule_with_full_measure() {
+    use acadrust::entities::{Dimension, DimensionLinear, Line};
+    use acadrust::tables::DimStyle;
+    use acadrust::types::Vector3;
+    use acadrust::{CadDocument, DxfWriter, EntityType};
+
+    let tmp = hermetic_tempdir();
+    let write = |name: &str, dimlfac: Option<f64>| {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 6;
+        let line = Line::from_coords(0., 0., 0., 10., 0., 0.);
+        doc.add_entity(EntityType::Line(line)).unwrap();
+        if let Some(factor) = dimlfac {
+            let mut style = DimStyle::new("Local");
+            style.dimlfac = factor;
+            doc.dim_styles.add(style).unwrap();
+            for (x, y) in [(10., -2.), (8., -4.), (6., -6.)] {
+                let mut dim = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(x, 0., 0.));
+                dim.definition_point = Vector3::new(x, y, 0.);
+                dim.base.text_middle_point = Vector3::new(x / 2., y, 0.);
+                dim.base.style_name = "Local".into();
+                doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim)))).unwrap();
+            }
+        }
+        let path = tmp.path().join(name);
+        DxfWriter::new(&doc).write_to_file(&path).unwrap();
+        path
+    };
+    let run = |path: &Path, flags: &[&str]| {
+        let args = [&["measure", path_str(path), "--layout", "Model", "--json"][..], flags].concat();
+        parse_json("measure", &cli_stdout(&args, tmp.path()))
+    };
+    let lengths = |path: &Path, flags: &[&str]| run(path, &[&["--only", "lengths"][..], flags].concat());
+
+    // DIMLFAC=50 calibrates the unit. An identity factor scales nothing, so it keeps
+    // the calibrated unit and its source instead of demanding `--unit`.
+    let dim = write("dim.dxf", Some(50.));
+    let calibrated = lengths(&dim, &[]);
+    assert_eq!(calibrated["meters_per_scaled_unit"], 50.0, "{calibrated}");
+    for flags in [&["--scale", "1"][..], &["--scale", "1.0"]] {
+        let (narrow, full) = (lengths(&dim, flags), run(&dim, flags));
+        assert_eq!(narrow["total_linear_length"], 10.0);
+        assert_eq!(narrow["measure_scale"], 1.0);
+        assert_eq!(narrow["meters_per_scaled_unit"], 50.0, "{flags:?} {narrow}");
+        assert_eq!(narrow["scale_source"], calibrated["scale_source"]);
+        assert!(narrow.get("length_unit_unavailable_reason").is_none(), "{narrow}");
+        assert_eq!(narrow["meters_per_scaled_unit"], full["meters_per_scaled_unit"]);
+        assert_eq!(narrow["scale_source"], full["scale_source"]);
+    }
+    // A real factor would stack on DIMLFAC, so both outputs still refuse it.
+    for factor in ["2", "0.5"] {
+        let (narrow, full) = (lengths(&dim, &["--scale", factor]), run(&dim, &["--scale", factor]));
+        assert!(narrow["meters_per_scaled_unit"].is_null(), "{narrow}");
+        assert!(full["meters_per_scaled_unit"].is_null(), "{full}");
+        assert_eq!(narrow["length_unit_unavailable_reason"], "manual_scale_requires_explicit_unit");
+    }
+    let explicit = lengths(&dim, &["--scale", "2", "--unit", "m"]);
+    assert_eq!(explicit["total_linear_length"], 20.0);
+    assert_eq!(explicit["meters_per_scaled_unit"], 1.0);
+    assert_eq!(explicit["scale_source"], "explicit_override");
+
+    // Without dimensions an unscaled lengths report stays uncalibrated. An identity
+    // factor (`--scale 1`) adds no unit evidence, so it matches the unscaled result;
+    // a non-identity factor scales against the declared header while keeping
+    // confidence `header_declared_unverified` (not `explicit_override` / `verified`).
+    let plain = write("plain.dxf", None);
+    let unscaled = lengths(&plain, &[]);
+    assert!(unscaled["meters_per_scaled_unit"].is_null());
+    assert_eq!(unscaled["length_unit_unavailable_reason"], "no_calibrating_dimensions");
+    let unscaled_full = run(&plain, &[]);
+    let (id_narrow, id_full) = (lengths(&plain, &["--scale", "1"]), run(&plain, &["--scale", "1"]));
+    assert_eq!(id_narrow["total_linear_length"], 10.0);
+    assert!(id_narrow["meters_per_scaled_unit"].is_null(), "{id_narrow}");
+    assert_eq!(id_narrow["scale_source"], "uncalibrated");
+    assert_eq!(id_narrow["length_unit_unavailable_reason"], "no_calibrating_dimensions");
+    assert_eq!(id_full["scale_source"], "uncalibrated");
+    assert_eq!(id_full["area_m2_confidence"], unscaled_full["area_m2_confidence"]);
+    let (narrow, full) = (lengths(&plain, &["--scale", "2"]), run(&plain, &["--scale", "2"]));
+    assert_eq!(narrow["total_linear_length"], 20.0);
+    assert_eq!(narrow["meters_per_scaled_unit"], 1.0, "{narrow}");
+    assert_eq!(narrow["scale_source"], "manual_scale_header_unverified");
+    assert!(narrow.get("length_unit_unavailable_reason").is_none(), "{narrow}");
+    assert_eq!(narrow["degraded"], json!(false));
+    assert_eq!(narrow["meters_per_scaled_unit"], full["meters_per_scaled_unit"]);
+    assert_eq!(narrow["scale_source"], full["scale_source"]);
+    assert_eq!(full["area_m2_confidence"], "header_declared_unverified");
+}
+
+#[test]
 fn measure_lengths_distinguishes_display_units_from_physical_units() {
     use acadrust::entities::{Dimension, DimensionLinear, Line, Text};
     use acadrust::tables::DimStyle;
