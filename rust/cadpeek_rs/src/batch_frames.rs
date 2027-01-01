@@ -16,7 +16,7 @@ use crate::pdf_export::{
 };
 use crate::doc_loader::load_cached_doc;
 use crate::{
-    build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_is_visible,
+    build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_can_show, entity_is_visible,
     extract_design_notes_rs, extract_title_block_layered_rs, inspect_doc_rs, inspect_impl,
     load_cad_doc, maybe_trim_heap, resolve_active_layout, rot_xy, search_file_rs,
     BBoxDict, DesignNoteBlock, DimItem, GridTableItem, InspectOutput, LayerState, NativeTableItem,
@@ -2387,18 +2387,10 @@ pub fn detect_frames_from_loaded(
         }
         let mut canon_rows = Vec::with_capacity(inspect.entity_rows.len());
         for &e in &ents {
-            if !entity_is_visible(e, &layer_states) {
+            if !entity_can_show(e, &layer_states) {
                 continue;
             }
-            if let Some(eb) = crate::entity_bbox_rotated_indexed(
-                doc,
-                e,
-                &blk_bboxes,
-                Some(&xclip_index),
-                cos_a,
-                sin_a,
-                true,
-            ) {
+            if let Some(eb) = crate::geometry_core::entity_bbox_rotated_indexed_with_layers(doc, e, &blk_bboxes, Some(&layer_states), Some(&xclip_index), cos_a, sin_a, true) {
                 let h_hex = format!("{:X}", e.common().handle.value());
                 let dt = crate::dxftype_name(e).to_string();
                 let ly = e.common().layer.clone();

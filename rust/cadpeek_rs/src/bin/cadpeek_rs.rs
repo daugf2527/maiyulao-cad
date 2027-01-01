@@ -2151,6 +2151,8 @@ fn run_cli() -> Result<(), CadError> {
     ) {
         configure_global_rayon_pool()?;
     }
+    // Process-startup policy default (one-shot CLI and server-wide `web` default);
+    // `mcp_stdio` and `pyo3` override per request via `enter_allow_external_xrefs`.
     if cli.allow_external_xrefs {
         _rust_core::fidelity_ext::set_allow_external_xrefs(true);
     }

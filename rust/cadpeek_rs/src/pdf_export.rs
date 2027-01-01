@@ -21,7 +21,7 @@ use crate::rich_ir::{
     RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::{
-    build_layer_states, collect_layouts, entity_blocks_container, entity_is_visible, layout_entities,
+    build_layer_states, collect_layouts, entity_can_show, layout_entities,
     resolve_active_layout, rot_xy,
 };
 use acadrust::CadDocument;
@@ -1730,16 +1730,6 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 );
             }
         }
-    }
-}
-
-/// Kernel layer rule: an INSERT shows unless it is invisible or FROZEN (an OFF one still draws
-/// its members on visible layers); any other entity shows when its layer does.
-fn entity_can_show(e: &acadrust::EntityType, states: &HashMap<String, crate::LayerState>) -> bool {
-    if cad_kernel::as_insert(e).is_some() {
-        !entity_blocks_container(e, states)
-    } else {
-        entity_is_visible(e, states)
     }
 }
 
