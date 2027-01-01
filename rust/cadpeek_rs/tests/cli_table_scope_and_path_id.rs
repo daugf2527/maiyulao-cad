@@ -164,6 +164,103 @@ return d.save("seed.dxf").ok;
 }
 
 #[test]
+fn hybrid_recovery_counts_direct_cells_before_paging_across_viewports() {
+    let tmp = hermetic_tempdir();
+    eval_script(
+        tmp.path(),
+        r#"
+const d = new cad.Drawing({units:"mm"});
+d.table([50,140], [["M0","M1"],["M2","M3"]], {row_height:10,column_width:30});
+d.table([50,350], [["P0","P1"],["P2","P3"]], {row_height:10,column_width:30});
+return d.save("seed.dxf").ok;
+"#,
+    );
+    let mut doc = DxfReader::from_file(tmp.path().join("seed.dxf"))
+        .unwrap()
+        .read()
+        .unwrap();
+    move_second_table_to_layout(&mut doc, "PaperA");
+    doc.header.show_model_space = true;
+    for id in [2, 3] {
+        let mut vp = Viewport::new();
+        vp.id = id;
+        vp.dxf_status = Some(id);
+        vp.center = Vector3::new(if id == 2 { 100.0 } else { 300.0 }, 200.0, 0.0);
+        vp.width = 160.0;
+        vp.height = 160.0;
+        vp.view_center = Vector3::new(100.0, 100.0, 0.0);
+        vp.view_height = 160.0;
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "PaperA")
+            .unwrap();
+    }
+    let file = tmp.path().join("hybrid with viewports.dxf");
+    DxfWriter::new(&doc).write_to_file(&file).unwrap();
+    let run = |args: &[&str]| {
+        let mut argv = vec![args[0].to_owned(), file.to_str().unwrap().to_owned()];
+        argv.extend(args[1..].iter().map(|v| v.to_string()));
+        argv.push("--json".into());
+        run_json(&argv, tmp.path())
+    };
+    let full = run(&["inspect", "--full"]);
+    assert_eq!(full["inspect"]["active_layout"], "Model");
+    let tables = full["inspect"]["native_tables"].as_array().unwrap();
+    assert_eq!(tables.len(), 2);
+    let mut expected: Vec<_> = tables
+        .iter()
+        .flat_map(|t| t["cells"].as_array().unwrap())
+        .map(|cell| cell["text"].as_str().unwrap())
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(expected, ["M0", "M1", "M2", "M3", "P0", "P1", "P2", "P3"]);
+    let part = run(&[
+        "inspect",
+        "--fields",
+        "native_tables",
+        "--budget-tokens",
+        "256",
+    ]);
+    let hint = part["inspect"]["retrieval_hints"]["native_tables"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing recovery hint: {part}"));
+    let mut argv = split_hint_argv(hint);
+    let replay = run_json(&argv, tmp.path());
+    assert_eq!(replay["total"], 8, "{hint}");
+    let rows = replay["entities"].as_array().unwrap();
+    let mut actual: Vec<_> = rows.iter().map(|r| r["text"].as_str().unwrap()).collect();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+
+    // The same cursor must cross the Model/PaperA boundary without projected rows.
+    let offset = argv.iter().position(|v| v == "--offset").unwrap() + 1;
+    let limit = argv.iter().position(|v| v == "--limit").unwrap() + 1;
+    argv[offset] = "3".into();
+    argv[limit] = "2".into();
+    let page = run_json(&argv, tmp.path());
+    assert_eq!(page["total"], 8);
+    assert_eq!(page["entities"].as_array().unwrap(), &rows[3..5]);
+
+    // Explicit queries still see both viewport copies of the four Model cells.
+    let all = run(&["query", "--type", "ACAD_TABLE_CELL", "--layout", "all"]);
+    assert_eq!(all["total"], 16);
+    let mixed = run(&[
+        "query",
+        "--type",
+        "ACAD_TABLE_CELL_DIRECT,ACAD_TABLE_CELL",
+        "--layout",
+        "all",
+    ]);
+    assert_eq!(mixed["total"], 16);
+    let paper = run(&[
+        "query",
+        "--type",
+        "ACAD_TABLE_CELL_DIRECT",
+        "--layout",
+        "PaperA",
+    ]);
+    assert_eq!(paper["total"], 4);
+}
+
+#[test]
 fn paperspace_viewport_clips_model_acad_table_cells_in_inspect() {
     let tmp = hermetic_tempdir();
     eval_script(

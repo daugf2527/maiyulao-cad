@@ -35,7 +35,7 @@ const KNOWN_ENTITY_TYPES: &[&str] = &[
     "design_note", "stitched_token", "ole2meta", "ole2table", "placeholder", "proxy", "segments",
     "table", "linetype",
     // aliases understood by the type filter
-    "any_text", "dim", "mleader", "native_table",
+    "any_text", "dim", "mleader", "native_table", "acad_table_cell_direct",
 ];
 
 /// Requested `--type` values that are neither known entity types nor present in `observed`
@@ -368,6 +368,7 @@ pub fn entity_page<'a, Row>(
     let PageCursor { offset, limit } = cursor;
     let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
     let etype_set: HashSet<String> = etypes.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let direct_cells = etype_set.contains("acad_table_cell_direct");
     let blk_filter = block_name.map(|s| s.to_ascii_lowercase());
     let compiled_re = match text_filter {
         Some((pat, true)) => {
@@ -408,11 +409,18 @@ pub fn entity_page<'a, Row>(
         } else {
             ent.etype.as_str()
         };
-        if !crate::entity_matches_type_filter_with_text(
-            type_filter_name,
-            ent.text.as_deref(),
-            &etype_set,
-        ) {
+        // For mixed type lists a direct cell matches in addition to the
+        // ordinary filters. Exclude projections before counting and paging.
+        let direct_cell = direct_cells
+            && ent.etype == "ACAD_TABLE_CELL"
+            && source::viewport(scene, idx).is_none();
+        if !direct_cell
+            && !crate::entity_matches_type_filter_with_text(
+                type_filter_name,
+                ent.text.as_deref(),
+                &etype_set,
+            )
+        {
             return;
         }
         if let Some(ref bn) = blk_filter {

@@ -388,17 +388,7 @@ fn sync_frame_table_indices(
     }
 }
 
-fn native_tables_need_all_layouts(obj: &Map<String, Value>, st: &BudgetState<'_>) -> bool {
-    // Only widen to `--layout all` on auto/hybrid responses; explicit single-layout
-    // requests already carry `st.layout_arg` and must stay scoped to that layout (#1594).
-    if !st.layout_arg.is_empty() {
-        return false;
-    }
-    let active = st
-        .ctx
-        .raw_layout
-        .or_else(|| obj.get("active_layout").and_then(Value::as_str))
-        .unwrap_or("");
+fn native_tables_need_all_layouts(obj: &Map<String, Value>, active: &str) -> bool {
     obj.get("native_tables")
         .and_then(Value::as_array)
         .is_some_and(|tables| {
@@ -422,7 +412,20 @@ fn native_tables_need_all_layouts(obj: &Map<String, Value>, st: &BudgetState<'_>
 }
 
 fn prune_bulky_arrays(obj: &mut Map<String, Value>, st: &mut BudgetState<'_>) {
-    let native_tables_all = native_tables_need_all_layouts(obj, st);
+    let active = st
+        .ctx
+        .raw_layout
+        .or_else(|| obj.get("active_layout").and_then(Value::as_str))
+        .unwrap_or("");
+    // Explicit layouts retain their own scope, including visible projections.
+    let native_tables_all = st.layout_arg.is_empty() && native_tables_need_all_layouts(obj, active);
+    // Auto Model collects paper tables directly. Replaying every projected copy
+    // of its Model cells as well would over-count the original inventory.
+    let table_hint = if native_tables_all && active.eq_ignore_ascii_case("Model") {
+        r#"query "{file}" --type ACAD_TABLE_CELL_DIRECT --offset 0 --limit 200 --json"#
+    } else {
+        r#"query "{file}" --type ACAD_TABLE_CELL --offset 0 --limit 200 --json"#
+    };
     // Progressively prune bulky arrays (including top-level sub_views and ole_tables) -> design_notes
     let steps: &[(&str, &str, Option<&str>)] = &[
         (
@@ -449,11 +452,7 @@ fn prune_bulky_arrays(obj: &mut Map<String, Value>, st: &mut BudgetState<'_>) {
             "",
             Some("inspect \"{file}\" --fields frames --full --json"),
         ),
-        (
-            "native_tables",
-            "",
-            Some("query \"{file}\" --type ACAD_TABLE_CELL --offset 0 --limit 200 --json"),
-        ),
+        ("native_tables", "", Some(table_hint)),
         (
             "grid_tables",
             "grid_tables_truncated",
@@ -1233,7 +1232,7 @@ mod tests {
         let auto_hint = auto_val["retrieval_hints"]["native_tables"]
             .as_str()
             .expect("auto native_tables hint");
-        assert!(auto_hint.contains("--type ACAD_TABLE_CELL"), "{auto_hint}");
+        assert!(auto_hint.contains("--type ACAD_TABLE_CELL_DIRECT "), "{auto_hint}");
         assert!(auto_hint.contains("--layout all"), "{auto_hint}");
 
         let mut explicit_val = json!({
@@ -1256,6 +1255,7 @@ mod tests {
             .as_str()
             .expect("explicit native_tables hint");
         assert!(explicit_hint.contains("--layout \"Model\""), "{explicit_hint}");
+        assert!(explicit_hint.contains("--type ACAD_TABLE_CELL "), "{explicit_hint}");
         assert!(!explicit_hint.contains("--layout all"), "{explicit_hint}");
     }
 
