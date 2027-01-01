@@ -226,6 +226,14 @@ test('a model or level that agy refuses ends the answer, and nothing is sent', a
   }
 })
 
+test('a program that crashes while it sets up the session ends the answer, and nothing is sent', async (t) => {
+  t.mock.method(console, 'error', () => {})
+  process.env.STAND_IN_AGY_CRASH_ON = 'mode'
+  const { ask } = await chatAbout()
+  assert.equal(problemOf(await ask('CRASHED-QUESTION'))?.code, 'AI_FAILED')
+  assert.ok(!sent('CRASHED-QUESTION'))
+})
+
 test('only the words for our agent or folder count as not used', async (t) => {
   t.mock.method(console, 'error', () => {})
   process.env.STAND_IN_AGY_LOG_LINE = 'project: resuming conversation has no project ID, falling back to default project'

@@ -217,6 +217,8 @@ async function handle(msg) {
     return ok({ sessionId, models: { availableModels: MODELS, currentModelId: 'gemini-4-neon-high' } })
   }
   if (method === 'session/set_config_option') {
+    // Like an `agy` that crashes while it sets up the session.
+    if (env.STAND_IN_AGY_CRASH_ON === params.configId) process.exit(2)
     if (env.STAND_IN_AGY_REFUSE === params.configId) return fail(-32602, `Unknown model ID: ${params.value}`)
     const sess = sessions.get(params.sessionId)
     if (sess && params.configId === 'model') sess.model = params.value

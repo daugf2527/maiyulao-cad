@@ -6,7 +6,7 @@ import type { Json } from '../../cli/run.ts'
 import { AiError, type Adapter, type Turn } from '../adapter.ts'
 import { quietClock } from '../claude/quietClock.ts'
 import { object } from '../json.ts'
-import { AcpClient } from './acp.ts'
+import { AcpClient, AcpRpcError } from './acp.ts'
 import { permissionReply, toolWatch } from './calls.ts'
 import { cleanAgyEnv } from './env.ts'
 import { isNoSession, isRefusedChoice, isTooNew, isTooOld, problemOf } from './errors.ts'
@@ -52,8 +52,10 @@ async function choose(client: AcpClient, sess: Json, own: string | undefined, se
   const { available, current } = rawModelsOf(sess)
   for (const value of agyModelChoice(model, effort, available, current, own)) await picked('model', value)
   if (effort) await picked('thought_level', effort)
-  // Never `auto` or `turbo`.
-  await set('mode', 'default').catch(() => {})
+  // Never `auto` or `turbo`. Only a refusal of `agy` itself is passed over: a program that is gone or does not answer ends the answer.
+  await set('mode', 'default').catch((error: unknown) => {
+    if (!(error instanceof AcpRpcError)) throw error
+  })
 }
 
 async function answer(turn: Turn) {

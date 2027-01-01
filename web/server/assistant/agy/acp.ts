@@ -27,6 +27,8 @@ export class AcpClient {
   private readonly pending = new Map<number, { resolve: (value: Json) => void; reject: (error: Error) => void }>()
   private seq = 1
   private closed = false
+  /** Why the program can no longer answer: it exited, closed its output or never started. */
+  private ended?: Error
   private stderr = ''
   private spawnError?: Error
   private readonly reading: Promise<void>
@@ -55,12 +57,16 @@ export class AcpClient {
     return this.spawnError
   }
 
-  private write(message: object) {
-    if (this.closed || !this.child.stdin || this.child.stdin.destroyed) return
+  /** False when the message could not be handed to the program. */
+  private write(message: object): boolean {
+    if (this.closed || this.ended || !this.child.stdin || this.child.stdin.destroyed || !this.child.stdin.writable) return false
     this.child.stdin.write(`${JSON.stringify(message)}\n`)
+    return true
   }
 
+  /** Rejects what waits now, and every request after it, which no program is left to answer. */
   private failAll(error: Error) {
+    this.ended ??= error
     for (const { reject } of this.pending.values()) reject(error)
     this.pending.clear()
   }
@@ -118,6 +124,7 @@ export class AcpClient {
 
   rpc(method: string, params: object, timeoutMs?: number): Promise<Json> {
     if (this.closed) return Promise.reject(new Error('ACP client is closed'))
+    if (this.ended) return Promise.reject(this.ended)
     const id = this.seq++
     return new Promise<Json>((resolve, reject) => {
       const timer = timeoutMs ? setTimeout(() => {
@@ -134,7 +141,10 @@ export class AcpClient {
           reject(error)
         },
       })
-      this.write({ jsonrpc: '2.0', id, method, params })
+      if (this.write({ jsonrpc: '2.0', id, method, params })) return
+      // Nobody reads it any more, so no answer can come.
+      this.pending.get(id)?.reject(this.ended ?? new Error(this.stderr || 'agy acp does not read its input'))
+      this.pending.delete(id)
     })
   }
 
@@ -147,5 +157,7 @@ export class AcpClient {
     this.child.stdout?.resume()
     await stopAgyProgram(this.child)
     await this.reading.catch(() => {})
+    // Also when the program was gone before, and nothing that it left behind settles what still waits.
+    this.failAll(new Error('ACP client is closed'))
   }
 }
