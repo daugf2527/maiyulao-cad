@@ -2422,6 +2422,21 @@ fn vp_measure_unit_to_mm(raw_unit: &str) -> Option<f64> {
     }
 }
 
+fn parse_nf_scale_mm(arr: &Array<'_>) -> Option<f64> {
+    let nf = arr.filter_iter::<Dict<'_>>().next()?;
+    let c = nf.get::<f64>(b"C").filter(|v| v.is_finite() && *v > 0.0)?;
+    let unit_str = nf
+        .get::<PdfString<'_>>(b"U")
+        .and_then(|s| decode_pdf_text_bytes(&s))
+        .or_else(|| {
+            nf.get::<Name<'_>>(b"U")
+                .map(|n| String::from_utf8_lossy(n.as_ref()).into_owned())
+        })?;
+    let unit_to_mm = vp_measure_unit_to_mm(&unit_str)?;
+    let mm_per_pt = c * unit_to_mm;
+    (mm_per_pt.is_finite() && mm_per_pt > 0.0).then_some(mm_per_pt)
+}
+
 fn parse_single_vp_measure(vp_dict: &Dict<'_>) -> Option<Result<(f64, f64), &'static str>> {
     let bbox_arr = vp_dict.get::<Array<'_>>(b"BBox")?;
     let coords: Vec<f64> = bbox_arr.filter_iter::<f64>().take(5).collect();
@@ -2443,20 +2458,19 @@ fn parse_single_vp_measure(vp_dict: &Dict<'_>) -> Option<Result<(f64, f64), &'st
             return Some(Err("anisotropic_vp_uncalibrated"));
         }
     }
-    let x_arr = m_dict
-        .get::<Array<'_>>(b"X")
-        .or_else(|| m_dict.get::<Array<'_>>(b"D"))?;
-    let nf = x_arr.filter_iter::<Dict<'_>>().next()?;
-    let c = nf.get::<f64>(b"C").filter(|v| v.is_finite() && *v > 0.0)?;
-    let unit_str = nf
-        .get::<PdfString<'_>>(b"U")
-        .and_then(|s| decode_pdf_text_bytes(&s))
-        .or_else(|| {
-            nf.get::<Name<'_>>(b"U")
-                .map(|n| String::from_utf8_lossy(n.as_ref()).into_owned())
-        })?;
-    let unit_to_mm = vp_measure_unit_to_mm(&unit_str)?;
-    Some(Ok((vp_area, c * unit_to_mm)))
+    // ISO 32000-1/2 §12.9 Table 262: only /X and /Y convert from default user space.
+    // Never fall back to /D (which is relative to /X[0], typically C = 1).
+    let x_arr = m_dict.get::<Array<'_>>(b"X")?;
+    let x_mm = parse_nf_scale_mm(&x_arr)?;
+    if let Some(y_arr) = m_dict.get::<Array<'_>>(b"Y") {
+        let Some(y_mm) = parse_nf_scale_mm(&y_arr) else {
+            return Some(Err("anisotropic_vp_uncalibrated"));
+        };
+        if !viewport_scales_agree(x_mm, y_mm) {
+            return Some(Err("anisotropic_vp_uncalibrated"));
+        }
+    }
+    Some(Ok((vp_area, x_mm)))
 }
 
 /// Shared /VP consensus, also used to corroborate nominal printed ratios

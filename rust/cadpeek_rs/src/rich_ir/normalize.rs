@@ -392,9 +392,8 @@ impl<'a> PreparedLayout<'a> {
                     let (x, y) = anno.apply(x, y);
                     if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
                 });
-                let eb_opt = page_box.map_or_else(|| crate::geometry_core::annotated_entity_bbox(
-                    doc, e, &blk_bboxes, &xclip_index, &anno, cos_a, sin_a, do_rot,
-                ), |b| Ok(Some(b))).map_err(|error| error.to_string())?;
+                let view = crate::geometry_core::BboxViewCtx { doc, blk_bboxes: &blk_bboxes, layer_states: &layer_states, xclip_index: &xclip_index };
+                let eb_opt = page_box.map_or_else(|| crate::geometry_core::annotated_entity_bbox(&view, e, &anno, (cos_a, sin_a, do_rot)), |b| Ok(Some(b))).map_err(|error| error.to_string())?;
                 if let Some(eb) = eb_opt {
                     boxes.push(eb);
                     box_is_text.push(is_text_like_entity(e));
@@ -916,9 +915,8 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
             continue;
         };
         if ctx.prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
-            if let Ok(Some(eb)) = crate::geometry_core::annotated_entity_bbox(
-                ctx.doc, e, ctx.eff_blk_bboxes, ctx.xclip_index, &anno, ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot,
-            ) {
+            let view = crate::geometry_core::BboxViewCtx { doc: ctx.doc, blk_bboxes: ctx.eff_blk_bboxes, layer_states: ctx.layer_states, xclip_index: ctx.xclip_index };
+            if let Ok(Some(eb)) = crate::geometry_core::annotated_entity_bbox(&view, e, &anno, (ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot)) {
                 if let Some(pos) = boxes.iter().position(|&b| {
                     (b.0 - eb.0).abs() < 1e-9
                         && (b.1 - eb.1).abs() < 1e-9
@@ -956,13 +954,11 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
                 boxes.extend(xboxes);
             }
         } else if !ctx.underlay_pages.is_empty() {
+            let old_view = crate::geometry_core::BboxViewCtx { doc: ctx.doc, blk_bboxes: ctx.blk_bboxes, layer_states: ctx.layer_states, xclip_index: ctx.xclip_index };
+            let new_view = crate::geometry_core::BboxViewCtx { doc: ctx.doc, blk_bboxes: ctx.eff_blk_bboxes, layer_states: ctx.layer_states, xclip_index: ctx.xclip_index };
             if let (Ok(Some(old_eb)), Ok(Some(new_eb))) = (
-                crate::geometry_core::annotated_entity_bbox(
-                    ctx.doc, e, ctx.blk_bboxes, ctx.xclip_index, &anno, ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot,
-                ),
-                crate::geometry_core::annotated_entity_bbox(
-                    ctx.doc, e, ctx.eff_blk_bboxes, ctx.xclip_index, &anno, ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot,
-                ),
+                crate::geometry_core::annotated_entity_bbox(&old_view, e, &anno, (ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot)),
+                crate::geometry_core::annotated_entity_bbox(&new_view, e, &anno, (ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot)),
             ) {
                 if old_eb != new_eb {
                     boxes.push(new_eb);
@@ -1246,16 +1242,8 @@ impl<'a> PreparedXrefBboxNode<'a> {
                             false,
                         )
                     } else {
-                        crate::geometry_core::estimated_bounds(crate::geometry_core::annotated_entity_bbox(
-                            &xr.doc,
-                            xe,
-                            &blk_bboxes,
-                            &xclip_index,
-                            &anno,
-                            1.0,
-                            0.0,
-                            false,
-                        ))
+                        let view = crate::geometry_core::BboxViewCtx { doc: &xr.doc, blk_bboxes: &blk_bboxes, layer_states: &eff_layer_states, xclip_index: &xclip_index };
+                        crate::geometry_core::estimated_bounds(crate::geometry_core::annotated_entity_bbox(&view, xe, &anno, (1.0, 0.0, false)))
                     };
                     if let Some(bb) = bb_opt {
                         local_entries.push(XrefModelBboxEntry::Box(bb));
