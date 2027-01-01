@@ -3,12 +3,13 @@ import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { parseAst, transformWithOxc } from 'vite'
+import { parseSync } from 'vite'
 
 // Scripts sent to `maiyulao-cad mcp` call the `cad.*` namespace. Every name they read must
 // still exist in docs/api_surface.json (stable or experimental `cad_export`).
 // Parses every .ts/.tsx/.mjs/.js file under web/ (excluding node_modules, dist, and this file)
-// using Vite's built-in OXC parser (`transformWithOxc` + `parseAst`) rather than a hand-rolled lexer.
+// using Vite's built-in OXC parser (`parseSync`) directly on raw TS/TSX/JS source so JSXText
+// stays distinct from JS strings and parse errors fail loudly instead of returning `[]`.
 // Known blind spots: `doc.*` instance methods, dynamic `cad[k]`, `Reflect.get(cad, ...)`,
 // and aliased bindings (`const c = cad`).
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -40,7 +41,13 @@ function isAstNode(value: unknown): value is AstNode {
 
 function unwrap(node: AstNode): AstNode {
   let cur = node
-  while (cur.type === 'ParenthesizedExpression' || cur.type === 'ChainExpression' || cur.type === 'TSAsExpression' || cur.type === 'TSNonNullExpression') {
+  while (
+    cur.type === 'ParenthesizedExpression'
+    || cur.type === 'ChainExpression'
+    || cur.type === 'TSAsExpression'
+    || cur.type === 'TSNonNullExpression'
+    || cur.type === 'TSSatisfiesExpression'
+  ) {
     const next = cur.expression
     if (!isAstNode(next)) break
     cur = next
@@ -48,42 +55,90 @@ function unwrap(node: AstNode): AstNode {
   return cur
 }
 
-function isCadNamespace(node: AstNode): boolean {
+function staticString(node: AstNode): string | null {
   const expr = unwrap(node)
-  if (expr.type === 'Identifier') return expr.name === 'cad'
-  if (expr.type === 'MemberExpression' && !expr.computed && !expr.optional) {
-    const obj = isAstNode(expr.object) ? unwrap(expr.object) : null
-    const prop = isAstNode(expr.property) ? expr.property : null
-    return Boolean(obj && obj.type === 'Identifier' && obj.name === 'globalThis' && prop && prop.type === 'Identifier' && prop.name === 'cad')
-  }
-  return false
-}
-
-function keyName(node: AstNode): string | null {
-  if (node.type === 'Identifier' && typeof node.name === 'string') return node.name
-  if (node.type === 'Literal' && typeof node.value === 'string' && identRe.test(node.value)) return node.value
-  if (node.type === 'TemplateLiteral') {
-    const quasis = node.quasis as AstNode[]
-    const exprs = node.expressions as AstNode[]
-    if (exprs.length === 0 && quasis.length === 1) {
-      const raw = (quasis[0]!.value as { cooked?: string | null }).cooked
-      if (typeof raw === 'string' && identRe.test(raw)) return raw
-    }
-  }
-  return null
-}
-
-function literalText(node: AstNode): string | null {
-  if (node.type === 'Literal' && typeof node.value === 'string') return node.value
-  if (node.type === 'TemplateLiteral') {
-    const quasis = node.quasis as AstNode[]
-    const exprs = node.expressions as AstNode[]
+  if (expr.type === 'Literal' && typeof expr.value === 'string') return expr.value
+  if (expr.type === 'TemplateLiteral') {
+    const quasis = expr.quasis as AstNode[]
+    const exprs = expr.expressions as AstNode[]
     if (exprs.length === 0 && quasis.length === 1) {
       const raw = (quasis[0]!.value as { cooked?: string | null }).cooked
       if (typeof raw === 'string') return raw
     }
+    return null
+  }
+  if (expr.type === 'BinaryExpression' && expr.operator === '+' && isAstNode(expr.left) && isAstNode(expr.right)) {
+    const left = staticString(expr.left)
+    const right = staticString(expr.right)
+    if (left !== null && right !== null) return left + right
   }
   return null
+}
+
+function keyName(node: AstNode, computed = false): string | null {
+  const expr = unwrap(node)
+  if (!computed && expr.type === 'Identifier' && typeof expr.name === 'string') return expr.name
+  const str = staticString(expr)
+  return str !== null && identRe.test(str) ? str : null
+}
+
+function isCadNamespace(node: AstNode, shadowed: ReadonlySet<string>): boolean {
+  const expr = unwrap(node)
+  if (expr.type === 'Identifier') return expr.name === 'cad' && !shadowed.has('cad')
+  if (expr.type === 'MemberExpression' && isAstNode(expr.object) && isAstNode(expr.property)) {
+    const obj = unwrap(expr.object)
+    if (obj.type !== 'Identifier' || obj.name !== 'globalThis' || shadowed.has('globalThis')) return false
+    return keyName(expr.property, Boolean(expr.computed)) === 'cad'
+  }
+  return false
+}
+
+function isJsxCadNamespace(node: AstNode, shadowed: ReadonlySet<string>): boolean {
+  if (node.type === 'JSXIdentifier') return node.name === 'cad' && !shadowed.has('cad')
+  if (node.type === 'JSXMemberExpression' && isAstNode(node.object) && isAstNode(node.property)) {
+    return (
+      node.object.type === 'JSXIdentifier'
+      && node.object.name === 'globalThis'
+      && !shadowed.has('globalThis')
+      && node.property.type === 'JSXIdentifier'
+      && node.property.name === 'cad'
+    )
+  }
+  return false
+}
+
+function collectPatternNames(node: AstNode, out: Set<string>) {
+  if (node.type === 'Identifier' && typeof node.name === 'string') {
+    out.add(node.name)
+  } else if (node.type === 'AssignmentPattern' && isAstNode(node.left)) {
+    collectPatternNames(node.left, out)
+  } else if (node.type === 'RestElement' && isAstNode(node.argument)) {
+    collectPatternNames(node.argument, out)
+  } else if (node.type === 'ArrayPattern' && Array.isArray(node.elements)) {
+    for (const el of node.elements) if (isAstNode(el)) collectPatternNames(el, out)
+  } else if (node.type === 'ObjectPattern' && Array.isArray(node.properties)) {
+    for (const prop of node.properties) {
+      if (!isAstNode(prop)) continue
+      if (prop.type === 'Property' && isAstNode(prop.value)) collectPatternNames(prop.value, out)
+      else if (prop.type === 'RestElement' && isAstNode(prop.argument)) collectPatternNames(prop.argument, out)
+    }
+  }
+}
+
+function collectBlockBindings(stmts: AstNode[], out: Set<string>) {
+  for (const stmt of stmts) {
+    if (stmt.type === 'VariableDeclaration' && Array.isArray(stmt.declarations)) {
+      for (const decl of stmt.declarations) {
+        if (isAstNode(decl) && isAstNode(decl.id)) collectPatternNames(decl.id, out)
+      }
+    } else if ((stmt.type === 'FunctionDeclaration' || stmt.type === 'ClassDeclaration') && isAstNode(stmt.id)) {
+      collectPatternNames(stmt.id, out)
+    } else if (stmt.type === 'ImportDeclaration' && Array.isArray(stmt.specifiers)) {
+      for (const spec of stmt.specifiers) {
+        if (isAstNode(spec) && isAstNode(spec.local)) collectPatternNames(spec.local, out)
+      }
+    }
+  }
 }
 
 function templateToCode(node: AstNode): string {
@@ -93,29 +148,30 @@ function templateToCode(node: AstNode): string {
   for (let i = 0; i < quasis.length; i++) {
     out += (quasis[i]!.value as { cooked?: string | null; raw: string }).cooked ?? (quasis[i]!.value as { raw: string }).raw
     if (i < exprs.length) {
-      const inner = literalText(exprs[i]!)
+      const inner = staticString(exprs[i]!)
       out += inner !== null && !out.trimEnd().endsWith('.') ? JSON.stringify(inner) : DYN_ID
     }
   }
   return out
 }
 
-function parseProgram(code: string, allowReturn: boolean): AstNode | null {
-  try {
-    return parseAst(code) as unknown as AstNode
-  } catch {
-    if (!allowReturn) return null
-    try {
-      return parseAst(`function _() {\n${code}\n}`) as unknown as AstNode
-    } catch {
-      return null
-    }
+function parseProgram(fileName: string, code: string, allowReturn: boolean, strict: boolean): AstNode | null {
+  const first = parseSync(fileName, code)
+  if (first.errors.length === 0) return first.program as unknown as AstNode
+  if (allowReturn) {
+    const wrapped = parseSync(fileName, `function _() {\n${code}\n}`)
+    if (wrapped.errors.length === 0) return wrapped.program as unknown as AstNode
   }
+  if (strict) {
+    const msg = first.errors[0]?.message ?? 'unknown syntax error'
+    throw new Error(`${fileName}: parse error: ${msg}`)
+  }
+  return null
 }
 
 function collectEmbedded(text: string, hits: { pos: number; name: string }[], basePos: number) {
   if (!text.includes('cad')) return
-  const ast = parseProgram(text, true)
+  const ast = parseProgram('embedded.js', text, true, false)
   if (ast) {
     collectFromAst(ast, hits, true, basePos)
     return
@@ -139,13 +195,92 @@ function isBareEmbeddedMember(ast: AstNode, node: AstNode): boolean {
   return expr.type === 'BinaryExpression' && (expr.operator === '/' || expr.operator === '-') && expr.right === node
 }
 
+function extendScope(parent: ReadonlySet<string>, names: Iterable<string>): Set<string> {
+  let next: Set<string> | null = null
+  for (const name of names) {
+    if ((name === 'cad' || name === 'globalThis') && !parent.has(name)) {
+      if (!next) next = new Set(parent)
+      next.add(name)
+    }
+  }
+  return next ?? (parent as Set<string>)
+}
+
 function collectFromAst(root: AstNode, hits: { pos: number; name: string }[], embedded: boolean, basePos = 0) {
   const push = (node: AstNode, name: string) => hits.push({ pos: basePos + (node.start ?? 0), name })
-  const visit = (node: AstNode) => {
-    if (node.type === 'MemberExpression' && isAstNode(node.object) && isAstNode(node.property) && isCadNamespace(node.object)) {
+
+  const visitChildren = (node: AstNode, shadowed: ReadonlySet<string>) => {
+    for (const [k, v] of Object.entries(node)) {
+      if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'typeAnnotation' || k === 'returnType' || k === 'typeParameters') continue
+      if (Array.isArray(v)) {
+        for (const item of v) if (isAstNode(item)) visit(item, shadowed)
+      } else if (isAstNode(v)) {
+        visit(v, shadowed)
+      }
+    }
+  }
+
+  const visitPattern = (pattern: AstNode, target: AstNode, shadowed: ReadonlySet<string>) => {
+    for (const prop of (pattern.properties as AstNode[])) {
+      if (prop.type !== 'Property' || !isAstNode(prop.key)) continue
+      const name = keyName(prop.key, Boolean(prop.computed))
+      if (name) {
+        push(target, name)
+      } else if (prop.computed) {
+        const keyExpr = unwrap(prop.key)
+        if (keyExpr.type === 'Identifier' && keyExpr.name === DYN_ID) push(target, dynamic)
+        else if (keyExpr.type === 'TemplateLiteral' && templateToCode(keyExpr).includes(DYN_ID)) push(target, dynamic)
+      }
+    }
+  }
+
+  const visit = (node: AstNode, shadowed: ReadonlySet<string>) => {
+    if (node.type === 'JSXText' || node.type.startsWith('TSType') || node.type === 'TSInterfaceDeclaration' || node.type === 'TSTypeAliasDeclaration') {
+      return
+    }
+    if (node.type === 'JSXAttribute' && isAstNode(node.value) && node.value.type === 'Literal') {
+      return
+    }
+    if (node.type === 'JSXMemberExpression' && isAstNode(node.object) && isAstNode(node.property) && isJsxCadNamespace(node.object, shadowed)) {
+      if (typeof node.property.name === 'string') push(node.object, node.property.name)
+      return
+    }
+    if (node.type === 'Program' && Array.isArray(node.body)) {
+      const bindings = new Set<string>()
+      collectBlockBindings(node.body as AstNode[], bindings)
+      visitChildren(node, extendScope(shadowed, bindings))
+      return
+    }
+    if (node.type === 'BlockStatement' && Array.isArray(node.body)) {
+      const bindings = new Set<string>()
+      collectBlockBindings(node.body as AstNode[], bindings)
+      visitChildren(node, extendScope(shadowed, bindings))
+      return
+    }
+    if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') {
+      const bindings = new Set<string>()
+      if (node.type === 'FunctionExpression' && isAstNode(node.id)) collectPatternNames(node.id, bindings)
+      if (Array.isArray(node.params)) {
+        for (const param of node.params) if (isAstNode(param)) collectPatternNames(param, bindings)
+      }
+      const fnScope = extendScope(shadowed, bindings)
+      if (Array.isArray(node.params)) {
+        for (const param of node.params) if (isAstNode(param)) visit(param, fnScope)
+      }
+      if (isAstNode(node.body)) visit(node.body, fnScope)
+      return
+    }
+    if (node.type === 'CatchClause') {
+      const bindings = new Set<string>()
+      if (isAstNode(node.param)) collectPatternNames(node.param, bindings)
+      const catchScope = extendScope(shadowed, bindings)
+      if (isAstNode(node.body)) visit(node.body, catchScope)
+      return
+    }
+    if (node.type === 'MemberExpression' && isAstNode(node.object) && isAstNode(node.property) && isCadNamespace(node.object, shadowed)) {
       if (node.computed) {
-        const arg = node.property
-        const lit = literalText(arg)
+        const arg = unwrap(node.property)
+        const lit = staticString(arg)
         if (lit !== null) {
           if (lit.includes(DYN_ID)) push(node.object, dynamic)
           else if (identRe.test(lit)) push(node.object, lit)
@@ -155,51 +290,34 @@ function collectFromAst(root: AstNode, hits: { pos: number; name: string }[], em
           push(node.object, dynamic)
         }
       } else {
-        const name = keyName(node.property)
+        const name = keyName(node.property, false)
         if (name && (name === DYN_ID || !(embedded && isBareEmbeddedMember(root, node)))) {
           push(node.object, name === DYN_ID ? dynamic : name)
         }
       }
     } else if (
-      (node.type === 'VariableDeclarator' && isAstNode(node.id) && node.id.type === 'ObjectPattern' && isAstNode(node.init) && isCadNamespace(node.init))
-      || (node.type === 'AssignmentExpression' && node.operator === '=' && isAstNode(node.left) && node.left.type === 'ObjectPattern' && isAstNode(node.right) && isCadNamespace(node.right))
+      (node.type === 'VariableDeclarator' && isAstNode(node.id) && node.id.type === 'ObjectPattern' && isAstNode(node.init) && isCadNamespace(node.init, shadowed))
+      || (node.type === 'AssignmentExpression' && node.operator === '=' && isAstNode(node.left) && node.left.type === 'ObjectPattern' && isAstNode(node.right) && isCadNamespace(node.right, shadowed))
     ) {
       const pattern = (node.type === 'VariableDeclarator' ? node.id : node.left) as AstNode
       const target = (node.type === 'VariableDeclarator' ? node.init : node.right) as AstNode
-      for (const prop of (pattern.properties as AstNode[])) {
-        if (prop.type === 'Property' && isAstNode(prop.key) && !prop.computed) {
-          const name = keyName(prop.key)
-          if (name) push(target, name)
-        }
-      }
+      visitPattern(pattern, target, shadowed)
     } else if (!embedded && node.type === 'Literal' && typeof node.value === 'string') {
       collectEmbedded(node.value, hits, node.start ?? 0)
       return
     } else if (!embedded && node.type === 'TemplateLiteral') {
       collectEmbedded(templateToCode(node), hits, node.start ?? 0)
-      for (const expr of (node.expressions as AstNode[])) visit(expr)
+      for (const expr of (node.expressions as AstNode[])) visit(expr, shadowed)
       return
     }
-    for (const [k, v] of Object.entries(node)) {
-      if (k === 'type' || k === 'start' || k === 'end' || k === 'loc') continue
-      if (Array.isArray(v)) {
-        for (const item of v) if (isAstNode(item)) visit(item)
-      } else if (isAstNode(v)) {
-        visit(v)
-      }
-    }
+    visitChildren(node, shadowed)
   }
-  visit(root)
+
+  visit(root, new Set())
 }
 
-async function uses(source: string, fileName = 'script.ts'): Promise<string[]> {
-  let code = source
-  try {
-    code = (await transformWithOxc(source, fileName)).code
-  } catch {
-    // Fragments such as `return cad.open("a.dwg")` need the function wrapper inside parseProgram.
-  }
-  const ast = parseProgram(code, true)
+function uses(source: string, fileName = 'script.ts', strict = true): string[] {
+  const ast = parseProgram(fileName, source, true, strict)
   if (!ast) return []
   const hits: { pos: number; name: string }[] = []
   collectFromAst(ast, hits, false)
@@ -213,14 +331,14 @@ const sources = (dir: string): string[] =>
     return /\.(?:tsx?|mjs|js)$/.test(entry.name) && file !== selfFile ? [file] : []
   })
 
-test('finds the cad names a script uses, also a name that was taken away', async () => {
-  assert.deepEqual(await uses('return cad.open("a.dwg"); cad.annotate ("x", "y", []); new cad.Sketch()'), ['open', 'annotate', 'Sketch'])
-  const old = await uses(`return cad.${'note'}("a.dxf", "b.dxf", [])`)
+test('finds the cad names a script uses, also a name that was taken away', () => {
+  assert.deepEqual(uses('return cad.open("a.dwg"); cad.annotate ("x", "y", []); new cad.Sketch()'), ['open', 'annotate', 'Sketch'])
+  const old = uses(`return cad.${'note'}("a.dxf", "b.dxf", [])`)
   assert.deepEqual(old, ['note'])
   assert.ok(!known.has(old[0]!) && gone.has(old[0]!), 'note is a removed name')
 })
 
-test('a removed name is caught across supported call, member, and destructuring forms', async () => {
+test('a removed name is caught across supported call, member, and destructuring forms', () => {
   const written = [
     'cad.note()',
     'cad?.note()',
@@ -230,15 +348,21 @@ test('a removed name is caught across supported call, member, and destructuring 
     'cad["note"]("a")',
     "cad?.[ 'note' ]('a')",
     'cad[`note`]',
+    'cad["no" + "te"]("a")',
     '`cad[${"note"}]`',
     "`cad[${'note'}]`",
     'const { note } = cad',
     'const { note: n } = cad',
+    'const { ["note"]: n } = cad',
+    'const { ["no" + "te"]: n } = cad',
     'const { note: n = fallback } = cad',
     'const { note } = globalThis.cad',
+    'const { note } = globalThis["cad"]',
     '(cad).note()',
     '(globalThis.cad).note()',
     'globalThis.cad.note()',
+    'globalThis["cad"].note()',
+    'globalThis?.cad?.note()',
     '1/cad.note()',
     'a-cad.note()',
     'cad/*c*/.note()',
@@ -246,13 +370,15 @@ test('a removed name is caught across supported call, member, and destructuring 
     'cad.note.call(null, "a")',
     'f(...cad.note("a"))',
     `'cad.note("a")'`,
+    'export const X = () => <cad.note />',
   ]
-  for (const script of written) assert.deepEqual(await uses(script), ['note'], script)
-  assert.deepEqual(await uses('const { open, note: n, ...rest } = cad'), ['open', 'note'])
-  assert.deepEqual(await uses('`const u = "http://x"; return cad.note()`'), ['note'])
+  for (const script of written) assert.deepEqual(uses(script, script.includes('<cad.') ? 'x.tsx' : 'x.ts'), ['note'], script)
+  assert.deepEqual(uses('const { open, note: n, ...rest } = cad'), ['open', 'note'])
+  assert.deepEqual(uses('`const u = "http://x"; return cad.note()`'), ['note'])
+  assert.deepEqual(uses('export const X = () => <button onClick={() => cad.note()} />', 'x.tsx'), ['note'])
 })
 
-test('comments, prose, paths, and unrelated bindings are ignored', async () => {
+test('comments, prose, paths, shadowed bindings, JSX text, and unrelated bindings are ignored', () => {
   const written = [
     '// cad.note()',
     '/* cad.note() */',
@@ -285,18 +411,26 @@ test('comments, prose, paths, and unrelated bindings are ignored', async () => {
     'const re = /cad\\.open\\("([^"]+)"/.exec(code)',
     'const re = /cad.note()/.test(code)',
     'import x from "./cad.mjs"; cadence.open(); const cad2 = 1; cad',
+    'function f(cad: { note(): void }) { cad.note() }',
+    'export const X = () => <div>cad.note()</div>',
+    'export const X = () => <div title="cad.note()" />',
   ]
-  for (const script of written) assert.deepEqual(await uses(script), [], script)
-  assert.deepEqual(await uses('const { ok } = cad.open("a").summary()'), ['open'])
+  // Some entries above (`cad.5`, `C:\bin\cad.exe`, `this.#cad.note()`) are deliberately non-module snippets.
+  for (const script of written) assert.deepEqual(uses(script, script.includes('<') ? 'x.tsx' : 'x.ts', false), [], script)
+  assert.deepEqual(uses('const { ok } = cad.open("a").summary()'), ['open'])
 })
 
-test('a member built while the script runs is reported, not read as a name', async () => {
+test('a member built while the script runs is reported, not read as a name', () => {
   const written = ['`return cad.${n}("a")`', '`cad?.${n}`', '`cad["${n}"]("a")`', '`cad[\\`${n}\\`]`', '`cad.${"note"}`', '`cad[${n}]`']
-  for (const script of written) assert.deepEqual(await uses(script), [dynamic], script)
-  assert.deepEqual(await uses('cad.$("a"); cad["$y"]'), ['$', '$y'])
+  for (const script of written) assert.deepEqual(uses(script), [dynamic], script)
+  assert.deepEqual(uses('cad.$("a"); cad["$y"]'), ['$', '$y'])
 })
 
-test('nothing under web/ uses a cad name the program no longer has', async () => {
+test('parse errors fail loudly instead of silently returning no hits', () => {
+  assert.throws(() => uses('cad.note(); const x = ;', 'broken.ts', true), /broken\.ts: parse error/)
+})
+
+test('nothing under web/ uses a cad name the program no longer has', () => {
   const problem = (name: string) =>
     name === dynamic
       ? ' builds the member name while the script runs, so it can not be checked against docs/api_surface.json: write the name out'
@@ -305,10 +439,9 @@ test('nothing under web/ uses a cad name the program no longer has', async () =>
         : ' is not in docs/api_surface.json'
   const files = sources(path.join(here, '..'))
   assert.ok(files.length > 0)
-  const allHits = await Promise.all(files.map(async (file) => (await uses(readFileSync(file, 'utf8'), file)).map((name) => ({ file, name }))))
-  const hits = allHits.flat()
-  assert.ok(hits.length > 0, 'expected real cad.* calls under web/')
-  const wrong = hits
+  const allHits = files.flatMap((file) => uses(readFileSync(file, 'utf8'), file, true).map((name) => ({ file, name })))
+  assert.ok(allHits.length > 0, 'expected real cad.* calls under web/')
+  const wrong = allHits
     .filter(({ name }) => !known.has(name))
     .map(({ file, name }) => `${path.relative(here, file)}: cad.${name}${problem(name)}`)
   assert.deepEqual(wrong, [])
