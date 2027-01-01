@@ -983,16 +983,19 @@ fn estimate_geometric_unit_to_mm(scene: &NormalizedScene, note_to_m: Option<f64>
 }
 
 /// Resolve authoritative room-takeoff scale via the single L2 scale consensus resolver
-/// (`crate::scale_consensus::resolve_m_per_cad_with_scene_evidence`), returning `(unit_to_mm, unit_inferred)`.
-/// A unit in `units` goes before the one in the drawing context; its scale is part of `unit_to_mm`.
+/// (`crate::scale_consensus::resolve_m_per_cad_with_scene_evidence`), returning `(unit_to_mm, unit_inferred, scale_source, context_conflict)`.
+/// A unit in `units` goes before the one saved in the drawing context (`units.context_to_m`,
+/// parsed like `--unit` when `units` was built); its scale is part of `unit_to_mm`.
+///
+/// The saved-unit check compares against the same whole-scene resolution this function
+/// applies: room extraction calibrates on the whole scene and windows rooms afterwards, so a
+/// region never changes which calibration the saved unit is measured against here.
 fn resolve_scene_unit_to_mm(
     scene: &NormalizedScene,
     pack: Option<&cad_plugin_api::RulePack>,
     units: MeasureUnits,
-) -> (f64, bool, String) {
-    let context_to_m = pack
-        .and_then(|p| crate::rule_pack_ctx::context_unit_to_mm(&p.context))
-        .map(|mm| mm / 1000.0);
+) -> (f64, bool, String, bool) {
+    let context_to_m = units.context_to_m;
     let raw_unit_mismatch = crate::detect_unit_mismatch_from_texts(
         scene.units.insunits_code,
         scene.unit_note_texts(false),
@@ -1005,10 +1008,15 @@ fn resolve_scene_unit_to_mm(
     let scene_evidence =
         scene.host_scale_evidence(None, false)
             .with_rule_pack(pack);
-    let (resolved_to_m, _cal, source, reason, emit_conflict) =
-        crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
-            units.to_m.or(context_to_m),
-            units.scale,
+    let (resolved, applied_scale, context_conflict) = crate::scene_ir::resolve_with_unit_context(
+        units.to_m,
+        context_to_m,
+        units.scale,
+        units.scale_from_context,
+        scene.is_model_space,
+        |unit, scale| crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
+            unit,
+            scale,
             scene.units.insunits_code,
             scene.units.to_meters,
             raw_unit_mismatch.as_ref(),
@@ -1016,9 +1024,11 @@ fn resolve_scene_unit_to_mm(
             &local_dim_samples,
             scene.pdf_scale_provenance.as_ref(),
             &scene_evidence,
-        );
+        ),
+    );
+    let (resolved_to_m, _, source, reason, emit_conflict) = resolved;
     if let Some(m) = resolved_to_m.filter(|v| v.is_finite() && *v > 0.0) {
-        return (m * 1000.0 * units.scale.unwrap_or(1.0), false, source);
+        return (m * 1000.0 * applied_scale.unwrap_or(1.0), false, source, context_conflict);
     }
     // Synthetic / dimension-free drawings with an explicit non-zero `$INSUNITS` header and
     // zero unit-note conflicts remain calibrated via `$INSUNITS` (while drawings with conflicting
@@ -1033,11 +1043,11 @@ fn resolve_scene_unit_to_mm(
         if let Some(hm) = scene.units.to_meters.filter(|v| v.is_finite() && *v > 0.0) {
             let note_conflicts = note_to_m.is_some_and(|nm| (nm - hm).abs() / hm > 0.02);
             if !note_conflicts {
-                return (hm * 1000.0, false, "insunits".to_string());
+                return (hm * 1000.0, false, "insunits".to_string(), context_conflict);
             }
         }
     }
-    (estimate_geometric_unit_to_mm(scene, note_to_m), true, "inferred".to_string())
+    (estimate_geometric_unit_to_mm(scene, note_to_m), true, "inferred".to_string(), context_conflict)
 }
 
 type RoomSegment<'a> = ([f64; 2], [f64; 2], bool, Option<usize>, Option<&'a RawSeg>);
@@ -1272,7 +1282,7 @@ pub fn extract_virtual_rooms_from_doc_with_pack(
             selected: &empty,
             predecoded_tarch: None,
             pack,
-            units: MeasureUnits::default(),
+            units: MeasureUnits::from_saved(pack)?,
         },
     )
 }

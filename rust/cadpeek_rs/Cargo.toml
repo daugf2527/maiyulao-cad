@@ -151,6 +151,7 @@ rust_xlsxwriter = { version = "0.107.0", default-features = false }
 [dev-dependencies]
 cad-scene-ir = { path = "../crates/cad-scene-ir", features = ["test-probes"] }
 curvo = { version = "=0.5.2", default-features = false }
+syn = { version = "2", features = ["full", "visit"] }
 
 [target.'cfg(not(any(target_os = "android", target_vendor = "win7")))'.dependencies]
 mimalloc = { version = "3.7.3", default-features = false, features = ["extended"] }

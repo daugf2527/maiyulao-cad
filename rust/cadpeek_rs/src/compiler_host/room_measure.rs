@@ -72,7 +72,7 @@ pub(super) fn measure(
         rule_pack_ctx::extract_mcp_context_arg(&serde_json::json!({"context":opts.context}))?;
     let (file, pack) =
         rule_pack_ctx::resolve_rule_pack_readonly(Path::new(path), context.as_deref())?;
-    let (_, scale, unit_from_context) =
+    let (_, _, unit_from_context) =
         rule_pack_ctx::resolve_measure_priors(flags.unit, flags.scale, &pack);
     crate::with_request_layout_snapshot(path, layout, || {
         let body = execute_measure_rooms(&MeasureRoomsRequest {
@@ -84,7 +84,7 @@ pub(super) fn measure(
             include_vertices: !opts.no_vertices.unwrap_or(false),
             limit,
             unit: flags.unit,
-            scale,
+            scale: flags.scale,
             pack: &pack,
         })?;
         let (_, envelope) = finalize_measure_enrichments(&MeasureFinalizeOpts {

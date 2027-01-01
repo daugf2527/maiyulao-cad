@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { MAX_TARGETS, type EachAction, type EditRequest, type EditTarget } from '../../shared/types.ts'
+import { MAX_TARGETS, type DimStyle, type EachAction, type EditRequest, type EditTarget } from '../../shared/types.ts'
 import { CliError, type Json } from '../cli/run.ts'
 import { createDoc, withTemp, type StoredDoc } from '../documents/store.ts'
 import { fingerprint, keepFingerprint } from '../documents/fingerprint.ts'
@@ -61,8 +61,9 @@ async function changeEach(doc: StoredDoc, action: EachAction, targets: EditTarge
 }
 
 /** Makes a new version when everything in the edit belongs together, so the CLI does all of it or nothing. */
-async function changeTogether(doc: StoredDoc, operations: object[], signal: AbortSignal) {
-  const input = { snapshot_version: await fingerprint(doc, signal), operations }
+export async function writeTogether(doc: StoredDoc, operations: object[], signal: AbortSignal, newStyles: DimStyle[] = []): Promise<StoredDoc> {
+  const dimension_styles = newStyles.map(({ name, height, decimals }) => ({ name, text_height: height, decimals }))
+  const input = { snapshot_version: await fingerprint(doc, signal), operations, ...(newStyles.length > 0 && { dimension_styles }) }
   let written: Json = {}
   try {
     const next = await createDoc(doc.name, doc, async (out) => {
@@ -75,11 +76,12 @@ async function changeTogether(doc: StoredDoc, operations: object[], signal: Abor
       }
     })
     keepFingerprint(next, written)
-    return { doc: next, skipped: [] }
+    return next
   } catch (error) {
     throw error instanceof CliError ? explain(error) : error
   }
 }
+const changeTogether = async (...edit: Parameters<typeof writeTogether>) => ({ doc: await writeTogether(...edit), skipped: [] })
 
 export async function editDoc(doc: StoredDoc, { action, targets }: EditRequest, asker: AbortSignal) {
   switch (action.op) {
