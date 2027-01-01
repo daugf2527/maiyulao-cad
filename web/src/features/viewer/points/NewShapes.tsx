@@ -1,3 +1,4 @@
+import { byName } from '../../../../shared/tableName'
 import type { DimStyle, Point, Shape, Vec } from '../../../../shared/types'
 import { dimensionText } from '../../../lib/dimensions'
 import { edgesOf, ringOf } from '../../../lib/shapes'
@@ -29,7 +30,7 @@ export function NewShape({ shape, color, place, dimStyles }: Omit<Props, 'shapes
   if (shape.type === 'text') return <NewText text={shape} color={color} place={place} />
   if (shape.type === 'mtext') return linesOf(shape).map((line, i) => <NewText key={i} text={line} color={color} place={place} />)
   if (shape.type === 'hatch') return <Fill fill={shape} color={color} place={place} />
-  const style = shape.type === 'dimension' ? dimStyles.find(({ name }) => name === shape.style) : undefined
+  const style = shape.type === 'dimension' ? byName(dimStyles, shape.style) : undefined
   return (
     <g>
       <path d={edgePath(edgesOf(shape), place)} vectorEffect="non-scaling-stroke" />
