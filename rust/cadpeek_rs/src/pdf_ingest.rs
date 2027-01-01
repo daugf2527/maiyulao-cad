@@ -46,7 +46,7 @@ use rayon::prelude::*;
 use crate::error_classify::CadError;
 use crate::pdf_clip::{ClipRegion, ClipRule, RectRelation, StrokeCut};
 use crate::pdf_curves::{
-    bez_to_biarc_polyline, bez_to_clamped_cubic_spline, classify_loop_external_flags,
+    bez_to_biarc_polyline, bez_to_clamped_cubic_splines, classify_loop_external_flags,
     fit_circle_or_arc_exact, fit_ellipse_exact, FittedCurve, PdfCurveMode,
     BIARC_MAX_ERROR_PAPER_MM,
 };
@@ -1319,13 +1319,15 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
                 continue;
             }
             let general = match ctx.curve_mode {
-                PdfCurveMode::Native => bez_to_clamped_cubic_spline(&sp, explicit_closed),
+                PdfCurveMode::Native => bez_to_clamped_cubic_splines(&sp, explicit_closed),
                 PdfCurveMode::Biarc => {
                     bez_to_biarc_polyline(&sp, explicit_closed, BIARC_MAX_ERROR_PAPER_MM)
+                        .into_iter()
+                        .collect()
                 }
             };
-            if let Some(c) = general {
-                out.push(fitted_to_raw(c));
+            if !general.is_empty() {
+                out.extend(general.into_iter().map(fitted_to_raw));
                 continue;
             }
         }
@@ -3804,6 +3806,61 @@ pub(crate) mod tests {
         ).unwrap();
         assert_eq!(split.vector_entities, 2);
         assert_eq!(split.dimension_layer.as_deref(), Some("PDF-DIM-1"));
+    }
+
+    #[test]
+    fn native_import_cuts_a_long_bezier_stroke_into_splines_libredwg_can_read_1285() {
+        // One stroked subpath of 3848 cubic segments, as on the WSDOT j75.50/j75.55 drawings.
+        let n = 3848usize;
+        let step = 340.0 / n as f64;
+        let mut stream = String::from("1 w 10 90 m\n");
+        for i in 0..n {
+            let x0 = 10.0 + i as f64 * step;
+            let amp = if i % 2 == 0 { 20.0 } else { -20.0 };
+            stream.push_str(&format!(
+                "{:.4} {:.4} {:.4} {:.4} {:.4} {:.4} c\n",
+                x0 + 0.3 * step, 90.0 + amp, x0 + 0.7 * step, 90.0 - amp, x0 + step, 90.0
+            ));
+        }
+        stream.push_str("S\n");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long_curve.pdf");
+        std::fs::write(&path, build_minimal_pdf(360.0, 180.0, 0, &stream, None, false)).unwrap();
+
+        let nat = load_single_pdf_page_for_export(&path, 1, PdfScaleMode::Paper, PdfCurveMode::Native)
+            .expect("export native long curve");
+        let splines: Vec<_> = nat.doc.entities().filter_map(|e| match e {
+            EntityType::Spline(sp) => Some(sp),
+            _ => None,
+        }).collect();
+        assert_eq!(splines.len(), 2, "3848 segments need two splines under the knot limit");
+        let mut segs = 0usize;
+        for sp in &splines {
+            assert!(sp.knots.len() <= crate::pdf_curves::MAX_SPLINE_KNOTS, "{} knots", sp.knots.len());
+            assert_eq!(sp.knots.len(), sp.control_points.len() + 4);
+            assert!(!sp.flags.closed);
+            segs += (sp.control_points.len() - 1) / 3;
+        }
+        assert_eq!(segs, n, "no segment is lost or flattened");
+        let (a, b) = (&splines[0], &splines[1]);
+        let same = |p: &Vector3, q: &Vector3| p.x == q.x && p.y == q.y && p.z == q.z;
+        assert!(
+            same(a.control_points.last().unwrap(), &b.control_points[0])
+                || same(b.control_points.last().unwrap(), &a.control_points[0]),
+            "pieces meet at a shared control point"
+        );
+        assert!(!nat.doc.entities().any(|e| matches!(e, EntityType::LwPolyline(_) | EntityType::Line(_))));
+
+        // A short curve on the same page still comes back as one spline.
+        let short = "1 w 10 90 m 40 120 70 60 100 90 c S";
+        std::fs::write(&path, build_minimal_pdf(360.0, 180.0, 0, short, None, false)).unwrap();
+        let one = load_single_pdf_page_for_export(&path, 1, PdfScaleMode::Paper, PdfCurveMode::Native)
+            .expect("export native short curve");
+        let counts: Vec<_> = one.doc.entities().filter_map(|e| match e {
+            EntityType::Spline(sp) => Some(sp.knots.len()),
+            _ => None,
+        }).collect();
+        assert_eq!(counts, vec![8]);
     }
 
     #[test]
