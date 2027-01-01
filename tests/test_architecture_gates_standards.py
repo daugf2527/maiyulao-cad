@@ -592,15 +592,19 @@ class TestGovernanceGateP2(unittest.TestCase):
     def test_p2_anti_drift_ratchets(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            # Definitions with arbitrary whitespace must not count as call sites.
+            # Definitions (incl. multiline/whitespace), comments, and strings must not match.
             _write(
                 root,
                 "rust/crates/cad-scene-ir/src/geometry_core.rs",
-                "pub fn  entity_bbox_rotated_indexed() {}\n",
+                "// entity_bbox_rotated_indexed(comment)\n"
+                "let _s = \"entity_bbox_rotated_indexed(str)\";\n"
+                "pub fn\n    entity_bbox_rotated_indexed() {}\n",
             )
             _write(
                 root,
                 "rust/crates/cad-kernel/src/request_ctx.rs",
+                "// set_allow_external_xrefs(true)\n"
+                "let _s = \"set_allow_external_xrefs(true)\";\n"
                 "pub fn  set_allow_external_xrefs(allow: bool) { let _ = allow; }\n",
             )
             _write(
@@ -620,7 +624,9 @@ class TestGovernanceGateP2(unittest.TestCase):
                 "    set_allow_external_xrefs(true);\n"
                 "}\n"
                 "fn infer_custom_scale() {}\n"
-                "fn g() { let std_scales = [1.0, 2.0]; let _ = std_scales; }\n",
+                "const std_scales: [f64; 1] = [1.0];\n"
+                "static std_scales: [f64; 1] = [1.0];\n"
+                "fn g() { let mut std_scales = [1.0, 2.0]; let _ = std_scales; }\n",
             )
             self.assertIn(
                 "[P2-NO-NEW-UNLAYERED-BBOX]",
@@ -632,7 +638,7 @@ class TestGovernanceGateP2(unittest.TestCase):
             )
             scale_errs = "\n".join(vag.check_no_new_scale_heuristic(root, {}))
             self.assertIn("[P2-NO-NEW-SCALE-HEURISTIC]", scale_errs)
-            self.assertIn("2 > 0", scale_errs)
+            self.assertIn("4 > 0", scale_errs)
 
             # Live repo must pass with 0 violations.
             self.assertEqual(vag.check_no_new_unlayered_bbox(REPO_ROOT), [])

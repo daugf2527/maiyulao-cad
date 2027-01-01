@@ -1261,7 +1261,9 @@ CAD_REVIEW_ENV_RE = re.compile(r"\bCAD_REVIEW_[A-Z0-9_]+\b")
 SCORE_MAGIC_RE = re.compile(r"\bscore\s*\+=")
 UNLAYERED_BBOX_CALL_RE = re.compile(r"\bentity_bbox_rotated_indexed\s*\(")
 GLOBAL_XREF_CALL_RE = re.compile(r"\bset_allow_external_xrefs\s*\(")
-SCALE_HEURISTIC_RE = re.compile(r"\bfn\s+infer_[a-z0-9_]*scale\s*\(|\blet\s+std_scales\b")
+SCALE_HEURISTIC_RE = re.compile(
+    r"\bfn\s+infer_[a-z0-9_]*scale\s*\(|\b(?:let|const|static)\s+(?:mut\s+)?std_scales\b"
+)
 _FN_DEF_PREFIX_RE = re.compile(r"\bfn\s+$")
 RESULT_TYPE_RE = re.compile(r"\bResult\s*(?:::\s*)?<")
 # The error argument of a result type, also as a default: `type Result<T, E = String>`.
@@ -2222,8 +2224,12 @@ def _count_non_def_matches(blob: str, pattern: re.Pattern[str]) -> int:
     return sum(
         1
         for m in pattern.finditer(blob)
-        if not _FN_DEF_PREFIX_RE.search(blob[max(0, m.start() - 16) : m.start()])
+        if not _FN_DEF_PREFIX_RE.search(blob[max(0, m.start() - 32) : m.start()])
     )
+
+
+def _prod_code_no_lits(path: Path) -> str:
+    return _RUST_LIT_RE.sub('""', read_prod_blob(path))
 
 
 def check_no_new_unlayered_bbox(
@@ -2233,7 +2239,7 @@ def check_no_new_unlayered_bbox(
 ) -> list[str]:
     counts: dict[str, int] = {}
     for p, rel in _iter_prod_rust_files(repo_root):
-        blob = read_prod_blob(p)
+        blob = _prod_code_no_lits(p)
         if "entity_bbox_rotated_indexed" not in blob:
             continue
         c = _count_non_def_matches(blob, UNLAYERED_BBOX_CALL_RE)
@@ -2256,7 +2262,7 @@ def check_no_new_global_xref(
 ) -> list[str]:
     counts: dict[str, int] = {}
     for p, rel in _iter_prod_rust_files(repo_root):
-        blob = read_prod_blob(p)
+        blob = _prod_code_no_lits(p)
         if "set_allow_external_xrefs" not in blob:
             continue
         c = _count_non_def_matches(blob, GLOBAL_XREF_CALL_RE)
@@ -2281,7 +2287,7 @@ def check_no_new_scale_heuristic(
     for p, rel in _iter_prod_rust_files(repo_root):
         if rel == "rust/crates/cad-scene-ir/src/scale_consensus.rs":
             continue
-        blob = read_prod_blob(p)
+        blob = _prod_code_no_lits(p)
         if "scale" not in blob:
             continue
         c = len(SCALE_HEURISTIC_RE.findall(blob))
