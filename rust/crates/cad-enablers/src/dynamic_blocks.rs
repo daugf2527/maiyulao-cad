@@ -93,6 +93,8 @@ pub struct DynamicInsertMemo<'a> {
     /// `CadDocument::block_visibility_param_for_def` of each definition, which scans
     /// every visibility parameter of the drawing.
     visibility: RefCell<HashMap<Handle, Option<&'a BlockVisibilityParameter>>>,
+    #[cfg(test)]
+    visibility_misses: std::cell::Cell<usize>,
 }
 
 impl Default for DynamicInsertMemo<'_> {
@@ -114,6 +116,8 @@ impl<'a> DynamicInsertMemo<'a> {
             index,
             plain_properties: RefCell::default(),
             visibility: RefCell::default(),
+            #[cfg(test)]
+            visibility_misses: std::cell::Cell::new(0),
         }
     }
 
@@ -151,6 +155,8 @@ impl<'a> DynamicInsertMemo<'a> {
         let parameter = match known {
             Some(parameter) => parameter,
             None => {
+                #[cfg(test)]
+                self.visibility_misses.set(self.visibility_misses.get() + 1);
                 let parameter = doc.block_visibility_param_for_def(definition);
                 self.visibility.borrow_mut().insert(definition, parameter);
                 parameter
@@ -408,15 +414,13 @@ fn extract_defined_instance<'a>(
                 &flip_labels,
             ) {
                 let val = DynamicParamValue::Text(matched.resolved_value.clone());
-                parameters.insert(lp.lookup_name.clone(), val.clone());
-                node_values.insert(nid, val.clone());
-                handle_values.insert(*param_handle, val);
+                let key = (*param_handle, nid, lp.lookup_name.as_str());
+                insert_lookup_value(val, key, &mut parameters, &mut node_values, &mut handle_values);
                 lookup_matches.push(matched);
             } else if let Some(cached_val) = cached {
                 let val = DynamicParamValue::Text(cached_val);
-                parameters.insert(lp.lookup_name.clone(), val.clone());
-                node_values.insert(nid, val.clone());
-                handle_values.insert(*param_handle, val);
+                let key = (*param_handle, nid, lp.lookup_name.as_str());
+                insert_lookup_value(val, key, &mut parameters, &mut node_values, &mut handle_values);
             }
         } else if let Some(cached_val) = cached {
             parameters.insert(lp.lookup_name.clone(), DynamicParamValue::Text(cached_val));
@@ -460,6 +464,18 @@ fn apply_table_matches(
         );
         lookup_matches.push(m);
     }
+}
+
+fn insert_lookup_value(
+    val: DynamicParamValue,
+    (handle, nid, name): (Handle, i32, &str),
+    parameters: &mut BTreeMap<String, DynamicParamValue>,
+    node_values: &mut HashMap<i32, DynamicParamValue>,
+    handle_values: &mut HashMap<Handle, DynamicParamValue>,
+) {
+    parameters.insert(name.to_owned(), val.clone());
+    node_values.insert(nid, val.clone());
+    handle_values.insert(handle, val);
 }
 
 /// Names in `parameters` that hold a `BlockPointParameter` grip coordinate: where the
@@ -1666,6 +1682,7 @@ mod memo_tests {
         assert_eq!(widths, [unit, unit, unit, twice, twice, twice]);
         // Each definition's visibility parameter is looked up once (this one has none).
         assert_eq!(memo.visibility.borrow().get(&definition).copied(), Some(None));
+        assert_eq!(memo.visibility_misses.get(), 1);
     }
 
     #[test]
