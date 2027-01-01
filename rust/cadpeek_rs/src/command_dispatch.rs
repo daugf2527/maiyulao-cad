@@ -987,7 +987,6 @@ fn finalize_scoped_measure(
             &cached.doc,
             opts.region_bbox,
             opts.skip_block_enrichments,
-            None,
         ),
     };
     let signals = SceneSummarySignals::from_measure_units(

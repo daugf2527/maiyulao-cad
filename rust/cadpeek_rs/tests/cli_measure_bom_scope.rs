@@ -3,7 +3,7 @@
 
 use acadrust::{
     entities::{Insert, Line},
-    tables::BlockRecord,
+    tables::{BlockRecord, Layer},
     xdata::{ExtendedDataRecord, XDataValue},
     CadDocument, DxfReader, DxfWriter, EntityType, Handle, Vector3,
 };
@@ -209,6 +209,33 @@ fn duplicate_count_follows_the_same_layer_and_region_as_the_variants() {
     assert_eq!(dups(&["--only", "blocks", "--bbox", "499,0,503,3"]), 0);
     assert_eq!(dups(&["--instances", "--layer", "NO_MATCH"]), 0);
     assert_eq!(dups(&["--instances", "--block", "hydr"]), 1);
+}
+
+/// #1578 review: a stack whose copies sit on different layers. acadrust names the first copy
+/// (`PIPE_A`) the original and the rest duplicates; the count must not depend on that order.
+#[test]
+fn duplicate_count_does_not_depend_on_which_copy_of_a_stack_is_the_original() {
+    let mut doc = stacked_hydrants();
+    for name in ["PIPE_A", "PIPE_B"] {
+        doc.layers.add(Layer::new(name)).unwrap();
+    }
+    // A HYDRANT stack at (300, 1): the first copy on PIPE_A, then two on PIPE_B.
+    for layer in ["PIPE_A", "PIPE_B", "PIPE_B"] {
+        let mut copy = Insert::new("HYDRANT", Vector3::new(300., 1., 0.));
+        copy.common.layer = layer.into();
+        doc.add_entity(EntityType::Insert(copy)).unwrap();
+    }
+    let run = measure(&doc);
+    let dups = |args: &[&str]| run(args)["overlapping_block_duplicates_count"].clone();
+    // Layer 0 pair + the three-copy stack (two extra copies).
+    assert_eq!(dups(&["--only", "blocks"]), 3);
+    assert_eq!(dups(&["--only", "blocks", "--bbox", "299,0,303,3"]), 2);
+    // Only the original selected: nothing overlaps it.
+    assert_eq!(dups(&["--only", "blocks", "--layer", "PIPE_A"]), 0);
+    assert_eq!(dups(&["--instances", "--layer", "PIPE_A"]), 0);
+    // Original left out: the two PIPE_B copies still overlap each other once.
+    assert_eq!(dups(&["--only", "blocks", "--layer", "PIPE_B"]), 1);
+    assert_eq!(dups(&["--instances", "--layer", "PIPE_B"]), 1);
 }
 
 /// The script host (`cad.measure`, `doc.measure`) answers `instances: true` from the same

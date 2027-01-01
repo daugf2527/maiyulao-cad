@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use acadrust::CadDocument;
+use cad_enablers::DuplicateBlockAnomaly;
 
 use crate::measure_search::{visit_measure_placements, MeasureInsertScope};
 use crate::native_enablers_bridge::{dynamic_blocks_for_handles, MeasureNativeEnrichments};
@@ -105,15 +106,67 @@ impl PlacementScope<'_> {
             variant.count = variant.insert_handle_paths.iter().collect::<HashSet<_>>().len();
             variant.count > 0
         });
-        // Duplicates are top-level INSERTs: keep those the same predicates selected.
+        // Duplicates are top-level INSERTs: count only the copies the same predicates selected.
         let in_scope: HashSet<&str> = placements.iter().map(|p| p.handle_hex.as_str()).collect();
-        let mut duplicates = cad_enablers::run_smart_block_count(doc).overlapping_duplicates;
-        duplicates.retain(|dup| in_scope.contains(dup.duplicate_handle.as_str()));
+        let report = cad_enablers::run_smart_block_count(doc);
+        let duplicates = extra_copies_in_scope(&report.overlapping_duplicates, &in_scope);
         Ok(MeasureNativeEnrichments {
             dynamic_bom_variants: (!variants.is_empty()).then_some(variants),
-            overlapping_block_duplicates_count: Some(duplicates.len()),
+            overlapping_block_duplicates_count: Some(duplicates),
             dynamic_bom_degraded_reasons: (!degraded_reasons.is_empty())
                 .then_some(degraded_reasons),
         })
+    }
+}
+
+/// Extra copies among the selected members of each stack of identical INSERTs.
+///
+/// acadrust reports every copy after the first of a stack as a duplicate of that first INSERT
+/// (`original_handle`), whatever layer each copy sits on. Counting per stack (selected members
+/// minus one) keeps the answer independent of which copy it saw first: a `--layer` or region that
+/// keeps one copy of a pair reports no duplicate, one that keeps two copies reports one.
+fn extra_copies_in_scope(duplicates: &[DuplicateBlockAnomaly], in_scope: &HashSet<&str>) -> usize {
+    let selected = |handle: &str| usize::from(in_scope.contains(handle));
+    let mut stacks: HashMap<&str, usize> = HashMap::new();
+    for dup in duplicates {
+        let original = dup.original_handle.as_str();
+        let members = stacks.entry(original).or_insert_with(|| selected(original));
+        *members += selected(&dup.duplicate_handle);
+    }
+    stacks.values().map(|members| members.saturating_sub(1)).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dup(duplicate: &str, original: &str, layer: &str) -> DuplicateBlockAnomaly {
+        DuplicateBlockAnomaly {
+            block_name: "HYDRANT".into(),
+            duplicate_handle: duplicate.into(),
+            original_handle: original.into(),
+            layer: layer.into(),
+            insertion_point: [0.0; 3],
+            scale: [1.0; 3],
+            rotation: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_stack_counts_its_selected_copies_beyond_the_first() {
+        // Stack A1 (layer A) <- B1, B2 (layer B); pair C1 <- C2 (layer C).
+        let dups = [dup("B1", "A1", "B"), dup("B2", "A1", "B"), dup("C2", "C1", "C")];
+        let count =
+            |handles: &[&str]| extra_copies_in_scope(&dups, &handles.iter().copied().collect());
+        assert_eq!(count(&["A1", "B1", "B2", "C1", "C2"]), 3);
+        // Only one copy of a stack selected: nothing overlaps it, whichever copy that is.
+        assert_eq!(count(&["A1"]), 0);
+        assert_eq!(count(&["B1"]), 0);
+        assert_eq!(count(&["C2"]), 0);
+        // The first copy left out (e.g. `--layer B`) still leaves B1 and B2 stacked.
+        assert_eq!(count(&["B1", "B2"]), 1);
+        assert_eq!(count(&["A1", "B2", "C1"]), 1);
+        assert_eq!(count(&[]), 0);
+        assert_eq!(extra_copies_in_scope(&[], &["A1"].into_iter().collect()), 0);
     }
 }
