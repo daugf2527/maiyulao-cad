@@ -2943,7 +2943,7 @@ mod tests {
             doc.header.insertion_units = 4;
             let mut dim = DimensionAligned::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(40.0, 0.0, 0.0));
             dim.definition_point = Vector3::new(40.0, 10.0, 0.0);
-            dim.text_middle_point = Vector3::new(20.0, 10.0, 0.0);
+            dim.base.text_middle_point = Vector3::new(20.0, 10.0, 0.0);
             dim.base.text = "%%C40H7".to_string();
             dim.base.common.layer = layer.to_string();
             let _ = doc.layers.add(acadrust::tables::Layer::new(layer));

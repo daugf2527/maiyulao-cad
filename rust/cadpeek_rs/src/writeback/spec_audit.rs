@@ -208,7 +208,11 @@ fn check_symbol_tables(doc: &CadDocument, report: &mut SpecAuditReport) {
         }
     }
     for l in doc.layers.iter() {
-        if l.name.eq_ignore_ascii_case("*LayerNameForDynamicConstraint") {
+        // AutoCAD's own constraint layers (`*LayerNameForDynamicConstraint`, `*ADSK_CONSTRAINTS`
+        // and numbered variants) carry a reserved `*` name. A padded name is not one of them.
+        if l.name.trim() == l.name
+            && cad_scene_ir::explode::is_constraint_dimension_layer(&l.name)
+        {
             continue;
         }
         check_symbol_name("LAYER", &l.name, l.handle, NameRule { legacy, allow_pipe: l.flags.xref_dependent }, report);
@@ -707,11 +711,31 @@ mod tests {
         xref_layer.handle = doc.allocate_handle();
         xref_layer.flags.xref_dependent = true;
         doc.layers.add(xref_layer).expect("add REF|WALL");
-        let mut sys_layer = Layer::new("*LayerNameForDynamicConstraint");
-        sys_layer.handle = doc.allocate_handle();
-        doc.layers.add(sys_layer).expect("add AutoCAD system layer");
+        for name in [
+            "*LayerNameForDynamicConstraint",
+            "*ADSK_CONSTRAINTS",
+            "*adsk_constraints_1",
+            "*LAYERNAMEFORDYNAMICCONSTRAINT2",
+        ] {
+            let mut sys_layer = Layer::new(name);
+            sys_layer.handle = doc.allocate_handle();
+            doc.layers.add(sys_layer).expect("add AutoCAD system layer");
+        }
         let report = audit_dxf_spec(&doc);
         assert!(report.is_clean(), "{report:?}");
+
+        // Look-alikes of the system layers keep their reserved `*` flagged.
+        for name in ["*ADSK_CONSTRAINT", "*ADSK", " *ADSK_CONSTRAINTS"] {
+            let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+            let mut layer = Layer::new(name);
+            layer.handle = doc.allocate_handle();
+            doc.layers.add(layer).expect("add look-alike layer");
+            let report = audit_dxf_spec(&doc);
+            assert!(
+                report.findings.iter().any(|f| f.code == "symbol_name_illegal_char" && f.section == "LAYER"),
+                "{name:?}: {report:?}"
+            );
+        }
 
         // Default opaque transparency (Explicit(0)) is valid on pre-AC1024 layers/entities.
         let ac2007 = CadDocument::with_version(DxfVersion::AC1021);
