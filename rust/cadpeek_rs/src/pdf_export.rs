@@ -508,9 +508,12 @@ impl<'doc> ModelUnits<'doc> {
         }
         let header = crate::scene_ir::resolve_drawing_units(self.doc);
         // Only a header a template can fake needs the drawing's own evidence.
+        // If scene building fails on a fakeable header (1/2/5/6), abstain instead of silently
+        // emitting a potentially 25.4x-wrong `/Measure` dict.
         let mm = if crate::scale_consensus::header_may_be_fake_mm(header.insunits_code) {
             crate::doc_loader::request_or_build_unrotated_scene(self.doc, "Model")
-                .map_or(header.to_mm, |scene| scene.model_unit_mm())
+                .ok()
+                .and_then(|scene| scene.model_unit_mm())
         } else {
             header.to_mm
         };

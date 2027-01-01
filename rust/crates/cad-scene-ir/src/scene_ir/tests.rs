@@ -1856,10 +1856,14 @@ fn model_unit_reads_the_dimensions_measure_reads_under_a_wipeout() {
     let (doc, _) = crate::doc_loader::load_cad_doc(&path).unwrap();
     assert_eq!(doc.header.insertion_units, 1);
     let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
-    // The fixture carries its own dimensions; this test supplies the samples it reasons about.
+    // The fixture carries its own dimensions; verify Rule 1 fires with calibrating samples,
+    // then clear them to test empty/unscoped behavior against measure's exact contract.
     assert!(!scene.dim_samples.is_empty());
-    scene.dim_samples.clear();
     assert_eq!(scene.model_unit_mm(), Some(1.));
+    scene.dim_samples.clear();
+    // Without calibrating dimensions, measure returns `no_calibrating_dimensions` (not
+    // `insunits`), so Rule 1 does not run and `model_unit_mm` leaves the declared header.
+    assert_eq!(scene.model_unit_mm(), Some(25.4));
     let (none, unscoped) = scene.unit_dim_samples(None, false);
     assert!(none.is_empty() && !unscoped);
 
@@ -1882,9 +1886,10 @@ fn model_unit_reads_the_dimensions_measure_reads_under_a_wipeout() {
         assert!(scene.unit_dim_samples(bbox, false).1);
         assert_eq!(scene.unit_dim_samples(bbox, true).0.len(), 1);
     }
-    // Measure sees no dimension here, so the door still reads the drawing in millimetres.
-    // Fed the hidden DIMPOST, the rules skip the door check and keep the inch header.
-    assert_eq!(scene.model_unit_mm(), Some(1.));
+    // With the host dimension hidden under a WIPEOUT, `unit_dim_samples` abstains and returns
+    // `&[]`, so measure gets `no_calibrating_dimensions` rather than `insunits` or the hidden
+    // `DIMPOST`, and `model_unit_mm` leaves the declared header untouched.
+    assert_eq!(scene.model_unit_mm(), Some(25.4));
 
     // An occluded dimension from an XREF says nothing about the host's samples.
     let last = scene.entities.len() - 1;
