@@ -417,6 +417,67 @@ class RateLimitTests(unittest.TestCase):
             self.assertEqual(gh.request("GET", "/x")[0], None)
         self.assertEqual(sleeps, [2.0])
 
+    def test_network_error_on_post_is_not_blindly_retried(self):
+        for exc in (urllib.error.URLError("timed out"), TimeoutError("read timed out"), _http_error(502)):
+            with self.subTest(exc=type(exc).__name__):
+                opener = ScriptedOpener(exc, FakeResponse(b'{"id": 1}'))
+                gh, sleeps = _client(opener)
+                with self.assertRaises(type(exc)):
+                    gh.request("POST", "/repos/o/r/issues/1/comments", {"body": "x"})
+                self.assertEqual((opener.methods, sleeps), (["POST"], []))
+
+    def test_idempotent_requests_retry_5xx_and_timeouts(self):
+        opener = ScriptedOpener(_http_error(502), TimeoutError("slow"), FakeResponse(b"[]"))
+        gh, sleeps = _client(opener)
+        with unittest.mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(gh.request("GET", "/x")[0], [])
+        self.assertEqual(sleeps, [2.0, 4.0])
+        opener = ScriptedOpener(urllib.error.URLError("reset"), FakeResponse(b"[]"))
+        gh, _ = _client(opener)
+        with unittest.mock.patch("sys.stderr", io.StringIO()):
+            gh.add_label(7)  # 追加已有标签是 no-op，POST 声明为幂等
+        self.assertEqual(opener.methods, ["POST", "POST"])
+
+    def test_comment_timeout_that_landed_is_not_reposted(self):
+        body = ts.issue_comment((ts.FACET_PRIORITY,), ts.Policy())
+        landed = json.dumps([{"body": "unrelated"}, {"body": body}]).encode()
+        opener = ScriptedOpener(urllib.error.URLError("timed out"), FakeResponse(landed))
+        gh, _ = _client(opener)
+        gh.comment(1, body)
+        self.assertEqual(opener.methods, ["POST", "GET"])
+
+    def test_comment_timeout_that_did_not_land_raises_without_repost(self):
+        body = ts.pr_comment(_item(2, pr=True, idle=timedelta(days=20)), NOW)
+        other = FakeResponse(json.dumps([{"body": "other"}]).encode())
+        for check in (other, FakeResponse(b"<html>"), _http_error(404)):
+            with self.subTest(check=type(check).__name__):
+                opener = ScriptedOpener(_http_error(504), check)
+                gh, _ = _client(opener)
+                with self.assertRaises(urllib.error.HTTPError):
+                    gh.comment(2, body)
+                self.assertEqual(opener.methods, ["POST", "GET"])
+
+    def test_comment_client_error_skips_landing_check(self):
+        opener = ScriptedOpener(_http_error(422))
+        gh, _ = _client(opener)
+        with self.assertRaises(urllib.error.HTTPError):
+            gh.comment(3, "x")
+        self.assertEqual(opener.methods, ["POST"])
+
+    def test_non_json_response_is_a_per_item_failure_not_a_crash(self):
+        class HtmlClient(FakeClient):
+            def comment(self, n, body):
+                self.calls.append(("comment", n))
+                json.loads("<html>502 Bad Gateway</html>")
+
+        client = HtmlClient()
+        plan = _plan(_item(60), _item(61, pr=True, idle=timedelta(days=20), age=timedelta(days=20)))
+        with unittest.mock.patch("sys.stderr", io.StringIO()):
+            failures = ts.apply_plan(plan, client, ts.Policy(), NOW)
+        self.assertEqual([c[:2] for c in client.calls], [("ensure",), ("comment", 60), ("comment", 61)])
+        self.assertNotIn(("add", 60), client.calls)
+        self.assertEqual(len(failures), 2)
+
     def test_writes_are_paced_and_reads_are_not(self):
         opener = ScriptedOpener(*[FakeResponse() for _ in range(5)])
         gh, sleeps = _client(opener)
@@ -467,6 +528,11 @@ class PolicyConsistencyTests(unittest.TestCase):
         self.assertNotIn("pull_request_target", wf)
         self.assertNotRegex(wf, r"contents:\s*write")
         self.assertIsNone(re.search(r"\bgh (issue|pr) close\b", wf))
+        # 仓库已迁到 maiyulao-collective：守卫写旧名会让 job 每天静默 skipped
+        guard = re.search(r"^\s*if:\s*(.+)$", wf, re.MULTILINE)
+        self.assertIsNotNone(guard)
+        self.assertEqual(guard.group(1).strip(), "github.repository == 'maiyulao-collective/maiyulao-cad'")
+        self.assertNotIn("daugf2527", wf)
 
     def test_contributing_documents_draft_exemption(self):
         text = (REPO / "CONTRIBUTING.md").read_text(encoding="utf-8")

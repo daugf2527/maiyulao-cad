@@ -24,7 +24,9 @@ concurrency:
 jobs:
   triage:
     name: Issue/PR triage SLA
-    if: github.repository == 'daugf2527/maiyulao-cad'
+    # 仓库已迁到 maiyulao-collective，github.repository 取的是当前 owner/name；
+    # 写迁移前的旧名会让 job 每天静默 skipped（旧名重定向不影响该值）。
+    if: github.repository == 'maiyulao-collective/maiyulao-cad'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

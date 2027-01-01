@@ -17,7 +17,8 @@
 
 写操作按 GitHub REST 二级限流的官方建议执行：写请求之间至少间隔 1 秒，
 遇 403/429 限流时优先遵循 ``Retry-After``，其次 ``x-ratelimit-reset``，
-否则指数退避；单个条目写失败只记录并继续处理其余条目，最终以非零码退出。
+否则指数退避；5xx/网络异常只对幂等请求重试，发评论失败时先按 marker 确认是否
+已落地，绝不盲目重发；单个条目写失败只记录并继续处理其余条目，最终以非零码退出。
 
 默认只读（打印报告 + 写 ``$GITHUB_STEP_SUMMARY``）；``--apply`` 才会写标签/评论。
 只依赖标准库，判定逻辑为纯函数，便于 ``tests/test_triage_sla.py`` 正反例覆盖。
@@ -238,6 +239,8 @@ WRITE_INTERVAL_S = 1.0  # GitHub 文档：大量写请求之间至少等 1 秒�
 SECONDARY_LIMIT_WAIT_S = 60.0  # 二级限流且无 Retry-After/reset 时至少等 1 分钟
 MAX_ATTEMPTS = 3
 MAX_WAIT_S = 300.0  # 单次等待封顶，保证整轮不超出工作流 timeout
+IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE"})
+CLOCK_SKEW_S = 120.0  # 确认评论是否已落地时，``since`` 往前放宽的秒数
 
 
 def _header(headers: Any, name: str) -> str | None:
@@ -310,9 +313,19 @@ class GitHub:
                 self._sleep(gap)
         self._last_write = self._monotonic()
 
-    def request(self, method: str, path: str, body: Any = None) -> tuple[Any, dict[str, str]]:
+    def request(
+        self, method: str, path: str, body: Any = None, *, idempotent: bool | None = None
+    ) -> tuple[Any, dict[str, str]]:
+        """发请求并按限流规范重试。
+
+        403/429 限流表示服务端拒绝了本次请求、未执行写入，任何方法都可安全重试；
+        5xx 与网络层异常（超时、连接被重置）则可能已在服务端落地，只对幂等请求
+        （默认 GET/HEAD/PUT/DELETE，调用方可用 ``idempotent`` 显式声明）重试，
+        非幂等的 POST（如发评论）直接抛出，由调用方决定如何确认，避免重复写入。
+        """
         url = path if path.startswith("http") else f"{self.api}{path}"
         data = None if body is None else json.dumps(body).encode()
+        retry_unsure = idempotent if idempotent is not None else method in IDEMPOTENT_METHODS
         for attempt in range(MAX_ATTEMPTS):
             req = urllib.request.Request(url, data=data, method=method)
             req.add_header("Accept", "application/vnd.github+json")
@@ -330,10 +343,12 @@ class GitHub:
                 except Exception:  # noqa: BLE001 - 正文只用于判定限流
                     detail = ""
                 delay = retry_delay(exc.code, exc.headers, attempt, self._clock(), detail)
+                if exc.code >= 500 and not retry_unsure:
+                    raise
                 if delay is None or attempt == MAX_ATTEMPTS - 1:
                     raise
-            except urllib.error.URLError:
-                if attempt == MAX_ATTEMPTS - 1:
+            except (urllib.error.URLError, OSError):  # 含 TimeoutError/ConnectionResetError
+                if not retry_unsure or attempt == MAX_ATTEMPTS - 1:
                     raise
                 delay = min(2.0 * 2**attempt, MAX_WAIT_S)
             print(f"::notice::GitHub {method} {path} 第 {attempt + 1} 次失败，{delay:g}s 后重试", file=sys.stderr)
@@ -359,7 +374,9 @@ class GitHub:
             self.request("POST", f"/repos/{self.repo}/labels", body)
 
     def add_label(self, number: int) -> None:
-        self.request("POST", f"/repos/{self.repo}/issues/{number}/labels", {"labels": [NEEDS_TRIAGE]})
+        # 给 Issue 追加已存在的标签是 no-op，POST 在这里是幂等的，可放心重试
+        path = f"/repos/{self.repo}/issues/{number}/labels"
+        self.request("POST", path, {"labels": [NEEDS_TRIAGE]}, idempotent=True)
 
     def remove_label(self, number: int) -> None:
         try:
@@ -369,7 +386,30 @@ class GitHub:
                 raise
 
     def comment(self, number: int, body: str) -> None:
-        self.request("POST", f"/repos/{self.repo}/issues/{number}/comments", {"body": body})
+        """发评论；评论不是幂等写入，不做盲目重试。
+
+        超时/5xx 时服务端可能已经写入：先按 marker 查本次发出之后的评论，
+        已落地就视为成功，否则原样抛出，由下一轮巡检重新提醒，保证不会重复评论。
+        """
+        path = f"/repos/{self.repo}/issues/{number}/comments"
+        started = self._clock()
+        try:
+            self.request("POST", path, {"body": body})
+        except urllib.error.HTTPError as exc:
+            if exc.code < 500 or not self._comment_landed(number, body, started):
+                raise
+        except (urllib.error.URLError, OSError):
+            if not self._comment_landed(number, body, started):
+                raise
+
+    def _comment_landed(self, number: int, body: str, started: float) -> bool:
+        marker = body.split("\n", 1)[0]
+        since = datetime.fromtimestamp(started - CLOCK_SKEW_S, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            page, _ = self.request("GET", f"/repos/{self.repo}/issues/{number}/comments?since={since}&per_page=100")
+        except (urllib.error.URLError, OSError, ValueError):
+            return False
+        return any(str(c.get("body") or "").startswith(marker) for c in page or () if isinstance(c, dict))
 
 
 _LINK_NEXT_RE = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
@@ -383,7 +423,8 @@ def next_link(header: str) -> str | None:
 def _try(failures: list[str], what: str, action: Callable[[], None]) -> bool:
     try:
         action()
-    except (urllib.error.URLError, OSError) as exc:  # HTTPError 是 URLError 子类
+    # HTTPError 是 URLError 子类；ValueError 覆盖响应不是合法 JSON（含 UnicodeDecodeError）
+    except (urllib.error.URLError, OSError, ValueError) as exc:
         failures.append(f"{what}: {exc}")
         print(f"::warning::triage {what} 失败：{exc}", file=sys.stderr)
         return False
