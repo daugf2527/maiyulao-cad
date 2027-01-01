@@ -599,3 +599,62 @@ test('the script of draw refuses autoLayoutLabels before it moves anything, with
   const run = new Function('cad', script) as (cad: unknown) => unknown
   assert.throws(() => run({ Drawing }), /d\.autoLayoutLabels\(\) cannot be used here\. Place each name yourself with d\.text or d\.mtext\./)
 })
+
+test('the script of draw blocks prototype autoLayoutLabels/save bypasses and file-writing cad APIs, then restores them', () => {
+  class Drawing {
+    autoLayoutLabels() { assert.fail('prototype autoLayoutLabels ran') }
+    save() { assert.fail('prototype save ran') }
+    toSpec() { return { entities: [] } }
+  }
+  const realCreate = () => assert.fail('cad.create ran')
+  const realAnnotate = () => assert.fail('cad.annotate ran')
+  const realEdit = () => assert.fail('cad.edit ran')
+  const realImportPdf = () => assert.fail('cad.importPdf ran')
+  const realRender = () => assert.fail('cad.render ran')
+  const realExportXlsx = () => assert.fail('cad.exportXlsx ran')
+  const realCreateHistory = () => assert.fail('cad.createHistory ran')
+  const realOpenHistory = () => assert.fail('cad.openHistory ran')
+  const origProtoLabels = Drawing.prototype.autoLayoutLabels
+  const origProtoSave = Drawing.prototype.save
+  const cad = {
+    Drawing,
+    create: realCreate,
+    annotate: realAnnotate,
+    edit: realEdit,
+    importPdf: realImportPdf,
+    render: realRender,
+    exportXlsx: realExportXlsx,
+    createHistory: realCreateHistory,
+    openHistory: realOpenHistory,
+  }
+  const run = (code: string) => (new Function('cad', scriptFor(code, 'mm')) as (c: unknown) => Json)(cad)
+
+  assert.throws(() => run('Object.getPrototypeOf(d).autoLayoutLabels.call(d, [])'), /autoLayoutLabels\(\) cannot be used here/)
+  assert.throws(() => run('cad.Drawing.prototype.autoLayoutLabels.call(d, [])'), /autoLayoutLabels\(\) cannot be used here/)
+  assert.deepEqual(run('Object.getPrototypeOf(d).save.call(d, "out.dxf")'), { entities: [], wasSaved: true })
+  assert.deepEqual(run('new cad.Drawing().save("out.dxf")'), { entities: [], wasSaved: true })
+  for (const call of [
+    'cad.create({}, "a.dxf")',
+    'cad.annotate("a.dxf", "b.dxf", [])',
+    'cad.edit("a.dxf", {}, "b.dxf")',
+    'cad.importPdf("a.pdf", "b.dxf")',
+    'cad.render("a.dxf", "a.png")',
+    'cad.exportXlsx("a.dxf", "a.xlsx")',
+    'cad.createHistory("a.dxf")',
+    'cad.openHistory("a.dxf")',
+    'require("__cad_native")',
+  ]) {
+    assert.throws(() => run(call), /File-writing CAD APIs cannot be used in draw scripts/, call)
+  }
+  // Prototypes and host methods are restored cleanly after both throws and normal returns.
+  assert.equal(Drawing.prototype.autoLayoutLabels, origProtoLabels)
+  assert.equal(Drawing.prototype.save, origProtoSave)
+  assert.equal(cad.create, realCreate)
+  assert.equal(cad.annotate, realAnnotate)
+  assert.equal(cad.edit, realEdit)
+  assert.equal(cad.importPdf, realImportPdf)
+  assert.equal(cad.render, realRender)
+  assert.equal(cad.exportXlsx, realExportXlsx)
+  assert.equal(cad.createHistory, realCreateHistory)
+  assert.equal(cad.openHistory, realOpenHistory)
+})
