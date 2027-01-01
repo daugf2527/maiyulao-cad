@@ -334,7 +334,8 @@ struct InspectArgs {
     /// Disable automatic UCS rotation normalization
     #[arg(long)]
     no_rotate: bool,
-    /// Optional path to simultaneously render an overview JPEG (file mode)
+    /// Optional path to simultaneously render an overview JPEG (file mode; refused for a directory
+    /// or .dst sheet set, which render no overview)
     #[arg(long)]
     preview: Option<String>,
     /// Color theme for --preview: color | dark | bw
@@ -350,7 +351,7 @@ struct InspectArgs {
     #[arg(long, default_value_t = 980)]
     max_px: u32,
     /// Target max JPEG file size in KB for a JPEG --preview (default 98); refused for a .png
-    /// preview or without --preview
+    /// preview, without --preview, or for a directory / .dst sheet set
     #[arg(long)]
     max_kb: Option<usize>,
     /// Optional comma-separated top-level inspect fields (e.g. title_block,grid_tables,frames,bbox)

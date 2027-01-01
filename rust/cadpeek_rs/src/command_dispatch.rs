@@ -400,16 +400,34 @@ impl<'a> InspectRequest<'a> {
                 ));
             }
             error_classify::validate_theme_typed(preview.theme)?;
+            // Only the single-drawing branches render the overview; the `.dst` sheet-set and
+            // directory catalog branches never read `preview` (or `max_kb`), so the request is
+            // refused instead of exiting 0 with no image written (#1341, #1643).
+            if let Some(mode) = self.target_without_preview() {
+                return Err(CadError::invalid_args(format!(
+                    "--preview only applies to a single drawing; {mode} writes no preview, so omit --preview and --max-kb"
+                )));
+            }
         }
         // The preview is written by `render::encode_pixmap` like a `render` raster, so the same
         // rule applies: a `.png` preview is lossless and no preview writes no image (#1643).
         let non_jpeg_output = match self.preview {
-            None => Some("inspect without --preview"),
+            None => Some(self.target_without_preview().unwrap_or("inspect without --preview")),
             Some(preview) if raster_out_is_png(preview.out, None) => Some(".png preview"),
             Some(_) => None,
         };
         refuse_unused_max_kb(self.max_kb.is_some(), non_jpeg_output)?;
         Ok(())
+    }
+
+    /// The target modes that never render an overview, named for error messages; `None` for the
+    /// single-drawing modes (one layout or `--layout all`) that honour `--preview`.
+    fn target_without_preview(&self) -> Option<&'static str> {
+        match self.target_kind() {
+            InspectTarget::SheetSetDst => Some("a .dst sheet set inspect"),
+            InspectTarget::Directory => Some("a directory inspect"),
+            InspectTarget::FileAllLayouts | InspectTarget::FileSingleLayout => None,
+        }
     }
 
     /// JPEG size target the preview encoder uses: the explicit `max_kb` or the inspect default.
@@ -3667,6 +3685,43 @@ mod tests {
             }
         }
         assert_eq!(sample_inspect_req().preview_max_kb(), DEFAULT_INSPECT_PREVIEW_MAX_KB);
+    }
+
+    #[test]
+    fn inspect_preview_and_max_kb_are_refused_where_no_preview_is_written() {
+        let jpg = InspectPreviewOpts {
+            out: "a.jpg",
+            theme: "color",
+            ctb: None,
+            grid: false,
+            max_px: 980,
+        };
+        let dir = std::env::temp_dir();
+        let dir = dir.to_str().expect("utf-8 temp dir");
+        // `.dst` is matched case-insensitively by extension; the directory must exist.
+        for (file, mode) in [("set.dst", ".dst sheet set"), ("SET.DST", ".dst sheet set"), (dir, "directory")] {
+            for layout in ["auto", "all"] {
+                for (preview, max_kb, needle) in [
+                    (Some(jpg), Some(50), "--preview only applies to a single drawing"),
+                    (Some(jpg), Some(0), "--preview only applies to a single drawing"),
+                    (Some(jpg), None, "--preview only applies to a single drawing"),
+                    (None, Some(50), "max_kb only applies to JPEG"),
+                ] {
+                    let req = InspectRequest { file, layout, preview, max_kb, ..sample_inspect_req() };
+                    let err = req.validate().expect_err("nothing reads it");
+                    assert_eq!(err.code(), CadErrorCode::InvalidArgs);
+                    let msg = String::from(err);
+                    assert!(msg.contains(needle) && msg.contains(mode), "{file} {layout}: {msg}");
+                }
+                let plain = InspectRequest { file, layout, ..sample_inspect_req() };
+                assert!(plain.validate().is_ok(), "{file} {layout}");
+            }
+        }
+        // A single drawing keeps both, including `--layout all`.
+        for layout in ["auto", "all"] {
+            let req = InspectRequest { layout, preview: Some(jpg), max_kb: Some(50), ..sample_inspect_req() };
+            assert!(req.validate().is_ok(), "{layout}");
+        }
     }
 
     #[test]

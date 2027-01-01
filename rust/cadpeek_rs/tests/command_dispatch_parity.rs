@@ -546,6 +546,10 @@ fn refuses_unused_route_options() {
     let prev_jpg = tmp.path().join("preview.jpg");
     let (png_s, jpg_s, dir_s) = (png.to_str().unwrap(), jpg.to_str().unwrap(), dir.to_str().unwrap());
     let (prev_png_s, prev_jpg_s) = (prev_png.to_str().unwrap(), prev_jpg.to_str().unwrap());
+    // The `.dst` and directory branches never render `--preview`, so neither it nor max_kb is read.
+    let (tmp_s, dst) = (tmp.path().to_str().unwrap(), tmp.path().join("set.dst"));
+    std::fs::write(&dst, b"").unwrap();
+    let dst_s = dst.to_str().unwrap();
     for args in [
         vec!["render", file, "-o", pdf.to_str().unwrap(), "--max-kb", "100", "--json"],
         vec!["render", file, "-o", svg.to_str().unwrap(), "--max-kb", "50", "--json"],
@@ -560,6 +564,11 @@ fn refuses_unused_route_options() {
         vec!["inspect", file, "--preview", prev_png_s, "--max-kb", "50", "--json"],
         vec!["inspect", file, "--preview", prev_png_s, "--layout", "all", "--max-kb", "0", "--json"],
         vec!["inspect", file, "--max-kb", "50", "--json"],
+        vec!["inspect", tmp_s, "--preview", prev_jpg_s, "--max-kb", "50", "--json"],
+        vec!["inspect", tmp_s, "--preview", prev_jpg_s, "--json"],
+        vec!["inspect", tmp_s, "--max-kb", "50", "--json"],
+        vec!["inspect", dst_s, "--preview", prev_jpg_s, "--max-kb", "50", "--json"],
+        vec!["inspect", dst_s, "--max-kb", "50", "--json"],
         vec!["query", file, "--instances", "--include-points", "--json"],
         vec!["query", file, "--type", "INSERT", "--include-points", "--json"],
         vec!["query", file, "--group-by", " Block_Name ", "--include-points", "--json"],
@@ -568,7 +577,7 @@ fn refuses_unused_route_options() {
         assert_eq!(code, 2, "{args:?}: {body}");
         assert_eq!(body["error_code"], "INVALID_ARGS", "{args:?}: {body}");
     }
-    for path in [&pdf, &svg, &png, &jpg, &dir, &tiles, &cad, &prev_png] {
+    for path in [&pdf, &svg, &png, &jpg, &dir, &tiles, &cad, &prev_png, &prev_jpg] {
         assert!(!path.exists(), "{path:?} was written");
     }
     let (code, body) = run_cli_json(&["inspect", file, "--preview", prev_png_s, "--json"]);
