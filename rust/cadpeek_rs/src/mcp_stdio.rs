@@ -702,11 +702,14 @@ fn run_cad_eval(
     config: &McpServerConfig,
 ) -> Option<Result<(Value, Option<Vec<u8>>), output::ToolFailure>> {
     let trace = crate::cad_trace::IdentityTrace::begin("mcp", "eval");
+    // The script's own code (SYNTAX_ERROR, ...) for the trace, as the CLI and PyO3 record it;
+    // the MCP reply keeps reporting the failed script as a runtime tool error.
+    let mut script_code = None;
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         validate_cad_eval_args(args)?;
         let _xref_guard =
             crate::fidelity_ext::enter_allow_external_xrefs(config.allow_external_xrefs);
-        tool_cad_eval(args, config)
+        tool_cad_eval(args, config, &mut script_code)
     }));
     if crate::cad_trace::is_recording_flow() {
         match &outcome {
@@ -720,7 +723,7 @@ fn run_cad_eval(
                 );
             }
             Ok(Err(err)) => {
-                let code = err.code().as_str();
+                let code = script_code.as_deref().unwrap_or(err.code().as_str());
                 crate::cad_trace::mark_outcome(false, code);
                 crate::cad_trace::record_step("mcp.reply", "eval", &format!("ERR:{code}"));
             }
@@ -883,6 +886,7 @@ fn eval_with_wall_deadline<T>(timeout_ms: Option<u64>, run: impl FnOnce() -> T) 
 fn tool_cad_eval(
     args: &Value,
     config: &McpServerConfig,
+    script_code: &mut Option<String>,
 ) -> Result<(Value, Option<Vec<u8>>), CadError> {
     let code = req_str(args, "code")?;
     let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64);
@@ -903,6 +907,7 @@ fn tool_cad_eval(
             crate::compiler_host::eval_cad_script(code, &opts)
         })
         .map_err(|err_val| {
+            *script_code = Some(crate::compiler_host::eval_error_code(&err_val).to_owned());
             let msg = serde_json::to_string(&err_val).unwrap_or_else(|_| {
                 err_val
                     .get("message")
@@ -917,7 +922,7 @@ fn tool_cad_eval(
     }
     #[cfg(not(feature = "agent-compiler"))]
     {
-        let _ = (code, timeout_ms, config);
+        let _ = (code, timeout_ms, config, script_code);
         Err(CadError::unsupported(
             "cad_eval requires compiling with feature 'agent-compiler'",
         ))

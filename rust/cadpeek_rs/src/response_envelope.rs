@@ -932,6 +932,8 @@ pub struct AuditLayoutBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_gross_area_cad_lower_bound: Option<f64>,
     pub loops_incomplete: bool,
+    #[serde(skip_serializing_if = "is_empty_slice")]
+    pub unresolved_block_names: &'a [String],
     pub degraded: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub degraded_reasons: Vec<String>,
@@ -1064,6 +1066,7 @@ impl<'a> AuditLayoutBody<'a> {
             total_net_area_cad_lower_bound: res.total_net_area_cad_lower_bound,
             total_gross_area_cad_lower_bound: res.total_gross_area_cad_lower_bound,
             loops_incomplete: res.loops_incomplete,
+            unresolved_block_names: &res.unresolved_block_names,
             degraded,
             degraded_reasons,
             degraded_hints,
@@ -1184,6 +1187,10 @@ pub struct MeasureRoomsBody {
     pub truncated: bool,
     pub rooms_count: usize,
     pub rooms_total_area_m2: Option<f64>,
+    /// Metres per CAD unit the room takeoff calibrated from drawing evidence (`None` when inferred
+    /// or overridden by `--unit`).
+    #[serde(skip)]
+    pub calibrated_m_per_unit: Option<f64>,
     pub rooms_meta: Value,
     pub rooms: Vec<Value>,
     /// `--limit` page of the window-selected door openings, paged independently of
@@ -1219,6 +1226,10 @@ pub struct MeasureSymbolsBody {
     pub total_field_instances: usize,
     pub total_legend_excluded: usize,
     pub symbols: Vec<crate::symbol_takeoff::ExplodedSymbolGroup>,
+    /// Metres per CAD unit the symbol takeoff calibrated from drawing evidence (`None` when
+    /// inferred or overridden by `--unit`).
+    #[serde(skip)]
+    pub calibrated_m_per_unit: Option<f64>,
     pub degraded: bool,
     pub degraded_reasons: Vec<String>,
     pub degraded_hints: Vec<Value>,

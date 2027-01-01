@@ -62,10 +62,15 @@ test('reads the dimension styles with their scale, and which one is in use', () 
   const { dimStyles, dimStyle } = read(
     [0, 'SECTION'], [2, 'HEADER'], [9, '$DIMSTYLE'], [2, 'Plan 100'], [0, 'ENDSEC'],
     [0, 'SECTION'], [2, 'TABLES'], [0, 'DIMSTYLE'], [105, '1F'], [2, 'Plan 100'], [40, '100.0'], [41, '2.5'], [140, '3.5'], [271, '     0'], [278, '    44'],
-    [0, 'DIMSTYLE'], [2, 'Annotative'], [40, '0.0'], [41, '2.5'], [140, '2.5'], [271, '2'], [0, 'ENDTAB'],
+    [0, 'DIMSTYLE'], [2, 'Annotative'], [40, '0.0'], [73, '     1'], [41, '2.5'], [140, '2.5'], [271, '2'], [0, 'ENDTAB'],
   )
   assert.equal(dimStyle, 'Plan 100')
-  assert.deepEqual(dimStyles, [{ name: 'Plan 100', height: 350, decimals: 0, comma: true }, { name: 'Annotative', height: 2.5, decimals: 2, comma: false }])
+  assert.deepEqual(dimStyles, [{ name: 'Plan 100', height: 350, decimals: 0, comma: true }, { name: 'Annotative', height: 2.5, decimals: 2, comma: false, isLevel: true }])
+})
+
+test('text is level for any value other than 0, as acadrust reads DIMTIH', () => {
+  const level = (value: string) => read([0, 'SECTION'], [2, 'TABLES'], [0, 'DIMSTYLE'], [2, 'A'], [140, '1'], [73, value], [0, 'ENDTAB']).dimStyles[0]?.isLevel
+  assert.deepEqual(['0', '  0', '-0', '1', '2', '-1', 'x', ''].map(level), [undefined, undefined, undefined, true, true, true, undefined, undefined])
 })
 
 test('a damaged number of decimals stays within what can be written', () => {

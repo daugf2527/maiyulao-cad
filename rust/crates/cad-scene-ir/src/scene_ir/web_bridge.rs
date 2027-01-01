@@ -37,7 +37,15 @@ const SNAP_OBJECT_RECORD_BYTES: usize = 8;
 
 /// Serializable dimension style entry aligned with Web UI `DimStyle`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct WebDimStyleInfo { pub name: String, pub height: f64, pub decimals: i16, pub comma: bool }
+pub struct WebDimStyleInfo {
+    pub name: String,
+    pub height: f64,
+    pub decimals: i16,
+    pub comma: bool,
+    /// `DIMTIH`: the text stays level instead of turning with its line. Left out when off, as `isLevel?: true` on the page.
+    #[serde(rename = "isLevel", skip_serializing_if = "std::ops::Not::not")]
+    pub is_level: bool,
+}
 
 /// Editable non-constant block attribute field aligned with Web UI `BlockText`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -292,23 +300,44 @@ fn parse_u_plus_at(bytes: &[u8], idx: usize) -> Option<(u16, usize)> {
 }
 
 /// Convert `MTEXT` raw text to editable plain text if it has no inline styling codes.
+///
+/// `\U+XXXX` is read as a token of the MTEXT, in the same scan as `\\`: the character it stands
+/// for is text (`\U+005CP` is a backslash and a `P`), and the `U+XXXX` after an escaped backslash
+/// is text too (`C:\\U+0041` is `C:\U+0041`, #1032).
 pub fn plain_editable_mtext(raw: &str) -> Option<String> {
-    let decoded = decode_u_plus_escapes(raw);
-    let (mut out, mut chars) = (String::with_capacity(decoded.len()), decoded.chars().peekable());
-    while let Some(ch) = chars.next() {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        i += 1;
         match ch {
-            '\\' => match chars.next() {
-                Some('P') => out.push('\n'),
-                Some('~') => out.push('\u{00A0}'),
-                Some(c @ ('\\' | '{' | '}')) => out.push(c),
-                _ => return None,
-            },
+            '\\' => {
+                let escape = cad_kernel::mtext::decode_mtext_unicode_escape_at(&chars[i - 1..]);
+                if let Some((decoded, used)) = escape {
+                    match decoded {
+                        '\r' => {}
+                        '\t' => out.push(' '),
+                        c if c.is_control() && c != '\n' => return None,
+                        c => out.push(c),
+                    }
+                    i += used - 1;
+                    continue;
+                }
+                match chars.get(i).copied() {
+                    Some('P') => out.push('\n'),
+                    Some('~') => out.push('\u{00A0}'),
+                    Some(c @ ('\\' | '{' | '}')) => out.push(c),
+                    _ => return None,
+                }
+                i += 1;
+            }
             '{' | '}' => return None,
-            '^' => match chars.peek().copied() {
-                Some('J') => { chars.next(); out.push('\n'); }
-                Some('M') => { chars.next(); }
-                Some('I') => { chars.next(); out.push(' '); }
-                Some(' ') => { chars.next(); out.push('^'); }
+            '^' => match chars.get(i).copied() {
+                Some('J') => { i += 1; out.push('\n'); }
+                Some('M') => { i += 1; }
+                Some('I') => { i += 1; out.push(' '); }
+                Some(' ') => { i += 1; out.push('^'); }
                 _ => out.push('^'),
             },
             '\r' => {}
@@ -418,6 +447,7 @@ fn collect_dim_styles(doc: &CadDocument) -> Vec<WebDimStyleInfo> {
         let height = ds.dimtxt * scale;
         (!ds.name.is_empty() && height.is_finite() && height > 0.0).then(|| WebDimStyleInfo {
             name: ds.name.clone(), height, decimals: ds.dimdec.clamp(0, 8), comma: ds.dimdsep == i16::from(b','),
+            is_level: ds.dimtih,
         })
     }).collect()
 }
@@ -993,6 +1023,20 @@ mod tests {
         assert_eq!(plain_editable_mtext("{\\fArial;Hello}"), None);
         assert_eq!(plain_editable_mtext("a\\S1/2;"), None);
         assert_eq!(plain_editable_mtext("bad\x07ctrl"), None);
+        // #1032: `\\` is a literal backslash, the `U+XXXX` after it is text, and a decoded
+        // character never becomes a code.
+        assert_eq!(plain_editable_mtext(r"C:\\U+0041B"), Some(r"C:\U+0041B".to_owned()));
+        assert_eq!(plain_editable_mtext(r"X\\u+0042Y"), Some(r"X\u+0042Y".to_owned()));
+        assert_eq!(plain_editable_mtext(r"\\\\U+0041"), Some(r"\\U+0041".to_owned()));
+        assert_eq!(plain_editable_mtext(r"50\\\U+00B0"), Some("50\\\u{00B0}".to_owned()));
+        assert_eq!(plain_editable_mtext(r"a\U+005CPb"), Some(r"a\Pb".to_owned()));
+        assert_eq!(plain_editable_mtext(r"\U+007Bx\U+007D"), Some("{x}".to_owned()));
+        assert_eq!(plain_editable_mtext(r"x\u+d83d\u+de00y"), Some("x\u{1F600}y".to_owned()));
+        assert_eq!(plain_editable_mtext(r"\U+0041"), Some("A".to_owned()));
+        assert_eq!(plain_editable_mtext(r"\U+0007"), None);
+        assert_eq!(plain_editable_mtext(r"\U+00G1"), None);
+        let many = r"\\U+0041".repeat(2048);
+        assert_eq!(plain_editable_mtext(&many), Some(r"\U+0041".repeat(2048)));
     }
 
     #[test]
@@ -1001,9 +1045,9 @@ mod tests {
         (doc.version, doc.header.lineweight_display, doc.header.current_dimstyle_name) = (DxfVersion::AC1032, true, "Plan 100".to_owned());
         let _ = doc.line_types.add(LineType::new("HIDDEN"));
         let mut ds = DimStyle::new("Plan 100");
-        (ds.dimtxt, ds.dimscale, ds.dimdec, ds.dimdsep) = (3.5, -100.0, 30, i16::from(b','));
+        (ds.dimtxt, ds.dimscale, ds.dimdec, ds.dimdsep, ds.dimtih) = (3.5, -100.0, 30, i16::from(b','), true);
         let mut ds_zero = DimStyle::new("Annotative");
-        (ds_zero.dimtxt, ds_zero.dimscale, ds_zero.dimdec) = (2.5, 0.0, -2);
+        (ds_zero.dimtxt, ds_zero.dimscale, ds_zero.dimdec, ds_zero.dimtih) = (2.5, 0.0, -2, false);
         let mut ds_bad = DimStyle::new("ZeroHeight");
         ds_bad.dimtxt = 0.0;
         for s in [ds, ds_zero, ds_bad] { let _ = doc.dim_styles.add(s); }
@@ -1046,9 +1090,12 @@ mod tests {
         assert!(props.show_weights && props.inch_patterns && props.line_types.iter().any(|l| l == "HIDDEN") && props.dim_style == "Plan 100");
         assert_eq!(serde_json::to_value(&props).unwrap()["inchPatterns"], serde_json::json!(true));
         let plan = props.dim_styles.iter().find(|d| d.name == "Plan 100").unwrap();
-        assert_eq!((plan.height, plan.decimals, plan.comma), (350.0, 8, true));
+        assert_eq!((plan.height, plan.decimals, plan.comma, plan.is_level), (350.0, 8, true, true));
         let anno = props.dim_styles.iter().find(|d| d.name == "Annotative").unwrap();
-        assert_eq!((anno.height, anno.decimals), (2.5, 0));
+        assert_eq!((anno.height, anno.decimals, anno.is_level), (2.5, 0, false));
+        // DIMTIH reaches the page as `isLevel`, as the Node host sends it, and only when it is on.
+        assert_eq!(serde_json::to_value(plan).unwrap()["isLevel"], serde_json::json!(true));
+        assert!(serde_json::to_value(anno).unwrap().get("isLevel").is_none());
         assert!(!props.dim_styles.iter().any(|d| d.name == "ZeroHeight") && props.own.len() == 5);
         assert_eq!(props.own[&format!("{:X}", h_ln.value())], WebOwnProperties { color: Some(WebOwnColor::Rgb("#0000ff".to_owned())), line_type: Some("HIDDEN".to_owned()), weight: Some(50), ..Default::default() });
         assert_eq!(props.own[&format!("{:X}", h_txt.value())].text.as_deref(), Some("Dia \u{00D8} 12"));
