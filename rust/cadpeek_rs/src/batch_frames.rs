@@ -2309,9 +2309,10 @@ fn collect_raw_frame_candidates(
     raw_cands
 }
 
-// Only auto Model appends tables from other layouts. A paper layout can
-// include viewport projections in its own coordinates, so keep those tables.
-fn table_in_frame_space(inspect: &InspectOutput, space: Option<&str>) -> bool {
+// Only auto Model appends tables and design notes from other layouts, in those
+// layouts' paper coordinates. A paper layout can include viewport projections in
+// its own coordinates, so keep those items there.
+fn item_in_frame_space(inspect: &InspectOutput, space: Option<&str>) -> bool {
     !inspect.raw_layout.eq_ignore_ascii_case("Model")
         || space.is_none_or(|name| name.eq_ignore_ascii_case("Model"))
 }
@@ -2322,7 +2323,7 @@ fn frame_grid_entries(inspect: &InspectOutput) -> impl Iterator<Item = (usize, &
         .grid_tables
         .iter()
         .enumerate()
-        .filter(move |(_, table)| table_in_frame_space(inspect, table.space.as_deref()))
+        .filter(move |(_, table)| item_in_frame_space(inspect, table.space.as_deref()))
 }
 
 fn frame_native_entries(
@@ -2332,7 +2333,17 @@ fn frame_native_entries(
         .native_tables
         .iter()
         .enumerate()
-        .filter(move |(_, table)| table_in_frame_space(inspect, table.space.as_deref()))
+        .filter(move |(_, table)| item_in_frame_space(inspect, table.space.as_deref()))
+}
+
+fn frame_note_entries(
+    inspect: &InspectOutput,
+) -> impl Iterator<Item = (usize, &DesignNoteBlock)> {
+    inspect
+        .design_notes
+        .iter()
+        .enumerate()
+        .filter(move |(_, note)| item_in_frame_space(inspect, note.space.as_deref()))
 }
 
 pub fn detect_frames_from_loaded(
@@ -2572,10 +2583,7 @@ pub fn detect_frames_from_loaded(
             .map(|(idx, _)| *idx)
             .chain(frame_grid_with_idx.iter().map(|(idx, _)| inspect.native_tables.len() + *idx))
             .collect();
-        let design_note_indices: Vec<usize> = inspect
-            .design_notes
-            .iter()
-            .enumerate()
+        let design_note_indices: Vec<usize> = frame_note_entries(inspect)
             .filter(|(_, dn)| {
                 dn.bbox[0] >= xmin - pad
                     && dn.bbox[2] <= xmax + pad
@@ -2945,9 +2953,9 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo
         .map(|(idx, _)| idx)
         .chain(frame_grid_entries(inspect).map(|(idx, _)| inspect.native_tables.len() + idx))
         .collect();
-    let fallback_note_indices: Vec<usize> = (0..inspect.design_notes.len()).collect();
-    let fallback_note_counts =
-        DesignNoteCounts::uncapped(&inspect.design_notes, &fallback_note_indices);
+    let (fallback_note_indices, fallback_notes): (Vec<usize>, Vec<DesignNoteBlock>) =
+        frame_note_entries(inspect).map(|(idx, note)| (idx, note.clone())).unzip();
+    let fallback_note_counts = DesignNoteCounts::uncapped(&fallback_notes, &fallback_note_indices);
     let dim_refs: Vec<&DimItem> = inspect.dims.iter().collect();
     let fallback_scale = infer_subview_scale(&dim_refs);
     let mut table_titles: Vec<String> = frame_grid_entries(inspect)
@@ -2996,7 +3004,7 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo
             dims_count: inspect.dims.len(),
             table_titles,
             table_indices: fallback_table_indices,
-            design_notes: inspect.design_notes.clone(),
+            design_notes: fallback_notes,
             design_note_indices: fallback_note_indices,
             design_note_counts: fallback_note_counts,
             inferred_scale: fallback_scale,
@@ -7791,6 +7799,81 @@ mod tests {
         let paper = build_smart_bbox_fallback_frame(&ins).unwrap().0;
         assert_eq!(paper.table_indices, [0, 1, 2, 3]);
         assert!(paper.sub_views.is_empty());
+    }
+
+    #[test]
+    fn test_design_notes_use_only_the_frame_space() {
+        use acadrust::entities::Text;
+
+        let mut doc = dimensioned_sheet("300", "300");
+        let label = Text::with_value("Sheet".to_string(), Vector3::new(475.0, 650.0, 0.0));
+        doc.add_entity(EntityType::Text(label.with_height(14.0))).unwrap();
+        let mut ins = inspect_doc_rs(
+            "notes.dxf",
+            &doc,
+            crate::ProbeInfo::default(),
+            "auto",
+            false,
+        )
+        .unwrap();
+        assert_eq!(ins.raw_layout, "Model");
+        let note = |header: &str, bbox: [f64; 4], space: Option<&str>| DesignNoteBlock {
+            header: header.into(),
+            bbox,
+            line_count: 1,
+            lines: vec![format!("{header} 1")],
+            text: format!("{header} 1"),
+            space: space.map(Into::into),
+        };
+        // The paper note overlaps the Model sheet by coordinates alone; the explicit
+        // "Model" and upper-case "PAPERA" spellings pin the case-insensitive match.
+        ins.design_notes = vec![
+            note("model", [400.0, 30.0, 460.0, 90.0], None),
+            note("paper", [420.0, 40.0, 480.0, 100.0], Some("PAPERA")),
+            note("model named", [500.0, 30.0, 560.0, 90.0], Some("model")),
+        ];
+        let detect = |ins: &InspectOutput| {
+            detect_frames_from_loaded("notes.dxf", &doc, ins, "auto", false).unwrap()
+        };
+        let out = detect(&ins);
+        assert_eq!(out.frames.len(), 1);
+        assert_ne!(out.frames[0].source, "smart_bbox_fallback");
+        let frame = &out.frames[0];
+        assert_eq!(frame.design_note_indices, [0, 2]);
+        assert_eq!(frame.design_note_counts.design_note_indices_total, 2);
+        assert_eq!(
+            frame.design_note_counts.design_notes_total,
+            frame.design_notes.len()
+        );
+
+        let fallback = build_smart_bbox_fallback_frame(&ins).unwrap().0;
+        assert_eq!(fallback.design_note_indices, [0, 2]);
+        let headers: Vec<&str> = fallback.design_notes.iter().map(|n| n.header.as_str()).collect();
+        assert_eq!(headers, ["model", "model named"]);
+        assert_eq!(fallback.design_note_counts.design_notes_total, 2);
+        assert_eq!(fallback.design_note_counts.design_note_indices_total, 2);
+
+        // The same note drawn in Model belongs to the sheet again.
+        ins.design_notes[1].space = None;
+        assert_eq!(detect(&ins).frames[0].design_note_indices, [0, 1, 2]);
+        assert_eq!(build_smart_bbox_fallback_frame(&ins).unwrap().0.design_notes.len(), 3);
+
+        // A paper layout keeps its own and viewport notes, already in paper coordinates.
+        ins.raw_layout = "PaperA".into();
+        ins.active_layout = "PaperA".into();
+        ins.design_notes[1].space = Some("PaperA:VP2".into());
+        let paper = build_smart_bbox_fallback_frame(&ins).unwrap().0;
+        assert_eq!(paper.design_note_indices, [0, 1, 2]);
+        assert_eq!(paper.design_notes.len(), 3);
+
+        // No notes at all: empty lists and zero totals, in both paths.
+        ins.raw_layout = "Model".into();
+        ins.active_layout = "Model".into();
+        ins.design_notes.clear();
+        assert!(detect(&ins).frames[0].design_note_indices.is_empty());
+        let empty = build_smart_bbox_fallback_frame(&ins).unwrap().0;
+        assert!(empty.design_note_indices.is_empty() && empty.design_notes.is_empty());
+        assert_eq!(empty.design_note_counts.design_notes_total, 0);
     }
 
     #[test]
