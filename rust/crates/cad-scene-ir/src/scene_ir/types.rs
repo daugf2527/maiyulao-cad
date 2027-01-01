@@ -577,7 +577,20 @@ pub struct BlockInstanceRow {
     pub minsert_row: u16,
     pub minsert_col: u16,
     pub bbox: [f64; 4],
+    /// Tag to value; a repeated tag keeps its first ATTRIB ([`cad_kernel::fold_insert_attribs`]).
+    /// The complete list, when a tag repeats, is [`InsertFields::attrib_entries`].
     pub attribs: Arc<BTreeMap<String, String>>,
+}
+
+fn attrib_entries_is_empty(entries: &Arc<[cad_kernel::AttribEntry]>) -> bool {
+    entries.is_empty()
+}
+
+impl BlockInstanceRow {
+    /// True when this INSERT repeats an ATTRIB tag, so `attribs` cannot hold every value.
+    pub fn has_duplicate_attrib_tags(&self) -> bool {
+        !self.definition.attrib_entries.is_empty()
+    }
 }
 
 /// Immutable within one expansion, including its inherited layer and space.
@@ -595,6 +608,11 @@ pub struct InsertFields {
     pub is_dynamic_block: bool,
     pub layer: String,
     pub space: String,
+    /// Every ATTRIB in order with its handle, present only when a tag repeats in this INSERT
+    /// (#1360). It belongs to the INSERT, so every array cell shares it here instead of each
+    /// row carrying its own pointer: rows are budgeted per cell and repeated tags are rare.
+    #[serde(skip_serializing_if = "attrib_entries_is_empty")]
+    pub attrib_entries: Arc<[cad_kernel::AttribEntry]>,
 }
 
 impl std::ops::Deref for BlockInstanceRow {
@@ -1217,7 +1235,7 @@ pub(super) struct ViewportRows {
     pub(super) scale: f64,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub(super) struct XrefIssue {
     pub(super) source_document_id: usize,
     pub(super) block_name: String,
@@ -1368,6 +1386,7 @@ pub struct NormalizedScene {
     pub invalid_coords_skipped: usize,
     pub missing_xrefs_count: usize,
     pub missing_xref_blocks: Vec<String>,
+    pub unresolved_blocks: cad_kernel::expander::UnresolvedBlocks,
     pub(super) xref_issues: Vec<XrefIssue>,
     pub occluded_entities_count: usize,
     pub include_hidden_layers: bool,
@@ -1448,6 +1467,10 @@ impl NormalizedScene {
         }
         if let Some(r) = leaf_visit::unknown_extents_reason(self.unknown_underlay_extents) {
             push_unique(r);
+        }
+        if self.unresolved_blocks.count > 0 {
+            push_unique(crate::DegradedReasonKind::UnresolvedBlockRefs
+                .format_with_count(self.unresolved_blocks.count));
         }
         if self.missing_xrefs_count > 0 {
             push_unique(

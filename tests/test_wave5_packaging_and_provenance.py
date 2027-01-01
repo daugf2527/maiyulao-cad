@@ -1,6 +1,7 @@
 """Wave 5 regression gates for packaging, release/CI hardening, docs verifiability, and fixture provenance (#30, #36, #37, #38, #40)."""
 from __future__ import annotations
 
+import copy
 from functools import partial
 import hashlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -37,11 +38,24 @@ ALLOWED_FIXTURE_LICENSES = {
 FORBIDDEN_LICENSE_TOKENS = ("GPL", "LGPL", "AGPL", "LIBREDWG", "CC-BY-SA", "UNLICENSED")
 
 
+_PROVENANCE_ROW_RE = re.compile(r"^\|\s*`")
+
+
 def _parse_markdown_provenance_table(md_path: Path) -> dict[str, dict[str, str]]:
+    """Parse a fixture provenance manifest into ``{path: row}``.
+
+    A path may be registered exactly once, even when both rows are identical:
+    two branches that each register the same fixture merge as two non-adjacent
+    hunks without a textual conflict, so the duplicate must fail here, naming
+    both lines, rather than letting one row silently shadow the other.
+    """
     rows: dict[str, dict[str, str]] = {}
-    for raw_line in md_path.read_text(encoding="utf-8").splitlines():
+    first_line: dict[str, int] = {}
+    for lineno, raw_line in enumerate(md_path.read_text(encoding="utf-8").splitlines(), start=1):
         line = raw_line.strip()
-        if not line.startswith("| `"):
+        # A data row's first cell is a backticked path; cell padding is
+        # insignificant in Markdown tables, so ``|   `x``` is the same row.
+        if not _PROVENANCE_ROW_RE.match(line):
             continue
         cells = [c.strip() for c in line.strip("|").split("|")]
         if len(cells) < 6:
@@ -52,7 +66,11 @@ def _parse_markdown_provenance_table(md_path: Path) -> dict[str, dict[str, str]]
         lic = cells[3].strip("`")
         sha = cells[4].strip("`").lower()
         source = cells[5]
-        assert rel_path not in rows, f"Duplicate provenance entry for {rel_path} in {md_path}"
+        assert rel_path not in rows, (
+            f"Duplicate provenance entry for {rel_path} in {md_path}: "
+            f"lines {first_line.get(rel_path)} and {lineno}; keep exactly one row"
+        )
+        first_line[rel_path] = lineno
         rows[rel_path] = {
             "bytes": size_str,
             "format": fmt,
@@ -61,6 +79,35 @@ def _parse_markdown_provenance_table(md_path: Path) -> dict[str, dict[str, str]]
             "source": source,
         }
     return rows
+
+
+def _fixture_provenance_errors(rel: str, data: bytes, entry: dict[str, str]) -> list[str]:
+    """Check one tracked fixture's bytes against its PROVENANCE.md row (Issue #38).
+
+    Returns human-readable violations; an empty list means the row pins exactly
+    these bytes under an approved non-copyleft license with upstream evidence.
+    """
+    errors: list[str] = []
+    if not HEX64_RE.match(entry["sha256"]):
+        errors.append(f"Invalid SHA-256 for {rel}: {entry['sha256']!r}")
+    actual_sha = hashlib.sha256(data).hexdigest()
+    if actual_sha != entry["sha256"]:
+        errors.append(
+            f"SHA-256 mismatch for {rel}: PROVENANCE.md={entry['sha256']} vs disk={actual_sha}"
+        )
+    if not entry["bytes"].isdigit() or int(entry["bytes"]) != len(data):
+        errors.append(
+            f"Byte size mismatch for {rel}: PROVENANCE.md={entry['bytes']} vs disk={len(data)}"
+        )
+    if entry["license"] not in ALLOWED_FIXTURE_LICENSES:
+        errors.append(f"Unapproved fixture license {entry['license']!r} on {rel}")
+    upper_blob = (entry["license"] + " " + entry["source"]).upper()
+    for bad in FORBIDDEN_LICENSE_TOKENS:
+        if bad in upper_blob:
+            errors.append(f"Forbidden copyleft/GPL token {bad!r} in provenance for {rel}")
+    if len(entry["source"]) < 12:
+        errors.append(f"Missing upstream/generator evidence for {rel}")
+    return errors
 
 
 def test_all_tracked_fixtures_have_verified_sha256_and_permissive_provenance() -> None:
@@ -91,22 +138,10 @@ def test_all_tracked_fixtures_have_verified_sha256_and_permissive_provenance() -
             f"Tracked fixture {rel} is missing from tests/fixtures/PROVENANCE.md"
         )
         entry = master_rows[rel]
-        assert HEX64_RE.match(entry["sha256"]), f"Invalid SHA-256 for {rel}: {entry['sha256']!r}"
         data = p.read_bytes()
+        errors = _fixture_provenance_errors(rel, data, entry)
+        assert not errors, "\n".join(errors)
         actual_sha = hashlib.sha256(data).hexdigest()
-        assert actual_sha == entry["sha256"], (
-            f"SHA-256 mismatch for {rel}: PROVENANCE.md={entry['sha256']} vs disk={actual_sha}"
-        )
-        assert int(entry["bytes"]) == len(data), (
-            f"Byte size mismatch for {rel}: PROVENANCE.md={entry['bytes']} vs disk={len(data)}"
-        )
-        assert entry["license"] in ALLOWED_FIXTURE_LICENSES, (
-            f"Unapproved fixture license {entry['license']!r} on {rel}"
-        )
-        upper_blob = (entry["license"] + " " + entry["source"]).upper()
-        for bad in FORBIDDEN_LICENSE_TOKENS:
-            assert bad not in upper_blob, f"Forbidden copyleft/GPL token {bad!r} in provenance for {rel}"
-        assert len(entry["source"]) >= 12, f"Missing upstream/generator evidence for {rel}"
         if p.suffix.lower() in {".dwg", ".dxf"}:
             cad_count += 1
 
@@ -124,6 +159,212 @@ def test_all_tracked_fixtures_have_verified_sha256_and_permissive_provenance() -
         assert not item.startswith("tests"), f"package.json files must not bundle tests: {item}"
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert "tests/fixtures" not in pyproject_text
+
+
+def _provenance_row(rel: str, data: bytes, **overrides: str) -> dict[str, str]:
+    row = {
+        "bytes": str(len(data)),
+        "format": "YAML",
+        "license": "MIT",
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "source": "Repository-authored synthetic fixture for the provenance gate",
+    }
+    row.update(overrides)
+    return row
+
+
+def test_fixture_provenance_check_accepts_exactly_pinned_row() -> None:
+    data = b"name: CI\n"
+    assert _fixture_provenance_errors("tests/fixtures/x.yml", data, _provenance_row("x", data)) == []
+
+
+@pytest.mark.parametrize(
+    ("overrides", "needle"),
+    [
+        ({"sha256": "0" * 64}, "SHA-256 mismatch"),
+        ({"sha256": "not-a-digest"}, "Invalid SHA-256"),
+        ({"bytes": "8"}, "Byte size mismatch"),
+        ({"bytes": ""}, "Byte size mismatch"),
+        ({"license": "AGPL-3.0-only"}, "Unapproved fixture license"),
+        ({"source": "copied from a GPL project"}, "Forbidden copyleft/GPL token"),
+        ({"source": "?"}, "Missing upstream/generator evidence"),
+    ],
+)
+def test_fixture_provenance_check_rejects_unpinned_or_copyleft_rows(
+    overrides: dict[str, str], needle: str
+) -> None:
+    data = b"name: CI\n"
+    errors = _fixture_provenance_errors("tests/fixtures/x.yml", data, _provenance_row("x", data, **overrides))
+    assert any(needle in e for e in errors), errors
+
+
+def test_fixture_provenance_check_rejects_one_byte_edit() -> None:
+    data = b"name: CI\n"
+    row = _provenance_row("x", data)
+    assert _fixture_provenance_errors("tests/fixtures/x.yml", b"name: CJ\n", row)
+
+
+_MANIFEST_HEAD = (
+    "# Provenance\n\n"
+    "| Path | Bytes | Format | License | SHA-256 | Source |\n"
+    "|---|---|---|---|---|---|\n"
+)
+
+
+def _manifest_row(rel: str, sha: str = "a" * 64, source: str = "Repository-authored fixture") -> str:
+    return f"| `{rel}` | 9 | YAML | `MIT` | `{sha}` | {source} |\n"
+
+
+def test_provenance_parser_accepts_distinct_rows(tmp_path: Path) -> None:
+    md = tmp_path / "PROVENANCE.md"
+    md.write_text(
+        _MANIFEST_HEAD + _manifest_row("tests/fixtures/a.yml") + _manifest_row("tests/fixtures/b.yml"),
+        encoding="utf-8",
+    )
+    rows = _parse_markdown_provenance_table(md)
+    assert set(rows) == {"tests/fixtures/a.yml", "tests/fixtures/b.yml"}
+    assert rows["tests/fixtures/a.yml"]["sha256"] == "a" * 64
+
+
+def test_provenance_parser_accepts_empty_table(tmp_path: Path) -> None:
+    md = tmp_path / "PROVENANCE.md"
+    md.write_text(_MANIFEST_HEAD, encoding="utf-8")
+    assert _parse_markdown_provenance_table(md) == {}
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        # Byte-identical copy: what a clean merge of two branches that both
+        # registered the same fixture produces (PR #1097 vs #1095).
+        _manifest_row("tests/fixtures/a.yml"),
+        # Same path, different description and digest.
+        _manifest_row("tests/fixtures/a.yml", sha="b" * 64, source="Another origin text"),
+        # Same path with extra cell padding must still be recognised.
+        "|   `tests/fixtures/a.yml`   | 9 | YAML | `MIT` | `" + "a" * 64 + "` | Repository-authored fixture |\n",
+    ],
+    ids=["identical", "divergent", "padded"],
+)
+def test_provenance_parser_rejects_duplicate_rows_with_both_line_numbers(tmp_path: Path, second: str) -> None:
+    md = tmp_path / "PROVENANCE.md"
+    md.write_text(
+        _MANIFEST_HEAD
+        + _manifest_row("tests/fixtures/a.yml")
+        + _manifest_row("tests/fixtures/b.yml")
+        + second,
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match=r"Duplicate provenance entry for tests/fixtures/a\.yml .*lines 5 and 7"):
+        _parse_markdown_provenance_table(md)
+
+
+def test_provenance_parser_does_not_conflate_paths_sharing_a_prefix(tmp_path: Path) -> None:
+    md = tmp_path / "PROVENANCE.md"
+    md.write_text(
+        _MANIFEST_HEAD + _manifest_row("tests/fixtures/a.yml") + _manifest_row("tests/fixtures/a.yml.bak"),
+        encoding="utf-8",
+    )
+    assert set(_parse_markdown_provenance_table(md)) == {"tests/fixtures/a.yml", "tests/fixtures/a.yml.bak"}
+
+
+@pytest.mark.parametrize(
+    "manifest", ["tests/fixtures/PROVENANCE.md", "tests/fixtures/public_dwgs/PROVENANCE.md"]
+)
+def test_every_provenance_manifest_registers_each_path_once(manifest: str) -> None:
+    md = REPO_ROOT / manifest
+    seen: dict[str, int] = {}
+    dupes: list[str] = []
+    for lineno, line in enumerate(md.read_text(encoding="utf-8").splitlines(), start=1):
+        if not _PROVENANCE_ROW_RE.match(line.strip()):
+            continue
+        m = re.match(r"^\|\s*`([^`]+)`\s*\|", line.strip())
+        if not m:
+            continue
+        if m.group(1) in seen:
+            dupes.append(f"{m.group(1)} (lines {seen[m.group(1)]} and {lineno})")
+        seen.setdefault(m.group(1), lineno)
+    assert seen, f"{manifest} has no provenance rows"
+    assert not dupes, f"{manifest} registers paths more than once: {dupes}"
+
+
+def _git_blob_sha1(data: bytes) -> str:
+    """Git blob id of ``data`` with CRLF folded to LF (immune to ``core.autocrlf``)."""
+    lf = data.replace(b"\r\n", b"\n")
+    return hashlib.sha1(b"blob %d\0" % len(lf) + lf).hexdigest()
+
+
+def _workflow_snapshot_provenance_errors(data: bytes, source: str, blob_pin: str, commit: str) -> list[str]:
+    """Check that a frozen workflow snapshot's provenance row, its bytes and the
+    git blob pinned by its consuming test all describe one and the same file."""
+    errors: list[str] = []
+    actual = _git_blob_sha1(data)
+    if actual != blob_pin:
+        errors.append(f"git blob of the snapshot is {actual}, but the consuming test pins {blob_pin}")
+    if f"`{blob_pin}`" not in source:
+        errors.append(f"provenance source does not cite the pinned git blob `{blob_pin}`")
+    if f"`{commit}`" not in source or ".github/workflows/ci.yml" not in source:
+        errors.append(f"provenance source does not cite `{commit}` and .github/workflows/ci.yml")
+    return errors
+
+
+def test_frozen_pre_993_workflow_provenance_agrees_with_its_blob_pin() -> None:
+    """The frozen workflow snapshot is pinned twice (sha256 here, git blob in
+    test_ci_path_filters.py); both pins and the cited commit must describe one file.
+
+    The path and blob are imported from the consuming test rather than scraped from
+    its source text, so the two cannot drift and a cosmetic rewrite of that
+    assignment (annotation, quoting, wrapping) cannot break this gate.
+    """
+    from test_ci_path_filters import PRE_993_WORKFLOW, PRE_993_WORKFLOW_BLOB
+
+    rel = PRE_993_WORKFLOW.relative_to(REPO_ROOT).as_posix()
+    rows = _parse_markdown_provenance_table(REPO_ROOT / "tests" / "fixtures" / "PROVENANCE.md")
+    assert rel in rows, f"{rel} must be registered in tests/fixtures/PROVENANCE.md"
+    data = PRE_993_WORKFLOW.read_bytes()
+    assert _fixture_provenance_errors(rel, data, rows[rel]) == []
+    assert _workflow_snapshot_provenance_errors(data, rows[rel]["source"], PRE_993_WORKFLOW_BLOB, "fe153e8") == []
+
+
+_SNAPSHOT = b"name: CI\non: [push]\n"
+_SNAPSHOT_BLOB = _git_blob_sha1(_SNAPSHOT)
+_SNAPSHOT_SOURCE = f"Verbatim `.github/workflows/ci.yml` at commit `fe153e8` (git blob `{_SNAPSHOT_BLOB}`)"
+
+
+def test_git_blob_sha1_matches_git_and_folds_crlf() -> None:
+    # `printf 'name: CI\n' | git hash-object --stdin`
+    assert _git_blob_sha1(b"name: CI\n") == "58439813fe88d3d045a3093999f382522a7a7327"
+    assert _git_blob_sha1(b"name: CI\r\n") == _git_blob_sha1(b"name: CI\n")
+    assert _git_blob_sha1(b"") == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+
+def test_workflow_snapshot_provenance_accepts_consistent_pins() -> None:
+    assert _workflow_snapshot_provenance_errors(_SNAPSHOT, _SNAPSHOT_SOURCE, _SNAPSHOT_BLOB, "fe153e8") == []
+    # A CRLF checkout of the same snapshot is the same git blob.
+    crlf = _SNAPSHOT.replace(b"\n", b"\r\n")
+    assert _workflow_snapshot_provenance_errors(crlf, _SNAPSHOT_SOURCE, _SNAPSHOT_BLOB, "fe153e8") == []
+
+
+@pytest.mark.parametrize(
+    ("data", "source", "pin", "needle"),
+    [
+        # Snapshot edited by one byte: bytes no longer match the pinned blob.
+        (_SNAPSHOT.replace(b"push", b"pull"), _SNAPSHOT_SOURCE, _SNAPSHOT_BLOB, "consuming test pins"),
+        # Consuming test re-pinned to another blob while PROVENANCE.md still cites the old one.
+        (_SNAPSHOT, _SNAPSHOT_SOURCE, "0" * 40, "consuming test pins"),
+        # PROVENANCE.md cites a different blob than the one pinned.
+        (_SNAPSHOT, _SNAPSHOT_SOURCE.replace(_SNAPSHOT_BLOB, "f" * 40), _SNAPSHOT_BLOB, "does not cite the pinned git blob"),
+        # Pin only appears as a prefix of a longer token, not as the cited blob.
+        (_SNAPSHOT, f"commit `fe153e8` .github/workflows/ci.yml blob `{_SNAPSHOT_BLOB}0`", _SNAPSHOT_BLOB,
+         "does not cite the pinned git blob"),
+        # Wrong commit / wrong workflow file cited.
+        (_SNAPSHOT, _SNAPSHOT_SOURCE.replace("`fe153e8`", "`abc1234`"), _SNAPSHOT_BLOB, "does not cite `fe153e8`"),
+        (_SNAPSHOT, _SNAPSHOT_SOURCE.replace("ci.yml", "release.yml"), _SNAPSHOT_BLOB, "does not cite `fe153e8`"),
+    ],
+    ids=["edited-bytes", "repinned-test", "stale-provenance-blob", "blob-prefix-only", "wrong-commit", "wrong-file"],
+)
+def test_workflow_snapshot_provenance_rejects_drift(data: bytes, source: str, pin: str, needle: str) -> None:
+    errors = _workflow_snapshot_provenance_errors(data, source, pin, "fe153e8")
+    assert any(needle in e for e in errors), errors
 
 
 # Exact per-job GITHUB_TOKEN scopes allowed above the read-only baseline (Issue #36).
@@ -271,6 +512,146 @@ def test_permission_gate_accepts_current_workflow_and_flags_stale_or_top_level_d
 
     elevated_top = dict(data, permissions={"contents": "read", "actions": "read"})
     assert any("top-level" in v for v in _workflow_permission_violations("release.yml", elevated_top, allow))
+
+
+# Third-party actions executing inside a job that holds write scopes must be pinned to a reviewed
+# full commit SHA: a movable tag can be repointed to new code that inherits the write token.
+# First-party ``actions/*`` (GitHub-owned, same trust domain as the runner) and local ``./``
+# actions stay out of scope. The trailing ``# vX.Y.Z`` comment names the reviewed release so
+# Dependabot keeps proposing bumps against the pin.
+SHA_PINNED_WRITE_JOBS: dict[str, tuple[str, ...]] = {
+    "nightly.yml": ("ratchet-propose",),
+}
+_FULL_SHA_USES = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+# Node 24 actions (peter-evans/create-pull-request v8+) require Actions Runner >= 2.327.1 on
+# self-hosted runners; GitHub-hosted images always ship a current runner, so these write jobs
+# must stay on GitHub-hosted labels unless a self-hosted runner version is verified first.
+_GITHUB_HOSTED_LABEL = re.compile(r"^(ubuntu|windows|macos)-(latest|\d[\w.-]*)$")
+
+
+def _write_job_supply_chain_violations(
+    wf_name: str, data: dict, raw_text: str, job_ids: tuple[str, ...]
+) -> list[str]:
+    """Return every unpinned third-party action / non-GitHub-hosted runner in the listed write jobs."""
+    violations: list[str] = []
+    jobs = data.get("jobs") or {}
+    for job_id in job_ids:
+        cfg = jobs.get(job_id)
+        if cfg is None:
+            violations.append(f"{wf_name}:{job_id} is listed as a SHA-pinned write job but no longer exists")
+            continue
+        runs_on = cfg.get("runs-on")
+        labels = runs_on if isinstance(runs_on, list) else [runs_on]
+        if not labels or not all(isinstance(lb, str) and _GITHUB_HOSTED_LABEL.match(lb) for lb in labels):
+            violations.append(
+                f"{wf_name}:{job_id} runs-on {runs_on!r} is not a GitHub-hosted image "
+                "(a self-hosted runner must be verified >= 2.327.1 for Node 24 actions first)"
+            )
+        for step in cfg.get("steps") or []:
+            uses = str(step.get("uses") or "")
+            if not uses or uses.startswith(("actions/", "./")):
+                continue
+            if not _FULL_SHA_USES.match(uses):
+                violations.append(f"{wf_name}:{job_id} uses {uses} not pinned to a full 40-hex commit SHA")
+            elif not re.search(rf"uses:[ \t]*{re.escape(uses)}[ \t]+#[ \t]*v\d+\.\d+\.\d+\b", raw_text):
+                violations.append(f"{wf_name}:{job_id} uses {uses} lacks a '# vX.Y.Z' reviewed-release comment")
+    return violations
+
+
+def _nightly_workflow() -> tuple[dict, str]:
+    raw = (REPO_ROOT / ".github" / "workflows" / "nightly.yml").read_text(encoding="utf-8")
+    return yaml.safe_load(raw), raw
+
+
+def test_write_jobs_pin_third_party_actions_to_reviewed_sha_on_github_hosted_runners() -> None:
+    wf_dir = REPO_ROOT / ".github" / "workflows"
+    violations: list[str] = []
+    for wf_name, job_ids in SHA_PINNED_WRITE_JOBS.items():
+        raw = (wf_dir / wf_name).read_text(encoding="utf-8")
+        violations.extend(_write_job_supply_chain_violations(wf_name, yaml.safe_load(raw), raw, job_ids))
+    assert not violations, "\n".join(violations)
+    # Every pinned job must hold write scopes per the least-privilege allowlist (no dead entries).
+    for wf_name, job_ids in SHA_PINNED_WRITE_JOBS.items():
+        for job_id in job_ids:
+            scopes = ALLOWED_ELEVATED_JOB_PERMISSIONS[wf_name][job_id]
+            assert "write" in scopes.values(), f"{wf_name}:{job_id} holds no write scope: {scopes}"
+    _, nightly_raw = _nightly_workflow()
+    assert re.search(r"uses: peter-evans/create-pull-request@[0-9a-f]{40} # v8\.\d+\.\d+\n", nightly_raw)
+
+
+_CPR_STEP = "Open baseline ratchet PR (never auto-merged)"
+
+
+def _with_cpr_uses(data: dict, raw: str, new_ref: str, comment: str | None) -> tuple[dict, str]:
+    data = copy.deepcopy(data)
+    step = next(st for st in data["jobs"]["ratchet-propose"]["steps"] if st.get("name") == _CPR_STEP)
+    old = step["uses"]
+    step["uses"] = new_ref
+    line = re.search(rf"uses: {re.escape(old)}[^\n]*", raw)
+    assert line, old
+    new_line = f"uses: {new_ref}" + (f" # {comment}" if comment else "")
+    return data, raw[: line.start()] + new_line + raw[line.end():]
+
+
+@pytest.mark.parametrize(
+    ("new_ref", "comment", "needle"),
+    [
+        ("peter-evans/create-pull-request@v8", None, "not pinned to a full 40-hex commit SHA"),
+        ("peter-evans/create-pull-request@v8.1.5", None, "not pinned to a full 40-hex commit SHA"),
+        ("peter-evans/create-pull-request@e5b5aa8", "v8.1.5", "not pinned to a full 40-hex commit SHA"),
+        ("peter-evans/create-pull-request@main", None, "not pinned to a full 40-hex commit SHA"),
+        (
+            "peter-evans/create-pull-request@E5B5AA8E18F676760A46CA8F5678522165749F77",
+            "v8.1.5",
+            "not pinned to a full 40-hex commit SHA",
+        ),
+        (
+            "peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77",
+            None,
+            "reviewed-release comment",
+        ),
+        (
+            "peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77",
+            "v8",
+            "reviewed-release comment",
+        ),
+    ],
+)
+def test_write_job_supply_chain_gate_rejects_movable_or_unlabelled_refs(
+    new_ref: str, comment: str | None, needle: str
+) -> None:
+    data, raw = _with_cpr_uses(*_nightly_workflow(), new_ref, comment)
+    violations = _write_job_supply_chain_violations("nightly.yml", data, raw, ("ratchet-propose",))
+    assert any("ratchet-propose" in v and needle in v for v in violations), violations
+
+
+@pytest.mark.parametrize(
+    "runs_on",
+    [["self-hosted", "linux"], "self-hosted", "hark/8c16g", "${{ matrix.os }}", None],
+)
+def test_write_job_supply_chain_gate_rejects_unverified_runners(runs_on) -> None:
+    data, raw = _nightly_workflow()
+    data["jobs"]["ratchet-propose"]["runs-on"] = runs_on
+    violations = _write_job_supply_chain_violations("nightly.yml", data, raw, ("ratchet-propose",))
+    assert any("not a GitHub-hosted image" in v for v in violations), violations
+
+
+def test_write_job_supply_chain_gate_accepts_reviewed_pins_and_flags_stale_jobs() -> None:
+    data, raw = _nightly_workflow()
+    assert _write_job_supply_chain_violations("nightly.yml", data, raw, ("ratchet-propose",)) == []
+    # Another reviewed full-SHA pin with its release comment is accepted on an allowed hosted label.
+    pinned, pinned_raw = _with_cpr_uses(
+        data, raw, "peter-evans/create-pull-request@98357b18bf14b5342f975ff684046ec3b2a07725", "v8.0.0"
+    )
+    pinned["jobs"]["ratchet-propose"]["runs-on"] = ["ubuntu-24.04"]
+    assert _write_job_supply_chain_violations("nightly.yml", pinned, pinned_raw, ("ratchet-propose",)) == []
+    # First-party actions/* on major tags stay out of scope.
+    assert any(
+        str(st.get("uses", "")).startswith("actions/checkout@v") for st in data["jobs"]["ratchet-propose"]["steps"]
+    )
+    assert any(
+        "no longer exists" in v for v in _write_job_supply_chain_violations("nightly.yml", data, raw, ("gone-job",))
+    )
 
 
 def test_win7_target_synced_across_all_installers_and_sync_versions(tmp_path: Path) -> None:

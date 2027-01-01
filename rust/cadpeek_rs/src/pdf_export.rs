@@ -87,11 +87,9 @@ pub struct PdfPageInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_glyphs: Option<MissingGlyphsReport>,
     #[serde(skip)]
+    block_skips: crate::rich_ir::BlockSkips,
+    #[serde(skip)]
     linetype_rep_limits: crate::rich_ir::linetype::RepLimitHits,
-    #[serde(skip)]
-    pub(crate) cycle_refs_count: usize,
-    #[serde(skip)]
-    pub(crate) depth_truncated_count: usize,
     #[serde(skip)]
     hatch_limits: crate::rich_ir::HatchLimits,
     #[serde(skip)]
@@ -2014,9 +2012,8 @@ fn render_prepared_into_pdf_doc(
         drawn_primitives: drawn,
         text_drawn,
         missing_glyphs,
+        block_skips: ir.block_skips(),
         linetype_rep_limits: ir.linetype_rep_limits,
-        cycle_refs_count: ir.cycle_refs_count,
-        depth_truncated_count: ir.depth_truncated_count,
         hatch_limits: ir.hatch_limits,
         vp_mm_per_pt,
         invalid_lineage: ir.unsupported_kinds.contains(&"INVALID_ENTITY_LINEAGE"),
@@ -2102,6 +2099,16 @@ fn new_pdf_document(path: &Path) -> Document {
     pdf_doc
 }
 
+fn sum_block_skips(pages: &[PdfPageInfo]) -> crate::rich_ir::BlockSkips {
+    let mut total = crate::rich_ir::BlockSkips::default();
+    for p in pages {
+        total.cycles += p.block_skips.cycles;
+        total.depth += p.block_skips.depth;
+        total.unresolved += p.block_skips.unresolved;
+    }
+    total
+}
+
 fn load_pdf_ctb(ctb_path: Option<&str>, degraded_reasons: &mut Vec<String>) -> Option<CtbMap> {
     match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => match crate::ctb::parse_ctb_file_checked(Path::new(p)) {
@@ -2144,8 +2151,6 @@ fn finish_pdf(
         degraded_reasons.push("invalid_entity_lineage".into());
     }
     push_page_geometry_reasons(&pages, &mut degraded_reasons);
-    let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
-    let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
     crate::append_render_doc_degraded_reasons(
         &mut degraded_reasons,
         doc,
@@ -2153,8 +2158,7 @@ fn finish_pdf(
         xref_status,
         shx_dir,
         Some(path),
-        cycle_total,
-        depth_total,
+        sum_block_skips(&pages),
     );
     let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), &pages, pdf_layers, doc, &mut degraded_reasons)?;
     let total_pages = pages.len();
@@ -2536,8 +2540,6 @@ fn finalize_pdf_outcome(
         degraded_reasons.push("invalid_entity_lineage".into());
     }
     push_page_geometry_reasons(&pages, &mut degraded_reasons);
-    let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
-    let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
     crate::append_render_doc_degraded_reasons(
         &mut degraded_reasons,
         &doc,
@@ -2545,8 +2547,7 @@ fn finalize_pdf_outcome(
         &xref_status,
         opts.shx_dir,
         Some(path),
-        cycle_total,
-        depth_total,
+        sum_block_skips(&pages),
     );
     let (size_kb, bytes_opt) = match out_path_opt {
         Some(out_path_str) => {
@@ -2661,6 +2662,9 @@ pub(crate) struct PdfFrameCropsOpts<'a> {
     pub font_path: Option<&'a str>,
     pub ctb_path: Option<&'a str>,
     pub shx_dir: Option<&'a str>,
+    /// Draw the world-coordinate ruler grid on every page, like the single-frame PDF route does
+    /// for `--grid`; combined frame PDFs used to hard-code it off and drop the flag (#1341).
+    pub coord_grid: bool,
 }
 
 /// Export multiple frame bounding boxes from one layout into a multi-page vector PDF.
@@ -2693,6 +2697,7 @@ pub fn export_pdf_frames(
         font_path,
         ctb_path,
         shx_dir: None,
+        coord_grid: false,
     })
     .map_err(String::from)
 }
@@ -2763,7 +2768,7 @@ pub(crate) fn export_pdf_frame_crops(
                 font: font.clone(),
                 font_scan,
                 fallback_fonts: &fallback_fonts,
-                coord_grid: false,
+                coord_grid: opts.coord_grid,
                 revcloud_boxes: &[],
                 layer_filter: None,
                 plot: None,
@@ -2886,8 +2891,7 @@ fn finalize_diff_redline_pdf(
         &xref_status,
         None,
         Some(path),
-        info.cycle_refs_count,
-        info.depth_truncated_count,
+        info.block_skips,
     );
     info.linetype_rep_limits.append_reason(&mut degraded_reasons);
     if info.invalid_lineage {
@@ -3142,6 +3146,14 @@ mod tests {
         ));
         let mut dashed = poly.clone();
         dashed.common.linetype = "DASHED".into();
+        let (_, vector, indices) = build(dashed.clone());
+        assert!(indices.is_empty());
+        // PLINEGEN off: the arc and the line each start their own pattern (#1243).
+        assert!(matches!(vector.as_slice(), [
+            RichPrimitive::StrokePolyline { force_solid: false, closed: false, .. },
+            RichPrimitive::StrokePolyline { force_solid: false, closed: false, .. },
+        ]));
+        dashed.plinegen = true;
         let (_, vector, indices) = build(dashed);
         assert!(indices.is_empty());
         assert!(matches!(vector.as_slice(), [RichPrimitive::StrokePolyline { force_solid: false, .. }]));

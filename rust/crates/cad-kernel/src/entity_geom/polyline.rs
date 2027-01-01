@@ -437,6 +437,26 @@ pub fn sample_planar_bulge_world(spec: &PlanarPolylineSpec, px_scale: f64) -> Ve
     points
 }
 
+/// [`sample_planar_bulge_world`] split at the stored vertices: one run of samples per segment,
+/// in drawing order, the closing segment of a closed polyline last. Each run starts on its own
+/// vertex and ends on the next, a bulge arc sampled exactly as the whole-polyline walk samples
+/// it, so the runs join into the same points.
+pub fn sample_planar_bulge_world_segments(spec: &PlanarPolylineSpec, px_scale: f64) -> Vec<Vec<[f64; 2]>> {
+    let vertices = &spec.raw_vertices;
+    let count = if spec.closed { vertices.len() } else { vertices.len().saturating_sub(1) };
+    (0..count)
+        .map(|i| {
+            let (end, _) = vertices[(i + 1) % vertices.len()];
+            let segment = PlanarPolylineSpec {
+                raw_vertices: vec![vertices[i], (end, 0.0)],
+                closed: false,
+                plane: spec.plane,
+            };
+            sample_planar_bulge_world(&segment, px_scale)
+        })
+        .collect()
+}
+
 /// Extract canonical 2D projected `POLYLINE3D` geometry under `world`.
 pub fn extract_polyline3d(p3: &Polyline3D, world: &Mat4) -> Option<ExtractedPolyline> {
     if p3.vertices.len() < 2 {
@@ -536,6 +556,47 @@ mod tests {
         let vertical = line(zero, [0.0, 0.0, 100.0]);
         assert!(is_degenerate_origin_line(&vertical, &placed));
         assert!(!is_degenerate_origin_line(&vertical, &tilted));
+    }
+
+    #[test]
+    fn segment_runs_rejoin_into_the_whole_polyline_samples() {
+        let vertex = |x: f64, y: f64, bulge: f64| LwVertex {
+            location: Vector2::new(x, y),
+            bulge,
+            start_width: 0.0,
+            end_width: 0.0,
+            vertex_id: 0,
+        };
+        for closed in [false, true] {
+            let mut lp = LwPolyline::new();
+            lp.normal = Vector3::new(0.0, 0.0, -1.0);
+            lp.is_closed = closed;
+            lp.vertices = vec![
+                vertex(0.0, 0.0, 0.0),
+                vertex(8.0, 0.0, 0.5),
+                vertex(8.0, 8.0, -1.0),
+                vertex(16.0, 8.0, 0.3),
+            ];
+            let spec = extract_lwpolyline_plane(&lp, &Mat4::IDENTITY).expect("valid lwpoly");
+            let runs = sample_planar_bulge_world_segments(&spec, 4.0);
+            assert_eq!(runs.len(), if closed { 4 } else { 3 });
+            let mut joined = runs[0].clone();
+            for (i, run) in runs.iter().enumerate() {
+                let (start, _) = spec.raw_vertices[i];
+                let (end, _) = spec.raw_vertices[(i + 1) % spec.raw_vertices.len()];
+                let place = |(x, y): (f64, f64)| {
+                    let (wx, wy) = spec.plane.apply_xy(x, y);
+                    [wx, wy]
+                };
+                assert_eq!(run.first(), Some(&place(start)));
+                assert_eq!(run.last(), Some(&place(end)));
+                if i > 0 {
+                    assert_eq!(joined.last(), run.first());
+                    joined.extend_from_slice(&run[1..]);
+                }
+            }
+            assert_eq!(joined, sample_planar_bulge_world(&spec, 4.0));
+        }
     }
 
     #[test]
