@@ -200,12 +200,16 @@ def test_query_trims_list_layers_like_the_csv_form(plan, instances):
 
 
 def test_render_refusals_match_validate_and_route():
-    """The facade copies two `validate_and_route` texts; a Rust rewording must fail here, not drift."""
+    """The facade copies two `RenderRequest` route-validation texts; a Rust rewording must fail here, not drift.
+
+    Scans the whole `impl RenderRequest` block: `validate_and_route` delegates its checks to helpers
+    such as `resolve_route` (#1341), so slicing one function body would miss them."""
     src = Path(__file__).resolve().parents[1] / "rust" / "cadpeek_rs" / "src" / "command_dispatch.rs"
     if not src.is_file():
         pytest.skip("Rust sources are not shipped with this install")
     text = src.read_text(encoding="utf-8")
-    start = text.index("pub fn validate_and_route(")
-    body = text[start:text.index("\n    }\n", start)]
+    start = text.index("impl<'a> RenderRequest<'a> {")
+    body = text[start:text.index("\n}\n", start)]
+    assert "pub fn validate_and_route(" in body
     for msg in (cadpeek._PLOT_NEEDS_PDF, cadpeek._STB_NEEDS_PLOT):
         assert f'"{msg}"' in body, msg

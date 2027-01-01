@@ -82,9 +82,7 @@ def measure(
     include_nonplot_layers: bool = False, gap_tol: float | None = None,
     include_occluded: bool = False, source: str | None = None,
 ) -> dict[str, Any]:
-    """Compute BOM/length/area stats, closed ``loops=True``, or room takeoff ``rooms=True``.
-
-    ``limit`` (default 200) and ``min_area`` (default 0.0) are loop/room options; ``None`` means not set."""
+    """BOM/length/area stats, closed ``loops=True`` or room takeoff ``rooms=True``; loop/room ``limit`` (200), ``min_area`` (0.0): ``None`` = unset."""
     if rooms:  # every set option goes to the kernel, which refuses what room takeoff cannot use (#1303)
         opts = {k: v for k, v in {"layout": layout, "rooms": True, "no_rotate": not auto_rotate, "layers": _list_layers(layers),
                 "bbox": None if bbox is None else list(bbox), "unit": unit, "scale": scale, "limit": limit,
@@ -96,9 +94,8 @@ def measure(
         if source is not None: raise ValueError("InvalidArgs: source conflicts with loops")
         return _call_json(
             _rust_core.loops_file, str(path), layout=layout, layers=_list_layers(layers), bbox=bbox,
-            min_area=0.0 if min_area is None else min_area, include_vertices=include_vertices,
-            limit=200 if limit is None else limit, auto_rotate=auto_rotate,
-            unit=unit, scale=scale, include_nonplot_layers=include_nonplot_layers, gap_tol=gap_tol, include_occluded=include_occluded,
+            min_area=0.0 if min_area is None else min_area, include_vertices=include_vertices, limit=200 if limit is None else limit,
+            auto_rotate=auto_rotate, unit=unit, scale=scale, include_nonplot_layers=include_nonplot_layers, gap_tol=gap_tol, include_occluded=include_occluded,
         )
     _refuse("measure without loops/rooms", min_area=min_area is not None, include_vertices=not include_vertices, limit=limit is not None)
     return _call_json(
@@ -114,9 +111,7 @@ def render(
     ctb_path: str | None = None, coord_grid: bool = False, plot: bool = False,
     stb_layers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Render a drawing to PNG/JPG, vector PDF (``.pdf``), or vector SVG (``.svg``).
-
-    ``max_px`` (980 raster, 1600 SVG) and ``max_kb`` (98, raster only) default when ``None``."""
+    """Render to PNG/JPG, vector PDF (``.pdf``) or SVG (``.svg``); ``None`` = default ``max_px`` (980, SVG 1600) / ``max_kb`` (98, raster only)."""
     suffix = Path(out_path).suffix.lower()
     if suffix != ".pdf" and (plot or stb_layers is not None):  # as `RenderRequest::validate_and_route` (#1303)
         raise ValueError("InvalidArgs: " + (_PLOT_NEEDS_PDF if plot else _STB_NEEDS_PLOT))
