@@ -19,6 +19,7 @@ use std::collections::{hash_map::Entry, BTreeSet, HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 const MAX_TEMPLATE_SEGMENTS: usize = 512;
 const MAX_TEMPLATE_CIRCLES: usize = 128;
@@ -190,6 +191,7 @@ pub(crate) struct SceneGeomIndex {
     pub layers: Vec<String>,
     pub seg_tree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
     pub circ_tree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+    circles_by_center: OnceLock<Vec<usize>>,
 }
 
 /// Matching options for [`match_template_from_geoms`] and [`match_symbol_in_scene`].
@@ -370,6 +372,7 @@ impl SceneGeomIndex {
             layers,
             seg_tree,
             circ_tree,
+            circles_by_center: OnceLock::new(),
         }
     }
 
@@ -739,6 +742,11 @@ pub(crate) fn match_bbox_in_index(
     match_template_from_geoms_with_budget(index, sb, tpl_segs, tpl_circs, opts, &budget)
 }
 
+fn center_key(center: [f64; 2]) -> [u64; 2] {
+    // Signed zero denotes the same coordinate in geometric comparisons.
+    center.map(|v| if v == 0.0 { 0 } else { v.to_bits() })
+}
+
 /// Give the coarse grid a complete concentric match before a nearby inner ring
 /// can occupy its cell. The stable score sort will also prefer it on ties.
 fn ring_seed(
@@ -749,16 +757,25 @@ fn ring_seed(
     budget: &MatchWorkBudget,
 ) -> Option<Sim2D> {
     let anchor = template.first()?;
-    let point = AABB::from_corners(center, center);
+    // Overlapping circle bounds can visit every circle at every center. Build
+    // one exact-center index lazily and share it across templates in the scene.
+    let key = center_key(center);
+    let order = index.circles_by_center.get_or_init(|| {
+        let mut ids: Vec<_> = (0..index.circs.len()).collect();
+        ids.sort_unstable_by_key(|&i| center_key(index.circs[i].c));
+        ids
+    });
+    let start = order.partition_point(|&i| center_key(index.circs[i].c) < key);
     let mut radii = Vec::new();
-    for node in index.circ_tree.locate_in_envelope_intersecting(point) {
+    for &i in &order[start..] {
+        let circle = index.circs[i];
+        if circle.c != center {
+            break;
+        }
         if !budget.try_consume(1) {
             return None;
         }
-        let circle = index.circs[node.data];
-        if circle.c == center {
-            radii.push(circle.r);
-        }
+        radii.push(circle.r);
     }
     radii.sort_unstable_by(f64::total_cmp);
     radii.dedup();
@@ -956,7 +973,7 @@ pub(crate) fn match_template_from_geoms_with_budget(
             if s < scale_min || s > scale_max {
                 continue;
             }
-            if rings && seeded.insert(dc.c.map(f64::to_bits)) {
+            if rings && seeded.insert(center_key(dc.c)) {
                 let band = (scale_min, scale_max);
                 if let Some(seed) = ring_seed(index, dc.c, &local_circs, band, budget) {
                     if !propose(seed, true) {
@@ -1479,6 +1496,32 @@ mod tests {
     use super::*;
     use acadrust::entities::{Circle, Line};
     use acadrust::{CadDocument, EntityType, Vector3};
+
+    #[test]
+    fn overlapping_single_circles_do_not_exhaust_the_ring_budget() {
+        let mut doc = CadDocument::new();
+        for x in [0., 300.] {
+            for r in [5., 10.] {
+                let ring = Circle::from_coords(x, 0., 0., r);
+                doc.add_entity(EntityType::Circle(ring)).unwrap();
+            }
+        }
+        // Every bounding box contains all 500 centers, but no two share a center.
+        for i in 0..500 {
+            let x = 100. + f64::from(i) / 100.;
+            let circle = Circle::from_coords(x, 0., 0., 10.);
+            doc.add_entity(EntityType::Circle(circle)).unwrap();
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let result = match_symbol_in_ir(
+            &ir, [-11., -11., 11., 11.], 0.99, false, false, &[], 0,
+        ).unwrap();
+        assert_eq!(result.total_matches, 2);
+        assert_eq!(result.matches[0].center, [0., 0.]);
+        assert_eq!(result.matches[1].center, [300., 0.]);
+        assert!(!result.truncated);
+    }
 
     #[test]
     fn close_ring_radii_do_not_exhaust_the_budget_before_the_last_copy() {
