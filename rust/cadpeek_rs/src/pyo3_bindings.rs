@@ -494,6 +494,8 @@ fn eval_cad_json(
     allow_external_xrefs: bool,
     max_instructions: Option<usize>,
 ) -> PyResult<String> {
+    // Reject a forked child before touching the lock-backed XREF slot.
+    check_process().map_err(map_err)?;
     // Install both true and false before compute captures the request context.
     // Dropping this guard restores the caller's policy, including on errors.
     let _xrefs = crate::fidelity_ext::enter_allow_external_xrefs(allow_external_xrefs);
