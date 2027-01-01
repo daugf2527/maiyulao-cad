@@ -293,6 +293,58 @@ return { refused: refused, c: blocks.filter((b) => b.name === "C").map((b) => b.
     assert_eq!(got["c"], json!([["line", "dimension"]]));
 }
 
+/// Model objects of a saved DXF from the first drawn to the last: `fill` for the hatch, `late`
+/// for the line on y = 30, `other` for the rest.
+fn drawn(path: &Path) -> Vec<&'static str> {
+    let doc = acadrust::DxfReader::from_file(path).expect("open dxf").read().expect("read dxf");
+    let block = doc.block_records.get("*Model_Space").expect("Model");
+    cad_kernel::sort_order::SortOrderIndex::build(&doc)
+        .ordered_handles(block.handle, &block.entity_handles)
+        .into_iter()
+        .filter_map(|h| doc.get_entity(h))
+        .map(|e| match e {
+            acadrust::EntityType::Hatch(_) => "fill",
+            acadrust::EntityType::Line(l) if l.start.y == 30.0 => "late",
+            _ => "other",
+        })
+        .collect()
+}
+
+#[test]
+fn a_reference_after_an_edit_is_drawn_after_the_plain_objects_written_after_it() {
+    // An associative fill written after an edit is an `add` operation. Operations run after all
+    // objects, so the fill is drawn on top of a plain line written after it, in the session and in
+    // the spec. A `draw_order` operation at the end of the spec puts it back under the line.
+    let ws = workspace();
+    run(
+        ws.path(),
+        r#"
+const build = () => {
+  const d = wall();
+  d.addLine([50, -10], [50, 10], { id: "cut" });
+  const room = d.addRect(0, 20, 40, 20);
+  d.trim("wall", "cut", [80, 0]);
+  d.hatch({ refs: [room] }, { associative: true, pattern: "SOLID", id: "fill" });
+  d.addLine([0, 30], [40, 30]);
+  return d;
+};
+build().save("session.dxf");
+const spec = build().toSpec();
+cad.create(spec, "spec.dxf");
+spec.operations.push({ op: "draw_order", handles: ["fill"], to: "back" });
+cad.create(spec, "back.dxf");
+return true;
+"#,
+    );
+    for file in ["session.dxf", "spec.dxf"] {
+        let order = drawn(&ws.path().join(file));
+        assert_eq!(order.last(), Some(&"fill"), "{file}: {order:?}");
+        assert!(order.contains(&"late"), "{file}: {order:?}");
+    }
+    let order = drawn(&ws.path().join("back.dxf"));
+    assert_eq!(order.first(), Some(&"fill"), "back.dxf: {order:?}");
+}
+
 /// DIMTXT and DIMCEN of the Standard style of a saved DXF.
 fn standard_sizes(path: &Path) -> (f64, f64) {
     let doc = acadrust::DxfReader::from_file(path).expect("open dxf").read().expect("read dxf");

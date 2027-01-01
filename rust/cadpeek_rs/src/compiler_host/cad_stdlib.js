@@ -873,8 +873,9 @@ class Drawing {
     // Edits run as operations after all queued objects. An object that reads others and comes
     // after an edit goes in the operations too, so it sees the geometry the script has made by
     // then: a dimension of a trimmed wall measures the trimmed wall, and the product of a mirror
-    // can be measured by its id. A collector (a block builder, a single add) keeps no edits, so
-    // its objects always stay with its entities.
+    // can be measured by its id. Like the edits, such an object is drawn after every plain
+    // object, also one written after it: a solid fill here covers a later line. A collector (a
+    // block builder, a single add) keeps no edits, so its objects always stay with its entities.
     if (!this._collector && this._editsQueued && __readsOtherObjects(ent)) {
       this._assertUsable();
       this._queueOp(Object.assign({ op: "add" }, ent));
