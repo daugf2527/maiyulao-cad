@@ -115,12 +115,8 @@ def render(
     suffix = Path(out_path).suffix.lower()
     if suffix != ".pdf" and (plot or stb_layers is not None):  # as `RenderRequest::validate_and_route` (#1303)
         raise ValueError("InvalidArgs: " + (_PLOT_NEEDS_PDF if plot else _STB_NEEDS_PLOT))
-    if max_kb is not None and suffix in (".pdf", ".svg"):
-        # Same rule, text and order as `refuse_unused_max_kb` after route checks (PNG is refused in Rust, #1643).
-        raise ValueError(
-            f"InvalidArgs: max_kb only applies to JPEG output; {suffix} output does not use it, "
-            "so omit max_kb or render a .jpg"
-        )
+    if max_kb is not None and suffix in (".pdf", ".svg"):  # `refuse_unused_max_kb` text, after route checks; PNG refused in Rust (#1643)
+        raise ValueError(f"InvalidArgs: max_kb only applies to JPEG output; {suffix} output does not use it, so omit max_kb or render a .jpg")
     if suffix == ".pdf":
         _refuse(".pdf render", max_px=max_px is not None)
         return _call_json(
@@ -136,8 +132,7 @@ def render(
         )
     return _call_json(
         _rust_core.render_file, str(path), str(out_path), layout=layout, auto_rotate=auto_rotate,
-        theme=theme, bbox=bbox, max_px=980 if max_px is None else max_px, max_kb=max_kb,
-        font_path=font_path, ctb_path=ctb_path, coord_grid=coord_grid,
+        theme=theme, bbox=bbox, max_px=980 if max_px is None else max_px, max_kb=max_kb, font_path=font_path, ctb_path=ctb_path, coord_grid=coord_grid,
     )
 
 def audit(path: str | Path, *, layout: str = "auto", auto_rotate: bool = True, gap_tol: float | None = None, spec: bool = False) -> dict[str, Any]:
