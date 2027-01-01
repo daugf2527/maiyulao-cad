@@ -1766,7 +1766,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-scene-ir/src/scene_ir/spline_nodes/line_contacts.rs", "line_contacts"): 528,
     ("rust/crates/cad-scene-ir/src/scene_ir/spline_nodes/line_contacts.rs", "prepare"): 177,
     ("rust/crates/cad-scene-ir/src/scene_ir/stitch.rs", "stitch_with_budget"): 453,
-    ("rust/crates/cad-scene-ir/src/scene_ir/wipeout.rs", "apply_wipeout_occlusion"): 289,
     ("rust/crates/cad-scene-ir/src/text_stitch.rs", "collect_stitched_with"): 224,
     ("rust/crates/cad-sidecar/src/accore_bridge.rs", "build_accore_invocation"): 185,
     ("rust/crates/cad-sidecar/src/stroke_ocr.rs", "detect_exploded_stroke_text"): 292,

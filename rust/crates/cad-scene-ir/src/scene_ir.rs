@@ -1480,6 +1480,7 @@ fn build_scene_with_diagnostics(
     };
     let active_prep = std::cell::Cell::new(0usize);
     let clip_depth = std::cell::Cell::new(0usize);
+    let mut view_inputs = model_vp_cache::ViewInputGates::default();
 
     if is_model {
         let mut walker =
@@ -1511,6 +1512,7 @@ fn build_scene_with_diagnostics(
             true,
             false,
         );
+        sink.view_inputs = Some(&mut view_inputs);
         let outcome = walker.walk_entities(
             doc,
             Handle::NULL,
@@ -1929,6 +1931,7 @@ fn build_scene_with_diagnostics(
         missing_xrefs_count,
         missing_xref_blocks,
         unresolved_blocks,
+        view_inputs,
         xref_issues,
         spline_errors,
         omitted_regions,
