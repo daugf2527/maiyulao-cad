@@ -88,7 +88,8 @@ def eval_tier1_sdb(bin_path: str, sdb_dir: Path) -> dict[str, Any]:
             _, rm, _, _ = run_cli(bin_path, ["measure", str(pdf_path), "--rooms", "--json"], timeout=30)
             rooms_data = rm or {}
         if ok and not is_raster and has_syms:
-            _, sy, _, _ = run_cli(bin_path, ["measure", str(pdf_path), "--symbols", "--json"], timeout=30)
+            # Room counts inspect every instance center, including those past the default page.
+            _, sy, _, _ = run_cli(bin_path, ["measure", str(pdf_path), "--symbols", "--limit", "0", "--json"], timeout=30)
             syms_data = sy or {}
         sheet_status[s] = {
             "rc": rc_i,
