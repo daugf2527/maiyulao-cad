@@ -289,6 +289,7 @@ impl SpatialOrderIndex {
 /// Built once per PaperSpace layout in O(N) arithmetic (zero `i_overlay`, zero font decoding)
 /// and shared read-only across all viewports in both `scene_ir` and `rich_ir`.
 pub struct ModelBBoxIndex {
+    attribute_visibility: i16,
     block_bounds: HashMap<String, BlockBoundsEntry>,
 }
 
@@ -319,7 +320,10 @@ impl ModelBBoxIndex {
                 );
             }
         }
-        Self { block_bounds: memo }
+        Self {
+            block_bounds: memo,
+            attribute_visibility: doc.header.attribute_visibility,
+        }
     }
 
     /// Return conservative bounds, sub-pixel safety, and leaf count for a named block definition.
@@ -338,7 +342,7 @@ impl ModelBBoxIndex {
             let has_visible_attr = ins
                 .attributes
                 .iter()
-                .any(|a| !a.flags.invisible && !a.common.invisible);
+                .any(|a| cad_kernel::attrib_display_visible(a, self.attribute_visibility));
             if has_visible_attr {
                 return false;
             }
@@ -518,10 +522,11 @@ fn compute_block_bounds_rec(
             continue;
         }
         // Globally hidden non-"0" layers are invisible in EVERY viewport regardless of VPFROZEN.
+        // An insert on a layer that is off still shows its children on visible layers (#1452).
         if !cc.layer.is_empty() && cc.layer != "0" {
-            if cad_kernel::layer_table::get_ascii_ci(layer_states, &cc.layer)
-                .is_some_and(|ls| !ls.visible)
-            {
+            if cad_kernel::layer_table::get_ascii_ci(layer_states, &cc.layer).is_some_and(|ls| {
+                !ls.visible && (as_insert(child).is_none() || cad_kernel::expander::layer_blocks_container(ls))
+            }) {
                 continue;
             }
         }
@@ -551,7 +556,7 @@ fn compute_block_bounds_rec(
             let has_visible_attr = sub_ins
                 .attributes
                 .iter()
-                .any(|a| !a.flags.invisible && !a.common.invisible);
+                .any(|a| cad_kernel::attrib_display_visible(a, doc.header.attribute_visibility));
             if has_visible_attr {
                 subpixel_safe = false;
             }
@@ -701,7 +706,7 @@ fn transform_insert_conservative(
     }
     // Attached ATTRIB entities live in parent coordinates and may lie outside the block body.
     for att in &ins.attributes {
-        if att.flags.invisible || att.common.invisible {
+        if !cad_kernel::attrib_display_visible(att, doc.header.attribute_visibility) {
             continue;
         }
         if att.common.xdictionary_handle.is_some() {
@@ -807,41 +812,71 @@ where
     }
 }
 
+struct AttributeTextBoundsInput {
+    insertion: acadrust::types::Vector3,
+    alignment: acadrust::types::Vector3,
+    normal: acadrust::types::Vector3,
+    h_align: acadrust::entities::HorizontalAlignment,
+    v_align: acadrust::entities::VerticalAlignment,
+    height: f64,
+    width_factor: f64,
+    text_len: usize,
+}
+
 fn conservative_attrib_bounds(
     att: &acadrust::entities::AttributeEntity,
     mat: &Mat4,
 ) -> ConservativeBounds {
-    if !att.height.is_finite() || !att.width_factor.is_finite() {
+    conservative_attribute_text_bounds(
+        &AttributeTextBoundsInput {
+            insertion: att.insertion_point,
+            alignment: att.alignment_point,
+            normal: att.normal,
+            h_align: att.horizontal_alignment,
+            v_align: att.vertical_alignment,
+            height: att.height,
+            width_factor: att.width_factor,
+            text_len: att.value.len(),
+        },
+        mat,
+    )
+}
+
+/// Conservative cull box of an ATTRIB or ATTDEF: the insertion point (plus the alignment
+/// point whenever DXF groups 72/74 make it meaningful) grown by a generous glyph run.
+/// The alignment point is the anchor of every justified attribute and the far end of an
+/// Aligned/Fit one, and an explicit origin is as real as any other value, so it is included
+/// when `h_align != Left || v_align != Baseline` and all coordinates are finite (#1233).
+/// Left/baseline attributes ignore group 11 (often left at `(0, 0)`), avoiding stretched bounds.
+fn conservative_attribute_text_bounds(
+    input: &AttributeTextBoundsInput,
+    mat: &Mat4,
+) -> ConservativeBounds {
+    if !input.height.is_finite() || !input.width_factor.is_finite() {
         return ConservativeBounds::Unbounded;
     }
-    let ocs = mat.mul(&Mat4::from_ocs_arbitrary_axis(att.normal));
+    let ocs = mat.mul(&Mat4::from_ocs_arbitrary_axis(input.normal));
     let (sx, sy) = mat_xy_l1_norms(&ocs);
     let mut bb: Option<[f64; 4]> = None;
-    let (ix, iy) = ocs.apply_xyz_xy(
-        att.insertion_point.x,
-        att.insertion_point.y,
-        att.insertion_point.z,
-    );
+    let (ix, iy) = ocs.apply_xyz_xy(input.insertion.x, input.insertion.y, input.insertion.z);
     if !extend_bb(&mut bb, ix, iy) {
         return ConservativeBounds::Unbounded;
     }
-    if att.alignment_point.x.is_finite()
-        && att.alignment_point.y.is_finite()
-        && att.alignment_point.z.is_finite()
-        && (att.alignment_point.x.abs() > 1e-9 || att.alignment_point.y.abs() > 1e-9)
+    let has_alignment = input.h_align != acadrust::entities::HorizontalAlignment::Left
+        || input.v_align != acadrust::entities::VerticalAlignment::Baseline;
+    if has_alignment
+        && input.alignment.x.is_finite()
+        && input.alignment.y.is_finite()
+        && input.alignment.z.is_finite()
     {
-        let (ax, ay) = ocs.apply_xyz_xy(
-            att.alignment_point.x,
-            att.alignment_point.y,
-            att.alignment_point.z,
-        );
+        let (ax, ay) = ocs.apply_xyz_xy(input.alignment.x, input.alignment.y, input.alignment.z);
         if !extend_bb(&mut bb, ax, ay) {
             return ConservativeBounds::Unbounded;
         }
     }
-    let h = att.height.abs();
-    let max_chars = att.value.len().max(1) as f64;
-    let span = max_chars * h * att.width_factor.abs().max(1.0) * 2.5 + h * 4.0;
+    let h = input.height.abs();
+    let max_chars = input.text_len.max(1) as f64;
+    let span = max_chars * h * input.width_factor.abs().max(1.0) * 2.5 + h * 4.0;
     let Some([x0, y0, x1, y1]) = bb else {
         return ConservativeBounds::Empty;
     };
@@ -1026,16 +1061,10 @@ fn conservative_leaf_bounds(entity: &EntityType, mat: &Mat4) -> ConservativeBoun
             if !extend_bb(&mut bb, ix, iy) {
                 return ConservativeBounds::Unbounded;
             }
-            if let Some(ap) = t.alignment_point {
-                if ap.x.is_finite()
-                    && ap.y.is_finite()
-                    && ap.z.is_finite()
-                    && (ap.x.abs() > 1e-9 || ap.y.abs() > 1e-9)
-                {
-                    let (ax, ay) = ocs.apply_xyz_xy(ap.x, ap.y, ap.z);
-                    if !extend_bb(&mut bb, ax, ay) {
-                        return ConservativeBounds::Unbounded;
-                    }
+            if let Some(ap) = crate::text_decode::text_alignment_point(t) {
+                let (ax, ay) = ocs.apply_xyz_xy(ap.x, ap.y, ap.z);
+                if !extend_bb(&mut bb, ax, ay) {
+                    return ConservativeBounds::Unbounded;
                 }
             }
             let h = t.height.abs();
@@ -1086,29 +1115,21 @@ fn conservative_leaf_bounds(entity: &EntityType, mat: &Mat4) -> ConservativeBoun
             }
         }
         EntityType::AttributeEntity(att) => conservative_attrib_bounds(att, mat),
-        EntityType::AttributeDefinition(def) => {
-            if !def.height.is_finite() || !def.width_factor.is_finite() {
-                return ConservativeBounds::Unbounded;
-            }
-            let ocs = mat.mul(&Mat4::from_ocs_arbitrary_axis(def.normal));
-            let (ix, iy) = ocs.apply_xyz_xy(
-                def.insertion_point.x,
-                def.insertion_point.y,
-                def.insertion_point.z,
-            );
-            let (sx, sy) = mat_xy_l1_norms(&ocs);
-            let h = def.height.abs();
-            let max_chars = def.default_value.len().max(def.tag.len()).max(1) as f64;
-            let span = max_chars * h * def.width_factor.abs().max(1.0) * 2.5 + h * 4.0;
-            let rx = span * sx;
-            let ry = span * sy;
-            let out = [ix - rx, iy - ry, ix + rx, iy + ry];
-            if out.iter().all(|v| v.is_finite()) {
-                ConservativeBounds::Finite(out)
-            } else {
-                ConservativeBounds::Unbounded
-            }
-        }
+        // Render draws a justified ATTDEF at its alignment point, so cull with both points
+        // whenever groups 72/74 make the alignment point meaningful.
+        EntityType::AttributeDefinition(def) => conservative_attribute_text_bounds(
+            &AttributeTextBoundsInput {
+                insertion: def.insertion_point,
+                alignment: def.alignment_point,
+                normal: def.normal,
+                h_align: def.horizontal_alignment,
+                v_align: def.vertical_alignment,
+                height: def.height,
+                width_factor: def.width_factor,
+                text_len: def.default_value.len().max(def.tag.len()),
+            },
+            mat,
+        ),
         // All other entity types (Spline, Dimension, MultiLeader, Table, Ray, XLine, Wipeout,
         // Helix, Solid3D, Region, Surface, Body, MLine, Tolerance, Shape, RasterImage, Ole2Frame,
         // Underlay, Unknown/Proxy) stay Unbounded so they are NEVER falsely pruned.
@@ -1230,6 +1251,25 @@ fn canonical_f64_bits(v: f64) -> u64 {
     }
 }
 
+/// Decompose a projected INSERT cell matrix into the `(scale_x, scale_y, rotation_deg)`
+/// that replays it as `R(rotation) * diag(scale_x, scale_y)`. A reflection is carried by a
+/// negative `scale_x`, so its sign is undone on the first column before reading the angle.
+///
+/// The angle is canonical in `(-180, 180]`: a signed-zero `atan2` operand (e.g. `-c` of a
+/// mirrored, unrotated insert) must not export as `-0.0` or `-180.0`.
+#[inline]
+fn instance_scale_rotation(m: &SceneMat2D) -> (f64, f64, f64) {
+    let sx = m.a.hypot(m.c);
+    let sy = m.b.hypot(m.d);
+    let (signed_sx, rotation) = if m.is_mirrored() {
+        (-sx, (-m.c).atan2(-m.a))
+    } else {
+        (sx, m.rotation_rad())
+    };
+    let deg = rotation.to_degrees() + 0.0;
+    (signed_sx, sy, if deg == -180.0 { 180.0 } else { deg })
+}
+
 #[inline]
 fn is_axis_aligned_positive_planar(vp_mat: &Mat4) -> bool {
     let a = vp_mat.0[0];
@@ -1294,6 +1334,111 @@ pub struct CachedViewportModelSnapshot {
     /// True when uniform positive scaling `s != 1.0` + translation is also 100% exact
     /// (`!has_spline_map && !has_dimension && !has_exploded`).
     pub can_uniform_scale_exact: bool,
+    /// Reference diagnostics of the group walk, replayed once per materializing viewport.
+    pub(super) walk_diagnostics: WalkDiagnostics,
+}
+
+/// Reference diagnostics one `*Model_Space` walk adds to [`BuildCtx`]: traversal limits
+/// (depth, cycles, budgets), missing block definitions and unresolved XREFs.
+///
+/// A shared-signature snapshot is expanded once per group but stands for every member viewport,
+/// and a member whose materialization fails walks again on its own. Counting at walk time would
+/// count the group once when every member reuses the snapshot and twice for a member that falls
+/// back. The group walk therefore detaches these counters, and every viewport that materializes
+/// the snapshot replays them, so each viewport contributes exactly one walk, as in the unshared
+/// path and in Rich IR.
+///
+/// Replay is exact for missing definitions, block cycles and unresolved XREFs: each makes the
+/// conservative bounds of every enclosing INSERT `Unbounded` (`compute_block_bounds_rec`), so the
+/// union-box cull of the group walk and the single-box cull of a member walk reach the same
+/// references. Depth and budget limits replay from the union walk, which is conservative.
+#[derive(Default)]
+pub(super) struct WalkDiagnostics {
+    truncated: bool,
+    depth_truncated_count: usize,
+    cycle_refs_count: usize,
+    missing_xrefs_count: usize,
+    xref_issues: Vec<XrefIssue>,
+    unresolved_blocks: cad_kernel::expander::UnresolvedBlocks,
+}
+
+impl WalkDiagnostics {
+    /// Take the counters out of `ctx` so the next walk starts from zero; pass the returned
+    /// prior state to [`Self::detach`] right after that walk.
+    pub(super) fn begin(ctx: &mut BuildCtx<'_>) -> Self {
+        Self {
+            truncated: std::mem::take(&mut ctx.truncated),
+            depth_truncated_count: std::mem::take(&mut ctx.depth_truncated_count),
+            cycle_refs_count: std::mem::take(&mut ctx.cycle_refs_count),
+            missing_xrefs_count: std::mem::take(&mut ctx.missing_xrefs_count),
+            xref_issues: std::mem::take(&mut *ctx.xref_issues),
+            unresolved_blocks: std::mem::take(&mut ctx.unresolved_blocks),
+        }
+    }
+
+    /// Restore `saved` into `ctx` and return what the walk since [`Self::begin`] added.
+    pub(super) fn detach(
+        saved: Self,
+        ctx: &mut BuildCtx<'_>,
+        outcome: cad_kernel::expander::WalkOutcome,
+    ) -> Result<Self, crate::CadError> {
+        let mut walked = Self {
+            truncated: std::mem::replace(&mut ctx.truncated, saved.truncated),
+            depth_truncated_count: std::mem::replace(
+                &mut ctx.depth_truncated_count,
+                saved.depth_truncated_count,
+            ),
+            cycle_refs_count: std::mem::replace(&mut ctx.cycle_refs_count, saved.cycle_refs_count),
+            missing_xrefs_count: std::mem::replace(
+                &mut ctx.missing_xrefs_count,
+                saved.missing_xrefs_count,
+            ),
+            xref_issues: std::mem::replace(&mut *ctx.xref_issues, saved.xref_issues),
+            unresolved_blocks: std::mem::replace(
+                &mut ctx.unresolved_blocks,
+                saved.unresolved_blocks,
+            ),
+        };
+        walked.unresolved_blocks.extend(outcome.unresolved_blocks);
+        if outcome.cancelled {
+            crate::cache_version::check_cancelled_typed()?;
+        }
+        Ok(walked)
+    }
+
+    /// Add one viewport's share of the group walk to `ctx`.
+    fn replay(&self, ctx: &mut BuildCtx<'_>) {
+        ctx.truncated |= self.truncated;
+        ctx.depth_truncated_count = ctx
+            .depth_truncated_count
+            .saturating_add(self.depth_truncated_count);
+        ctx.cycle_refs_count = ctx.cycle_refs_count.saturating_add(self.cycle_refs_count);
+        ctx.missing_xrefs_count = ctx.missing_xrefs_count.saturating_add(self.missing_xrefs_count);
+        for issue in &self.xref_issues {
+            if let Some(dst) = ctx.xref_issues.iter_mut().find(|i| {
+                i.source_document_id == issue.source_document_id
+                    && i.block_name == issue.block_name
+                    && i.reason == issue.reason
+            }) {
+                dst.count = dst.count.saturating_add(issue.count);
+            } else {
+                ctx.xref_issues.push(issue.clone());
+            }
+        }
+        ctx.unresolved_blocks.extend(self.unresolved_blocks.clone());
+    }
+}
+
+/// Fold the walker's own counters into `ctx` after a walk whose output is used as-is.
+pub(super) fn finish_walk(
+    ctx: &mut BuildCtx<'_>,
+    outcome: cad_kernel::expander::WalkOutcome,
+) -> Result<(), crate::CadError> {
+    ctx.unresolved_blocks.extend(outcome.unresolved_blocks);
+    if outcome.cancelled {
+        crate::cache_version::check_cancelled_typed()?;
+    }
+    Ok(())
 }
 
 #[inline]
@@ -1398,6 +1543,9 @@ pub fn transform_scene_entity_similarity(
                     p[0] = p[0] * s + tx;
                     p[1] = p[1] * s + ty;
                 }
+                for edge in &mut lp.curve {
+                    edge.scale_shift(s, tx, ty);
+                }
             }
         }
         if let Some(ref mut ml) = ent.multileader {
@@ -1429,8 +1577,10 @@ pub fn transform_scene_entity_similarity(
                 }
             }
             for ah in &mut ml.arrowheads {
-                ah.tip[0] = ah.tip[0] * s + tx;
-                ah.tip[1] = ah.tip[1] * s + ty;
+                for p in [&mut ah.tip, &mut ah.next] {
+                    p[0] = p[0] * s + tx;
+                    p[1] = p[1] * s + ty;
+                }
                 if is_scale {
                     ah.size *= s;
                 }
@@ -1589,6 +1739,7 @@ pub(super) fn try_materialize_from_snapshot(
                     is_dynamic_block: src.is_dynamic_block,
                     layer: src.layer.clone(),
                     space: vp_space.to_string(),
+                    attrib_entries: Arc::clone(&src.attrib_entries),
                 })
             })
             .clone();
@@ -1636,6 +1787,7 @@ pub(super) fn try_materialize_from_snapshot(
             source_application: ole.source_application.clone(),
         });
     }
+    snap.walk_diagnostics.replay(ctx);
     true
 }
 
@@ -1899,15 +2051,12 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             }
         }
 
-        let mut attribs_map: BTreeMap<String, String> = BTreeMap::new();
-        for att in &ins.attributes {
-            let font = resolve_style_font(self.ctx.style_fonts, &att.text_style);
-            let val = self.ctx.decode_ctx.extract_attrib_text(visit.doc, att, font);
-            let tag = att.tag.trim().to_string();
-            if !tag.is_empty() {
-                attribs_map.insert(tag, val);
-            }
-        }
+        let cad_kernel::FoldedAttribs { map: mut attribs_map, entries, .. } =
+            cad_kernel::fold_insert_attribs(ins.attributes.iter().map(|att| {
+                let font = resolve_style_font(self.ctx.style_fonts, &att.text_style);
+                let val = self.ctx.decode_ctx.extract_attrib_text(visit.doc, att, font);
+                cad_kernel::AttribEntry::new(att.tag.as_str(), val, att.common.handle.value())
+            }));
         if ins.attributes.len() >= 2 {
             for (merged_tag, merged_val) in
                 crate::host_merge_legacy_multiline_attribs(&ins.attributes, visit.doc)
@@ -1924,6 +2073,12 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
         } else {
             Arc::new(attribs_map)
         };
+        let attrib_entries: Arc<[cad_kernel::AttribEntry]> = if entries.is_empty() {
+            static EMPTY: OnceLock<Arc<[cad_kernel::AttribEntry]>> = OnceLock::new();
+            Arc::clone(EMPTY.get_or_init(|| Arc::from(Vec::new())))
+        } else {
+            Arc::from(entries)
+        };
         let handle = ins.common.handle.value();
         let (block_name, is_dynamic_block) =
             crate::resolve_effective_block_name_rs(visit.doc, ins);
@@ -1937,6 +2092,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             is_dynamic_block,
             layer: eff_layer.to_string(),
             space: visit.space.to_string(),
+            attrib_entries,
         });
         let next_block_path: Arc<[String]> = self
             .current_block_path()
@@ -2036,10 +2192,8 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
                 Some(cur) => union_box(cur, final_bb),
                 None => final_bb,
             });
-            let sub_mat = SceneMat2D::projected(visit.child_world);
-            let sx = sub_mat.a.hypot(sub_mat.c);
-            let sy = sub_mat.b.hypot(sub_mat.d);
-            let signed_sx = if sub_mat.is_mirrored() { -sx } else { sx };
+            let (signed_sx, sy, rotation_deg) =
+                instance_scale_rotation(&SceneMat2D::projected(visit.child_world));
             self.ctx.block_instances.push(BlockInstanceRow {
                 source_document_id: self.ctx.source_document_id,
                 referenced_document_id: ins_frame.referenced_document_id,
@@ -2049,7 +2203,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
                 y: wy,
                 scale_x: signed_sx,
                 scale_y: sy,
-                rotation_deg: sub_mat.rotation_rad().to_degrees(),
+                rotation_deg,
                 minsert_row: visit.cell.row,
                 minsert_col: visit.cell.col,
                 bbox: final_bb,
@@ -2115,6 +2269,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             handle_hex,
             etype,
         };
+        let invalid_before = self.ctx.invalid_entities_skipped;
         let bounds = self.ctx.visit_leaf_entity(e, leaf, &mut placed_parts);
         self.retain_origin(first, e.common());
         self.ctx.parent_nonplot = prev_nonplot;
@@ -2123,12 +2278,30 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
         self.ctx.current_entity_lineweight_mm = prev_lw;
         self.ctx.current_entity_color = prev_ec;
 
-        if bounds.is_none() && self.ctx.entities.len() == first && crate::cad_trace::is_enabled() {
+        let dropped = bounds.is_none() && self.ctx.entities.len() == first;
+        // A leaf the loader probe calls invalid (NaN/Inf/out-of-range coordinates, radius,
+        // angle or bulge) carries no defined geometry. Count it when its visitor dropped it
+        // without counting, so `invalid_entities_skipped` never reads 0 while such an entity
+        // was silently left out of every length, area and loop total.
+        let invalid_dropped = dropped
+            && self.ctx.invalid_entities_skipped == invalid_before
+            && !cad_kernel::is_insert(e)
+            && crate::text_decode::entity_has_invalid_coords(e);
+        if invalid_dropped {
+            self.ctx.invalid_entities_skipped += 1;
+            self.ctx.invalid_coords_skipped += 1;
+        }
+        if dropped && crate::cad_trace::is_enabled() {
             let reason = match e {
+                _ if invalid_dropped => "invalid_coordinates",
                 EntityType::AttributeDefinition(a) => {
                     attdef_value(a, !block_path.is_empty()).err().unwrap_or("empty_text")
                 }
-                EntityType::AttributeEntity(a) if a.flags.invisible => "attribute_hidden",
+                EntityType::AttributeEntity(a)
+                    if !cad_kernel::attrib_display_visible(a, self.ctx.doc.header.attribute_visibility) =>
+                {
+                    "attribute_hidden"
+                }
                 EntityType::Text(_) | EntityType::MText(_) | EntityType::AttributeEntity(_) => {
                     "empty_text_or_invalid_anchor"
                 }
@@ -2156,7 +2329,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
                 .skipped(handle, dxftype_name(e), visit.space, reason);
         }
 
-        if visit.space == self.ctx.native_space && self.ctx.entities.len() > first {
+        if visit.space == self.ctx.native_space.name && self.ctx.entities.len() > first {
             if let Some(source) = spatial::SpatialSource::capture(
                 e,
                 visit.world_mat,
@@ -2263,6 +2436,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
 pub(super) struct ViewportFinalizeSpec<'a> {
     pub(super) vp: &'a Viewport,
     pub(super) vp_scale: f64,
+    pub(super) model_to_paper: [f64; 16],
     pub(super) vp_box: [f64; 4],
     pub(super) vp_clip_poly: Option<&'a [[f64; 2]]>,
     pub(super) before_len: usize,
@@ -2403,6 +2577,9 @@ pub(super) fn finalize_viewport_suffix(
     });
     if spec.before_len < ctx.entities.len() {
         viewport_rows.push(ViewportRows {
+            masks: effective_vp_clips,
+            rectangular: vp_clip.is_none(),
+            model_to_paper: spec.model_to_paper,
             rows: spec.before_len..ctx.entities.len(),
             handle: spec.vp.common.handle.value(),
             scale: spec.vp_scale,
@@ -2435,11 +2612,16 @@ fn clip_filled_row(ent: &mut SceneEntity, masks: &Vec<&[[f64; 2]]>, inv_vp_scale
         .map(|r| polyline_perimeter(r, true))
         .sum::<f64>()
         * inv_vp_scale;
-    // The stored loops describe the uncut boundary paths; the cut rings replace them.
+    // The cut rings are the resolved fill: shells with their holes and the islands in them,
+    // never overlapping, which even-odd parity (`Normal`) reproduces whatever style the
+    // source was authored with. The packed paths and the loops that replace the uncut
+    // boundary paths carry that one style, so `booleanPolygons()` does not re-solve the
+    // holes of the visible fill with the authored style.
+    let resolved = acadrust::entities::HatchStyleType::Normal;
     if let Some(hatch) = ent.hatch.as_deref_mut() {
-        hatch.boundary_loops = crate::entity_geom::hatch::derived_boundary_loops(&rings);
+        hatch.replace_with_filled_rings(&rings, resolved);
     }
-    let (points, mut paths) = pack_hatch(rings, acadrust::entities::HatchStyleType::Normal);
+    let (points, mut paths) = pack_hatch(rings, resolved);
     paths.traits = traits;
     paths.perimeter = ent.perimeter().map(|_| Err("viewport_clipped"));
     let Some(bounds) = bbox_from_points(&points) else {
@@ -2513,6 +2695,98 @@ mod bounds_3d_tests {
     use acadrust::types::Vector3;
 
     #[test]
+    fn text_at_the_origin_is_not_culled_by_a_distant_insertion_point() {
+        use acadrust::entities::{Text, TextHorizontalAlignment as Align};
+
+        let start = Vector3::new(-1000., 0., 0.);
+        let mut t = Text::with_value("ABC", start).with_height(1.);
+        t.horizontal_alignment = Align::Center;
+        for anchor in [None, Some(Vector3::new(0., 0., 0.))] {
+            t.alignment_point = anchor;
+            let x = anchor.unwrap_or(start).x;
+            let bounds = conservative_leaf_bounds(&EntityType::Text(t.clone()), &Mat4::IDENTITY);
+            assert!(matches!(bounds, ConservativeBounds::Finite([lo, _, hi, _]) if lo <= x && hi >= x));
+            assert_eq!(crate::wcs_view::text_visual_anchor_wcs(&t), [x, 0.]);
+            assert_eq!(crate::text_anchor_ocs(&t), (x, 0.));
+        }
+        t.horizontal_alignment = Align::Fit;
+        assert_eq!(crate::text_anchor_ocs(&t), (-1000., 0.));
+        assert_eq!(crate::wcs_view::text_visual_anchor_wcs(&t), [-500., 0.]);
+    }
+
+    #[test]
+    fn attributes_anchored_at_an_explicit_origin_are_not_culled_1233() {
+        use acadrust::entities::{
+            AttributeDefinition, AttributeEntity, HorizontalAlignment as H, VerticalAlignment as V,
+        };
+
+        let start = Vector3::new(-1000., 0., 0.);
+        let origin = Vector3::new(0., 0., 0.);
+        let covers = |bounds: ConservativeBounds, x: f64| {
+            matches!(bounds, ConservativeBounds::Finite([lo, _, hi, _]) if lo <= x && hi >= x)
+        };
+        for (h, v, anchor_x) in [
+            (H::Center, V::Baseline, 0.),
+            (H::Right, V::Baseline, 0.),
+            (H::Middle, V::Middle, 0.),
+            (H::Left, V::Top, 0.),
+            // Left/baseline has no alignment point: it stays at the insertion point.
+            (H::Left, V::Baseline, -1000.),
+        ] {
+            let mut att = AttributeEntity::default();
+            att.value = "ABC".into();
+            att.height = 1.;
+            att.width_factor = 1.;
+            att.horizontal_alignment = h;
+            att.vertical_alignment = v;
+            att.insertion_point = start;
+            att.alignment_point = origin;
+            assert_eq!(crate::attrib_anchor_xy(&att), (anchor_x, 0.), "{h:?}/{v:?}");
+            let bounds = conservative_leaf_bounds(&EntityType::AttributeEntity(att), &Mat4::IDENTITY);
+            assert!(covers(bounds, anchor_x), "ATTRIB {h:?}/{v:?}: {bounds:?}");
+            assert!(covers(bounds, -1000.), "ATTRIB {h:?}/{v:?}: {bounds:?}");
+            if h == H::Left && v == V::Baseline {
+                assert!(
+                    !covers(bounds, 0.),
+                    "ATTRIB Left/Baseline must not stretch bounds to origin: {bounds:?}"
+                );
+            }
+
+            let mut def = AttributeDefinition::new("TAG".into(), "TAG".into(), "ABC".into());
+            def.height = 1.;
+            def.width_factor = 1.;
+            def.horizontal_alignment = h;
+            def.vertical_alignment = v;
+            def.insertion_point = start;
+            def.alignment_point = origin;
+            let bounds = conservative_leaf_bounds(&EntityType::AttributeDefinition(def), &Mat4::IDENTITY);
+            assert!(covers(bounds, anchor_x), "ATTDEF {h:?}/{v:?}: {bounds:?}");
+            if h == H::Left && v == V::Baseline {
+                assert!(
+                    !covers(bounds, 0.),
+                    "ATTDEF Left/Baseline must not stretch bounds to origin: {bounds:?}"
+                );
+            }
+        }
+
+        // A non-finite alignment point (including z) never widens the box or poisons the anchor.
+        for bad in [
+            Vector3::new(f64::NAN, 0., 0.),
+            Vector3::new(0., 0., f64::NAN),
+        ] {
+            let mut att = AttributeEntity::default();
+            att.value = "ABC".into();
+            att.height = 1.;
+            att.horizontal_alignment = H::Center;
+            att.insertion_point = start;
+            att.alignment_point = bad;
+            assert_eq!(crate::attrib_anchor_xy(&att), (-1000., 0.), "{bad:?}");
+            let bounds = conservative_leaf_bounds(&EntityType::AttributeEntity(att), &Mat4::IDENTITY);
+            assert!(covers(bounds, -1000.) && !covers(bounds, 0.), "{bad:?}: {bounds:?}");
+        }
+    }
+
+    #[test]
     fn tilted_3d_insert_with_elevated_hatch_is_never_falsely_culled() {
         let mut doc = CadDocument::new();
         let mut br = BlockRecord::new("H3D");
@@ -2562,6 +2836,58 @@ mod bounds_3d_tests {
         ));
     }
 
+    /// Paper-space viewport culling keeps a nested insert on an off layer whose children sit on
+    /// visible layers (#1452), while a frozen layer still hides the whole reference.
+    #[test]
+    fn viewport_cull_keeps_visible_children_of_inserts_on_off_layers_1452() {
+        use acadrust::entities::Line;
+        use acadrust::tables::Layer;
+        for frozen in [false, true] {
+            let mut doc = CadDocument::new();
+            for name in ["ON", "INNER"] {
+                let mut layer = Layer::new(name);
+                layer.flags.off = name == "INNER" && !frozen;
+                layer.flags.frozen = name == "INNER" && frozen;
+                doc.layers.add(layer).expect("add layer");
+            }
+            let mut line = Line::from_coords(0.0, 0.0, 0.0, 900.0, 300.0, 0.0);
+            line.common.layer = "ON".to_owned();
+            let mut mark = BlockRecord::new("MARK");
+            mark.entity_handles.push(doc.add_entity(EntityType::Line(line)).expect("add line"));
+            doc.block_records.add(mark).expect("add MARK");
+            let mut inner = Insert::new("MARK", Vector3::new(2000.0, 0.0, 0.0));
+            inner.common.layer = "INNER".to_owned();
+            let mut parent = BlockRecord::new("PARENT");
+            parent.entity_handles.push(doc.add_entity(EntityType::Insert(inner)).expect("add insert"));
+            doc.block_records.add(parent).expect("add PARENT");
+            let mut top = Insert::new("PARENT", Vector3::new(0.0, 0.0, 0.0));
+            top.common.layer = "ON".to_owned();
+            let top = EntityType::Insert(top);
+
+            let layer_states = cad_kernel::expander::build_layer_states(&doc);
+            let idx = ModelBBoxIndex::build(&doc, &layer_states, "");
+            let label = format!("frozen={frozen}");
+            let parent_bounds = idx.block_info("PARENT").map(|info| info.0);
+            if frozen {
+                assert!(matches!(parent_bounds, Some(ConservativeBounds::Empty)), "{label}");
+            } else {
+                assert!(
+                    matches!(parent_bounds, Some(ConservativeBounds::Finite([x0, y0, x1, y1]))
+                        if x0 <= 2000.0 && y0 <= 0.0 && x1 >= 2900.0 && y1 >= 300.0),
+                    "{label}: {parent_bounds:?}"
+                );
+            }
+            let visit = |cull: &PaperSpaceCullBoxes| {
+                idx.should_visit_under(&doc, &top, &Mat4::IDENTITY, "", cull)
+            };
+            // A viewport over the grandchild line only, and one away from the whole reference.
+            let over_line = PaperSpaceCullBoxes::single([2500.0, 100.0, 2600.0, 200.0]);
+            let elsewhere = PaperSpaceCullBoxes::single([-500.0, -500.0, -100.0, -100.0]);
+            assert_eq!(visit(&over_line), !frozen, "{label}");
+            assert!(!visit(&elsewhere), "{label}");
+        }
+    }
+
     #[test]
     fn wide_polyline2d_default_width_expands_conservative_bounds_for_visit() {
         let mut doc = CadDocument::new();
@@ -2591,5 +2917,71 @@ mod bounds_3d_tests {
                 subpixel: None,
             },
         ));
+    }
+}
+
+#[cfg(test)]
+mod instance_rotation_tests {
+    use super::*;
+
+    /// Raw linear part, keeping the caller's signed zeros exactly.
+    fn mat(a: f64, b: f64, c: f64, d: f64) -> SceneMat2D {
+        SceneMat2D { a, b, c, d, tx: 0.0, ty: 0.0 }
+    }
+
+    fn replay(sx: f64, sy: f64, theta_deg: f64) -> SceneMat2D {
+        let (s, c) = theta_deg.to_radians().sin_cos();
+        mat(sx * c, -sy * s, sx * s, sy * c)
+    }
+
+    fn assert_positive_zero(v: f64, label: &str) {
+        assert!(v == 0.0 && v.is_sign_positive(), "{label}: expected +0.0, got {v:?}");
+    }
+
+    #[test]
+    fn mirrored_unrotated_insert_exports_positive_zero_for_either_signed_zero() {
+        // `-c` of `c == +0.0` is `-0.0`, and `atan2(-0.0, +x)` is `-0.0`.
+        for c in [0.0, -0.0] {
+            let (sx, sy, rot) = instance_scale_rotation(&mat(-2.0, 0.0, c, 3.0));
+            assert_eq!((sx, sy), (-2.0, 3.0));
+            assert_positive_zero(rot, &format!("mirrored c={c:?}"));
+        }
+        let (_, _, rot) = instance_scale_rotation(&mat(2.0, 0.0, -0.0, 3.0));
+        assert_positive_zero(rot, "plain c=-0.0");
+    }
+
+    #[test]
+    fn half_turn_on_a_signed_zero_is_plus_180_not_minus_180() {
+        // Plain: atan2(-0.0, -x) = -pi. Mirrored: -c of +0.0 lands on the same branch.
+        for m in [mat(-2.0, 0.0, -0.0, -3.0), mat(2.0, 0.0, 0.0, -3.0)] {
+            let (_, _, rot) = instance_scale_rotation(&m);
+            assert_eq!(rot.to_bits(), 180.0_f64.to_bits(), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn negative_angles_keep_their_sign_and_are_not_wrapped_to_360() {
+        let (sx, sy, rot) = instance_scale_rotation(&mat(0.0, 3.0, -2.0, 0.0));
+        assert_eq!((sx, sy, rot), (2.0, 3.0, -90.0));
+    }
+
+    #[test]
+    fn decomposition_replays_the_original_basis_for_signed_scales() {
+        for (sx, sy, theta) in [
+            (-2.0, 3.0, 0.0),
+            (2.0, -3.0, 30.0),
+            (-2.0, -3.0, 45.0),
+            (2.0, 3.0, 90.0),
+            (-2.0, 3.0, 180.0),
+            (-2.0, 3.0, -120.0),
+        ] {
+            let m = replay(sx, sy, theta);
+            let (gx, gy, rot) = instance_scale_rotation(&m);
+            assert!(rot > -180.0 && rot <= 180.0, "{rot}");
+            let got = replay(gx, gy, rot);
+            for (g, w) in [(got.a, m.a), (got.b, m.b), (got.c, m.c), (got.d, m.d)] {
+                assert!((g - w).abs() < 1e-12, "({sx}, {sy}, {theta}): {got:?} != {m:?}");
+            }
+        }
     }
 }

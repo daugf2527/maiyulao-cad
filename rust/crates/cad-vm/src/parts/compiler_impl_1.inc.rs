@@ -521,18 +521,19 @@ impl Compiler {
     }
     /// Call a function value. The callee is evaluated before the arguments.
     fn dynamic_call(&mut self, call: &ast::CallExpr, callee: &ast::Expr) -> Result<Expr> {
+        let site = call_site(call);
         let mut target=callee;
         while let ast::Expr::Paren(p)=target {target=&p.expr;}
         if let ast::Expr::Member(member)=target {
             let receiver=self.lower_object(&member.obj)?;
             let receiver=self.snapshot(member.obj.span(),receiver);
             let key=self.member_key(&member.prop,member.span)?;
-            return self.call_reference(receiver,key,&call.args,call.span,false);
+            return self.call_reference(receiver,key,&call.args,site,false);
         }
         if let ast::Expr::OptChain(chain) = target {
             if let ast::OptChainBase::Member(member) = &*chain.base {
                 let receiver = self.temp();
-                self.emit(call.span, Op::Set(receiver.clone(), Expr::Undefined));
+                self.emit(site, Op::Set(receiver.clone(), Expr::Undefined));
                 let callee = self.with_chain(chain.span, |c| {
                     let value = c.lower_object(&member.obj)?;
                     let value = c.snapshot(member.obj.span(), value);
@@ -547,7 +548,7 @@ impl Compiler {
                     callee,
                     Expr::Variable(receiver),
                     &call.args,
-                    call.span,
+                    site,
                     None,
                 );
             }
@@ -564,7 +565,7 @@ impl Compiler {
         }
         let dest = self.temp();
         self.emit(
-            call.span,
+            site,
             Op::Effect(Some(dest.clone()), Effect::Dynamic { callee, args }),
         );
         Ok(Expr::Variable(dest))
@@ -598,6 +599,7 @@ impl Compiler {
             nested: Vec::new(),
             virtuals: self.virtuals.clone(),
             async_functions: self.async_functions.clone(),
+            async_generator: source.is_async && source.is_generator,
             code: Vec::new(),
             temp: 0,
             loops: Vec::new(),
@@ -668,6 +670,10 @@ impl Compiler {
         // A nested declaration marked @virtual or @module is AI work, as at the top level.
         let contract = source.name.as_ref().and_then(|_| self.contracts.get(&source.span.lo.0)).filter(|(v, _, _)| *v).cloned();
         let module_task = contract.as_ref().is_some_and(|(_, module, _)| *module);
+        if source.is_generator {
+            if contract.is_some() { return c.error(source.span, "@module and @virtual must not be generators"); }
+            c.emit(source.span, Op::GeneratorStart);
+        }
         let mut uses = Vec::new();
         let mut partial_virtual = false;
         match source.body {
@@ -736,6 +742,7 @@ impl Compiler {
                 lexical: lexical.into_iter().map(|(name, _)| name).collect(),
                 module: false,
                 is_async: source.is_async,
+                is_generator: source.is_generator,
                 lexical_this: source.lexical_this,
                 constructable: source.constructable,
                 length: source.params.iter().take_while(|p|!matches!(p,ast::Pat::Assign(_) | ast::Pat::Rest(_))).count(),
@@ -960,16 +967,17 @@ impl Compiler {
     /// Global functions, static methods of Math/Number/Object/Array/JSON and
     /// Error constructors called without `new`.
     fn builtin_call(&mut self, call: &ast::CallExpr) -> Result<Option<Expr>> {
+        let site = call_site(call);
         let ast::Callee::Expr(callee) = &call.callee else {
             return Ok(None);
         };
         if matches!(&**callee, ast::Expr::Ident(i) if i.sym == *"$$apply") {
             ensure!(call.args.len() == 2 && call.args.iter().all(|arg| arg.spread.is_none()), "internal apply requires a function and argument array");
             let callee = self.lower(&call.args[0].expr)?;
-            let callee = self.snapshot(call.span, callee);
+            let callee = self.snapshot(site, callee);
             let args = self.lower(&call.args[1].expr)?;
             let dest = self.temp();
-            self.emit(call.span, Op::Effect(Some(dest.clone()), Effect::Apply { callee, args }));
+            self.emit(site, Op::Effect(Some(dest.clone()), Effect::Apply { callee, args }));
             return Ok(Some(Expr::Variable(dest)));
         }
         let name = match &**callee {
@@ -1005,18 +1013,18 @@ impl Compiler {
         if name=="Function" {return self.error(call.span,"Function constructor / dynamic code is unavailable in the flow runtime");}
         if let Some((namespace,method))=name.split_once('.') {
             if call.args.iter().any(|a|a.spread.is_some()) || (name=="Array.from" && (2..=3).contains(&call.args.len())) || (min..=max).contains(&call.args.len()) {
-                return self.call_reference(Expr::Intrinsic(namespace.into()),Expr::Value(json!(method)),&call.args,call.span,false).map(Some);
+                return self.call_reference(Expr::Intrinsic(namespace.into()),Expr::Value(json!(method)),&call.args,site,false).map(Some);
             }
         }
         if call.args.iter().any(|a| a.spread.is_some()) {
             let array = ast::Expr::Array(ast::ArrayLit {
-                span: call.span,
+                span: site,
                 elems: call.args.iter().cloned().map(Some).collect(),
             });
             let args = self.lower(&array)?;
             let dest = self.temp();
             self.emit(
-                call.span,
+                site,
                 Op::Effect(
                     Some(dest.clone()),
                     Effect::Apply {
@@ -1031,7 +1039,7 @@ impl Compiler {
             let mut args=vec![];
             for arg in &call.args {let value=self.lower(&arg.expr)?;args.push(self.snapshot(arg.span(),value));}
             let destination=self.temp();
-            self.emit(call.span,Op::Effect(Some(destination.clone()),Effect::Call("$$arrayFrom".into(),args)));
+            self.emit(site,Op::Effect(Some(destination.clone()),Effect::Call("$$arrayFrom".into(),args)));
             return Ok(Some(Expr::Variable(destination)));
         }
         if !(min..=max).contains(&call.args.len()) {
@@ -1042,7 +1050,7 @@ impl Compiler {
             let value = self.lower(&arg.expr)?;
             args.push(self.snapshot(arg.span(), value));
         }
-        Ok(Some(self.snapshot(call.span, Expr::NodeBuiltin(name, args))))
+        Ok(Some(self.snapshot(site, Expr::NodeBuiltin(name, args))))
     }
 
     // ------------------------------------------------------- optional chains
@@ -1056,8 +1064,13 @@ impl Compiler {
     /// Lower an expression. Arguments, keys and operands inside an optional
     /// chain are not part of it: their own chains short-circuit on their own.
     fn lower(&mut self, e: &ast::Expr) -> Result<Expr> {
-        if let ast::Expr::Yield(node) = e {
-            return self.error(node.span, "generator functions and yield are not supported in cad-vm");
+        if let ast::Expr::Yield(node) = e { return self.lower_yield(node); }
+        if let ast::Expr::Call(call) = e {
+            if matches!(&call.callee, ast::Callee::Expr(c) if matches!(&**c, ast::Expr::Ident(i) if i.sym == *"$$generatorYieldResult")) {
+                ensure!(call.args.len() == 1, "invalid internal generator yield");
+                let value = self.lower(&call.args[0].expr)?;
+                return self.generator_yield(value, call.span, true);
+            }
         }
         let joins_chain = std::mem::take(&mut self.chain_object);
         if !joins_chain && self.chain_exits.is_some() {
@@ -1102,6 +1115,17 @@ impl Compiler {
             exits.push(at);
         }
     }
+    /// Read `object[key]` now, positioned at the property name. A read left
+    /// in the expression would be lifted at its consumer's span, whose start
+    /// is the head of a member chain spread over several lines.
+    fn read_property(&mut self, site: Span, object: Expr, key: Expr) -> Expr {
+        let dest = self.temp();
+        self.emit(site, Op::Effect(Some(dest.clone()), Effect::Dynamic {
+            callee: Expr::Native("$$getProperty".into()),
+            args: vec![object, key],
+        }));
+        Expr::Variable(dest)
+    }
     fn member_key(&mut self, prop: &ast::MemberProp, _span: Span) -> Result<Expr> {
         Ok(match prop {
             ast::MemberProp::Ident(i) => Expr::Value(json!(i.sym.to_string())),
@@ -1121,9 +1145,10 @@ impl Compiler {
                     self.chain_guard(chain.span, object.clone());
                 }
                 let key = self.member_key(&m.prop, m.span)?;
-                Ok(Expr::Member(Box::new(object), Box::new(key)))
+                Ok(self.read_property(member_site(m), object, key))
             }
             ast::OptChainBase::Call(call) => {
+                let site = callee_site(&call.callee, call.span);
                 let mut target=&*call.callee;
                 while let ast::Expr::Paren(p)=target {target=&p.expr;}
                 let member=match target {
@@ -1133,19 +1158,19 @@ impl Compiler {
                 };
                 if let Some((member,optional))=member {
                     if let Some(callee)=self.native_value(target)? {
-                        if chain.optional {self.chain_guard(call.span,callee.clone());}
-                        return self.invoke_reference(callee,Expr::Undefined,&call.args,call.span,None);
+                        if chain.optional {self.chain_guard(site,callee.clone());}
+                        return self.invoke_reference(callee,Expr::Undefined,&call.args,site,None);
                     }
                     let receiver=self.lower_object(&member.obj)?;
                     let receiver=self.snapshot(member.obj.span(),receiver);
-                    if optional {self.chain_guard(call.span,receiver.clone());}
+                    if optional {self.chain_guard(site,receiver.clone());}
                     let key=self.member_key(&member.prop,member.span)?;
-                    self.call_reference(receiver,key,&call.args,call.span,chain.optional)
+                    self.call_reference(receiver,key,&call.args,site,chain.optional)
                 } else {
                     let value=self.lower_object(&call.callee)?;
                     let callee=self.snapshot(call.callee.span(),value);
-                    if chain.optional {self.chain_guard(call.span,callee.clone());}
-                    self.invoke_reference(callee,Expr::Undefined,&call.args,call.span,None)
+                    if chain.optional {self.chain_guard(site,callee.clone());}
+                    self.invoke_reference(callee,Expr::Undefined,&call.args,site,None)
                 }
             }
         }
@@ -1210,9 +1235,10 @@ impl Compiler {
             let receiver_value = self.lower_object(&member.obj)?;
             let receiver = self.snapshot(member.obj.span(), receiver_value);
             let key = self.member_key(&member.prop, member.span)?;
-            let callee = self.snapshot(tagged.span, Expr::Member(Box::new(receiver.clone()), Box::new(key.clone())));
+            let site = member_site(member);
+            let callee = self.snapshot(site, Expr::Member(Box::new(receiver.clone()), Box::new(key.clone())));
             self.emit(
-                tagged.span,
+                site,
                 Op::Effect(
                     Some(destination.clone()),
                     Effect::Invoke(Box::new(Invocation {

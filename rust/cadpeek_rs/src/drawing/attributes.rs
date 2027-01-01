@@ -1,13 +1,22 @@
 //! Attribute definitions live in block coordinates. Their values and positions
 //! belong to individual INSERTs, with independent persistent child handles.
 use super::{properties::check_text, transforms::validate_placement};
+use crate::decode_ctx::DocDecodeCtx;
 use crate::expander::{as_insert_mut, resolve_insert_block};
+use crate::geometry_core::TextSource;
 use acadrust::{
-    entities::{AttributeEntity, Insert},
+    entities::{
+        AttributeDefinition, AttributeEntity, Entity, HorizontalAlignment, Insert, MirrorOptions,
+        VerticalAlignment,
+    },
     objects::ObjectType,
+    types::Transform,
     CadDocument, EntityType, Handle, Vector3,
 };
 use std::collections::{BTreeMap, HashSet};
+
+#[cfg(test)]
+mod tests;
 
 pub(super) type Values = BTreeMap<String, String>;
 
@@ -54,7 +63,8 @@ pub(super) fn attach(
     {
         return Err("expected static local definition".into());
     }
-    let scale = Vector3::new(ins.x_scale(), ins.y_scale(), ins.z_scale());
+    let block_bp = cad_kernel::block_base_point(doc, &ins.block_name);
+    let decode = DocDecodeCtx::from_doc(doc, None);
     let mut seen = HashSet::new();
     for &handle in &block.entity_handles {
         let Some(EntityType::AttributeDefinition(d)) = doc.get_entity(handle) else {
@@ -71,20 +81,178 @@ pub(super) fn attach(
         {
             return Err("expected unique single-line XY attribute definitions".into());
         }
-        let mut attr = AttributeEntity::from_definition(d, values.remove(&key));
-        let block_bp = cad_kernel::block_base_point(doc, &ins.block_name);
-        attr.insertion_point = attr.insertion_point - block_bp;
-        attr.alignment_point = attr.alignment_point - block_bp;
-        attr.apply_insert_transform(ins.insert_point, scale, ins.rotation);
-        if attr.horizontal_alignment.to_value() == 0 && attr.vertical_alignment.to_value() == 0 {
-            attr.alignment_point = Vector3::ZERO;
-        }
-        attr.rotation = attr.rotation.rem_euclid(std::f64::consts::TAU);
+        let attr = derived_attribute(
+            d,
+            values.remove(&key),
+            block_bp,
+            ins,
+            doc.header.mirror_text,
+            TextSource { doc: &*doc, decode: &decode },
+        )
+        .map_err(|e| e.message().to_owned())?;
         ins.attributes.push(attr);
     }
     complete(values)?;
     if ins.has_attributes() {
         fresh_identity(doc, ins);
+    }
+    Ok(())
+}
+
+/// The ATTRIB `attach` derives from one definition for `ins` in a document
+/// whose MIRRTEXT is `mirror_text`: the definition is taken off the block base
+/// point, then placed along its own text axes by the INSERT transform. An
+/// error is the same refusal `attach` reports, so no child is created.
+/// Decompile checks source instances against this same derivation, because
+/// replaying `d.insert(..., { attrs })` can restore nothing else (#1013).
+/// `text` holds the styles and the decoder of the document receiving the ATTRIB,
+/// which reads its value as `query` does, since a readable reflection moves the
+/// text by its measured advance (#1331).
+pub(crate) fn derived_attribute(
+    d: &AttributeDefinition,
+    value: Option<String>,
+    block_bp: Vector3,
+    ins: &Insert,
+    mirror_text: bool,
+    text: TextSource<'_>,
+) -> Result<AttributeEntity, crate::CadError> {
+    let mut attr = AttributeEntity::from_definition(d, value);
+    attr.insertion_point = attr.insertion_point - block_bp;
+    attr.alignment_point = attr.alignment_point - block_bp;
+    place_attribute(&mut attr, ins, mirror_text, text)?;
+    if attr.horizontal_alignment.to_value() == 0 && attr.vertical_alignment.to_value() == 0 {
+        attr.alignment_point = Vector3::ZERO;
+    }
+    attr.rotation = attr.rotation.rem_euclid(std::f64::consts::TAU);
+    Ok(attr)
+}
+
+/// MIRRTEXT of a document `cad.Drawing` creates. Decompile emits no MIRRTEXT,
+/// so replay attaches every ATTRIB of a mirrored INSERT under this value.
+pub(crate) fn created_mirror_text() -> bool {
+    CadDocument::new().header.mirror_text
+}
+
+/// The text styles and the decoder of a document `cad.Drawing` creates, for the
+/// ATTRIBs replay attaches.
+pub(crate) struct CreatedText {
+    doc: CadDocument,
+    decode: std::sync::Arc<DocDecodeCtx>,
+}
+
+impl CreatedText {
+    pub(crate) fn source(&self) -> TextSource<'_> {
+        TextSource { doc: &self.doc, decode: &self.decode }
+    }
+}
+
+pub(crate) fn created_text() -> CreatedText {
+    let doc = CadDocument::new();
+    let decode = DocDecodeCtx::from_doc(&doc, None);
+    CreatedText { doc, decode }
+}
+
+/// The advance `query` reports for the ATTRIB: its value decoded with the font of
+/// its style, as `query` decodes it. A hidden value still keeps its place, so it
+/// is measured as if shown.
+fn readable_width(attr: &AttributeEntity, text: TextSource<'_>) -> Option<f64> {
+    let corners = crate::geometry_core::attribute_corners_2d(attr, text)?;
+    let [a, b, ..] = corners;
+    Some((b.0 - a.0).hypot(b.1 - a.1))
+}
+
+/// Reflects one ATTRIB under MIRRTEXT `mirror_text`. Readable text swaps its start
+/// and end, so it moves by its own measured advance, as a TEXT of the same value
+/// does (#1331): the ATTRIBs of one INSERT differ in width, so they never share one.
+pub(super) fn mirror_attribute(
+    attr: &mut AttributeEntity,
+    transform: &Transform,
+    mirror_text: bool,
+    text: TextSource<'_>,
+) {
+    let (insertion, alignment) = (attr.insertion_point, attr.alignment_point);
+    let options = MirrorOptions {
+        mirror_text,
+        text_width: readable_width(attr, text),
+        ..MirrorOptions::default()
+    };
+    attr.apply_mirror_with_options(transform, options);
+    // Left-aligned text with a top, middle or bottom anchor hangs from the alignment
+    // point. The reflection moves only the insertion point by the width, so move the
+    // anchor along with it.
+    if attr.horizontal_alignment == HorizontalAlignment::Left
+        && attr.vertical_alignment != VerticalAlignment::Baseline
+    {
+        let shift = attr.insertion_point - transform.apply(insertion);
+        attr.alignment_point = transform.apply(alignment) + shift;
+    }
+}
+
+// Decompose the scaled text frame, before rotating it with the INSERT. The
+// baseline stretches by |Su|. Only the perpendicular component of Sv contributes
+// to height. The component along Su is shear, represented by the oblique angle.
+fn scale_text(attr: &mut AttributeEntity, sx: f64, sy: f64) {
+    if sx == sy {
+        attr.height *= sx;
+        return;
+    }
+    let (sin, cos) = attr.rotation.sin_cos();
+    let (dx, dy) = (sx * cos, sy * sin);
+    let along = dx.hypot(dy);
+    let (ux, uy) = (dx / along, dy / along);
+    let across = ux * (sy * cos) + uy * (sx * sin);
+    let shear = uy * (sy * cos) - ux * (sx * sin);
+    attr.height *= across;
+    attr.width_factor *= along / across;
+    attr.oblique_angle = (along * attr.oblique_angle.tan() + shear).atan2(across);
+    attr.rotation = dy.atan2(dx);
+}
+
+fn place_attribute(
+    attr: &mut AttributeEntity,
+    ins: &Insert,
+    mirror_text: bool,
+    text: TextSource<'_>,
+) -> Result<(), crate::CadError> {
+    let (sx, sy) = (ins.x_scale(), ins.y_scale());
+    let (x, y) = (sx.abs(), sy.abs());
+    // Scale both anchors in the block frame. Apply the reflection before
+    // INSERT rotation so MIRRTEXT uses the same axes as the definition.
+    let scaled = |p: Vector3| Vector3::new(p.x * x, p.y * y, p.z * ins.z_scale());
+    attr.insertion_point = scaled(attr.insertion_point);
+    attr.alignment_point = scaled(attr.alignment_point);
+    scale_text(attr, x, y);
+    let mut rotation = ins.rotation;
+    if sx < 0. && sy < 0. {
+        rotation += std::f64::consts::PI;
+    } else if sx < 0. || sy < 0. {
+        let axis = if sx < 0. {
+            Vector3::UNIT_Y
+        } else {
+            Vector3::UNIT_X
+        };
+        mirror_attribute(
+            attr,
+            &Transform::from_mirror_line(Vector3::ZERO, axis),
+            mirror_text,
+            text,
+        );
+        attr.oblique_angle = -attr.oblique_angle;
+    }
+    attr.apply_insert_transform(ins.insert_point, Vector3::new(1., 1., 1.), rotation);
+    let finite = |p: Vector3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+    if !(attr.height.is_finite()
+        && attr.height > 0.
+        && attr.width_factor.is_finite()
+        && attr.width_factor > 0.
+        && attr.rotation.is_finite()
+        && attr.oblique_angle.is_finite()
+        && finite(attr.insertion_point)
+        && finite(attr.alignment_point))
+    {
+        return Err(crate::CadError::invalid_args(
+            "invalid scaled attribute text frame",
+        ));
     }
     Ok(())
 }

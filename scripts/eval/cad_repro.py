@@ -34,7 +34,8 @@ def strict_edit(result):
 
 
 def convert(binary, source, path, scale):
-    opts = json.dumps({"useSourceIdentity": True, "scale": scale})
+    # Match pdf_entity_audit.py's unrecovered 1-to-1 mark reconciliation baseline.
+    opts = json.dumps({"mode": "visual", "useSourceIdentity": True, "scale": scale})
     output = path.with_suffix(".dwg")
     result = audit.evaluate(
         binary,

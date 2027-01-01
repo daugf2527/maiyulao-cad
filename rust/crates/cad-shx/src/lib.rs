@@ -76,6 +76,59 @@ pub struct ShxGlyphStrokes {
     pub advance: f64,
 }
 
+/// The primary and big font a text style strokes its characters with.
+///
+/// The one place that decides which font draws a character and how far it advances, so
+/// text layout can place and wrap runs with the steps the SHX backends draw them with.
+#[derive(Debug, Clone, Copy)]
+pub struct ShxTextFonts<'a> {
+    primary: Option<&'a ShxFont>,
+    bigfont: Option<&'a ShxFont>,
+}
+
+impl ShxTextFonts<'_> {
+    /// Glyph of `ch`: ASCII from the primary font first, everything else from the big font first.
+    pub fn glyph(&self, ch: char, height: f64, width_factor: f64) -> Option<ShxGlyphStrokes> {
+        let decode = |font: Option<&ShxFont>| {
+            font.and_then(|f| f.encode_char(ch).and_then(|c| f.decode_glyph(c, height, width_factor)))
+        };
+        if ch.is_ascii() {
+            decode(self.primary).or_else(|| decode(self.bigfont))
+        } else {
+            decode(self.bigfont).or_else(|| decode(self.primary))
+        }
+    }
+
+    /// Advance of a space. Half the height when neither font has a space glyph.
+    pub fn space_advance(&self, height: f64, width_factor: f64) -> f64 {
+        self.glyph(' ', height, width_factor)
+            .map(|g| g.advance)
+            .unwrap_or(0.5 * height * shx_width_factor(width_factor))
+    }
+
+    /// How far `ch` moves the pen when it is stroked: its glyph's advance, or the space
+    /// advance for a space. `None` when neither font draws it (a fallback font does) and
+    /// for tabs and line breaks, which the caller lays out.
+    pub fn char_advance(&self, ch: char, height: f64, width_factor: f64) -> Option<f64> {
+        if !height.is_finite() || height <= 0.0 || matches!(ch, '\t' | '\r' | '\n') {
+            return None;
+        }
+        if ch == ' ' {
+            return Some(self.space_advance(height, width_factor));
+        }
+        self.glyph(ch, height, width_factor).map(|g| g.advance)
+    }
+}
+
+/// Width factor SHX glyphs are scaled by: unset or tiny factors draw at 1.
+fn shx_width_factor(width_factor: f64) -> f64 {
+    if width_factor.is_finite() && width_factor > 0.05 {
+        width_factor
+    } else {
+        1.0
+    }
+}
+
 /// Parsed AutoCAD `.shx` vector font or shape file.
 ///
 /// Shapes 1.0/1.1, Unifont 1.0/1.1, and BigFont 1.0/1.1 are all parsed and
@@ -337,11 +390,7 @@ impl ShxFont {
         if code == 0 || !height.is_finite() || height <= 0.0 {
             return None;
         }
-        let wf = if width_factor.is_finite() && width_factor > 0.05 {
-            width_factor
-        } else {
-            1.0
-        };
+        let wf = shx_width_factor(width_factor);
         let ns = self.native.strokes(code as u32, false).ok()?;
         if ns.stopped.is_some() && ns.strokes.is_empty() {
             return None;
@@ -658,6 +707,14 @@ impl ShxFontRegistry {
             .and_then(|parent| parent.get_by_normalized_key(key))
     }
 
+    /// The loaded fonts of a `(primary, big font)` pair, `None` when neither is loaded here.
+    /// An empty name is no font.
+    pub fn text_fonts(&self, fonts: (&str, &str)) -> Option<ShxTextFonts<'_>> {
+        let load = |name: &str| (!name.is_empty()).then(|| self.get(name)).flatten();
+        let text_fonts = ShxTextFonts { primary: load(fonts.0), bigfont: load(fonts.1) };
+        (text_fonts.primary.is_some() || text_fonts.bigfont.is_some()).then_some(text_fonts)
+    }
+
     /// Resolve `(primary_font, big_font)` from an `acadrust::TextStyle`.
     pub fn resolve_text_style<'a>(
         &'a self,
@@ -772,16 +829,8 @@ impl ShxFontRegistry {
         if text.is_empty() || !height.is_finite() || height <= 0.0 {
             return None;
         }
-        let wf = if width_factor.is_finite() && width_factor > 0.05 {
-            width_factor
-        } else {
-            1.0
-        };
-        let primary = self.get(primary_shx);
-        let bigfont = self.get(bigfont_shx);
-        if primary.is_none() && bigfont.is_none() {
-            return None;
-        }
+        let wf = shx_width_factor(width_factor);
+        let text_fonts = self.text_fonts((primary_shx, bigfont_shx))?;
 
         let mut out_polylines = Vec::new();
         let mut cursor_x = 0.0f64;
@@ -795,38 +844,11 @@ impl ShxFontRegistry {
             }
             if ch == ' ' || ch == '\t' {
                 let mul = if ch == '\t' { 4.0 } else { 1.0 };
-                let space_adv = primary
-                    .and_then(|f| f.encode_char(' ').and_then(|c| f.decode_glyph(c, height, wf)))
-                    .or_else(|| {
-                        bigfont.and_then(|f| {
-                            f.encode_char(' ').and_then(|c| f.decode_glyph(c, height, wf))
-                        })
-                    })
-                    .map(|g| g.advance)
-                    .unwrap_or(0.5 * height * wf);
-                cursor_x += space_adv * mul;
+                cursor_x += text_fonts.space_advance(height, wf) * mul;
                 continue;
             }
 
-            let glyph = if ch.is_ascii() {
-                primary
-                    .and_then(|f| f.encode_char(ch).and_then(|c| f.decode_glyph(c, height, wf)))
-                    .or_else(|| {
-                        bigfont.and_then(|f| {
-                            f.encode_char(ch).and_then(|c| f.decode_glyph(c, height, wf))
-                        })
-                    })
-            } else {
-                bigfont
-                    .and_then(|f| f.encode_char(ch).and_then(|c| f.decode_glyph(c, height, wf)))
-                    .or_else(|| {
-                        primary.and_then(|f| {
-                            f.encode_char(ch).and_then(|c| f.decode_glyph(c, height, wf))
-                        })
-                    })
-            };
-
-            let Some(glyph) = glyph else {
+            let Some(glyph) = text_fonts.glyph(ch, height, wf) else {
                 missing_glyphs += 1;
                 if seen_missing.insert(ch) {
                     missing_chars.push(ch);
@@ -876,23 +898,9 @@ impl ShxFontRegistry {
         if text.is_empty() || !height.is_finite() || height <= 0.0 {
             return None;
         }
-        let wf = if width_factor.is_finite() && width_factor > 0.05 {
-            width_factor
-        } else {
-            1.0
-        };
-        let primary = (!fonts.0.is_empty()).then(|| self.get(fonts.0)).flatten();
-        let bigfont = (!fonts.1.is_empty()).then(|| self.get(fonts.1)).flatten();
-        if primary.is_none() && bigfont.is_none() {
-            return None;
-        }
-        let decode_from = |font: Option<&ShxFont>, ch: char| {
-            font.and_then(|f| f.encode_char(ch).and_then(|c| f.decode_glyph(c, height, wf)))
-        };
-        let space_adv = decode_from(primary, ' ')
-            .or_else(|| decode_from(bigfont, ' '))
-            .map(|g| g.advance)
-            .unwrap_or(0.5 * height * wf);
+        let wf = shx_width_factor(width_factor);
+        let text_fonts = self.text_fonts(fonts)?;
+        let space_adv = text_fonts.space_advance(height, wf);
 
         let mut polylines = Vec::new();
         let mut shx_spans = Vec::new();
@@ -937,12 +945,7 @@ impl ShxFontRegistry {
                 cursor_x += adv;
                 continue;
             }
-            let glyph = if ch.is_ascii() {
-                decode_from(primary, ch).or_else(|| decode_from(bigfont, ch))
-            } else {
-                decode_from(bigfont, ch).or_else(|| decode_from(primary, ch))
-            };
-            if let Some(glyph) = glyph {
+            if let Some(glyph) = text_fonts.glyph(ch, height, wf) {
                 flush_span(&mut cur_span, &mut fallback_spans);
                 for pl in glyph.polylines {
                     if pl.len() >= 2 {
@@ -1344,6 +1347,20 @@ pub fn find_missing_render_shx_fonts_with_registry(
     reg: &ShxFontRegistry,
 ) -> Vec<String> {
     missing_shx_fonts(doc, reg, true)
+}
+
+/// Apply the render policy with explicit directories layered over a drawing's
+/// bundled, configured and system fonts. Leave the shared registry unchanged.
+pub fn find_missing_render_shx_fonts_with_dirs(
+    doc: &CadDocument,
+    registry: &Arc<ShxFontRegistry>,
+    extra_dirs: &[PathBuf],
+) -> Vec<String> {
+    if extra_dirs.is_empty() {
+        return find_missing_render_shx_fonts_with_registry(doc, registry);
+    }
+    let overlay = ShxFontRegistry::with_dirs_under(Arc::clone(registry), extra_dirs);
+    find_missing_render_shx_fonts_with_registry(doc, &overlay)
 }
 
 fn missing_shx_fonts(doc: &CadDocument, reg: &ShxFontRegistry, render_only: bool) -> Vec<String> {
@@ -2522,6 +2539,46 @@ mod tests {
         assert!(font.decode_glyph(1, 8.0, 1.0).is_none());
         let g = font.decode_glyph(3, 8.0, 1.0).expect("valid nested subshape decode");
         assert!(!g.polylines.is_empty());
+    }
+
+    /// Text font whose glyphs advance 0.9 of the height and whose space advances 0.6.
+    fn wide_text_font(name: &str) -> ShxFont {
+        let space: &[u8] = &[0x00, 0x02, 0x60, 0x00];
+        let bar: &[u8] = &[0x00, 0x01, 0x80, 0x02, 0x10, 0x00];
+        let mut shapes = vec![(0x20u16, space)];
+        shapes.extend((0x21u16..0x7F).map(|code| (code, bar)));
+        ShxFont::parse(name, &build_shapes_shx("WIDE", 10, 2, 0, &shapes)).expect("wide font")
+    }
+
+    #[test]
+    fn char_advances_add_up_to_the_width_the_hybrid_layout_strokes() {
+        let mut reg = ShxFontRegistry::default();
+        reg.register_font(wide_text_font("wide.shx"));
+        let fonts = reg.text_fonts(("wide.shx", "")).expect("loaded font");
+        let (h, wf) = (5.0, 0.8);
+        let fallback = 0.5 * h * wf;
+        for text in ["AB C\u{4E2D}D", "  X  ", "\u{4E2D}A"] {
+            let hybrid = reg
+                .layout_shx_hybrid(text, ("wide.shx", ""), (h, wf), |_, _, _| fallback)
+                .expect("strokes");
+            let sum: f64 = text.chars().map(|ch| fonts.char_advance(ch, h, wf).unwrap_or(fallback)).sum();
+            assert!((sum - hybrid.total_width).abs() < 1e-9, "{text:?}: {sum} vs {}", hybrid.total_width);
+        }
+        assert!((fonts.char_advance('A', h, wf).unwrap() - 0.9 * h * wf).abs() < 1e-9);
+        assert!((fonts.char_advance(' ', h, wf).unwrap() - 0.6 * h * wf).abs() < 1e-9);
+        // An unset width factor strokes at 1, as `decode_glyph` does.
+        assert!((fonts.char_advance('A', h, 0.0).unwrap() - 0.9 * h).abs() < 1e-9);
+        // Characters the fonts do not stroke are left to the caller.
+        assert_eq!(fonts.char_advance('\u{4E2D}', h, wf), None);
+        assert_eq!(fonts.char_advance('\t', h, wf), None);
+        assert_eq!(fonts.char_advance('\n', h, wf), None);
+        assert_eq!(fonts.char_advance('A', 0.0, wf), None);
+        assert_eq!(fonts.char_advance('A', f64::NAN, wf), None);
+        // Either face alone is enough; no loaded face is no fonts.
+        assert!(reg.text_fonts(("", "wide.shx")).is_some());
+        assert!(reg.text_fonts(("", "")).is_none());
+        assert!(reg.text_fonts(("missing.shx", "")).is_none());
+        assert!(reg.text_fonts(("txt", "")).is_none());
     }
 
     #[test]

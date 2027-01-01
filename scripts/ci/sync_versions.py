@@ -36,6 +36,7 @@ Usage:
   python3 scripts/ci/sync_versions.py --check
   python3 scripts/ci/sync_versions.py --check --require-tag-match
   python3 scripts/ci/sync_versions.py --bump 11.2.0
+  python3 scripts/ci/sync_versions.py --bump minor        # major | minor | patch
   python3 scripts/ci/sync_versions.py --sync-release-sha256 dist/SHA256SUMS.txt --version 11.1.0
 """
 from __future__ import annotations
@@ -49,6 +50,13 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+# Strict SemVer 2.0.0 grammar (https://semver.org/#backusnaur-form-grammar-for-valid-semver-versions).
+STRICT_SEMVER_RE = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?"
+    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+)
+BUMP_KINDS = ("major", "minor", "patch")
 
 CARGO_MANIFESTS = [
     "rust/cadpeek_rs/Cargo.toml",
@@ -75,6 +83,7 @@ JSON_TOP_VERSION_MANIFESTS = [
     "package.json",
     "server.json",
     "gemini-extension.json",
+    "lhm.plugin.json",
     ".claude-plugin/plugin.json",
     ".codex-plugin/plugin.json",
     ".cursor-plugin/plugin.json",
@@ -122,6 +131,72 @@ def _semver_tuple(version: str) -> tuple[int, int, int]:
     while len(parts) < 3:
         parts.append(0)
     return (parts[0], parts[1], parts[2])
+
+
+def parse_semver(version: str) -> tuple[tuple[int, int, int], tuple[str, ...]]:
+    """Parse a strict SemVer 2.0.0 string into (core, prerelease identifiers). Build metadata is dropped."""
+    m = STRICT_SEMVER_RE.match(version)
+    if not m:
+        raise ValueError(f"Invalid SemVer 2.0.0 version: {version!r}")
+    core = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    pre = tuple(m.group(4).split(".")) if m.group(4) else ()
+    return core, pre
+
+
+def compare_semver(a: str, b: str) -> int:
+    """SemVer 2.0.0 section 11 precedence: -1 if a < b, 0 if equal precedence, 1 if a > b."""
+    (ca, pa), (cb, pb) = parse_semver(a), parse_semver(b)
+    if ca != cb:
+        return -1 if ca < cb else 1
+    if pa == pb:
+        return 0
+    if not pa:  # a normal release has higher precedence than any prerelease of the same core
+        return 1
+    if not pb:
+        return -1
+    for ia, ib in zip(pa, pb):
+        if ia == ib:
+            continue
+        na, nb = ia.isdigit(), ib.isdigit()
+        if na and nb:
+            return -1 if int(ia) < int(ib) else 1
+        if na != nb:  # numeric identifiers have lower precedence than alphanumeric ones
+            return -1 if na else 1
+        return -1 if ia < ib else 1
+    return -1 if len(pa) < len(pb) else 1
+
+
+def next_semver(current: str, kind: str) -> str:
+    """Next release for a bump kind; a prerelease graduates to its own core when that core already matches."""
+    if kind not in BUMP_KINDS:
+        raise ValueError(f"Unknown bump kind {kind!r}; expected one of {BUMP_KINDS}")
+    (major, minor, patch), pre = parse_semver(current)
+    if kind == "major":
+        return f"{major}.0.0" if pre and minor == 0 and patch == 0 else f"{major + 1}.0.0"
+    if kind == "minor":
+        return f"{major}.{minor}.0" if pre and patch == 0 else f"{major}.{minor + 1}.0"
+    return f"{major}.{minor}.{patch}" if pre else f"{major}.{minor}.{patch + 1}"
+
+
+def successor_error(current: str, new: str) -> str | None:
+    """Return why `new` is not a valid SemVer successor of `current`, or None when it is.
+
+    Rules come straight from SemVer 2.0.0: the new version must have strictly higher precedence
+    (section 11), and bumping major/minor must reset the lower components to 0 (sections 7 & 8).
+    Skipping numbers (13.5.0 -> 13.7.0) and prereleases (14.0.0-rc.1) stay allowed.
+    """
+    try:
+        cur_core, _ = parse_semver(current)
+        new_core, _ = parse_semver(new)
+    except ValueError as exc:
+        return str(exc)
+    if compare_semver(new, current) <= 0:
+        return f"{new} does not have higher SemVer precedence than current version {current}"
+    if new_core[0] > cur_core[0] and new_core[1:] != (0, 0):
+        return f"major bump {current} -> {new} must reset minor and patch to 0 (expected {new_core[0]}.0.0)"
+    if new_core[0] == cur_core[0] and new_core[1] > cur_core[1] and new_core[2] != 0:
+        return f"minor bump {current} -> {new} must reset patch to 0 (expected {new_core[0]}.{new_core[1]}.0)"
+    return None
 
 
 def release_targets(version: str, targets: list[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -324,9 +399,20 @@ def check_versions(require_tag_match: bool = False) -> int:
     return 0
 
 
-def bump_tier_a(new_ver: str) -> int:
-    if not SEMVER_RE.match(new_ver):
+def bump_tier_a(new_ver: str, force: bool = False) -> int:
+    current = _read_toml_package_version(REPO / "rust/cadpeek_rs/Cargo.toml")
+    if new_ver in BUMP_KINDS:
+        try:
+            new_ver = next_semver(current, new_ver)
+        except ValueError as exc:
+            print(f"Cannot compute next version from {current!r}: {exc}", file=sys.stderr)
+            return 2
+    if not STRICT_SEMVER_RE.match(new_ver):
         print(f"Invalid semver: {new_ver!r}", file=sys.stderr)
+        return 2
+    err = None if force else successor_error(current, new_ver)
+    if err:
+        print(f"Refusing bump: {err}. Use --force only to repair a mistaken bump.", file=sys.stderr)
         return 2
     for rel in [*CARGO_MANIFESTS, *PYPROJECT_MANIFESTS]:
         _write_toml_package_version(REPO / rel, new_ver)
@@ -455,13 +541,18 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Version & release checksum single-source-of-truth gate")
     ap.add_argument("--check", action="store_true", help="Verify Tier-A and Tier-B version/SHA-256 consistency")
     ap.add_argument("--require-tag-match", action="store_true", help="Also require Tier-B == Tier-A (for tag releases)")
-    ap.add_argument("--bump", metavar="X.Y.Z", help="Update all Tier-A manifest versions to X.Y.Z")
+    ap.add_argument(
+        "--bump",
+        metavar="X.Y.Z|major|minor|patch",
+        help="Update all Tier-A manifest versions to X.Y.Z (or the next major/minor/patch); must be a SemVer successor",
+    )
+    ap.add_argument("--force", action="store_true", help="With --bump: skip the SemVer successor check")
     ap.add_argument("--sync-release-sha256", type=Path, metavar="SHA256SUMS.txt", help="Sync Tier-B from SHA256SUMS")
     ap.add_argument("--version", metavar="X.Y.Z", help="Version for --sync-release-sha256")
     args = ap.parse_args()
 
     if args.bump:
-        return bump_tier_a(args.bump)
+        return bump_tier_a(args.bump, force=args.force)
     if args.sync_release_sha256:
         if not args.version:
             ap.error("--sync-release-sha256 requires --version")

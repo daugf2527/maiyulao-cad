@@ -85,7 +85,7 @@ Linux 下使用 GNU time 和 timeout，按进程记录耗时、峰值 RSS、构�
 
 `test_divider_preserves_each_face` 独立计算横切样条后每个小面的面积、周长及总面积。仅在交点、源区间和边界连续性通过核验时使用原曲线积分。属于同一已核验分区、共享边界但内部不重叠的面可以累加；独立相交图元仍须求并集。`integrated_edges` 描述积分方法，不代表拓扑已证明精确。
 
-CLI 和 MCP 的 `query`、Python 的 `query_entities` 先以 `source` 选择十六进制句柄，再以返回行的完整 `source_ref` 读取指定实例。保持文件、布局和旋转选项一致。`definition` 是放置前的解码记录，`display_text` 是场景显示文字；不能从解码默认值推断文件是否显式写入了字段。`HATCH` 的 `pattern_lines` 是原生图案线，不含渲染器补出的图案。`TEXT` 和 `MTEXT` 分别保留宽度比例和换行宽度。用 `measure --source` 或 `stats_drawing(source=...)` 读取原生标注时，`definition.measurement` 按 `measurement_unit` 解释，既不是覆盖文字，也不是非等比变换后的曲线长度。来源失效时须重新查询，不能沿用旧的 `source_ref`。
+CLI 和 MCP 的 `query`、Python 的 `query` 先以 `source` 选择十六进制句柄，再以返回行的完整 `source_ref` 读取指定实例。保持文件、布局和旋转选项一致。`definition` 是放置前的解码记录，`display_text` 是场景显示文字；不能从解码默认值推断文件是否显式写入了字段。`HATCH` 的 `pattern_lines` 是原生图案线，不含渲染器补出的图案。`TEXT` 和 `MTEXT` 分别保留宽度比例和换行宽度。用 `measure --source` 或 `measure(source=...)` 读取原生标注时，`definition.measurement` 按 `measurement_unit` 解释，既不是覆盖文字，也不是非等比变换后的曲线长度。来源失效时须重新查询，不能沿用旧的 `source_ref`。
 
 ## 上游问题和官方用例
 
@@ -228,7 +228,7 @@ python3 scripts/eval/line_divergence.py "$DXF_DIR" "$CASES" "$CLI" "$LIB_TEST" "
 
 ## 直线构面独立报告
 
-单图、单布局下可用 `measure --line-faces --json` 或 `audit --line-faces --json`。MCP 的 `cad_measure` 和 `cad_audit` 使用 `line_faces=true`。报告按场景空间分开处理可见 LINE，沿用图层和区域过滤。纸空间坐标为布局投影坐标。只加总场景 XY 中的有界轮廓，单位是坐标单位的平方。独立嵌套轮廓会重叠计入，不能当成工程净面积。没有改动默认闭环缓存或量算口径。
+单图、单布局下可用 `measure --line-faces --json` 或 `audit --line-faces --json`。MCP 统一经 `cad_eval` 调用 `cad.measure(path, { line_faces: true })` / `cad.audit(path, { line_faces: true })`（旧 `cad_measure` / `cad_audit` 工具已于 `v13.0.0` 移除）。报告按场景空间分开处理可见 LINE，沿用图层和区域过滤。纸空间坐标为布局投影坐标。只加总场景 XY 中的有界轮廓，单位是坐标单位的平方。独立嵌套轮廓会重叠计入，不能当成工程净面积。没有改动默认闭环缓存或量算口径。
 
 ```bash
 maiyulao-cad measure drawing.dxf --layout Model --line-faces --loops --limit 20 --offset 0 --json

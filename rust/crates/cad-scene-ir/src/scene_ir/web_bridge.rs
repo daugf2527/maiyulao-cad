@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 #[path = "pick_binary.rs"]
 mod pick_binary;
@@ -155,88 +155,109 @@ pub struct WebSnapJson {
     pub ends: Vec<WebSnapEnd>,
 }
 
-/// Spatial index and pre-encoded snap buffers for a normalized drawing sheet.
-#[derive(Debug, Clone)]
+/// Spatial index and pre-encoded columnar pick/snap buffers for a normalized drawing sheet.
+/// Holds only compact binary buffers, an RTC `f32` R-tree, and a sorted `u64` handle table
+/// (no duplicated `WebEntityDto` or intermediate snap vectors), tracked by `memory_budget`.
+#[derive(Debug)]
 pub struct WebSheetIndex {
     units: DrawingUnits,
-    entities: Vec<WebEntityDto>,
-    handle_to_idx: FxHashMap<String, usize>,
-    part_rtree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
-    snap_layers: Vec<String>,
-    snap_objects: Vec<WebSnapObject>,
-    snap_edges: Vec<WebSnapEdge>,
-    snap_ends: Vec<WebSnapEnd>,
-    snap_binary: Vec<u8>,
-    pick_binary: OnceLock<Vec<u8>>,
+    rtc_origin: [f64; 2],
+    entity_count: u32,
+    part_rtree: RTree<GeomWithData<Rectangle<[f32; 2]>, u32>>,
+    handle_lut: Box<[(u64, u32)]>,
+    non_hex_handles: FxHashMap<Box<str>, u32>,
+    snap_binary: Arc<[u8]>,
+    pick_binary: Arc<[u8]>,
+    _mem_lease: cad_runtime::memory_budget::Lease,
+}
+
+fn parse_canonical_hex_handle(s: &str) -> Option<u64> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 16 || (bytes.len() > 1 && bytes[0] == b'0') {
+        return None;
+    }
+    if !bytes.iter().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(b)) {
+        return None;
+    }
+    u64::from_str_radix(s, 16).ok()
+}
+
+fn conservative_rtc_rect(bbox: [f64; 4], rtc_origin: [f64; 2]) -> Rectangle<[f32; 2]> {
+    let lo_x = pick_binary::f32_down(bbox[0].min(bbox[2]) - rtc_origin[0]);
+    let lo_y = pick_binary::f32_down(bbox[1].min(bbox[3]) - rtc_origin[1]);
+    let hi_x = pick_binary::f32_up(bbox[0].max(bbox[2]) - rtc_origin[0]);
+    let hi_y = pick_binary::f32_up(bbox[1].max(bbox[3]) - rtc_origin[1]);
+    Rectangle::from_corners([lo_x, lo_y], [hi_x, hi_y])
 }
 
 impl WebSheetIndex {
     /// Drawing units resolved for this sheet.
     pub fn units(&self) -> &DrawingUnits { &self.units }
-    /// All top-level grouped objects indexed in this sheet.
-    pub fn entities(&self) -> &[WebEntityDto] { &self.entities }
+    /// Total grouped top-level objects indexed in this sheet.
+    pub fn entity_count(&self) -> usize { self.entity_count as usize }
     /// Pre-encoded `SnapBinaryV1` little-endian payload.
     pub fn snap_binary(&self) -> &[u8] { &self.snap_binary }
-    /// Lazily encoded `PickBinaryV1` (`CPCK` v1) little-endian payload.
-    pub fn pick_binary(&self) -> Result<&[u8], CadError> {
-        if let Some(buf) = self.pick_binary.get() {
-            return Ok(buf.as_slice());
-        }
-        let encoded = pick_binary::encode_pick_binary_v1(&self.units, &self.entities)?;
-        let _ = self.pick_binary.set(encoded);
-        self.pick_binary
-            .get()
-            .map(Vec::as_slice)
-            .ok_or_else(|| CadError::runtime("pick_binary initialization race"))
+    /// Zero-copy shared handle to the pre-encoded `SnapBinaryV1` buffer.
+    pub fn snap_binary_shared(&self) -> Arc<[u8]> { Arc::clone(&self.snap_binary) }
+    /// Pre-encoded `PickBinaryV1` (`CPCK` v1) little-endian payload.
+    pub fn pick_binary(&self) -> Result<&[u8], CadError> { Ok(&self.pick_binary) }
+    /// Zero-copy shared handle to the pre-encoded `PickBinaryV1` buffer.
+    pub fn pick_binary_shared(&self) -> Result<Arc<[u8]>, CadError> { Ok(Arc::clone(&self.pick_binary)) }
+    /// Decode the cold `/snap` JSON view from the lossless `f64` `SnapBinaryV1` buffer.
+    pub fn to_snap_json(&self) -> Result<WebSnapJson, CadError> {
+        decode_snap_binary_v1(&self.snap_binary)
     }
-    /// Build a JSON-serializable `/snap` snapshot sharing the exact same indexed edges and ends.
-    pub fn to_snap_json(&self) -> WebSnapJson {
-        WebSnapJson { layers: self.snap_layers.clone(), objects: self.snap_objects.clone(), edges: self.snap_edges.clone(), ends: self.snap_ends.clone() }
+
+    fn lookup_handle(&self, handle: &str) -> Option<usize> {
+        if let Some(val) = parse_canonical_hex_handle(handle) {
+            if let Ok(pos) = self.handle_lut.binary_search_by_key(&val, |&(h, _)| h) {
+                return Some(self.handle_lut[pos].1 as usize);
+            }
+            return None;
+        }
+        self.non_hex_handles.get(handle).map(|&idx| idx as usize)
     }
 
     /// Query grouped objects whose part bounding boxes intersect `bbox`, capping at `limit`.
     pub fn query_at(&self, bbox: [f64; 4], limit: usize) -> Result<WebObjectsResult, CadError> {
-        let r = self.query_at_ref(bbox, limit, false)?;
-        Ok(WebObjectsResult {
-            units: r.units.clone(),
-            entities: r.entities.into_iter().cloned().collect(),
-            truncated: r.truncated,
-        })
+        self.query_at_with_mode(bbox, limit, false)
     }
 
-    /// Zero-clone spatial pick supporting optional `inside_only` window filtering before `limit`.
-    pub fn query_at_ref(&self, bbox: [f64; 4], limit: usize, inside_only: bool) -> Result<WebObjectsRefResult<'_>, CadError> {
+    /// Spatial pick decoding only matched entities from `pick_binary` (O(hits), zero permanent DTO RAM).
+    pub fn query_at_with_mode(&self, bbox: [f64; 4], limit: usize, inside_only: bool) -> Result<WebObjectsResult, CadError> {
         if !bbox.iter().all(|v| v.is_finite()) {
             return Err(CadError::invalid_args("query bbox must contain finite coordinates"));
         }
         let n = cad_kernel::geom2d::normalize_bbox(bbox);
-        let env = AABB::from_corners([n[0], n[1]], [n[2], n[3]]);
+        let qrect = conservative_rtc_rect(n, self.rtc_origin);
+        let env = AABB::from_corners(qrect.lower(), qrect.upper());
         let (mut seen, mut hit_indices, mut truncated) = (FxHashSet::default(), Vec::new(), false);
         for entry in self.part_rtree.locate_in_envelope_intersecting(env) {
-            if !seen.insert(entry.data) { continue; }
-            if inside_only {
-                let Some(dto) = self.entities.get(entry.data) else { continue; };
-                let any_in = dto.parts.iter().any(|p| p.bbox[0] >= n[0] && p.bbox[1] >= n[1] && p.bbox[2] <= n[2] && p.bbox[3] <= n[3]);
-                if !any_in { continue; }
+            let idx = entry.data as usize;
+            if !seen.insert(idx) { continue; }
+            if !pick_binary::pick_entity_parts_match_bbox(&self.pick_binary, idx, n, inside_only)? {
+                continue;
             }
             if hit_indices.len() == limit { truncated = true; break; }
-            hit_indices.push(entry.data);
+            hit_indices.push(idx);
         }
         hit_indices.sort_unstable();
-        let entities = hit_indices.into_iter().filter_map(|i| self.entities.get(i)).collect();
-        Ok(WebObjectsRefResult { units: &self.units, entities, truncated })
+        let mut entities = Vec::with_capacity(hit_indices.len());
+        for idx in hit_indices {
+            entities.push(pick_binary::decode_pick_entity_v1(&self.pick_binary, idx)?);
+        }
+        Ok(WebObjectsResult { units: self.units.clone(), entities, truncated })
     }
 
     /// Look up grouped objects by handle in requested order, skipping missing handles.
-    pub fn query_handles(&self, handles: &[String]) -> WebObjectsResult {
-        let r = self.query_handles_ref(handles);
-        WebObjectsResult { units: r.units.clone(), entities: r.entities.into_iter().cloned().collect(), truncated: false }
-    }
-
-    /// Zero-clone handle lookup in requested order, skipping missing handles.
-    pub fn query_handles_ref(&self, handles: &[String]) -> WebObjectsRefResult<'_> {
-        let entities = handles.iter().filter_map(|h| self.handle_to_idx.get(h).and_then(|&i| self.entities.get(i))).collect();
-        WebObjectsRefResult { units: &self.units, entities, truncated: false }
+    pub fn query_handles(&self, handles: &[String]) -> Result<WebObjectsResult, CadError> {
+        let mut entities = Vec::new();
+        for h in handles {
+            if let Some(idx) = self.lookup_handle(h) {
+                entities.push(pick_binary::decode_pick_entity_v1(&self.pick_binary, idx)?);
+            }
+        }
+        Ok(WebObjectsResult { units: self.units.clone(), entities, truncated: false })
     }
 }
 
@@ -475,12 +496,20 @@ pub fn extract_web_layer_table(cached: &CachedCadDoc) -> Vec<WebLayerInfo> {
     }).collect()
 }
 
-/// Build the Web UI grouped object R-tree and native exact geometry / binary snap index.
+/// Build the compact columnar Web UI sheet index (`SnapBinaryV1` + `CPCK` v1 + RTC `f32` R-tree)
+/// and release all unencoded intermediate DTO / snap vectors immediately after encoding.
 pub fn build_web_sheet_index(scene: &NormalizedScene) -> Result<Arc<WebSheetIndex>, CadError> {
+    // Reserve an upfront working-set estimate before allocating intermediate DTO/binary buffers.
+    let pre_est = scene
+        .entities
+        .len()
+        .saturating_mul(std::mem::size_of::<(u64, u32)>().saturating_add(192))
+        .saturating_add(1024);
+    let mut mem_lease = crate::memory_budget::reserve_shared("web sheet index", pre_est)?;
+
     let top_blocks = index_top_blocks(&scene.block_instances);
     let (mut entities, mut obj_parts) = (Vec::<WebEntityDto>::new(), Vec::<Vec<usize>>::new());
-    let (mut handle_to_idx, mut group_to_idx, mut rtree_entries) =
-        (FxHashMap::<String, usize>::default(), FxHashMap::<(String, String), usize>::default(), Vec::new());
+    let mut group_to_idx = FxHashMap::<(String, String), usize>::default();
 
     for (src_idx, ent) in scene.entities.iter().enumerate() {
         if ent.occluded_by_wipeout || !ent.bbox.iter().all(|v| v.is_finite()) { continue; }
@@ -495,38 +524,78 @@ pub fn build_web_sheet_index(scene: &NormalizedScene) -> Result<Arc<WebSheetInde
         let top = ent.insert_handle_path.first().map(String::as_str);
         let key = top.unwrap_or(&ent.handle_hex);
         let group_key = (ent.space.clone(), key.to_owned());
-        let obj_idx = if let Some(&idx) = group_to_idx.get(&group_key) {
+        if let Some(&idx) = group_to_idx.get(&group_key) {
             let existing: &mut WebEntityDto = &mut entities[idx];
             existing.bbox = cad_kernel::geom2d::union_box(existing.bbox, bbox);
             existing.parts.push(part);
             if top.is_none() { existing.length += ent.length; existing.area += ent.area; }
             obj_parts[idx].push(src_idx);
-            idx
         } else {
             let idx = entities.len();
             let blk = top.and_then(|t| top_blocks.get(t).copied());
             group_to_idx.insert(group_key, idx);
-            handle_to_idx.entry(key.to_owned()).or_insert(idx);
             entities.push(make_grouped_dto(ent, part, top, blk));
             obj_parts.push(vec![src_idx]);
-            idx
-        };
-        rtree_entries.push(GeomWithData::new(Rectangle::from_corners([bbox[0], bbox[1]], [bbox[2], bbox[3]]), obj_idx));
+        }
     }
+    drop(group_to_idx);
 
-    let snap = build_snap_data(scene, &entities, &obj_parts)?;
+    let snap_binary: Arc<[u8]> = build_snap_binary(scene, &entities, &obj_parts)?.into();
+    drop(obj_parts);
+
+    let pick_vec = pick_binary::encode_pick_binary_v1(&scene.units, &entities)?;
+    let rtc_origin = pick_binary::read_pick_rtc_origin(&pick_vec)?;
+    let pick_binary: Arc<[u8]> = pick_vec.into();
+
+    let entity_count = u32_checked(entities.len(), "web entity count")?;
+    let (part_rtree, handle_lut, non_hex_handles) = build_compact_lookups(&entities, rtc_origin)?;
+    drop(entities);
+
+    let est_bytes = snap_binary
+        .len()
+        .saturating_add(pick_binary.len())
+        .saturating_add(handle_lut.len().saturating_mul(std::mem::size_of::<(u64, u32)>()))
+        .saturating_add(non_hex_handles.len().saturating_mul(48))
+        .saturating_add(part_rtree.size().saturating_mul(40))
+        .saturating_add(1024);
+    // Replace the upfront build reservation in place without double-charging peak bytes.
+    mem_lease.resize("web sheet index", est_bytes)?;
     Ok(Arc::new(WebSheetIndex {
         units: scene.units.clone(),
-        entities,
-        handle_to_idx,
-        part_rtree: RTree::bulk_load(rtree_entries),
-        snap_layers: snap.layers,
-        snap_objects: snap.objects,
-        snap_edges: snap.edges,
-        snap_ends: snap.ends,
-        snap_binary: snap.binary,
-        pick_binary: OnceLock::new(),
+        rtc_origin,
+        entity_count,
+        part_rtree,
+        handle_lut,
+        non_hex_handles,
+        snap_binary,
+        pick_binary,
+        _mem_lease: mem_lease,
     }))
+}
+
+fn build_compact_lookups(
+    entities: &[WebEntityDto],
+    rtc_origin: [f64; 2],
+) -> Result<(RTree<GeomWithData<Rectangle<[f32; 2]>, u32>>, Box<[(u64, u32)]>, FxHashMap<Box<str>, u32>), CadError> {
+    let mut rtree_entries = Vec::new();
+    let mut hex_handles = Vec::with_capacity(entities.len());
+    let mut non_hex_handles = FxHashMap::default();
+    let mut seen_hex = FxHashSet::default();
+    for (idx, ent) in entities.iter().enumerate() {
+        let obj_u32 = u32_checked(idx, "web entity index")?;
+        if let Some(val) = parse_canonical_hex_handle(&ent.handle_hex) {
+            if seen_hex.insert(val) {
+                hex_handles.push((val, obj_u32));
+            }
+        } else {
+            non_hex_handles.entry(ent.handle_hex.as_str().into()).or_insert(obj_u32);
+        }
+        for part in &ent.parts {
+            rtree_entries.push(GeomWithData::new(conservative_rtc_rect(part.bbox, rtc_origin), obj_u32));
+        }
+    }
+    hex_handles.sort_unstable_by_key(|&(h, _)| h);
+    Ok((RTree::bulk_load(rtree_entries), hex_handles.into_boxed_slice(), non_hex_handles))
 }
 
 fn make_grouped_dto(ent: &SceneEntity, part: WebPartDto, top: Option<&str>, blk: Option<&BlockInstanceRow>) -> WebEntityDto {
@@ -561,14 +630,6 @@ fn index_top_blocks(instances: &[BlockInstanceRow]) -> FxHashMap<&str, &BlockIns
     map
 }
 
-struct BuiltSnapData {
-    layers: Vec<String>,
-    objects: Vec<WebSnapObject>,
-    edges: Vec<WebSnapEdge>,
-    ends: Vec<WebSnapEnd>,
-    binary: Vec<u8>,
-}
-
 enum RawSnapPrimitive {
     Seg([f64; 2], [f64; 2]),
     Arc { center: [f64; 2], radius: f64, start: f64, sweep: f64 },
@@ -579,11 +640,11 @@ fn u32_checked(val: usize, label: &str) -> Result<u32, CadError> {
     u32::try_from(val).map_err(|_| CadError::runtime(format!("{label} exceeds u32 range")))
 }
 
-fn build_snap_data(
+fn build_snap_binary(
     scene: &NormalizedScene,
     entities: &[WebEntityDto],
     obj_parts: &[Vec<usize>],
-) -> Result<BuiltSnapData, CadError> {
+) -> Result<Vec<u8>, CadError> {
     let (mut layers, mut layer_by_name) = (Vec::new(), FxHashMap::default());
     let (mut objects, mut edges, mut ends, mut staged) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
 
@@ -611,8 +672,7 @@ fn build_snap_data(
         }
     }
 
-    let binary = encode_snap_binary_v1(&layers, &objects, &edges, &ends)?;
-    Ok(BuiltSnapData { layers, objects, edges, ends, binary })
+    encode_snap_binary_v1(&layers, &objects, &edges, &ends)
 }
 
 fn extract_entity_snap_primitives<'a>(ent: &'a SceneEntity, out: &mut Vec<(&'a str, RawSnapPrimitive)>) {
@@ -806,6 +866,89 @@ fn encode_snap_binary_v1(
     for end in ends { push_f64s(&mut buf, &[end.at[0], end.at[1]]); push_u32s(&mut end_meta, &[end.layer, end.owner]); }
     buf.extend_from_slice(&end_meta);
     Ok(buf)
+}
+
+fn decode_snap_binary_v1(buf: &[u8]) -> Result<WebSnapJson, CadError> {
+    use pick_binary::{checked_region_end, read_f64_le, read_u16_le, read_u32_le};
+    if buf.len() < SNAP_HEADER_BYTES || buf.get(0..4) != Some(&SNAP_BINARY_MAGIC)
+        || read_u32_le(buf, 4, "snap")? != SNAP_BINARY_VERSION
+    {
+        return Err(CadError::runtime("invalid snap binary header"));
+    }
+    let lc = read_u32_le(buf, 8, "snap")? as usize;
+    let oc = read_u32_le(buf, 12, "snap")? as usize;
+    let sc = read_u32_le(buf, 16, "snap")? as usize;
+    let ac = read_u32_le(buf, 20, "snap")? as usize;
+    let ec = read_u32_le(buf, 24, "snap")? as usize;
+    let sl = read_u32_le(buf, 28, "snap")? as usize;
+    let ll_off = SNAP_HEADER_BYTES;
+    let or_off = checked_region_end(ll_off, lc, 4, "snap")?;
+    let st_off = checked_region_end(or_off, oc, SNAP_OBJECT_RECORD_BYTES, "snap")?;
+    let after_str = st_off.checked_add(sl).ok_or_else(|| CadError::runtime("snap binary offset overflow"))?;
+    let pad = (8 - (after_str % 8)) % 8;
+    let sc_off = after_str.checked_add(pad).ok_or_else(|| CadError::runtime("snap binary offset overflow"))?;
+    let sm_off = checked_region_end(sc_off, sc, 32, "snap")?;
+    let ac_off = checked_region_end(sm_off, sc, 8, "snap")?;
+    let am_off = checked_region_end(ac_off, ac, 40, "snap")?;
+    let ec_off = checked_region_end(am_off, ac, 8, "snap")?;
+    let em_off = checked_region_end(ec_off, ec, 16, "snap")?;
+    if checked_region_end(em_off, ec, 8, "snap")? != buf.len() {
+        return Err(CadError::runtime("snap binary length mismatch"));
+    }
+    let mut cur = st_off;
+    let mut take = |len: usize| -> Result<String, CadError> {
+        let next = cur.checked_add(len).ok_or_else(|| CadError::runtime("snap string offset overflow"))?;
+        let slice = buf.get(cur..next).ok_or_else(|| CadError::runtime("snap string out of bounds"))?;
+        cur = next;
+        std::str::from_utf8(slice).map(str::to_owned).map_err(|_| CadError::runtime("snap string invalid UTF-8"))
+    };
+    let mut layers = Vec::with_capacity(lc);
+    for i in 0..lc {
+        layers.push(take(read_u32_le(buf, checked_region_end(ll_off, i, 4, "snap")?, "snap")? as usize)?);
+    }
+    let mut objects = Vec::with_capacity(oc);
+    for i in 0..oc {
+        let rec = checked_region_end(or_off, i, SNAP_OBJECT_RECORD_BYTES, "snap")?;
+        objects.push(WebSnapObject {
+            handle_hex: take(read_u16_le(buf, rec, "snap")? as usize)?,
+            etype: take(read_u16_le(buf, rec + 2, "snap")? as usize)?,
+            closed: buf.get(rec + 4).copied().unwrap_or(0) != 0,
+        });
+    }
+    if cur != after_str {
+        return Err(CadError::runtime("snap string table length mismatch"));
+    }
+    let mut edges = Vec::with_capacity(sc.saturating_add(ac));
+    for i in 0..sc {
+        let (c, m) = (checked_region_end(sc_off, i, 32, "snap")?, checked_region_end(sm_off, i, 8, "snap")?);
+        edges.push(WebSnapEdge::Segment {
+            a: [read_f64_le(buf, c, "snap")?, read_f64_le(buf, c + 8, "snap")?],
+            b: [read_f64_le(buf, c + 16, "snap")?, read_f64_le(buf, c + 24, "snap")?],
+            layer: read_u32_le(buf, m, "snap")?,
+            owner: read_u32_le(buf, m + 4, "snap")?,
+        });
+    }
+    for i in 0..ac {
+        let (c, m) = (checked_region_end(ac_off, i, 40, "snap")?, checked_region_end(am_off, i, 8, "snap")?);
+        edges.push(WebSnapEdge::Arc {
+            center: [read_f64_le(buf, c, "snap")?, read_f64_le(buf, c + 8, "snap")?],
+            radius: read_f64_le(buf, c + 16, "snap")?,
+            start: read_f64_le(buf, c + 24, "snap")?,
+            sweep: read_f64_le(buf, c + 32, "snap")?,
+            layer: read_u32_le(buf, m, "snap")?,
+            owner: read_u32_le(buf, m + 4, "snap")?,
+        });
+    }
+    let mut ends = Vec::with_capacity(ec);
+    for i in 0..ec {
+        let (c, m) = (checked_region_end(ec_off, i, 16, "snap")?, checked_region_end(em_off, i, 8, "snap")?);
+        ends.push(WebSnapEnd {
+            at: [read_f64_le(buf, c, "snap")?, read_f64_le(buf, c + 8, "snap")?],
+            layer: read_u32_le(buf, m, "snap")?,
+            owner: read_u32_le(buf, m + 4, "snap")?,
+        });
+    }
+    Ok(WebSnapJson { layers, objects, edges, ends })
 }
 
 #[cfg(test)]
@@ -1086,11 +1229,11 @@ mod tests {
         assert_eq!((picked.entities[0].etype.as_str(), picked.entities[0].block.as_deref(), picked.entities[0].layer.as_str()), ("INSERT", Some("SQUASH"), "L3"));
         assert_eq!((picked.entities[0].length, picked.entities[0].area, picked.entities[0].parts.len()), (0.0, 0.0, 2));
 
-        let by_h = idx.query_handles(&[format!("{:X}", h_circle.value()), "NOPE".to_owned(), format!("{:X}", h_line.value())]);
+        let by_h = idx.query_handles(&[format!("{:X}", h_circle.value()), "NOPE".to_owned(), format!("{:X}", h_line.value())]).unwrap();
         assert!(!by_h.truncated && by_h.entities.len() == 2);
         assert!(serde_json::to_string(&by_h.entities[0]).unwrap().contains("\"text\":null"));
 
-        let snap_json = idx.to_snap_json();
+        let snap_json = idx.to_snap_json().unwrap();
         let owner_of = |h: acadrust::Handle| snap_json.objects.iter().position(|o| o.handle_hex == format!("{:X}", h.value())).unwrap() as u32;
         let c_own = owner_of(h_circle);
         assert!(snap_json.objects[c_own as usize].closed);
@@ -1132,15 +1275,43 @@ mod tests {
         vp_b.points = vec![[100.0, 0.0], [110.0, 0.0]];
         scene.entities = vec![vp_a, vp_b];
         let idx = build_web_sheet_index(&scene).unwrap();
-        assert_eq!(idx.entities().len(), 2);
-        assert_eq!(idx.entities()[0].parts.len(), 1);
-        assert_eq!(idx.entities()[1].parts.len(), 1);
-        assert_eq!(idx.entities()[0].space.as_deref(), Some("Layout1:VP2"));
-        assert_eq!(idx.entities()[1].space.as_deref(), Some("Layout1:VP3"));
-        let left = idx.query_at_ref([-5.0, -5.0, 20.0, 5.0], 10, true).unwrap();
+        assert_eq!(idx.entity_count(), 2);
+        let left = idx.query_at_with_mode([-5.0, -5.0, 20.0, 5.0], 10, true).unwrap();
         assert_eq!(left.entities.len(), 1);
+        assert_eq!(left.entities[0].parts.len(), 1);
         assert_eq!(left.entities[0].space.as_deref(), Some("Layout1:VP2"));
-        let partial = idx.query_at_ref([-5.0, -5.0, 5.0, 5.0], 10, true).unwrap();
+        let right = idx.query_at_with_mode([95.0, -5.0, 115.0, 5.0], 10, true).unwrap();
+        assert_eq!(right.entities.len(), 1);
+        assert_eq!(right.entities[0].parts.len(), 1);
+        assert_eq!(right.entities[0].space.as_deref(), Some("Layout1:VP3"));
+        let partial = idx.query_at_with_mode([-5.0, -5.0, 5.0, 5.0], 10, true).unwrap();
         assert!(partial.entities.is_empty());
+    }
+
+    #[test]
+    fn canonical_hex_handle_and_snap_decode_guards() {
+        assert_eq!(parse_canonical_hex_handle("0"), Some(0));
+        assert_eq!(parse_canonical_hex_handle("A1F"), Some(0xA1F));
+        assert_eq!(parse_canonical_hex_handle("00"), None);
+        assert_eq!(parse_canonical_hex_handle("0A"), None);
+        assert_eq!(parse_canonical_hex_handle("a1"), None);
+        assert_eq!(parse_canonical_hex_handle(""), None);
+        assert_eq!(parse_canonical_hex_handle("10000000000000000"), None);
+        assert_eq!(parse_canonical_hex_handle("FFFFFFFFFFFFFFFF"), Some(u64::MAX));
+
+        // Corrupt string table length (trailing byte inside declared string blob).
+        let mut buf = encode_snap_binary_v1(&["0".to_owned()], &[], &[], &[]).unwrap();
+        let bad_sl = (buf.len() - SNAP_HEADER_BYTES - 4 + 1) as u32;
+        buf[28..32].copy_from_slice(&bad_sl.to_le_bytes());
+        buf.push(0);
+        assert!(decode_snap_binary_v1(&buf).is_err());
+
+        // Large-coordinate directed rounding never admits a bbox that extends past the window.
+        let mut pbuf = Vec::new();
+        let rtc = 1.0e8_f64;
+        pick_binary::push_rtc_bbox_for_test(&mut pbuf, [rtc + 10.0, 0.0, rtc + 10.3, 1.0], rtc, 0.0);
+        let lo = f64::from(pick_binary::read_f32_le(&pbuf, 0, "test").unwrap()) + rtc;
+        let hi = f64::from(pick_binary::read_f32_le(&pbuf, 8, "test").unwrap()) + rtc;
+        assert!(lo <= rtc + 10.0 && hi >= rtc + 10.3);
     }
 }

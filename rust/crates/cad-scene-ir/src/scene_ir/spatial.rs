@@ -22,6 +22,7 @@ pub enum Representation {
     HatchBoundary,
     TextAnchor,
     SampledHelix,
+    HelixFallback { sampling_limited: bool },
     ShapeAnchor,
     Leader,
     InfiniteLineAnchor,
@@ -49,6 +50,11 @@ fn vec3(p: Point) -> Vector3 {
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Geometry {
+    /// The boundary paths live on the decoded HATCH, in this object plane.
+    HatchPlane {
+        normal: Point,
+        elevation: f64,
+    },
     Line {
         ends: [Point; 2],
         normal: Point,
@@ -434,6 +440,10 @@ impl SpatialSource {
 
     fn native(e: &EntityType) -> Option<Geometry> {
         Some(match e {
+            EntityType::Hatch(h) => Geometry::HatchPlane {
+                normal: xyz(h.normal),
+                elevation: h.elevation,
+            },
             EntityType::Line(a) => Geometry::Line {
                 ends: [xyz(a.start), xyz(a.end)],
                 normal: xyz(a.normal),
@@ -483,29 +493,31 @@ impl SpatialSource {
                 elevation: a.elevation,
                 thickness: a.thickness,
             },
-            EntityType::Polyline2D(a) => Geometry::Planar {
-                closed: a.flags.is_closed(),
-                attributes: PlanarAttributes::capture(
-                    Widths::Classic { default_widths: [a.start_width, a.end_width] },
-                    a.flags.bits() & acadrust::entities::PolylineFlags::LINETYPE_CONTINUOUS.bits() != 0,
-                    a.vertices.iter().map(|v| (v.start_width, v.end_width, v.id)),
-                ),
-                xy_bulge: a
-                    .vertices
-                    .iter()
-                    .map(|v| [v.location.x, v.location.y, v.bulge])
-                    .collect(),
-                normal: xyz(a.normal),
-                elevation: a.elevation,
-                thickness: a.thickness,
-            },
+            EntityType::Polyline2D(a) => {
+                let curve = cad_kernel::entity_geom::polyline::polyline2d_curve(a);
+                Geometry::Planar {
+                    closed: a.flags.is_closed(),
+                    attributes: PlanarAttributes::capture(
+                        Widths::Classic { default_widths: [a.start_width, a.end_width] },
+                        a.flags.bits() & acadrust::entities::PolylineFlags::LINETYPE_CONTINUOUS.bits() != 0,
+                        curve.iter().map(|v| (v.start_width, v.end_width, v.id)),
+                    ),
+                    xy_bulge: curve.iter().map(|v| [v.location.x, v.location.y, v.bulge]).collect(),
+                    normal: xyz(a.normal),
+                    elevation: a.elevation,
+                    thickness: a.thickness,
+                }
+            }
             EntityType::Polyline(a) => Geometry::Polyline {
                 closed: a.flags.is_closed(),
                 vertices: a.vertices.iter().map(|v| xyz(v.location)).collect(),
             },
             EntityType::Polyline3D(a) => Geometry::Polyline {
                 closed: a.flags.closed,
-                vertices: a.vertices.iter().map(|v| xyz(v.position)).collect(),
+                vertices: cad_kernel::entity_geom::polyline::polyline3d_curve(a)
+                    .iter()
+                    .map(|v| xyz(v.position))
+                    .collect(),
             },
             _ => return None,
         })

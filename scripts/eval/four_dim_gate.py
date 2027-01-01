@@ -22,8 +22,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,6 +41,7 @@ from four_dim_metrics import discover_tiered_corpus, load_mupdf, stride_slice
 from four_dim_perf_suite import run_perf_suite
 from four_dim_render_suite import run_render_suite
 from four_dim_takeoff_pdf_suite import run_pdf_dwg_suite, run_takeoff_suite
+from ratchet_propose import build_run_envelope
 
 ALL_DIMS = ("draw", "render", "takeoff", "pdf-dwg", "perf")
 DEFAULT_REPO_RATCHET = HERE / "four_dim_baseline.json"
@@ -265,20 +268,30 @@ def structure_summary_lines(summary: dict[str, dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bin", default=None, help="Path to maiyulao-cad binary")
     ap.add_argument("--mode", choices=("pr", "full"), default="pr")
-    ap.add_argument("--dims", default="all", help="Comma-separated subset of draw,render,takeoff,pdf-dwg or 'all'")
+    ap.add_argument("--dims", default="all", help="Comma-separated subset of draw,render,takeoff,pdf-dwg,perf or 'all'")
     ap.add_argument("--corpus-dir", action="append", default=[], help="Corpus root(s) to scan (repeatable)")
     ap.add_argument("--pr-budget", type=int, default=30, help="Tiered CAD sample budget in --mode pr")
-    ap.add_argument("--jobs", type=int, default=4, help="Worker concurrency hint")
+    ap.add_argument("--jobs", type=int, default=4, help="Parallel worker count (used by pdf-dwg and concurrent suite scheduling)")
     ap.add_argument("--oda-bin", default=os.environ.get("ODA_BIN"), help="Optional ODAFileConverter binary")
     ap.add_argument("--bricscad-bin", default=None, help="Optional BricsCAD binary for headless Xvfb checks")
     ap.add_argument("--shx-dir", default=os.environ.get("MAIYULAO_SHX_DIR"), help="Optional SHX font directory")
     ap.add_argument("--out", default=None, help="Optional JSON report path")
     ap.add_argument("--baseline", default=None, help="Optional ratchet baseline JSON path")
     ap.add_argument("--update-ratchet", default=None, help="Write observed strict_pass counts as ratchet JSON")
+    ap.add_argument("--profile", default=None, help="Build profile tag for run envelope (e.g. ci, release)")
+    ap.add_argument("--runner-class", default=None, help="Runner class tag for run envelope (e.g. github-hosted, 8c16g)")
+    ap.add_argument("--corpus-sha", default=None, help="Corpus commit SHA or manifest hash for run envelope")
     return ap.parse_args(argv)
 
 
@@ -329,59 +342,133 @@ def main(argv: list[str] | None = None) -> int:
     if cfg.bricscad_bin:
         referees.append("BricsCAD-Xvfb")
 
+    jobs = max(1, int(ns.jobs))
+    out_p = Path(ns.out) if ns.out else None
     results: dict[str, dict[str, Any]] = {}
+    results_lock = threading.Lock()
+
+    def _persist_partial(dim: str, data: dict[str, Any], dt_s: float) -> None:
+        with results_lock:
+            results[dim] = data
+            completed = [d for d in ALL_DIMS if d in results]
+            if out_p is not None:
+                partial_report = {
+                    "ok": False,
+                    "partial": True,
+                    "mode": cfg.mode,
+                    "elapsed_s": round(time.monotonic() - t0, 2),
+                    "completed_dims": completed,
+                    "corpus_selected": len(items),
+                    "tier_breakdown": dict(Counter(it.tier for it in items)),
+                    "active_referees": referees,
+                    "dimensions": {d: results[d] for d in completed},
+                }
+                _write_json_atomic(out_p, partial_report)
+        print(f"[four_dim] done {dim} ({dt_s:.1f}s; total={time.monotonic() - t0:.1f}s)", flush=True)
+
+    def _run_dim(dim: str, fn: Any) -> None:
+        print(f"[four_dim] start {dim}", flush=True)
+        dt0 = time.monotonic()
+        data = fn()
+        dt_s = time.monotonic() - dt0
+        # Per-dimension wall time (from main #1250) lands in both the partial and the final report.
+        data["elapsed_s"] = round(dt_s, 2)
+        _persist_partial(dim, data, dt_s)
+
     with tempfile.TemporaryDirectory(prefix="cad_reforged_4dim_") as tmp_str:
         work = Path(tmp_str)
-        if "draw" in dims:
-            draw_sample = cad_items if cfg.mode == "full" else stride_slice(cad_items, 14)
-            results["draw"] = run_draw_suite(
-                bin_path=cfg.bin_path,
-                mode=cfg.mode,
-                runner=runner,
-                bricscad_runner=bc_runner,
-                oda_bin=cfg.oda_bin,
-                dwgread_fn=dwgread_fn,
-                repo_root=REPO_ROOT,
-                corpus_sample=draw_sample,
-                work_dir=work / "draw",
+        batch_dr = [d for d in ("draw", "render") if d in dims]
+        overlap_pdf = bool(batch_dr) and ("pdf-dwg" in dims) and jobs >= 2 and not cfg.bricscad_bin
+        pdf_jobs = max(1, jobs - 1) if overlap_pdf else jobs
+
+        def _exec_draw_render() -> None:
+            if "draw" in dims:
+                draw_sample = cad_items if cfg.mode == "full" else stride_slice(cad_items, 14)
+                _run_dim(
+                    "draw",
+                    lambda: run_draw_suite(
+                        bin_path=cfg.bin_path,
+                        mode=cfg.mode,
+                        runner=runner,
+                        bricscad_runner=bc_runner,
+                        oda_bin=cfg.oda_bin,
+                        dwgread_fn=dwgread_fn,
+                        repo_root=REPO_ROOT,
+                        corpus_sample=draw_sample,
+                        work_dir=work / "draw",
+                    ),
+                )
+            if "render" in dims:
+                render_sample = cad_items if cfg.mode == "full" else stride_slice(cad_items, 12)
+                _run_dim(
+                    "render",
+                    lambda: run_render_suite(
+                        runner=runner,
+                        bricscad_runner=bc_runner,
+                        corpus_sample=render_sample,
+                        work_dir=work / "render",
+                    ),
+                )
+
+        def _exec_pdf_dwg() -> None:
+            pdf_sample = (pdf_items + cad_items) if cfg.mode == "full" else (pdf_items[:10] + stride_slice(cad_items, 8))
+            _run_dim(
+                "pdf-dwg",
+                lambda: run_pdf_dwg_suite(
+                    bin_path=cfg.bin_path,
+                    runner=runner,
+                    bricscad_runner=bc_runner,
+                    repo_root=REPO_ROOT,
+                    dwgread_fn=dwgread_fn,
+                    corpus_sample=pdf_sample,
+                    work_dir=work / "pdf_dwg",
+                    jobs=pdf_jobs,
+                ),
             )
-        if "render" in dims:
-            render_sample = cad_items if cfg.mode == "full" else stride_slice(cad_items, 12)
-            results["render"] = run_render_suite(
-                runner=runner,
-                bricscad_runner=bc_runner,
-                corpus_sample=render_sample,
-                work_dir=work / "render",
+
+        if overlap_pdf:
+            print(
+                f"[four_dim] scheduling {'+'.join(batch_dr)} concurrently with pdf-dwg (pdf_jobs={pdf_jobs}, total_jobs={jobs})",
+                flush=True,
             )
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_dr = pool.submit(_exec_draw_render)
+                f_pdf = pool.submit(_exec_pdf_dwg)
+                f_dr.result()
+                f_pdf.result()
+        else:
+            _exec_draw_render()
+            if "pdf-dwg" in dims:
+                _exec_pdf_dwg()
+
+        # Keep takeoff solo so CPU contention never trips its <=15s anti-stall latency check.
         if "takeoff" in dims:
             takeoff_sample = cad_items if cfg.mode == "full" else stride_slice(cad_items, 14)
-            results["takeoff"] = run_takeoff_suite(
-                bin_path=cfg.bin_path,
-                runner=runner,
-                repo_root=REPO_ROOT,
-                oda_bin=cfg.oda_bin,
-                corpus_sample=takeoff_sample,
-                work_dir=work / "takeoff",
+            _run_dim(
+                "takeoff",
+                lambda: run_takeoff_suite(
+                    bin_path=cfg.bin_path,
+                    runner=runner,
+                    repo_root=REPO_ROOT,
+                    oda_bin=cfg.oda_bin,
+                    corpus_sample=takeoff_sample,
+                    work_dir=work / "takeoff",
+                ),
             )
-        if "pdf-dwg" in dims:
-            pdf_sample = (pdf_items + cad_items) if cfg.mode == "full" else (pdf_items[:10] + stride_slice(cad_items, 8))
-            results["pdf-dwg"] = run_pdf_dwg_suite(
-                bin_path=cfg.bin_path,
-                runner=runner,
-                bricscad_runner=bc_runner,
-                repo_root=REPO_ROOT,
-                dwgread_fn=dwgread_fn,
-                corpus_sample=pdf_sample,
-                work_dir=work / "pdf_dwg",
-            )
+        # Keep perf solo for clean median latency & peak RSS measurements.
         if "perf" in dims:
-            results["perf"] = run_perf_suite(
-                bin_path=cfg.bin_path,
-                repo_root=REPO_ROOT,
-                mode=cfg.mode,
-                shx_dir=cfg.shx_dir,
-                work_dir=work / "perf",
+            _run_dim(
+                "perf",
+                lambda: run_perf_suite(
+                    bin_path=cfg.bin_path,
+                    repo_root=REPO_ROOT,
+                    mode=cfg.mode,
+                    shx_dir=cfg.shx_dir,
+                    work_dir=work / "perf",
+                ),
             )
+
+    results = {d: results[d] for d in ALL_DIMS if d in results}
 
     baseline = Path(ns.baseline) if ns.baseline else (
         DEFAULT_REPO_RATCHET if cfg.mode == "pr" and not cfg.bricscad_bin else None
@@ -398,20 +485,32 @@ def main(argv: list[str] | None = None) -> int:
                     "ratchet_ceilings": new_limits}
         Path(ns.update_ratchet).write_text(json.dumps(snapshot, indent=2) + "\n", encoding="utf-8")
 
+    elapsed_s = round(time.monotonic() - t0, 2)
+    env_meta = build_run_envelope(
+        bin_path=bin_path,
+        roots=roots,
+        repo_root=REPO_ROOT,
+        jobs=jobs,
+        elapsed_s=elapsed_s,
+        dimensions=results,
+        profile=ns.profile,
+        runner_class=ns.runner_class,
+        corpus_sha=ns.corpus_sha,
+    )
     report = {
         "ok": overall_ok,
+        "partial": False,
         "mode": cfg.mode,
-        "elapsed_s": round(time.monotonic() - t0, 2),
+        "elapsed_s": elapsed_s,
+        "env": env_meta,
         "corpus_selected": len(items),
         "tier_breakdown": dict(Counter(it.tier for it in items)),
         "active_referees": referees,
         "ratchet_verdicts": verdicts,
         "dimensions": results,
     }
-    if ns.out:
-        out_p = Path(ns.out)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    if out_p is not None:
+        _write_json_atomic(out_p, report)
 
     _print_ledger_table(report)
     return 0 if overall_ok else 1

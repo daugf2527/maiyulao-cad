@@ -1,7 +1,7 @@
-import type { Box, Vec } from '../../../../shared/types.ts'
+import type { Box } from '../../../../shared/types.ts'
 import { boxAround } from '../../../../shared/box.ts'
 import { changeKey } from '../../../lib/format.ts'
-import type { Change, Diff, DimIssue, Entity, Instances, Room, Side, Tab, Units } from '../../../lib/types.ts'
+import type { Change, Diff, DimIssue, Entity, Instances, Room, RoomPolygon, Side, Tab, Units } from '../../../lib/types.ts'
 
 export type Tone = 'accent' | 'warn' | 'added' | 'removed'
 /** Something to point out with a box around it. */
@@ -13,6 +13,8 @@ export type Focus =
   | { kind: 'room'; room: Room }
   | { kind: 'issue'; issue: DimIssue }
   | { kind: 'change'; change: Change }
+  /** A part of the drawing, without any object of its own. */
+  | { kind: 'area'; box: Box }
   | { kind: 'entities'; entities: Entity[]; units?: Units }
 
 type Shown = {
@@ -39,7 +41,9 @@ function changeMarks(diff: Diff, side: Side, active: string | null): Mark[] {
 
 /** Everything to point out on the drawing for the open tab and the current focus. */
 export function marksFor({ focus, tab, side, diff, issues, instances, issueSize }: Shown): Mark[] {
-  if (tab === 'compare' && diff) return changeMarks(diff, side, focus?.kind === 'change' ? changeKey(focus.change) : null)
+  const area: Mark[] = focus?.kind === 'area' ? [{ key: 'area', box: focus.box, tone: 'accent', dashed: true }] : []
+  if (tab === 'compare' && diff) return [...changeMarks(diff, side, focus?.kind === 'change' ? changeKey(focus.change) : null), ...area]
+  if (area.length > 0) return area
   if (focus?.kind === 'block') {
     return (instances?.instances ?? []).flatMap((item, i) =>
       item.bbox && (item.canonical_block === focus.name || item.block_name === focus.name)
@@ -71,4 +75,8 @@ export function select(focus: Focus | null, found: Entity[], units: Units, take:
   return entities.length > 0 ? { kind: 'entities', entities, units } : null
 }
 
-export const roomOf = (focus: Focus | null): Vec[] | null => (focus?.kind === 'room' ? focus.room.vertices : null)
+export function roomOf(focus: Focus | null): RoomPolygon[] | null {
+  if (focus?.kind !== 'room') return null
+  const { net_polygons, vertices, holes } = focus.room
+  return net_polygons ?? [{ points: vertices, holes: holes ?? [] }]
+}

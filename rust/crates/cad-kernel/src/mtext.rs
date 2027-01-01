@@ -6,7 +6,35 @@
 //! via the callback in [`parse_mtext_spans_with_decoder`].
 
 use acadrust::entities::mtext_format::{parse_mtext, MTextDocument, StackingType};
-use acadrust::io::dxf::code_page::{decode_legacy_escapes_in, decode_mif_escapes, LegacyEncoding};
+use acadrust::entities::MText;
+use acadrust::io::dxf::code_page::{
+    decode_legacy_escapes, decode_legacy_escapes_in, decode_mif_escapes, LegacyEncoding,
+};
+
+/// WCS direction of an MTEXT baseline, in radians.
+///
+/// A DWG MTEXT stores its baseline only as the X-axis vector (DXF group 11),
+/// and the loader leaves `rotation` at 0. A DXF MTEXT may give either; the
+/// reader already resolves group 50 to WCS. So the stored axis wins whenever it
+/// has a usable XY component, and the angle is only the fallback. Every reader
+/// of the MTEXT direction (render, query, UCS, diff, decompile, recovery) must
+/// go through this one function so they all agree.
+pub fn mtext_rotation(m: &MText) -> f64 {
+    m.dwg_x_direction
+        .filter(|dir| dir.x.is_finite() && dir.y.is_finite() && dir.x.abs() + dir.y.abs() > 1e-12)
+        .map_or(m.rotation, |dir| dir.y.atan2(dir.x))
+}
+
+/// [`mtext_rotation`] in degrees, in the half-open range `[0, 360)`.
+///
+/// `rem_euclid` alone keeps the sign of `-0.0` and can round a tiny negative
+/// angle (an axis just below +X) up to exactly `360.0`; both fold to `0.0`
+/// here. Every exported MTEXT `rotation_deg` goes through this one function so
+/// the block, decompile and query outputs share one range. A non-finite angle
+/// stays non-finite so callers can still reject it.
+pub fn mtext_rotation_deg(m: &MText) -> f64 {
+    crate::transform::wrap_deg(mtext_rotation(m).to_degrees())
+}
 
 /// Map ASCII superscript-eligible characters (`0-9+-=()ni`) to Unicode superscripts.
 pub fn map_unicode_superscript(s: &str) -> Option<String> {
@@ -77,6 +105,37 @@ pub fn clamp_cad_width_factor(width_factor: f64) -> f64 {
         width_factor.clamp(0.25, 2.5)
     } else {
         0.85
+    }
+}
+
+/// Smallest MTEXT line spacing factor AutoCAD accepts (MTEXT DXF 44, MULTILEADER context DXF 45).
+pub const MTEXT_LINE_SPACING_FACTOR_MIN: f64 = 0.25;
+/// Largest MTEXT line spacing factor AutoCAD accepts (MTEXT DXF 44, MULTILEADER context DXF 45).
+pub const MTEXT_LINE_SPACING_FACTOR_MAX: f64 = 4.0;
+
+/// Whether `factor` is a line spacing factor the DXF reference accepts as stored: a finite
+/// number in 0.25 to 4.00, both ends included (MTEXT DXF 44, MULTILEADER context DXF 45).
+///
+/// This is the one range every reader and writer of the factor checks against: the spec audit,
+/// the `mtext` drawing writer, and the decompiler. It holds exactly the factors
+/// [`clamp_mtext_line_spacing_factor`] lays out unchanged, so a factor the writers accept is
+/// never drawn at another pitch.
+#[inline]
+pub fn is_valid_mtext_line_spacing_factor(factor: f64) -> bool {
+    factor.is_finite() && (MTEXT_LINE_SPACING_FACTOR_MIN..=MTEXT_LINE_SPACING_FACTOR_MAX).contains(&factor)
+}
+
+/// The line spacing factor an MTEXT note is laid out at, from the one stored in the file.
+///
+/// The DXF reference allows 0.25 to 4.00 times the default pitch. A finite positive factor is
+/// held to that range, so a damaged file cannot step lines by an overflowing distance; one
+/// that is not a finite positive number lays out at the default 1, never as a refusal.
+#[inline]
+pub fn clamp_mtext_line_spacing_factor(factor: f64) -> f64 {
+    if factor.is_finite() && factor > 0.0 {
+        factor.clamp(MTEXT_LINE_SPACING_FACTOR_MIN, MTEXT_LINE_SPACING_FACTOR_MAX)
+    } else {
+        1.0
     }
 }
 
@@ -211,18 +270,21 @@ pub fn decode_mtext_unicode_escape_at(chars: &[char]) -> Option<(char, usize)> {
         return None;
     };
     let unit = strict_hex4(rest)?;
-    if !(0xD800..0xE000).contains(&unit) {
-        return char::from_u32(u32::from(unit)).map(|ch| (ch, 7));
-    }
-    if unit >= 0xDC00 {
+    let (token, used) = if (0xD800..0xDC00).contains(&unit) {
+        let ['\\', 'U' | 'u', '+', low_rest @ ..] = &chars[7..] else {
+            return None;
+        };
+        let low = strict_hex4(low_rest).filter(|low| (0xDC00..0xE000).contains(low))?;
+        (format!("\\U+{unit:04X}\\U+{low:04X}"), 14)
+    } else if (0xDC00..0xE000).contains(&unit) {
         return None;
-    }
-    let ['\\', 'U' | 'u', '+', low_rest @ ..] = &chars[7..] else {
-        return None;
+    } else {
+        (format!("\\U+{unit:04X}"), 7)
     };
-    let low = strict_hex4(low_rest).filter(|low| (0xDC00..0xE000).contains(low))?;
-    let scalar = 0x10000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
-    char::from_u32(scalar).map(|ch| (ch, 14))
+    let decoded = decode_legacy_escapes(&token);
+    let mut it = decoded.chars();
+    let ch = it.next()?;
+    (it.next().is_none() && decoded != token).then_some((ch, used))
 }
 
 /// Decode the MTEXT MIF escape `\M+nXXXX` (or lowercase `\m+nXXXX`) that starts `chars` at its
@@ -551,7 +613,7 @@ pub fn parse_mtext_spans_with_mappers(
                     cleaned
                 };
             } else {
-                span.text = decode_span(&span.text, eff_font).replace('\t', " ");
+                span.text = decode_span(&span.text, eff_font);
             }
             if let Some(ch) = span.text.chars().next_back() {
                 previous_digit = ch.is_ascii_digit();
@@ -677,6 +739,51 @@ pub fn strip_mtext_codes(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mtext_line_spacing_factor_keeps_the_valid_range_and_holds_the_rest_to_it() {
+        // Every factor AutoCAD accepts lays out as stored, both ends included.
+        for f in [0.25, 0.5, 1.0, 1.5, 2.5, 4.0] {
+            assert_eq!(clamp_mtext_line_spacing_factor(f), f, "{f}");
+        }
+        // A finite positive factor outside the range is held to its nearest end, so a
+        // damaged file cannot step lines by an overflowing distance.
+        for f in [f64::MIN_POSITIVE, 5e-324, 1e-9, 0.1, 0.249_999] {
+            assert_eq!(clamp_mtext_line_spacing_factor(f), 0.25, "{f}");
+        }
+        for f in [4.000_001, 9.0, 1e6, 1e300, f64::MAX] {
+            assert_eq!(clamp_mtext_line_spacing_factor(f), 4.0, "{f}");
+        }
+        // No finite positive number: the default, not a refusal.
+        for f in [0.0, -0.0, -1.5, f64::MIN, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(clamp_mtext_line_spacing_factor(f), 1.0, "{f}");
+        }
+    }
+
+    #[test]
+    fn mtext_line_spacing_factor_validity_is_exactly_what_the_layout_keeps() {
+        let valid = [0.25, 0.5, 1.0, 1.5, 2.5, 4.0];
+        let invalid = [
+            f64::MIN_POSITIVE, 1e-9, 0.1, 0.25_f64.next_down(), 4.0_f64.next_up(), 9.0, 1e300,
+            f64::MAX, 0.0, -0.0, -0.25, -4.0, f64::MIN, f64::NAN, f64::INFINITY, f64::NEG_INFINITY,
+        ];
+        for f in valid {
+            assert!(is_valid_mtext_line_spacing_factor(f), "{f} is in [0.25, 4]");
+        }
+        for f in invalid {
+            assert!(!is_valid_mtext_line_spacing_factor(f), "{f} is outside [0.25, 4]");
+        }
+        // The writers' range and the layout's clamp are one rule: a factor is valid exactly
+        // when the layout keeps it bit for bit.
+        for f in valid.into_iter().chain(invalid) {
+            let kept = clamp_mtext_line_spacing_factor(f).to_bits() == f.to_bits();
+            assert_eq!(is_valid_mtext_line_spacing_factor(f), kept, "{f}");
+        }
+        assert!(is_valid_mtext_line_spacing_factor(MTEXT_LINE_SPACING_FACTOR_MIN));
+        assert!(is_valid_mtext_line_spacing_factor(MTEXT_LINE_SPACING_FACTOR_MAX));
+        assert!(!is_valid_mtext_line_spacing_factor(MTEXT_LINE_SPACING_FACTOR_MIN.next_down()));
+        assert!(!is_valid_mtext_line_spacing_factor(MTEXT_LINE_SPACING_FACTOR_MAX.next_up()));
+    }
 
     #[test]
     fn strip_mtext_codes_handles_paragraphs_styles_and_color_digit_guard() {
@@ -868,5 +975,84 @@ mod tests {
         assert!(w_narrow < w_std && w_std < w_wide && w_wide < w_cjk);
         let w_multi = estimate_cad_text_width("AB\n\u{56FE}\u{53F7}", 5.0, f64::NAN);
         assert!((w_multi - 2.0 * 5.0 * 0.85).abs() < 1e-9);
+    }
+
+    fn mtext_with(rotation_deg: f64, axis: Option<(f64, f64, f64)>) -> MText {
+        let mut m = MText::new();
+        m.rotation = rotation_deg.to_radians();
+        m.dwg_x_direction = axis.map(|(x, y, z)| acadrust::Vector3::new(x, y, z));
+        m
+    }
+
+    fn assert_deg(actual_rad: f64, expected_deg: f64) {
+        let delta = (actual_rad.to_degrees() - expected_deg + 180.0).rem_euclid(360.0) - 180.0;
+        assert!(delta.abs() < 1e-9, "got {} degrees, expected {expected_deg}", actual_rad.to_degrees());
+    }
+
+    #[test]
+    fn mtext_rotation_prefers_the_stored_dwg_axis_over_the_zero_angle() {
+        // A DWG loader leaves `rotation` at 0 and keeps the baseline in the axis.
+        for deg in [30.0, 90.0, 135.0, 180.0, 270.0, 359.0] {
+            let (s, c) = f64::to_radians(deg).sin_cos();
+            assert_deg(mtext_rotation(&mtext_with(0.0, Some((c, s, 0.0)))), deg);
+        }
+        // The axis wins even when the angle disagrees, and its length does not matter.
+        assert_deg(mtext_rotation(&mtext_with(10.0, Some((0.0, 1e6, 0.0)))), 90.0);
+        assert_deg(mtext_rotation(&mtext_with(10.0, Some((1e-9, 0.0, 0.0)))), 0.0);
+        // Only the XY projection decides the angle on a tilted axis.
+        assert_deg(mtext_rotation(&mtext_with(0.0, Some((0.8, 0.0, -0.6)))), 0.0);
+    }
+
+    #[test]
+    fn mtext_rotation_falls_back_to_the_angle_without_a_usable_axis() {
+        // DXF MTEXT with only group 50.
+        assert_deg(mtext_rotation(&mtext_with(170.0, None)), 170.0);
+        assert_deg(mtext_rotation(&mtext_with(-30.0, None)), 330.0);
+        // A zero, purely vertical or non-finite axis carries no baseline direction.
+        for axis in [
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0),
+            (f64::NAN, 1.0, 0.0),
+            (1.0, f64::INFINITY, 0.0),
+            (f64::NEG_INFINITY, 0.0, 0.0),
+        ] {
+            assert_deg(mtext_rotation(&mtext_with(45.0, Some(axis))), 45.0);
+        }
+    }
+
+    fn assert_half_open_deg(m: &MText, expected: f64) {
+        let got = mtext_rotation_deg(m);
+        assert!((0.0..360.0).contains(&got) && got.is_sign_positive(), "{got} outside [0, 360)");
+        assert!((got - expected).abs() < 1e-9, "got {got} degrees, expected {expected}");
+    }
+
+    #[test]
+    fn mtext_rotation_deg_reports_the_axis_in_the_half_open_turn() {
+        // atan2 reports a downward axis as -90; the exported angle is 270.
+        assert_half_open_deg(&mtext_with(0.0, Some((0.0, -1.0, 0.0))), 270.0);
+        assert_half_open_deg(&mtext_with(0.0, Some((-1.0, 0.0, 0.0))), 180.0);
+        assert_half_open_deg(&mtext_with(0.0, Some((-1.0, -0.0, 0.0))), 180.0);
+        let (s, c) = f64::to_radians(-30.0).sin_cos();
+        assert_half_open_deg(&mtext_with(0.0, Some((c, s, 0.0))), 330.0);
+        // Fallback angles outside one turn fold into it as well.
+        assert_half_open_deg(&mtext_with(-30.0, None), 330.0);
+        assert_half_open_deg(&mtext_with(720.0, None), 0.0);
+        assert_half_open_deg(&mtext_with(-360.0, None), 0.0);
+        assert_half_open_deg(&mtext_with(359.5, None), 359.5);
+    }
+
+    #[test]
+    fn mtext_rotation_deg_never_reports_a_full_turn_or_negative_zero() {
+        // A tiny negative angle rounds to exactly 360.0 under rem_euclid alone.
+        assert_eq!((-1e-17_f64).to_degrees().rem_euclid(360.0), 360.0);
+        for axis in [(1.0, -1e-17, 0.0), (1.0, -f64::MIN_POSITIVE, 0.0), (1.0, -0.0, 0.0)] {
+            let got = mtext_rotation_deg(&mtext_with(0.0, Some(axis)));
+            assert!(got == 0.0 && got.is_sign_positive(), "{axis:?} -> {got}");
+        }
+        let got = mtext_rotation_deg(&mtext_with(-0.0, None));
+        assert!(got == 0.0 && got.is_sign_positive(), "{got}");
+        // A non-finite fallback angle stays non-finite for callers to reject.
+        assert!(mtext_rotation_deg(&mtext_with(f64::NAN, None)).is_nan());
+        assert!(mtext_rotation_deg(&mtext_with(f64::INFINITY, None)).is_nan());
     }
 }

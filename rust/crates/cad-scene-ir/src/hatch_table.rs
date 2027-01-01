@@ -576,23 +576,27 @@ pub fn generate_hatch_pattern_or_coverage(
         return (cov > 0.0).then_some(HatchPatternOutput::SolidCoverage(cov));
     }
 
-    const MAX_HATCH_PATTERN_FAMILIES: usize = 64;
+    // Every family is judged by the same line budget, in definition order: one that is
+    // sub-Nyquist or no longer fits folds into `unfilled` instead of being dropped. A kept family
+    // always costs at least one line, so the budget also bounds how many families reach
+    // `explode()`; no separate family-count cap may silently discard custom .pat families.
+    let line_budget = (params.max_segs as f64).max(1000.0);
     let diag = bw.hypot(bh);
-    let mut kept_lines = Vec::with_capacity(lines.len().min(MAX_HATCH_PATTERN_FAMILIES));
+    let mut kept_lines = Vec::new();
     let mut unfilled = 1.0f64;
     let mut est_total_lines = 0.0f64;
-    for mut pl in lines.into_iter().take(MAX_HATCH_PATTERN_FAMILIES) {
+    for mut pl in lines {
         let dir_x = pl.angle.cos();
         let dir_y = pl.angle.sin();
         let step_perp = (pl.offset.x * -dir_y + pl.offset.y * dir_x).abs();
-        if !step_perp.is_finite() || step_perp < 1e-9 {
+        let step_perp_w = step_perp * world_scale;
+        if !step_perp_w.is_finite() || step_perp < 1e-9 {
             continue;
         }
-        let step_perp_w = step_perp * world_scale;
         let d_px = step_perp_w * params.px_per_unit;
         let cov_k = (w_px / d_px).clamp(0.0, 1.0) * hatch_dash_duty_cycle(&pl.dash_lengths);
-        let est_lines = (diag / step_perp_w).ceil();
-        if d_px < 2.0 * w_px || est_total_lines + est_lines > (params.max_segs as f64).max(1000.0) {
+        let est_lines = (diag / step_perp_w).ceil().max(1.0);
+        if d_px < 2.0 * w_px || est_total_lines + est_lines > line_budget {
             unfilled *= 1.0 - cov_k;
             continue;
         }
@@ -698,9 +702,11 @@ pub fn vertex_width_stroke_pad(max_width: f64) -> f64 {
 ///
 /// - Constant-width chains use `StrokeOffset::stroke_as::<i64>` (crisp miter joins, butt caps,
 ///   no corner gaps or EvenOdd self-overlap holes; immune to #95 half-width > seg_len loss).
-/// - Smoothly varying widths (`verts[i].3 == verts[i+1].2`) use `VariableStrokeOffset::variable_stroke_as::<i64>`.
-/// - Discontinuous step widths (e.g. CAD tapered arrow heads) union per-segment trapezoids via
-///   `SimplifyShape::simplify_shape_as::<i64>(FillRule::NonZero)` so overlapping corners merge cleanly.
+/// - Any other width profile unions per-segment butt trapezoids via
+///   `SimplifyShape::simplify_shape_as::<i64>(FillRule::NonZero)`, plus an outer-corner join wedge at
+///   every shared vertex whose widths are continuous (`verts[i].3 == verts[i+1].2`, e.g. tapered
+///   bulge chords), mitered under the same `VERTEX_WIDTH_MITER_ANGLE` limit and beveled beyond it.
+///   Discontinuous step widths (e.g. CAD arrow heads) keep the butt step, matching AutoCAD (#1164).
 pub fn build_var_width_quads(
     verts: &[(f64, f64, f64, f64)],
     closed: bool,
@@ -817,37 +823,9 @@ pub fn build_var_width_quads(
         }
     }
 
-    // General path (step-width arrows / mixed zero+wide segments): build per-segment trapezoids
-    // in local coordinates and boolean-simplify via `i_overlay::SimplifyShape::simplify_shape_as::<i64>`.
-    let mut raw_quads: Vec<Vec<[f64; 2]>> = Vec::new();
-    for i in 0..segs {
-        let (x0, y0, w0, w1) = verts[i];
-        let (x1, y1, _, _) = verts[(i + 1) % n];
-        if w0 <= poly_eps && w1 <= poly_eps {
-            continue;
-        }
-        let dx = x1 - x0;
-        let dy = y1 - y0;
-        let len = dx.hypot(dy);
-        if len < poly_eps {
-            continue;
-        }
-        let nx = -dy / len;
-        let ny = dx / len;
-        let hw0 = w0 * 0.5;
-        let hw1 = w1 * 0.5;
-        let lx0 = x0 - ox;
-        let ly0 = y0 - oy;
-        let lx1 = x1 - ox;
-        let ly1 = y1 - oy;
-        // Orient CCW for NonZero union via `simplify_shape_as::<i64>`.
-        raw_quads.push(vec![
-            [lx0 - nx * hw0, ly0 - ny * hw0],
-            [lx1 - nx * hw1, ly1 - ny * hw1],
-            [lx1 + nx * hw1, ly1 + ny * hw1],
-            [lx0 + nx * hw0, ly0 + ny * hw0],
-        ]);
-    }
+    // General path (tapered / step widths / mixed zero+wide segments): per-segment trapezoids plus
+    // vertex join wedges in local coordinates, boolean-unioned via `simplify_shape_as::<i64>`.
+    let raw_quads = var_width_segment_polys(verts, closed, (ox, oy), poly_eps);
     if raw_quads.is_empty() {
         return Vec::new();
     }
@@ -860,6 +838,106 @@ pub fn build_var_width_quads(
         .into_iter()
         .map(|q| q.into_iter().map(|p| (p[0] + ox, p[1] + oy)).collect())
         .collect()
+}
+
+/// One active wide segment in local coordinates:
+/// `(start, end, unit direction, start half-width, end half-width)`.
+type WidthSeg = ([f64; 2], [f64; 2], [f64; 2], f64, f64);
+
+/// Per-segment butt trapezoids plus the outer-corner join wedge between every pair of adjacent wide
+/// segments, all oriented CCW for a `FillRule::NonZero` union. Zero-length segments are skipped
+/// without breaking adjacency; zero-width segments break it (no join across a hairline gap).
+fn var_width_segment_polys(
+    verts: &[(f64, f64, f64, f64)],
+    closed: bool,
+    origin: (f64, f64),
+    eps: f64,
+) -> Vec<Vec<[f64; 2]>> {
+    let n = verts.len();
+    let segs = if closed { n } else { n - 1 };
+    let mut polys: Vec<Vec<[f64; 2]>> = Vec::new();
+    let (mut first, mut prev): (Option<WidthSeg>, Option<WidthSeg>) = (None, None);
+    let mut broken_before_first = false;
+    for i in 0..segs {
+        let (x0, y0, w0, w1) = verts[i];
+        let (x1, y1, _, _) = verts[(i + 1) % n];
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let len = dx.hypot(dy);
+        if len < eps {
+            continue;
+        }
+        if w0 <= eps && w1 <= eps {
+            broken_before_first |= first.is_none();
+            prev = None;
+            continue;
+        }
+        let a = [x0 - origin.0, y0 - origin.1];
+        let b = [x1 - origin.0, y1 - origin.1];
+        let (nx, ny) = (-dy / len, dx / len);
+        let (hw0, hw1) = (w0 * 0.5, w1 * 0.5);
+        polys.push(vec![
+            [a[0] - nx * hw0, a[1] - ny * hw0],
+            [b[0] - nx * hw1, b[1] - ny * hw1],
+            [b[0] + nx * hw1, b[1] + ny * hw1],
+            [a[0] + nx * hw0, a[1] + ny * hw0],
+        ]);
+        let seg: WidthSeg = (a, b, [dx / len, dy / len], hw0, hw1);
+        if let Some(p) = prev {
+            polys.extend(vertex_join_wedge(&p, &seg, eps));
+        }
+        if first.is_none() {
+            first = Some(seg);
+        }
+        prev = Some(seg);
+    }
+    if closed && !broken_before_first {
+        if let (Some(p), Some(f)) = (prev, first) {
+            polys.extend(vertex_join_wedge(&p, &f, eps));
+        }
+    }
+    polys
+}
+
+/// Outer-corner wedge filling the gap between segment `a`'s end cap and segment `b`'s start cap at
+/// their shared vertex (#1164). Only continuous widths join (AutoCAD keeps a butt step where the end
+/// width differs from the next start width); the corner is mitered like `StrokeOffset`'s
+/// `LineJoin::Miter(VERTEX_WIDTH_MITER_ANGLE)` and beveled when the interior angle is sharper.
+fn vertex_join_wedge(a: &WidthSeg, b: &WidthSeg, eps: f64) -> Option<Vec<[f64; 2]>> {
+    let (_, v, da, _, hw_a) = *a;
+    let (v_b, _, db, hw_b, _) = *b;
+    let hw = 0.5 * (hw_a + hw_b);
+    let continuous = (hw_a - hw_b).abs() <= 1e-6 * hw + eps;
+    if (v[0] - v_b[0]).hypot(v[1] - v_b[1]) > eps || hw <= eps || !continuous {
+        return None;
+    }
+    let cross = da[0] * db[1] - da[1] * db[0];
+    let dot = da[0] * db[0] + da[1] * db[1];
+    if cross.abs() <= 1e-12 {
+        return None; // Collinear: the butt caps already abut.
+    }
+    // The outer side is opposite the turn (right of travel for a CCW turn).
+    let side = if cross > 0.0 { -1.0 } else { 1.0 };
+    let (na, nb) = ([-da[1], da[0]], [-db[1], db[0]]);
+    let pa = [v[0] + side * hw_a * na[0], v[1] + side * hw_a * na[1]];
+    let pb = [v[0] + side * hw_b * nb[0], v[1] + side * hw_b * nb[1]];
+    let mut wedge = vec![v, pa];
+    let interior = std::f64::consts::PI - cross.abs().atan2(dot);
+    if interior >= VERTEX_WIDTH_MITER_ANGLE {
+        // Intersection of both outer offset lines: distance `hw / cos(turn / 2)` along the bisector.
+        let k = side * hw / (1.0 + dot);
+        wedge.push([v[0] + k * (na[0] + nb[0]), v[1] + k * (na[1] + nb[1])]);
+    }
+    wedge.push(pb);
+    let area2: f64 = (0..wedge.len())
+        .map(|i| {
+            let (p, q) = (wedge[i], wedge[(i + 1) % wedge.len()]);
+            p[0] * q[1] - q[0] * p[1]
+        })
+        .sum();
+    if area2 < 0.0 {
+        wedge.reverse();
+    }
+    Some(wedge)
 }
 
 #[cfg(test)]
@@ -976,6 +1054,101 @@ mod tests {
         assert_eq!(a_out.len(), 1, "tapered arrow + shaft must union via SimplifyShape into 1 contour");
     }
 
+    /// Even-odd point-in-contours probe (holes flip parity), mirroring the `EvenOdd` raster fill.
+    fn contours_cover(contours: &[Vec<(f64, f64)>], x: f64, y: f64) -> bool {
+        let mut inside = false;
+        for ring in contours {
+            for i in 0..ring.len() {
+                let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+                if (a.1 > y) != (b.1 > y) && x < a.0 + (y - a.1) * (b.0 - a.0) / (b.1 - a.1) {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    }
+
+    #[test]
+    fn test_var_width_polyline_continuous_width_vertex_miters_outer_corner() {
+        // #1164: seg B tapers 10 -> 20 but its start width equals seg A's end width, so the outer
+        // corner at (100, 0) must stay solid up to the miter apex (105, -5), exactly like the
+        // constant-width stroke, instead of leaving a 5x5 notch between the two butt caps.
+        for end_b in [10.0, 20.0] {
+            let out = build_var_width_quads(
+                &[(0.0, 0.0, 10.0, 10.0), (100.0, 0.0, 10.0, end_b), (100.0, 100.0, 0.0, 0.0)],
+                false,
+            );
+            assert!(contours_cover(&out, 102.5, -2.5), "end_b={end_b}: outer corner notch");
+            assert!(contours_cover(&out, 104.5, -4.5), "end_b={end_b}: miter apex missing");
+            assert!(!contours_cover(&out, 105.5, -5.5), "end_b={end_b}: join overshoots miter");
+            assert!(contours_cover(&out, 50.0, 0.0) && contours_cover(&out, 100.0, 50.0));
+        }
+        // Mirrored (clockwise) turn joins on the other side.
+        let cw = build_var_width_quads(
+            &[(0.0, 0.0, 10.0, 10.0), (100.0, 0.0, 10.0, 20.0), (100.0, -100.0, 0.0, 0.0)],
+            false,
+        );
+        assert!(contours_cover(&cw, 102.5, 2.5) && contours_cover(&cw, 104.5, 4.5));
+    }
+
+    #[test]
+    fn test_var_width_polyline_step_width_and_hairpin_keep_no_spurious_join() {
+        // Negative: a width step at the vertex (end 10 != next start 4) keeps AutoCAD's butt step.
+        let step = build_var_width_quads(
+            &[(0.0, 0.0, 10.0, 10.0), (100.0, 0.0, 4.0, 4.0), (100.0, 100.0, 0.0, 0.0)],
+            false,
+        );
+        assert!(!step.is_empty());
+        assert!(!contours_cover(&step, 101.0, -3.0), "step width must not grow a join wedge");
+        // Negative: a zero-width segment between two wide ones breaks adjacency (no join across it).
+        let gap = build_var_width_quads(
+            &[
+                (0.0, 0.0, 4.0, 4.0),
+                (10.0, 0.0, 0.0, 0.0),
+                (10.0, 10.0, 4.0, 4.0),
+                (0.0, 10.0, 0.0, 0.0),
+            ],
+            false,
+        );
+        assert!(!contours_cover(&gap, 11.5, -1.5) && !contours_cover(&gap, 11.5, 11.5));
+        // Extreme: a ~2.9 deg hairpin (below VERTEX_WIDTH_MITER_ANGLE) bevels instead of spiking
+        // out to the ~40-unit miter apex.
+        let hairpin = build_var_width_quads(
+            &[(0.0, 0.0, 2.0, 2.0), (10.0, 0.0, 2.0, 4.0), (0.0, 0.5, 0.0, 0.0)],
+            false,
+        );
+        let max_x = hairpin.iter().flatten().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_x > 10.0 && max_x < 11.5, "hairpin must bevel, got max_x={max_x}");
+    }
+
+    #[test]
+    fn test_var_width_tapered_bulge_chords_have_no_wedge_gaps_and_closed_wraps() {
+        // Tessellated semicircle R=50 tapering 0 -> 20 (48 chords, interpolated widths): every
+        // chord vertex's outer side must be inked (no wedge-shaped white seams along the rim).
+        let (r, m) = (50.0_f64, 48_usize);
+        let mut verts: Vec<(f64, f64, f64, f64)> = (0..m)
+            .map(|k| {
+                let a = std::f64::consts::PI * k as f64 / m as f64;
+                let (w0, w1) = (20.0 * k as f64 / m as f64, 20.0 * (k + 1) as f64 / m as f64);
+                (r * a.cos(), r * a.sin(), w0, w1)
+            })
+            .collect();
+        verts.push((-r, 0.0, 0.0, 0.0));
+        let arc = build_var_width_quads(&verts, false);
+        for k in 1..m {
+            let a = std::f64::consts::PI * k as f64 / m as f64;
+            let rr = r + 0.45 * 20.0 * k as f64 / m as f64;
+            assert!(contours_cover(&arc, rr * a.cos(), rr * a.sin()), "seam at chord vertex {k}");
+        }
+        // Closed variable-width square: the wrap-around vertex (0, 0) is joined too.
+        let sq = build_var_width_quads(
+            &[(0.0, 0.0, 2.0, 2.0), (10.0, 0.0, 2.0, 2.0), (10.0, 10.0, 2.0, 4.0), (0.0, 10.0, 4.0, 2.0)],
+            true,
+        );
+        assert!(contours_cover(&sq, -0.9, -0.9) && contours_cover(&sq, 10.9, -0.9));
+        assert!(!contours_cover(&sq, 5.0, 5.0), "closed ring must keep its hole");
+    }
+
     #[test]
     fn analytical_hatch_coverage_and_nyquist_branching() {
         let single_line = vec![HatchPatternLine {
@@ -1074,5 +1247,146 @@ mod tests {
             matches!(scaled_out, HatchPatternOutput::Segments(_)),
             "1000x scaled INSERT hatch must use world spacing, not collapse to SolidCoverage: {scaled_out:?}"
         );
+    }
+
+    /// An 8x8 square HATCH carrying `lines` as its decoded custom pattern families.
+    fn custom_pattern_square(lines: Vec<HatchPatternLine>) -> Hatch {
+        let mut h = Hatch::default();
+        h.is_solid = false;
+        h.pattern.name = "USER_MANY".to_string();
+        h.pattern.lines = lines;
+        let mut lp = acadrust::entities::BoundaryPath::new();
+        for (a, b) in [
+            ((0.0, 0.0), (8.0, 0.0)),
+            ((8.0, 0.0), (8.0, 8.0)),
+            ((8.0, 8.0), (0.0, 8.0)),
+            ((0.0, 8.0), (0.0, 0.0)),
+        ] {
+            lp.edges.push(acadrust::entities::BoundaryEdge::Line(
+                acadrust::entities::LineEdge {
+                    start: Vector2::new(a.0, a.1),
+                    end: Vector2::new(b.0, b.1),
+                },
+            ));
+        }
+        h.paths.push(lp);
+        h
+    }
+
+    /// `n` horizontal families, each contributing exactly one line inside the square.
+    fn stacked_families(n: usize, offset_y: f64) -> Vec<HatchPatternLine> {
+        (0..n)
+            .map(|i| HatchPatternLine {
+                angle: 0.0,
+                base_point: Vector2::new(0.0, (i as f64 + 0.5) * 8.0 / n as f64),
+                offset: Vector2::new(0.0, offset_y),
+                dash_lengths: Vec::new(),
+            })
+            .collect()
+    }
+
+    fn square_params(px_per_unit: f64, max_segs: usize) -> HatchRenderParams {
+        HatchRenderParams {
+            wcs_bbox: (0.0, 0.0, 8.0, 8.0),
+            px_per_unit,
+            max_segs,
+            stroke_px: 0.95,
+        }
+    }
+
+    #[test]
+    fn custom_pattern_families_past_64_are_all_drawn() {
+        // Landscape / vegetation .pat files ship 69..232 families; 64 is the old cut-off control.
+        for n in [64usize, 65, 80, 232] {
+            let h = custom_pattern_square(stacked_families(n, 8.0));
+            let out = generate_hatch_pattern_or_coverage(
+                &h,
+                square_params(200.0, 3500),
+                &crate::transform::Mat4::IDENTITY,
+            )
+            .expect("resolvable custom pattern");
+            let segs = match out {
+                HatchPatternOutput::Segments(segs) => segs,
+                other => panic!("{n} families at 1600 px spacing must stay vector: {other:?}"),
+            };
+            let mut ys: Vec<i64> = segs.iter().map(|(a, _)| (a[1] * 1e6).round() as i64).collect();
+            ys.sort_unstable();
+            ys.dedup();
+            assert_eq!(ys.len(), n, "{n} families must give {n} distinct lines");
+            let top = ((n as f64 - 0.5) * 8.0 / n as f64 * 1e6).round() as i64;
+            assert_eq!(ys.last().copied(), Some(top), "the last family ({n}) must be drawn");
+        }
+    }
+
+    #[test]
+    fn sub_nyquist_custom_families_past_64_still_count_toward_coverage() {
+        // 80 equally dense families: every one must darken the fill, not only the first 64.
+        let n = 80usize;
+        // 1 px spacing (< 2 * stroke) with a 10% dash duty cycle: each family covers 9.5%.
+        let dotted = |n| {
+            let mut lines = stacked_families(n, 0.1);
+            lines.iter_mut().for_each(|pl| pl.dash_lengths = vec![0.01, -0.09]);
+            lines
+        };
+        let h = custom_pattern_square(dotted(n));
+        let out = generate_hatch_pattern_or_coverage(
+            &h,
+            square_params(10.0, 3500),
+            &crate::transform::Mat4::IDENTITY,
+        )
+        .expect("sub-Nyquist custom pattern");
+        let cov = match out {
+            HatchPatternOutput::SolidCoverage(cov) => cov,
+            other => panic!("1 px spacing must fold into coverage: {other:?}"),
+        };
+        let cov_k: f64 = 0.1 * 0.95;
+        let expected = 1.0 - (1.0 - cov_k).powi(n as i32);
+        let first_64 = 1.0 - (1.0 - cov_k).powi(64);
+        assert!(
+            (cov - expected).abs() < 1e-9,
+            "coverage {cov} must include all {n} families ({expected})"
+        );
+        assert!(
+            cov - first_64 > 1e-4,
+            "families 65..{n} must darken the fill: {cov} vs {first_64}"
+        );
+        assert!((cov - analytical_hatch_coverage(&dotted(n), 10.0, 0.95)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn family_count_is_bounded_by_the_line_budget_not_by_definition_order() {
+        // A hostile pattern: many families whose spacing exceeds the hatch, so each yields one line.
+        // The kept families must stop at the line budget, never at a fixed family count.
+        let n = 1500usize;
+        let h = custom_pattern_square(stacked_families(n, 100.0));
+        let out = generate_hatch_pattern_or_coverage(
+            &h,
+            square_params(200.0, 5000),
+            &crate::transform::Mat4::IDENTITY,
+        )
+        .expect("budgeted custom pattern");
+        let segs = match out {
+            HatchPatternOutput::Segments(segs) => segs,
+            other => panic!("budgeted families must still draw the ones that fit: {other:?}"),
+        };
+        let mut ys: Vec<i64> = segs.iter().map(|(a, _)| (a[1] * 1e6).round() as i64).collect();
+        ys.sort_unstable();
+        ys.dedup();
+        // max(5000, 1000) lines of budget, one line per family: all 1500 fit, 65th onward included.
+        assert_eq!(ys.len(), n, "every family within the line budget must be drawn");
+
+        let h = custom_pattern_square(stacked_families(n, 100.0));
+        let out = generate_hatch_pattern_or_coverage(
+            &h,
+            square_params(200.0, 10),
+            &crate::transform::Mat4::IDENTITY,
+        )
+        .expect("budgeted custom pattern");
+        let segs = match out {
+            HatchPatternOutput::Segments(segs) => segs,
+            other => panic!("budgeted families must still draw the ones that fit: {other:?}"),
+        };
+        // The floor budget of 1000 lines keeps the first 1000 families; `max_segs` caps the output.
+        assert_eq!(segs.len(), 10, "max_segs must cap emitted segments");
     }
 }

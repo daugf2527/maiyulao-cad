@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::scale_metrics::DynamicFieldItem;
-use crate::doc_loader::entity_is_visible;
-use crate::geometry_core::{compute_smart_bbox_rs, entity_bbox_rotated_indexed};
+use crate::doc_loader::entity_can_show;
+use crate::geometry_core::{compute_smart_bbox_rs, entity_bbox_rotated_indexed_with_layers};
 use crate::{LayerState, MAX_BLOCK_DEPTH};
 
 /// Unified MINSERT row/column expansion cap across all extraction, Scene-IR & render pipelines.
@@ -66,15 +66,32 @@ impl DrawingScaleContext {
     ) -> Self {
         let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(ents.len().min(4096));
         for &e in ents {
-            if !entity_is_visible(e, layer_states) {
+            if !entity_can_show(e, layer_states) {
                 continue;
             }
-            if let Some(bb) = entity_bbox_rotated_indexed(doc, e, blk_bboxes, None, 1.0, 0.0, false) {
+            if let Some(bb) = entity_bbox_rotated_indexed_with_layers(doc, e, blk_bboxes, Some(layer_states), None, 1.0, 0.0, false) {
                 boxes.push(bb);
             }
         }
         struct TextHeightSink {
             text_hs: Vec<f64>,
+        }
+        /// Sample the glyph height measured on the transformed baseline normal, the same
+        /// value scene IR reports, instead of a direction-blind mean scale (#1057).
+        fn push_world_text_height(
+            out: &mut Vec<f64>,
+            mat: &cad_kernel::mat2d::KernelMat2D,
+            normal: acadrust::types::Vector3,
+            rot: f64,
+            h: f64,
+        ) {
+            if !h.is_finite() || h.abs() <= 1e-6 {
+                return;
+            }
+            let world_h = cad_kernel::mat2d::effective_text_height_wcs(mat, normal, rot, h);
+            if world_h.is_finite() && world_h > 0.0 {
+                out.push(world_h);
+            }
         }
         impl<'a> cad_kernel::expander::SceneSink<'a> for TextHeightSink {
             fn on_entity(
@@ -84,17 +101,21 @@ impl DrawingScaleContext {
                 if self.text_hs.len() >= 2048 {
                     return cad_kernel::WalkControl::Stop;
                 }
-                let raw_h = match visit.entity {
-                    EntityType::Text(t) => Some(t.height),
-                    EntityType::MText(m) => Some(m.height),
-                    EntityType::AttributeEntity(a) if !a.flags.invisible => Some(a.height),
+                // (height, OCS normal, baseline angle): MTEXT direction is already WCS.
+                let raw = match visit.entity {
+                    EntityType::Text(t) => Some((t.height, t.normal, t.rotation)),
+                    EntityType::MText(m) => Some((
+                        m.height,
+                        acadrust::types::Vector3::UNIT_Z,
+                        crate::mtext_layout::mtext_rotation(m),
+                    )),
+                    EntityType::AttributeEntity(a) if !a.flags.invisible => {
+                        Some((a.height, a.normal, a.rotation))
+                    }
                     _ => None,
                 };
-                if let Some(h) = raw_h {
-                    if h.is_finite() && h.abs() > 1e-6 {
-                        let scale_est = visit.world_mat.linear_scale_est().max(1e-6);
-                        self.text_hs.push(h.abs() * scale_est);
-                    }
+                if let Some((h, normal, rot)) = raw {
+                    push_world_text_height(&mut self.text_hs, &visit.mat2d, normal, rot, h);
                 }
                 if self.text_hs.len() >= 2048 {
                     cad_kernel::WalkControl::Stop
@@ -107,11 +128,9 @@ impl DrawingScaleContext {
                 if self.text_hs.len() >= 2048 {
                     return;
                 }
-                let h = visit.attrib.height;
-                if h.is_finite() && h.abs() > 1e-6 {
-                    let scale_est = visit.world_mat.linear_scale_est().max(1e-6);
-                    self.text_hs.push(h.abs() * scale_est);
-                }
+                let a = visit.attrib;
+                let (h, normal, rot) = (a.height, a.normal, a.rotation);
+                push_world_text_height(&mut self.text_hs, &visit.mat2d, normal, rot, h);
             }
         }
         let mut sink = TextHeightSink {
@@ -239,12 +258,27 @@ pub fn resolve_field_object_text_with_ctx(
     depth: usize,
 ) -> String {
     let mut visited = std::collections::HashSet::new();
-    resolve_field_object_text_with_ctx_rec(doc, decode_ctx, h, depth, &mut visited)
+    resolve_field_object_text_with_ctx_rec(doc, Some(decode_ctx), h, depth, &mut visited)
 }
 
+/// Cached FIELD value exactly as stored, without decoding it as MTEXT.
+///
+/// The caller decodes it once with the syntax of the entity hosting the field: a
+/// FileName field in a single-line TEXT/ATTRIB is a literal `C:\Projects\…` path,
+/// whereas the same `\P` in an MTEXT host is a paragraph break.
+pub(crate) fn resolve_field_object_raw_text(
+    doc: &CadDocument,
+    h: Handle,
+    depth: usize,
+) -> String {
+    let mut visited = std::collections::HashSet::new();
+    resolve_field_object_text_with_ctx_rec(doc, None, h, depth, &mut visited)
+}
+
+/// `decode_ctx` set: every cached value is decoded as MTEXT; `None`: values stay raw.
 fn resolve_field_object_text_with_ctx_rec(
     doc: &CadDocument,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    decode_ctx: Option<&crate::decode_ctx::DocDecodeCtx>,
     h: Handle,
     depth: usize,
     visited: &mut std::collections::HashSet<Handle>,
@@ -253,13 +287,17 @@ fn resolve_field_object_text_with_ctx_rec(
     if depth > MAX_FIELD_OBJECT_DEPTH || h.is_null() || !visited.insert(h) {
         return String::new();
     }
+    let cached = |raw: &str| match decode_ctx {
+        Some(ctx) => ctx.strip_mtext(raw, ""),
+        None => raw.to_string(),
+    };
     let res = match doc.objects.get(&h) {
         Some(ObjectType::Field(f)) => {
-            let s = decode_ctx.strip_mtext(&f.value_string, "");
+            let s = cached(&f.value_string);
             if !s.is_empty() {
                 s
             } else {
-                let d = decode_ctx.strip_mtext(f.value.display(), "");
+                let d = cached(f.value.display());
                 if !d.is_empty() {
                     d
                 } else if matches!(
@@ -309,6 +347,15 @@ fn resolve_field_object_text_with_ctx_rec(
     res
 }
 
+/// Block filter of the raw INSERT listings (`inserts`, `rawEntities`), matching what
+/// `block_instance_page` does for placements: a case-insensitive substring of the effective name
+/// (a dynamic block's parent, `Window`) or of the raw definition name (`*U48`).
+/// `pat_lower` must already be ASCII-lowercased.
+pub fn block_name_filter_matches(effective: &str, raw: &str, pat_lower: &str) -> bool {
+    effective.to_ascii_lowercase().contains(pat_lower)
+        || raw.to_ascii_lowercase().contains(pat_lower)
+}
+
 /// Resolve an `INSERT`'s effective block definition name, recovering the parent
 /// dynamic block name for anonymous `*U...` instances via `AcDbBlockRepBTag` /
 /// `dynamic_definition_for_insert` / `dynamic_block_definition`.
@@ -332,7 +379,8 @@ pub fn resolve_effective_block_name_rs(
         }
     }
     if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
-        if let Some(def_h) = doc.dynamic_block_definition(br.handle) {
+        if let Some(def_h) = cad_kernel::expander::resolve_dynamic_block_definition(doc, br.handle)
+        {
             if let Some(name) = find_name_by_handle(def_h) {
                 return (name, true);
             }
@@ -505,6 +553,12 @@ pub fn resolve_dwg_percent_code_page(code_page: &str) -> DwgPercentCodePage {
 /// - Undefined single-byte slots or C1 control code points (`U+0080..=U+009F`) are NEVER emitted;
 ///   they preserve literal `%%nnn` and increment `undecodable_percent_code`.
 pub fn decode_dxf_percent_codepoints_cp(s: &str, code_page: &str) -> (String, usize) {
+    decode_percent_with_diameter(s, code_page, 'Ø')
+}
+
+// The diameter control code has a distinct glyph in a GD&T frame. Select it
+// at the token, without replacing literal Ø characters in the same cell.
+pub(crate) fn decode_percent_with_diameter(s: &str, code_page: &str, diameter: char) -> (String, usize) {
     if !s.contains("%%") {
         return (s.to_string(), 0);
     }
@@ -530,7 +584,7 @@ pub fn decode_dxf_percent_codepoints_cp(s: &str, code_page: &str) -> (String, us
             if i + 2 < n {
                 match chars[i + 2] {
                     'c' | 'C' => {
-                        out.push('Ø');
+                        out.push(diameter);
                         i += 3;
                         continue;
                     }
@@ -675,32 +729,22 @@ pub fn format_dim_override_text(ov: &str, meas: f64) -> String {
     crate::resolve_dimension_override_text(ov, meas, "")
 }
 
+/// Group 11 is optional. An explicit (0, 0) is a valid anchor or second endpoint.
+pub(crate) fn text_alignment_point(t: &acadrust::entities::Text) -> Option<acadrust::Vector3> {
+    match t.horizontal_alignment {
+        TextHorizontalAlignment::Left
+            if !matches!(
+                t.vertical_alignment,
+                TextVerticalAlignment::Top | TextVerticalAlignment::Middle
+            ) => None,
+        _ => t.alignment_point,
+    }
+}
+
 pub fn text_anchor_ocs(t: &acadrust::entities::Text) -> (f64, f64) {
-    let use_ap = match t.horizontal_alignment {
-        TextHorizontalAlignment::Center
-        | TextHorizontalAlignment::Middle
-        | TextHorizontalAlignment::Right => true,
-        TextHorizontalAlignment::Fit | TextHorizontalAlignment::Aligned => false,
-        _ => matches!(
-            t.vertical_alignment,
-            TextVerticalAlignment::Top | TextVerticalAlignment::Middle
-        ),
-    };
-    let pt = if use_ap {
-        if let Some(ap) = t.alignment_point {
-            if ap.x.abs() > 1e-6
-                || ap.y.abs() > 1e-6
-                || (t.insertion_point.x.abs() <= 1e-6 && t.insertion_point.y.abs() <= 1e-6)
-            {
-                ap
-            } else {
-                t.insertion_point
-            }
-        } else {
-            t.insertion_point
-        }
-    } else {
-        t.insertion_point
+    let pt = match t.horizontal_alignment {
+        TextHorizontalAlignment::Fit | TextHorizontalAlignment::Aligned => t.insertion_point,
+        _ => text_alignment_point(t).unwrap_or(t.insertion_point),
     };
     cad_kernel::ocs_to_wcs_2d(t.normal, pt.x, pt.y, pt.z)
 }
@@ -709,11 +753,33 @@ pub use cad_kernel::mtext::{map_unicode_subscript, map_unicode_superscript};
 
 /// Build lowercase TextStyle name -> (width_factor, fixed_height) lookup table.
 pub fn build_text_style_map(doc: &CadDocument) -> HashMap<String, (f64, f64)> {
-    let mut map = HashMap::with_capacity(doc.text_styles.len());
+    let mut map = HashMap::with_capacity(doc.text_styles.len() + 1);
     for st in doc.text_styles.iter() {
         map.insert(st.name.to_ascii_lowercase(), text_style_wf_h(st));
     }
+    alias_empty_text_style_to_standard(&mut map);
     map
+}
+
+/// DXF reads an entity whose text style name is empty (group 7 present but
+/// blank) as Standard. Lowercase-keyed style lookup tables get an `""` entry
+/// carrying Standard's value, so such TEXT/MTEXT/ATTRIB measure and render with
+/// the file's Standard instead of the no-style fallback.
+pub fn alias_empty_text_style_to_standard<V: Clone>(map: &mut HashMap<String, V>) {
+    if let Some(standard) = map.get("standard").cloned() {
+        map.entry(String::new()).or_insert(standard);
+    }
+}
+
+/// The text style table name an entity's style name refers to: DXF reads an
+/// empty (or blank) name as Standard. For direct `doc.text_styles` lookups
+/// that do not go through a map built with `alias_empty_text_style_to_standard`.
+pub fn entity_text_style_name(name: &str) -> &str {
+    if name.trim().is_empty() {
+        "Standard"
+    } else {
+        name
+    }
 }
 
 /// (width factor, fixed height) of a text style. The height is 0 when it is not fixed.
@@ -808,7 +874,7 @@ pub use cad_kernel::geom2d::coord_is_valid;
 
 #[inline]
 pub fn vec3_is_valid(v: &acadrust::Vector3) -> bool {
-    coord_is_valid(v.x) && coord_is_valid(v.y) && coord_is_valid(v.z)
+    cad_kernel::geom2d::xyz_is_valid(v.x, v.y, v.z)
 }
 
 #[inline]
@@ -817,30 +883,20 @@ pub fn vec2_is_valid(v: &acadrust::Vector2) -> bool {
 }
 
 pub fn entity_has_invalid_coords(e: &EntityType) -> bool {
+    // Linear, polyline and conic entities defer to the extractor's own rule so the probe that
+    // reports `invalid_coordinates(N)` and the geometry that every scene/render consumer
+    // measures can never disagree about one entity (e.g. a `POLYLINE2D` vertex Z, a `LEADER`
+    // Z, or a `CIRCLE` center Z that a plan projection multiplies by 0).
+    use cad_kernel::entity_geom::{conic as conic_rule, polyline as poly_rule};
     match e {
-        EntityType::Line(ln) => !vec3_is_valid(&ln.start) || !vec3_is_valid(&ln.end),
+        EntityType::Line(ln) => !poly_rule::line_is_valid(ln),
         EntityType::Point(p) => !vec3_is_valid(&p.location),
-        EntityType::Circle(c) => !vec3_is_valid(&c.center) || !coord_is_valid(c.radius),
-        EntityType::Arc(a) => {
-            !vec3_is_valid(&a.center)
-                || !coord_is_valid(a.radius)
-                || !a.start_angle.is_finite()
-                || !a.end_angle.is_finite()
-        }
-        EntityType::Ellipse(el) => {
-            !vec3_is_valid(&el.center)
-                || !vec3_is_valid(&el.major_axis)
-                || !el.minor_axis_ratio.is_finite()
-        }
-        EntityType::LwPolyline(lp) => {
-            !coord_is_valid(lp.elevation)
-                || lp.vertices.iter().any(|v| !vec2_is_valid(&v.location) || !v.bulge.is_finite())
-        }
-        EntityType::Polyline2D(p) => {
-            !coord_is_valid(p.elevation)
-                || p.vertices.iter().any(|v| !vec3_is_valid(&v.location) || !v.bulge.is_finite())
-        }
-        EntityType::Polyline3D(p) => p.vertices.iter().any(|v| !vec3_is_valid(&v.position)),
+        EntityType::Circle(c) => !conic_rule::circle_is_valid(c),
+        EntityType::Arc(a) => !conic_rule::arc_is_valid(a),
+        EntityType::Ellipse(el) => !conic_rule::ellipse_is_valid(el),
+        EntityType::LwPolyline(lp) => !poly_rule::lwpolyline_is_valid(lp),
+        EntityType::Polyline2D(p) => !poly_rule::polyline2d_is_valid(p),
+        EntityType::Polyline3D(p) => !poly_rule::polyline3d_is_valid(p),
         EntityType::Spline(sp) => {
             sp.control_points.iter().any(|p| !vec3_is_valid(p))
                 || sp.fit_points.iter().any(|p| !vec3_is_valid(p))
@@ -871,13 +927,119 @@ pub fn entity_has_invalid_coords(e: &EntityType) -> bool {
                 || !vec3_is_valid(&f.third_corner)
                 || !vec3_is_valid(&f.fourth_corner)
         }
-        EntityType::Leader(ld) => ld.vertices.iter().any(|v| !vec3_is_valid(v)),
+        EntityType::Leader(ld) => !poly_rule::leader_is_valid(ld),
         EntityType::Ray(r) => !vec3_is_valid(&r.base_point) || !vec3_is_valid(&r.direction),
         EntityType::XLine(x) => !vec3_is_valid(&x.base_point) || !vec3_is_valid(&x.direction),
         EntityType::Ole2Frame(o) => {
             !vec3_is_valid(&o.upper_left_corner) || !vec3_is_valid(&o.lower_right_corner)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod empty_text_style_tests {
+    use super::*;
+
+    #[test]
+    fn empty_style_name_resolves_to_the_files_standard() {
+        let mut doc = CadDocument::new();
+        {
+            let st = doc.text_styles.get_mut("Standard").expect("Standard");
+            st.width_factor = 0.7;
+            st.height = 3.0;
+        }
+        let map = build_text_style_map(&doc);
+        assert_eq!(map.get(""), Some(&(0.7, 3.0)));
+        assert_eq!(map.get(""), map.get("standard"));
+        assert_eq!(resolve_style_wf_h(&map, "", None, 5.0, 1.0), (0.7, 5.0));
+        assert_eq!(
+            resolve_style_wf_h(&map, "", None, 5.0, 1.0),
+            resolve_style_wf_h(&map, "STANDARD", None, 5.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn empty_style_alias_needs_standard_and_never_overrides() {
+        let mut map: HashMap<String, u8> = HashMap::new();
+        map.insert("notes".into(), 1);
+        alias_empty_text_style_to_standard(&mut map);
+        assert!(!map.contains_key(""), "no Standard, no alias");
+
+        map.insert("standard".into(), 2);
+        map.insert(String::new(), 9);
+        alias_empty_text_style_to_standard(&mut map);
+        assert_eq!(map.get(""), Some(&9));
+    }
+
+    #[test]
+    fn scale_context_counts_off_insert_visible_child_only() {
+        use acadrust::entities::{Insert, Line};
+        use acadrust::tables::{BlockRecord, Layer};
+        use acadrust::types::Vector3;
+        let mut doc = CadDocument::new();
+        let mut off = Layer::new("INS_OFF");
+        off.flags.off = true;
+        doc.layers.add(off).expect("INS_OFF");
+        let mut frozen = Layer::new("INS_FROZEN");
+        frozen.flags.frozen = true;
+        doc.layers.add(frozen).expect("INS_FROZEN");
+        doc.layers.add(Layer::new("VIS")).expect("VIS");
+
+        let mut br = BlockRecord::new("BLK");
+        let mut l0 = Line::from_coords(0.0, 0.0, 0.0, 1000.0, 500.0, 0.0);
+        l0.common.layer = "0".into();
+        br.entity_handles.push(doc.add_entity(EntityType::Line(l0)).expect("l0"));
+        let mut lv = Line::from_coords(10.0, 20.0, 0.0, 40.0, 60.0, 0.0);
+        lv.common.layer = "VIS".into();
+        br.entity_handles.push(doc.add_entity(EntityType::Line(lv)).expect("lv"));
+        doc.block_records.add(br).expect("BLK");
+
+        let mut ins_off = Insert::new("BLK", Vector3::ZERO);
+        ins_off.common.layer = "INS_OFF".into();
+        let ins_off_ent = EntityType::Insert(ins_off);
+
+        let mut ins_frz = Insert::new("BLK", Vector3::new(2000.0, 0.0, 0.0));
+        ins_frz.common.layer = "INS_FROZEN".into();
+        let ins_frz_ent = EntityType::Insert(ins_frz);
+
+        let ls = cad_kernel::build_layer_states(&doc);
+        let ents: Vec<&EntityType> = vec![&ins_off_ent, &ins_frz_ent];
+        let blk_bboxes = crate::geometry_core::compute_block_bboxes(&doc, &ls);
+        let ctx = DrawingScaleContext::from_doc_and_ents(&doc, &ents, &ls, &blk_bboxes);
+        assert!((ctx.sheet_w - 30.0).abs() < 1e-6, "got sheet_w={}", ctx.sheet_w);
+        assert!((ctx.sheet_h - 40.0).abs() < 1e-6, "got sheet_h={}", ctx.sheet_h);
+
+        // Empty block on OFF/FROZEN/ON layers contributes no geometry.
+        doc.block_records.add(BlockRecord::new("EMPTY")).expect("EMPTY");
+        let empty_on = EntityType::Insert(Insert::new("EMPTY", Vector3::new(9000.0, 9000.0, 0.0)));
+        let mut empty_off_ins = Insert::new("EMPTY", Vector3::new(8000.0, 8000.0, 0.0));
+        empty_off_ins.common.layer = "INS_OFF".into();
+        let empty_off = EntityType::Insert(empty_off_ins);
+        let blk_bboxes = crate::geometry_core::compute_block_bboxes(&doc, &ls);
+        let ctx_empty = DrawingScaleContext::from_doc_and_ents(&doc, &[&empty_on, &empty_off], &ls, &blk_bboxes);
+        assert!((ctx_empty.sheet_w - 100.0).abs() < 1e-6 && (ctx_empty.sheet_h - 100.0).abs() < 1e-6);
+
+        // Explicitly invisible INSERT hides even its explicit ON child.
+        let mut inv_ins = Insert::new("BLK", Vector3::new(5000.0, 0.0, 0.0));
+        inv_ins.common.invisible = true;
+        let inv_ent = EntityType::Insert(inv_ins);
+        let ctx_inv = DrawingScaleContext::from_doc_and_ents(&doc, &[&inv_ent], &ls, &blk_bboxes);
+        assert!((ctx_inv.sheet_w - 100.0).abs() < 1e-6 && (ctx_inv.sheet_h - 100.0).abs() < 1e-6);
+
+        // Nested INSERT on layer "0" inside an OFF INSERT still shows its explicit VIS child.
+        let mut outer_br = BlockRecord::new("OUTER");
+        let mut inner_ins = Insert::new("BLK", Vector3::ZERO);
+        inner_ins.common.layer = "0".into();
+        outer_br.entity_handles.push(doc.add_entity(EntityType::Insert(inner_ins)).expect("inner"));
+        doc.block_records.add(outer_br).expect("OUTER");
+        let mut outer_ins = Insert::new("OUTER", Vector3::ZERO);
+        outer_ins.common.layer = "INS_OFF".into();
+        let outer_ent = EntityType::Insert(outer_ins);
+        let blk_bboxes = crate::geometry_core::compute_block_bboxes(&doc, &ls);
+        let ctx_nested = DrawingScaleContext::from_doc_and_ents(&doc, &[&outer_ent], &ls, &blk_bboxes);
+        assert!((ctx_nested.sheet_w - 30.0).abs() < 1e-6, "nested sheet_w={}", ctx_nested.sheet_w);
+        assert!((ctx_nested.sheet_h - 40.0).abs() < 1e-6, "nested sheet_h={}", ctx_nested.sheet_h);
     }
 }
 

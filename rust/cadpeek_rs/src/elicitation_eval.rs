@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use acadrust::CadDocument;
-use cad_enablers::{extract_all_dynamic_blocks, DynamicBlockInstanceInfo};
 use cad_plugin_api::{
     diagnose_scene_ambiguities_with_pack, AnonymousBlockStat, CalibratedDimStats,
     ElicitationEnvelope, FrameSummaryBrief, GapHistogramBucket, RulePack, SceneSummaryView,
@@ -329,7 +328,6 @@ pub fn finalize_context_only(opts: &EnvelopeFinalizeOpts<'_>) -> Result<ContextE
 #[derive(Clone)]
 pub struct CachedQueryEnrich {
     pub query_summary: SceneSummaryView,
-    pub dynamic_blocks: Vec<DynamicBlockInstanceInfo>,
 }
 
 impl CachedQueryEnrich {
@@ -345,11 +343,7 @@ impl CachedQueryEnrich {
     ) -> Self {
         let signals = SceneSummarySignals::from_file_and_layout(file_path, active_layout);
         let query_summary = build_scene_summary(doc, &signals, Some(VerbKind::Query), None);
-        let dynamic_blocks = extract_all_dynamic_blocks(doc);
-        Self {
-            query_summary,
-            dynamic_blocks,
-        }
+        Self { query_summary }
     }
 
     /// Build query enrichment directly from an already-constructed [`NormalizedScene`],
@@ -365,11 +359,7 @@ impl CachedQueryEnrich {
         );
         let query_summary =
             build_scene_summary_from_scene(Some(doc), scene, &signals, Some(VerbKind::Query), None);
-        let dynamic_blocks = extract_all_dynamic_blocks(doc);
-        Self {
-            query_summary,
-            dynamic_blocks,
-        }
+        Self { query_summary }
     }
 
     /// Evaluate query-verb elicitation from the cached summary plus any page-reported
@@ -1614,7 +1604,12 @@ mod tests {
 
         crate::ensure_domain_hooks_registered();
         let ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
-        let resolved = ctx.resolve_entity_field_text(&doc, Some(xdict_h), "");
+        let resolved = ctx.resolve_entity_field_text(
+            &doc,
+            Some(xdict_h),
+            "",
+            crate::decode_ctx::HostTextSyntax::SingleLine,
+        );
         assert_eq!(
             resolved.as_deref(),
             Some("PUMP ROOM"),

@@ -37,19 +37,24 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
        - `[P2-NO-NEW-TOO-MANY-ARGS]` (#266)
        - `[P2-MAX-NEW-FN-LINES]` (#266)
        - `[P2-STRING-ERROR-BUDGET-RATCHET]` (#263)
+       - `[P2-MAP-ERR-STRING-ERASURE-RATCHET]` (#263)
        - `[P2-ERROR-CLASSIFY-GUESS-RATCHET]` (#263)
        - `[P2-NO-NEW-SCORE-MAGIC]` (#278)
        - `[P2-PUBLIC-REPO-HYGIENE]` (MIT public hygiene)
    14. `[P2-WASM-PORTABLE-VM]` (#783): `cad-vm` and its browser probe use no std API that
        compiles for wasm32-unknown-unknown but panics or returns Unsupported at run time
        (`std::time::{Instant,SystemTime}`, `std::thread`, `std::fs`, `std::process`, `std::net`, `rayon`).
+   15. `[P2-SHADOW-PARSER-FULL]` (#1370): direct CAD/PDF parser dependencies in any repository
+       Cargo manifest are restricted to existing consumers.
 """
 from __future__ import annotations
 
 import argparse
 import os
+import posixpath
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -529,8 +534,134 @@ def check_area_paths(source: Path, scene_source: Path = SCENE_IR_SRC_ROOT) -> li
     return errors
 
 
+# Direct CAD/PDF parser crates that must stay behind the shared entry points (#1370).
+SHADOW_PARSER_CRATES = frozenset({"acadrust", "hayro", "lopdf"})
+SHADOW_PARSER_CRATE_PREFIXES = ("hayro-",)
+# Directories that never hold a first-party crate manifest: build output, VCS, envs, caches.
+_MANIFEST_SKIP_DIRS = frozenset({".git", "target", "node_modules", ".venv", "venv", "__pycache__"})
+_MAIN_MANIFEST = "rust/cadpeek_rs/Cargo.toml"
+
+# Keep exceptions bound to the existing consumers and to the exact parser crates they already
+# declare, not to a package name a new crate can reuse or a whole manifest (#1370).
+_ACADRUST_ONLY = frozenset({"acadrust"})
+_PARSER_CONSUMERS: dict[str, frozenset[str]] = {
+    # The main crate owns PDF import and the native CAD entry points.
+    _MAIN_MANIFEST: frozenset({"acadrust", "hayro-interpret", "lopdf"}),
+    **{
+        f"rust/crates/{name}/Cargo.toml": _ACADRUST_ONLY
+        for name in (
+            "cad-enablers", "cad-kernel", "cad-render-assets", "cad-runtime", "cad-scene-ir",
+            "cad-shx", "cad-sidecar", "cad-standards", "cad-vm",
+        )
+    },
+    # Offline 3D evaluation harness: its own workspace, never linked into a shipped crate.
+    "scripts/eval/cad3d/Cargo.toml": _ACADRUST_ONLY,
+}
+
+
+def _crate_key(package: str) -> str:
+    # Cargo treats `-`/`_` as equivalent and registry names are case-insensitive.
+    return package.replace("_", "-").lower()
+
+
+def _is_shadow_parser(package: str) -> bool:
+    name = _crate_key(package)
+    return name in SHADOW_PARSER_CRATES or name.startswith(SHADOW_PARSER_CRATE_PREFIXES)
+
+
+def _direct_dependencies(
+    manifest: dict, workspace_deps: dict
+) -> Iterator[tuple[str, str | None]]:
+    """Yield `(location, package)`; `package` is None for a table Cargo would reject."""
+    scopes: list[tuple[str, object]] = [("", manifest)]
+    targets = manifest.get("target", {})
+    if isinstance(targets, dict):
+        scopes.extend((f"target.{cfg}.", table) for cfg, table in targets.items())
+    else:
+        yield "target", None
+    for prefix, scope in scopes:
+        if not isinstance(scope, dict):
+            yield prefix.rstrip("."), None
+            continue
+        for section, deps in scope.items():
+            if section.replace("_", "-") not in {"dependencies", "build-dependencies", "dev-dependencies"}:
+                continue
+            if not isinstance(deps, dict):
+                yield f"{prefix}{section}", None
+                continue
+            for alias, spec in deps.items():
+                if isinstance(spec, dict) and spec.get("workspace") is True:
+                    spec = workspace_deps.get(alias)
+                package = spec.get("package", alias) if isinstance(spec, dict) else alias
+                yield f"{prefix}{section}.{alias}", package if isinstance(package, str) else None
+
+
+def _workspace_root(rel: str, manifests: dict[str, dict]) -> str:
+    """Resolve the manifest `workspace = true` inherits from, the way Cargo does."""
+    package = manifests[rel].get("package")
+    explicit = package.get("workspace") if isinstance(package, dict) else None
+    if isinstance(explicit, str):
+        return posixpath.normpath(posixpath.join(posixpath.dirname(rel), explicit, "Cargo.toml"))
+    directory = posixpath.dirname(rel)
+    while True:
+        candidate = posixpath.join(directory, "Cargo.toml") if directory else "Cargo.toml"
+        if isinstance(manifests.get(candidate, {}).get("workspace"), dict):
+            return candidate
+        if not directory:
+            # Cargo would reject the inheritance; still check it against the main workspace.
+            return _MAIN_MANIFEST
+        directory = posixpath.dirname(directory)
+
+
+def check_shadow_parser_dependencies(repo_root: Path = REPO) -> list[str]:
+    """Check direct Cargo declarations without resolving the graph or running build scripts."""
+    tag = "[P2-SHADOW-PARSER-FULL]"
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        try:
+            import tomli as tomllib
+        except ModuleNotFoundError:
+            return [f"{tag} run P2 with Python 3.11+ or install tomli on Python 3.10"]
+
+    errors = []
+    manifests: dict[str, dict] = {}
+    # Scan the whole repository: a crate under scripts/ or tools/ links the same parsers.
+    for directory, dirs, files in os.walk(repo_root):
+        dirs[:] = sorted(d for d in dirs if d not in _MANIFEST_SKIP_DIRS and not d.startswith(".cache"))
+        if "Cargo.toml" not in files:
+            continue
+        path = Path(directory) / "Cargo.toml"
+        rel = path.relative_to(repo_root).as_posix()
+        try:
+            manifests[rel] = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+            errors.append(f"{tag} {rel}: {exc}")
+
+    for rel, manifest in manifests.items():
+        allowed = _PARSER_CONSUMERS.get(rel, frozenset())
+        # A workspace entry is a shared definition, not a dependency until a member opts in.
+        workspace = manifests.get(_workspace_root(rel, manifests), {}).get("workspace", {})
+        workspace_deps = workspace.get("dependencies", {}) if isinstance(workspace, dict) else {}
+        if not isinstance(workspace_deps, dict):
+            workspace_deps = {}
+        for location, package in _direct_dependencies(manifest, workspace_deps):
+            if package is None:
+                errors.append(f"{tag} {rel} [{location}] is not a valid dependency table")
+                continue
+            if _crate_key(package) in allowed:
+                continue
+            if _is_shadow_parser(package):
+                errors.append(
+                    f"{tag} {rel} [{location}] must not depend directly on `{package}`; "
+                    "use the shared CAD/PDF entry points"
+                )
+    return errors
+
+
 def check_p2(notices: list[str] | None = None) -> list[str]:
     errors = check_area_paths(SRC_ROOT, SCENE_IR_SRC_ROOT)
+    errors.extend(check_shadow_parser_dependencies())
     kernel_toml = KERNEL_CRATE_ROOT / "Cargo.toml"
     if not kernel_toml.is_file():
         errors.append("[P2-KERNEL] rust/crates/cad-kernel/Cargo.toml does not exist")
@@ -1258,6 +1389,12 @@ PLATFORM_PATH_ENV_READS: dict[str, re.Pattern[str]] = {
 ENV_PASSTHROUGH_RE = re.compile(r"\bpub\s+fn\s+(?:var|var_os|var_result|parse_usize|parse_u64)\s*\(")
 CAD_REVIEW_ENV_RE = re.compile(r"\bCAD_REVIEW_[A-Z0-9_]+\b")
 SCORE_MAGIC_RE = re.compile(r"\bscore\s*\+=")
+UNLAYERED_BBOX_CALL_RE = re.compile(r"\bentity_bbox_rotated_indexed\s*\(")
+GLOBAL_XREF_CALL_RE = re.compile(r"\bset_allow_external_xrefs\s*\(")
+SCALE_HEURISTIC_RE = re.compile(
+    r"\bfn\s+infer_[a-z0-9_]*scale\s*\(|\b(?:let|const|static)\s+(?:mut\s+)?std_scales\b"
+)
+_FN_DEF_PREFIX_RE = re.compile(r"\bfn\s+$")
 RESULT_TYPE_RE = re.compile(r"\bResult\s*(?:::\s*)?<")
 # The error argument of a result type, also as a default: `type Result<T, E = String>`.
 STRING_ERROR_RE = re.compile(r"(?:\w+\s*=\s*)?(?:(?:::)?(?:std|alloc)::string::)?String")
@@ -1301,7 +1438,6 @@ LEGACY_TMA_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/cad_protocol.rs": 1,
     "rust/cadpeek_rs/src/dimensions_scale.rs": 1,
     "rust/plugins/domains/aec_rooms_bridges.rs": 1,
-    "rust/cadpeek_rs/src/drawing/dimensions.rs": 1,
     "rust/cadpeek_rs/src/health_annotate.rs": 1,
     "rust/cadpeek_rs/src/measure_search.rs": 3,
     "rust/cadpeek_rs/src/pdf_export.rs": 3,
@@ -1340,7 +1476,7 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/compiler_host/drawing_session.rs": 3,
     "rust/cadpeek_rs/src/compiler_host/geometry_audit.rs": 1,
     "rust/cadpeek_rs/src/compiler_host/mod.rs": 25,
-    "rust/cadpeek_rs/src/compiler_host/pdf_import.rs": 7,
+    "rust/cadpeek_rs/src/compiler_host/pdf_import.rs": 6,
     "rust/cadpeek_rs/src/compiler_host/render_call.rs": 2,
     "rust/cadpeek_rs/src/compiler_host/sketch_solver.rs": 31,
     "rust/plugins/domains/aec.rs": 9,
@@ -1350,7 +1486,7 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/plugins/domains/mod.rs": 1,
     "rust/cadpeek_rs/src/drawing/associative.rs": 5,
     "rust/cadpeek_rs/src/drawing/attributes.rs": 5,
-    "rust/cadpeek_rs/src/drawing/batch.rs": 18,
+    "rust/cadpeek_rs/src/drawing/batch.rs": 16,
     "rust/cadpeek_rs/src/drawing/curves.rs": 8,
     "rust/cadpeek_rs/src/drawing/dependencies.rs": 2,
     "rust/cadpeek_rs/src/drawing/derive.rs": 10,
@@ -1394,15 +1530,10 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/drawing/validation.rs": 1,
     "rust/cadpeek_rs/src/drawing/xref_overlay.rs": 2,
     "rust/cadpeek_rs/src/elicitation_eval.rs": 3,
-    "rust/cadpeek_rs/src/health_annotate.rs": 14,
     "rust/cadpeek_rs/src/inspect_engine.rs": 13,
     "rust/cadpeek_rs/src/inspect_engine/layout_analysis.rs": 1,
     "rust/cadpeek_rs/src/inspect_engine/walk_bridge.rs": 2,
     "rust/cadpeek_rs/src/lib.rs": 13,
-    "rust/cadpeek_rs/src/mcp_stdio.rs": 7,
-    "rust/cadpeek_rs/src/mcp_stdio/policy.rs": 3,
-    "rust/cadpeek_rs/src/mcp_stdio/prompts.rs": 1,
-    "rust/cadpeek_rs/src/mcp_stdio/runtime.rs": 3,
     "rust/cadpeek_rs/src/measure_search.rs": 13,
     "rust/cadpeek_rs/src/native_enablers_bridge.rs": 1,
     "rust/cadpeek_rs/src/pdf_export.rs": 7,
@@ -1418,13 +1549,9 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/rich_ir/raster_vpclip.rs": 2,
     "rust/cadpeek_rs/src/sidecar_accore.rs": 1,
     "rust/cadpeek_rs/src/svg_labels.rs": 5,
-    "rust/cadpeek_rs/src/symbol_match.rs": 6,
-    "rust/cadpeek_rs/src/symbol_takeoff.rs": 5,
     "rust/cadpeek_rs/src/tiles.rs": 11,
     "rust/cadpeek_rs/src/topology.rs": 15,
-    "rust/cadpeek_rs/src/writeback/inventory/raw.rs": 5,
     "rust/cadpeek_rs/src/writeback/mod.rs": 2,
-    "rust/cadpeek_rs/src/writeback/references.rs": 3,
     "rust/crates/cad-kernel/src/format_units.rs": 1,
     "rust/crates/cad-plugin-api/src/elicitation.rs": 1,
     "rust/crates/cad-plugin-api/src/rule_pack.rs": 10,
@@ -1437,9 +1564,7 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/crates/cad-scene-ir/src/geometry_core.rs": 4,
     "rust/crates/cad-scene-ir/src/scene_ir.rs": 5,
     "rust/crates/cad-scene-ir/src/scene_ir/arc_overlap.rs": 1,
-    "rust/crates/cad-scene-ir/src/scene_ir/array_page.rs": 11,
     "rust/crates/cad-scene-ir/src/scene_ir/cache.rs": 7,
-    "rust/crates/cad-scene-ir/src/scene_ir/hidden_layers.rs": 4,
     "rust/crates/cad-scene-ir/src/scene_ir/line_faces.rs": 1,
     "rust/crates/cad-scene-ir/src/scene_ir/mixed_faces.rs": 1,
     "rust/crates/cad-scene-ir/src/scene_ir/mixed_faces_report.rs": 2,
@@ -1460,8 +1585,71 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
 ERROR_CLASSIFY_FILE = "rust/crates/cad-runtime/src/error_classify.rs"
 LEGACY_ERROR_CLASSIFY_GUESSES: dict[str, int] = {ERROR_CLASSIFY_FILE: 85}
 
+# Tracking issue #263 (36 files / 96 hits; bare `.map_err(|e| e.to_string())` erases typed error codes)
+MAP_ERR_TO_STRING_RE = re.compile(
+    r"\.map_err\s*\(\s*\|\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|\s*\1\.to_string\(\s*\)\s*\)"
+)
+LEGACY_MAP_ERR_TO_STRING_FILES: dict[str, int] = {
+    "rust/cadpeek_rs/src/batch_frames.rs": 2,
+    "rust/cadpeek_rs/src/compiler_host/doc_handle.rs": 4,
+    "rust/cadpeek_rs/src/compiler_host/drawing_session.rs": 1,
+    "rust/cadpeek_rs/src/compiler_host/mod.rs": 17,
+    "rust/cadpeek_rs/src/compiler_host/pdf_import.rs": 3,
+    "rust/cadpeek_rs/src/compiler_host/render_call.rs": 1,
+    "rust/cadpeek_rs/src/drawing/associative.rs": 2,
+    "rust/cadpeek_rs/src/drawing/batch.rs": 1,
+    "rust/cadpeek_rs/src/drawing/batch/dispatch.rs": 1,
+    "rust/cadpeek_rs/src/drawing/derive.rs": 2,
+    "rust/cadpeek_rs/src/drawing/dim_links/display/solid.rs": 2,
+    "rust/cadpeek_rs/src/drawing/dimensions.rs": 1,
+    "rust/cadpeek_rs/src/drawing/draw_order.rs": 1,
+    "rust/cadpeek_rs/src/drawing/entities.rs": 2,
+    "rust/cadpeek_rs/src/drawing/layouts.rs": 3,
+    "rust/cadpeek_rs/src/drawing/mod.rs": 1,
+    "rust/cadpeek_rs/src/drawing/parameters.rs": 4,
+    "rust/cadpeek_rs/src/drawing/properties.rs": 1,
+    "rust/cadpeek_rs/src/drawing/relink.rs": 3,
+    "rust/cadpeek_rs/src/drawing/relink/adjust.rs": 5,
+    "rust/cadpeek_rs/src/drawing/relink/merge.rs": 1,
+    "rust/cadpeek_rs/src/drawing/relink/rebind.rs": 4,
+    "rust/cadpeek_rs/src/drawing/relink/repair.rs": 5,
+    "rust/cadpeek_rs/src/drawing/session.rs": 2,
+    "rust/cadpeek_rs/src/drawing/snap.rs": 3,
+    "rust/cadpeek_rs/src/drawing/transforms.rs": 1,
+    "rust/cadpeek_rs/src/inspect_engine/walk_bridge.rs": 2,
+    "rust/cadpeek_rs/src/measure_search.rs": 1,
+    "rust/cadpeek_rs/src/pdf_export/publication.rs": 3,
+    "rust/cadpeek_rs/src/pyo3_bindings.rs": 7,
+    "rust/cadpeek_rs/src/render.rs": 1,
+    "rust/cadpeek_rs/src/rich_ir/normalize.rs": 1,
+    "rust/crates/cad-render-assets/src/ctb.rs": 3,
+    "rust/crates/cad-scene-ir/src/scene_ir.rs": 1,
+    "rust/crates/cad-scene-ir/src/scene_ir/paperspace_measure.rs": 1,
+    "rust/crates/cad-scene-ir/src/scene_ir/query_engine.rs": 1,
+    "rust/crates/cad-standards/src/dws_importer.rs": 1,
+}
+
 # Tracking issue #278 (closed: 0 files / 0 hits across the entire Rust workspace)
 LEGACY_SCORE_MAGIC_FILES: dict[str, int] = {}
+
+LEGACY_UNLAYERED_BBOX_FILES: dict[str, int] = {
+    "rust/cadpeek_rs/src/batch_frames.rs": 1,
+    "rust/cadpeek_rs/src/inspect_engine/entity_extract.rs": 1,
+    "rust/cadpeek_rs/src/inspect_engine/layout_analysis.rs": 1,
+    "rust/cadpeek_rs/src/inspect_engine/table_extract.rs": 1,
+    "rust/cadpeek_rs/src/rich_ir/normalize.rs": 1,
+    "rust/crates/cad-scene-ir/src/geometry_core.rs": 2,
+    "rust/crates/cad-scene-ir/src/text_decode.rs": 1,
+}
+
+LEGACY_GLOBAL_XREF_FILES: dict[str, int] = {
+    "rust/cadpeek_rs/src/bin/cadpeek_rs.rs": 1,
+}
+
+LEGACY_SCALE_HEURISTIC_FILES: dict[str, int] = {
+    "rust/cadpeek_rs/src/batch_frames.rs": 1,
+    "rust/cadpeek_rs/src/topology.rs": 1,
+}
 
 # Tracking issue #266 (166 legacy production functions > 150 lines; new fns <= 150, legacy growth <= +10)
 LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
@@ -1523,12 +1711,9 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_linear_or_polyline"): 192,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_misc_or_proxy"): 287,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_ole2frame_fallback"): 309,
-    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_text_or_attrib"): 320,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_tolerance_entity"): 332,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "normalize_layout"): 465,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "prepare_for_block"): 180,
-    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "visit_block"): 161,
-    ("rust/cadpeek_rs/src/rich_ir/raster_vpclip.rs", "decode_raster_image_from_bytes"): 157,
     ("rust/cadpeek_rs/src/svg_labels.rs", "emit_all"): 237,
     ("rust/cadpeek_rs/src/svg_labels.rs", "export_labels_from_scene_opts"): 249,
     ("rust/cadpeek_rs/src/svg_labels.rs", "measure_line_screen_bbox"): 177,
@@ -1554,7 +1739,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-enablers/src/enablers_impl.rs", "extract_proxy_primitives_from_acgi"): 186,
     ("rust/crates/cad-enablers/src/native_engines.rs", "extract_underlays_and_gis"): 180,
     ("rust/crates/cad-enablers/src/vertical_classes.rs", "inspect_vertical_classes"): 421,
-    ("rust/crates/cad-json-projection/src/lib.rs", "apply_inspect_token_budget_map"): 491,
     ("rust/crates/cad-kernel/src/entity_geom/leader.rs", "extract_multileader_with_decoder"): 223,
     ("rust/crates/cad-kernel/src/expander.rs", "visit_entity_rec"): 158,
     ("rust/crates/cad-kernel/src/expander.rs", "visit_insert_rec"): 320,
@@ -1567,9 +1751,7 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-scene-ir/src/fidelity_ext.rs", "extract_proxy_fallback_with_ctx"): 192,
     ("rust/crates/cad-scene-ir/src/fidelity_ext.rs", "parse_acgi_proxy_stream_with_ctx"): 240,
     ("rust/crates/cad-scene-ir/src/geometry_core.rs", "compute_smart_bbox_with_stats_and_kinds"): 328,
-    ("rust/crates/cad-scene-ir/src/geometry_core.rs", "dimension_bbox_points_2d"): 169,
     ("rust/crates/cad-scene-ir/src/geometry_core.rs", "exact_insert_bbox_mat4_with_clips"): 216,
-    ("rust/crates/cad-scene-ir/src/hatch_table.rs", "build_var_width_quads"): 160,
     ("rust/crates/cad-scene-ir/src/scale_consensus.rs", "detect_graphic_scale_bar"): 159,
     ("rust/crates/cad-scene-ir/src/scale_consensus.rs", "resolve_m_per_cad_with_scene_evidence"): 224,
     ("rust/crates/cad-scene-ir/src/scale_metrics.rs", "resolve_m_per_cad_with_vote"): 474,
@@ -1580,7 +1762,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-scene-ir/src/scene_ir/mixed_faces.rs", "solve_intersections"): 215,
     ("rust/crates/cad-scene-ir/src/scene_ir/model_vp_cache.rs", "conservative_leaf_bounds"): 255,
     ("rust/crates/cad-scene-ir/src/scene_ir/model_vp_cache.rs", "transform_scene_entity_similarity"): 196,
-    ("rust/crates/cad-scene-ir/src/scene_ir/paperspace_measure.rs", "extract_closed_loops_with_opts"): 151,
     ("rust/crates/cad-scene-ir/src/scene_ir/paperspace_measure.rs", "paperspace_measure_with_opts"): 510,
     ("rust/crates/cad-scene-ir/src/scene_ir/paperspace_measure.rs", "prepare_model_region_contours"): 186,
     ("rust/crates/cad-scene-ir/src/scene_ir/planar_cycles.rs", "extract_cycles_from_open_segments_local_with_limits"): 743,
@@ -2014,6 +2195,120 @@ def check_string_error_budget(
     )
 
 
+def _map_err_module_root(rel: str, allowlist_roots: set[str]) -> str:
+    """Group Rust submodule splits (`foo.rs` -> `foo/sub.rs`) under the same ratchet key."""
+    if not rel.endswith(".rs"):
+        return rel
+    stem = rel[:-3].removesuffix("/mod")
+    if stem in allowlist_roots:
+        return stem
+    parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+    while parent:
+        if parent in allowlist_roots:
+            return parent
+        parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
+    return rel
+
+
+def check_no_new_map_err_to_string(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_MAP_ERR_TO_STRING_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        blob = read_prod_blob(p)
+        if ".map_err" not in blob or ".to_string(" not in blob:
+            continue
+        c = len(MAP_ERR_TO_STRING_RE.findall(blob))
+        if c:
+            counts[rel] = c
+    allowlist_roots: set[str] = set()
+    for rel in legacy_allowlist:
+        if rel.endswith(".rs"):
+            stem = rel[:-3].removesuffix("/mod")
+            allowlist_roots.add(stem)
+    module_counts: dict[str, int] = {}
+    for rel, c in counts.items():
+        key = _map_err_module_root(rel, allowlist_roots)
+        module_counts[key] = module_counts.get(key, 0) + c
+    module_limits: dict[str, int] = {}
+    for rel, limit in legacy_allowlist.items():
+        key = _map_err_module_root(rel, allowlist_roots)
+        module_limits[key] = module_limits.get(key, 0) + limit
+    errors = _check_per_file_ratchet(
+        "P2-MAP-ERR-STRING-ERASURE-RATCHET",
+        "#263",
+        "bare `.map_err(|e| e.to_string())` error-code erasures (preserve typed `CadError`)",
+        module_counts,
+        module_limits,
+        notices=notices,
+    )
+    total_cur = sum(counts.values())
+    total_cap = sum(legacy_allowlist.values())
+    if total_cur > total_cap:
+        errors.append(
+            f"[P2-MAP-ERR-STRING-ERASURE-RATCHET] total {total_cur} > {total_cap} across repo (#263)"
+        )
+    return errors
+
+
+# Lock overlay builders to OGC hole extraction (#1230/#1235); overlay_ops.rs is frozen at 0.
+OVERLAY_DEFAULT_RE = re.compile(
+    r"FloatOverlay(?:::<[^>]*>)?::new_empty\s*\(\s*(?:i_overlay::float::overlay::)?"
+    r"(?:OverlayOptions::default\(\)|Default::default\(\))"
+)
+LEGACY_OVERLAY_DEFAULT_FILES: dict[str, int] = {
+    "rust/crates/cad-scene-ir/src/scene_ir/area_engine.rs": 3,
+    "rust/crates/cad-scene-ir/src/scene_ir/paperspace_measure.rs": 2,
+    "rust/crates/cad-scene-ir/src/scene_ir/region_area.rs": 3,
+}
+
+
+def check_overlay_ogc_only(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_OVERLAY_DEFAULT_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        blob = read_prod_blob(p)
+        if "FloatOverlay" not in blob:
+            continue
+        c = len(OVERLAY_DEFAULT_RE.findall(blob))
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-OVERLAY-OGC-ONLY",
+        "#1235",
+        "`FloatOverlay::new_empty(Default::default(), ...)` (use `OverlayOptions::ogc()` / `polygon_output_options()`)",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+# Reject hand-rolled polygon boolean / slab / scanline area solvers in cad-kernel (#1238).
+KERNEL_SHADOW_SOLVER_FN_RE = re.compile(
+    r"\bfn\s+(even_odd_area|winding_area|slab_bounds|scanline_area|polygon_boolean)\b"
+)
+
+
+def check_kernel_no_shadow_solver(repo_root: Path = REPO) -> list[str]:
+    errors: list[str] = []
+    kernel_src = repo_root / "rust/crates/cad-kernel/src"
+    if not kernel_src.is_dir():
+        return errors
+    for p in sorted(kernel_src.rglob("*.rs")):
+        rel = p.relative_to(repo_root).as_posix()
+        blob = read_prod_blob(p)
+        for m in KERNEL_SHADOW_SOLVER_FN_RE.finditer(blob):
+            errors.append(
+                f"[P2-KERNEL-NO-SHADOW-SOLVER] {rel} defines `{m.group(1)}` — reuse `i_overlay` (`FillRule::EvenOdd` / `NonZero`) in `cad-scene-ir` instead of hand-rolling a shadow solver in `cad-kernel` (#1238)"
+            )
+    return errors
+
+
 def check_error_classify_guesses(
     repo_root: Path = REPO,
     legacy_allowlist: dict[str, int] = LEGACY_ERROR_CLASSIFY_GUESSES,
@@ -2049,6 +2344,89 @@ def check_no_new_score_magic(
         "P2-NO-NEW-SCORE-MAGIC",
         "#278",
         "heuristic `score +=` float accumulators (use deterministic evidence tiers)",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+def _count_non_def_matches(blob: str, pattern: re.Pattern[str]) -> int:
+    return sum(
+        1
+        for m in pattern.finditer(blob)
+        if not _FN_DEF_PREFIX_RE.search(blob[max(0, m.start() - 32) : m.start()])
+    )
+
+
+def _prod_code_no_lits(path: Path) -> str:
+    return _RUST_LIT_RE.sub('""', read_prod_blob(path))
+
+
+def check_no_new_unlayered_bbox(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_UNLAYERED_BBOX_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        blob = _prod_code_no_lits(p)
+        if "entity_bbox_rotated_indexed" not in blob:
+            continue
+        c = _count_non_def_matches(blob, UNLAYERED_BBOX_CALL_RE)
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-NO-NEW-UNLAYERED-BBOX",
+        "#1522",
+        "unlayered `entity_bbox_rotated_indexed(` call(s) (pass `layer_states` via `entity_bbox_rotated_indexed_with_layers`)",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+def check_no_new_global_xref(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_GLOBAL_XREF_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        blob = _prod_code_no_lits(p)
+        if "set_allow_external_xrefs" not in blob:
+            continue
+        c = _count_non_def_matches(blob, GLOBAL_XREF_CALL_RE)
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-NO-NEW-GLOBAL-XREF",
+        "#1440",
+        "process-global `set_allow_external_xrefs(` call(s) (use scoped `enter_allow_external_xrefs` RAII guard)",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+def check_no_new_scale_heuristic(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_SCALE_HEURISTIC_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        if rel == "rust/crates/cad-scene-ir/src/scale_consensus.rs":
+            continue
+        blob = _prod_code_no_lits(p)
+        if "scale" not in blob:
+            continue
+        c = len(SCALE_HEURISTIC_RE.findall(blob))
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-NO-NEW-SCALE-HEURISTIC",
+        "#1626",
+        "standalone `infer_*scale` / `std_scales` definition(s) (route through `cad_scene_ir::scale_consensus`)",
         counts,
         legacy_allowlist,
         notices=notices,
@@ -2112,6 +2490,118 @@ def check_public_repo_hygiene(repo_root: Path = REPO) -> list[str]:
                         errors.append(
                             f"[P2-PUBLIC-REPO-HYGIENE] {rel}:{ln} contains GPL license header reference"
                         )
+    return errors
+
+
+# ---------------------------------------------------------------------------
+# Governance roster <-> CODEOWNERS consistency & bus factor (#1215)
+# ---------------------------------------------------------------------------
+# `GOVERNANCE.md` is the single source of truth for who may review and who may
+# release. GitHub silently ignores a CODEOWNERS owner without access and a
+# pattern that matches nothing, so drift between the two files would quietly
+# put review back on one person. This gate keeps them in lockstep and reports
+# (as a notice, never a failure) when the bus-factor target is not yet met:
+# staffing is an owner decision, not something CI can fix.
+GOVERNANCE_FILE = "GOVERNANCE.md"
+CODEOWNERS_FILE = ".github/CODEOWNERS"
+GOVERNANCE_ROLES = ("contributor", "reviewer", "maintainer", "releaser", "owner")
+_GOVERNANCE_REVIEW_ROLES = frozenset({"reviewer", "maintainer", "releaser", "owner"})
+_GOVERNANCE_RELEASE_ROLES = frozenset({"releaser", "owner"})
+_GOVERNANCE_ROSTER_BEGIN = "<!-- governance-roster:begin -->"
+_GOVERNANCE_ROSTER_END = "<!-- governance-roster:end -->"
+_GH_HANDLE_RE = re.compile(r"^@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:/[A-Za-z0-9._-]+)?$")
+# Paths whose owners can ship a release: only `releaser`/`owner` may own them.
+_GOVERNANCE_RELEASE_PATHS = (
+    "/.github/", "/scripts/", "/packaging/", "/npm/", "/Formula/",
+    "/install.sh", "/install.ps1", "/server.json",
+)
+MIN_NON_OWNER_REVIEWERS = 2
+MIN_NON_OWNER_RELEASERS = 1
+
+
+def parse_governance_roster(text: str) -> tuple[dict[str, str], list[str]]:
+    """Return ({lowercased @handle: role}, errors) from the marked roster table."""
+    if _GOVERNANCE_ROSTER_BEGIN not in text or _GOVERNANCE_ROSTER_END not in text:
+        return {}, [f"[P2-GOVERNANCE] {GOVERNANCE_FILE} is missing the governance-roster begin/end markers"]
+    block = text.split(_GOVERNANCE_ROSTER_BEGIN, 1)[1].split(_GOVERNANCE_ROSTER_END, 1)[0]
+    roster: dict[str, str] = {}
+    errors: list[str] = []
+    for line in block.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 2 or not cells[0].startswith("@"):
+            continue  # header / separator / prose
+        handle, role = cells[0], cells[1].strip("`").strip()
+        if not _GH_HANDLE_RE.match(handle):
+            errors.append(f"[P2-GOVERNANCE] {GOVERNANCE_FILE} roster has malformed GitHub handle `{handle}`")
+        elif role not in GOVERNANCE_ROLES:
+            errors.append(
+                f"[P2-GOVERNANCE] {GOVERNANCE_FILE} roster role `{role}` for {handle} "
+                f"is not one of {', '.join(GOVERNANCE_ROLES)}"
+            )
+        elif handle.lower() in roster:
+            errors.append(f"[P2-GOVERNANCE] {GOVERNANCE_FILE} roster lists {handle} more than once")
+        else:
+            roster[handle.lower()] = role
+    if not roster and not errors:
+        errors.append(f"[P2-GOVERNANCE] {GOVERNANCE_FILE} roster is empty")
+    if roster and "owner" not in roster.values():
+        errors.append(f"[P2-GOVERNANCE] {GOVERNANCE_FILE} roster must name at least one `owner`")
+    return roster, errors
+
+
+def parse_codeowners(text: str) -> list[tuple[int, str, list[str]]]:
+    """Return (line_no, pattern, owners) for every rule line of a CODEOWNERS file."""
+    rules: list[tuple[int, str, list[str]]] = []
+    for ln, raw in enumerate(text.splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        rules.append((ln, parts[0], parts[1:]))
+    return rules
+
+
+def _codeowners_pattern_missing(repo_root: Path, pattern: str) -> bool:
+    # Only anchored, glob-free patterns name one concrete path we can verify.
+    if not pattern.startswith("/") or any(ch in pattern for ch in "*?["):
+        return False
+    rel = pattern.strip("/")
+    return bool(rel) and not (repo_root / rel).exists()
+
+
+def check_governance(repo_root: Path = REPO, notices: list[str] | None = None) -> list[str]:
+    gov_path = repo_root / GOVERNANCE_FILE
+    owners_path = repo_root / CODEOWNERS_FILE
+    if not gov_path.is_file():
+        return [f"[P2-GOVERNANCE] {GOVERNANCE_FILE} does not exist (roles, roster and release backup must be public)"]
+    if not owners_path.is_file():
+        return [f"[P2-GOVERNANCE] {CODEOWNERS_FILE} does not exist"]
+    roster, errors = parse_governance_roster(gov_path.read_text(encoding="utf-8"))
+    for ln, pattern, owners in parse_codeowners(owners_path.read_text(encoding="utf-8")):
+        where = f"{CODEOWNERS_FILE}:{ln}"
+        if _codeowners_pattern_missing(repo_root, pattern):
+            errors.append(f"[P2-GOVERNANCE] {where} pattern `{pattern}` matches no path (GitHub ignores it silently)")
+        release_path = pattern.startswith(_GOVERNANCE_RELEASE_PATHS)
+        for owner in owners:
+            role = roster.get(owner.lower())
+            if role is None:
+                errors.append(f"[P2-GOVERNANCE] {where} owner `{owner}` is not registered in the {GOVERNANCE_FILE} roster")
+            elif role not in _GOVERNANCE_REVIEW_ROLES:
+                errors.append(f"[P2-GOVERNANCE] {where} owner `{owner}` has role `{role}` and cannot be a required reviewer")
+            elif release_path and role not in _GOVERNANCE_RELEASE_ROLES:
+                errors.append(
+                    f"[P2-GOVERNANCE] {where} release path `{pattern}` may only be owned by `releaser`/`owner`, "
+                    f"not `{owner}` (`{role}`)"
+                )
+    if notices is not None and roster:
+        reviewers = sum(1 for r in roster.values() if r in _GOVERNANCE_REVIEW_ROLES and r != "owner")
+        releasers = sum(1 for r in roster.values() if r == "releaser")
+        if reviewers < MIN_NON_OWNER_REVIEWERS or releasers < MIN_NON_OWNER_RELEASERS:
+            notices.append(
+                f"[P2-GOVERNANCE] bus factor below target (#1215): {reviewers} non-owner reviewer(s) "
+                f"(target >= {MIN_NON_OWNER_REVIEWERS}), {releasers} non-owner releaser(s) "
+                f"(target >= {MIN_NON_OWNER_RELEASERS}); see {GOVERNANCE_FILE}"
+            )
     return errors
 
 
@@ -2564,9 +3054,16 @@ def check_p2_standards_ratchets(
     errors.extend(check_no_new_too_many_args(repo_root, notices=notices))
     errors.extend(check_max_new_fn_lines(repo_root, notices=notices))
     errors.extend(check_string_error_budget(repo_root, notices=notices))
+    errors.extend(check_no_new_map_err_to_string(repo_root, notices=notices))
+    errors.extend(check_overlay_ogc_only(repo_root, notices=notices))
+    errors.extend(check_kernel_no_shadow_solver(repo_root))
     errors.extend(check_error_classify_guesses(repo_root, notices=notices))
     errors.extend(check_no_new_score_magic(repo_root, notices=notices))
+    errors.extend(check_no_new_unlayered_bbox(repo_root, notices=notices))
+    errors.extend(check_no_new_global_xref(repo_root, notices=notices))
+    errors.extend(check_no_new_scale_heuristic(repo_root, notices=notices))
     errors.extend(check_public_repo_hygiene(repo_root))
+    errors.extend(check_governance(repo_root, notices=notices))
     errors.extend(check_wasm_portable_vm(repo_root))
     return errors
 

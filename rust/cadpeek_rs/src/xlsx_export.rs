@@ -1577,9 +1577,9 @@ pub fn write_measure_stats_xlsx(
     stats: &StatsOutput,
     source_file: &str,
 ) -> Result<(), CadError> {
-    let layers_start = 4usize; // row 1=title, row 2=subtitle, row 3=header -> row 4 first data row
+    let layers_start = MEASURE_FIRST_DATA_ROW;
     let layers_end = layers_start + stats.by_layer.len().saturating_sub(1);
-    let blocks_start = 4usize;
+    let blocks_start = MEASURE_FIRST_DATA_ROW;
     let blocks_end = blocks_start + stats.by_block.len().saturating_sub(1);
 
     let area_certainty_s = serde_json::to_value(stats.area_certainty)
@@ -1610,32 +1610,15 @@ pub fn write_measure_stats_xlsx(
         inserts_total.as_ref(),
         length_total.as_ref(),
     );
-    let layer_rows: Vec<Value> = stats
-        .by_layer
+    // The Summary sheet's `Total Net Area` value cell (column B): the single drawing closed area
+    // the Layers footer mirrors (#1281). Located from the rows themselves, not a fixed offset.
+    let summary_start = MEASURE_FIRST_DATA_ROW;
+    let summary_net_area_cell = summary_rows
         .iter()
-        .map(|l| {
-            let certainty = serde_json::to_value(l.area_certainty)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default();
-            let types_s = l
-                .types
-                .iter()
-                .map(|(k, v)| format!("{k}:{v}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let hi = !matches!(certainty.as_str(), "exact" | "none" | "");
-            json!({
-                "layer": l.layer,
-                "entity_count": l.entity_count,
-                "total_length": l.total_length,
-                "closed_area": l.closed_area,
-                "area_certainty": certainty,
-                "types": types_s,
-                "_highlight": hi,
-            })
-        })
-        .collect();
+        .position(|r| r.get("metric").and_then(Value::as_str) == Some(SUMMARY_TOTAL_NET_AREA))
+        .map(|i| format!("Summary!B{}", summary_start + i));
+    let summary_rows = literal_text_rows(summary_rows);
+    let layer_rows = measure_layer_rows(stats);
     let block_rows: Vec<Value> = stats
         .by_block
         .iter()
@@ -1659,6 +1642,14 @@ pub fn write_measure_stats_xlsx(
             })
         })
         .collect();
+    let block_rows = literal_text_rows(block_rows);
+
+    let layers_footer = measure_layers_footer(
+        &stats.by_layer,
+        layers_start,
+        stats.total_closed_area.and(stats.total_net_area),
+        summary_net_area_cell.as_deref(),
+    );
 
     let subtitle = format!(
         "File: {source_file} | Layout: {} | Units: {} ({}) | Scale source: {}",
@@ -1685,14 +1676,15 @@ pub fn write_measure_stats_xlsx(
                 "subtitle": subtitle,
                 "auto_filter": true,
                 "headers": [
-                    { "label": "Layer", "key": "layer", "total": "Total" },
-                    { "label": "Entity Count", "key": "entity_count", "num_format": "#,##0", "total": "sum" },
-                    { "label": "Total Length", "key": "total_length", "num_format": "#,##0.000", "total": "sum" },
-                    { "label": "Closed Area", "key": "closed_area", "num_format": "#,##0.000", "total": "sum" },
+                    { "label": "Layer", "key": "layer" },
+                    { "label": "Entity Count", "key": "entity_count", "num_format": "#,##0" },
+                    { "label": "Total Length", "key": "total_length", "num_format": "#,##0.000" },
+                    { "label": "Closed Area", "key": "closed_area", "num_format": "#,##0.000" },
                     { "label": "Area Certainty", "key": "area_certainty" },
                     { "label": "Entity Types", "key": "types" },
                 ],
                 "rows": layer_rows,
+                "summary_rows": [layers_footer],
             },
             {
                 "name": "Blocks",
@@ -1716,6 +1708,132 @@ pub fn write_measure_stats_xlsx(
         )))
     })
     .map(|_| ())
+}
+
+/// Layers sheet rows of the measure workbook: one row per layer, drawing strings pinned to
+/// literal text cells (see [`literal_text_rows`]).
+fn measure_layer_rows(stats: &StatsOutput) -> Vec<Value> {
+    let rows: Vec<Value> = stats
+        .by_layer
+        .iter()
+        .map(|l| {
+            let certainty = serde_json::to_value(l.area_certainty)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let types_s = l
+                .types
+                .iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let hi = !matches!(certainty.as_str(), "exact" | "none" | "");
+            json!({
+                "layer": l.layer,
+                "entity_count": l.entity_count,
+                "total_length": l.total_length,
+                "closed_area": l.closed_area,
+                "area_certainty": certainty,
+                "types": types_s,
+                "_highlight": hi,
+            })
+        })
+        .collect();
+    literal_text_rows(rows)
+}
+
+/// 1-based row where data begins on `Summary`, `Layers`, and `Blocks`
+/// (row 1 = title, row 2 = subtitle, row 3 = header).
+const MEASURE_FIRST_DATA_ROW: usize = 4;
+
+/// Footer label of the Layers sheet's `Closed Area` column when the measured area is unavailable.
+const CLOSED_AREA_UNAVAILABLE: &str = "unavailable";
+
+/// Footer label of the Layers sheet's `Area Certainty` column marking `Closed Area` as the
+/// drawing's non-additive cross-layer union (#1281).
+const CLOSED_AREA_FOOTER_CERTAINTY: &str = "union (non-additive)";
+
+/// Summary sheet metric holding the drawing's closed (net) area, i.e. JSON `total_net_area`,
+/// which `measure` always reports equal to `total_closed_area`.
+const SUMMARY_TOTAL_NET_AREA: &str = "Total Net Area";
+
+/// Footer (`Total`) row of the Layers sheet.
+///
+/// `Entity Count` and `Total Length` are additive across layers, so they stay live `=SUM` totals
+/// cached with the value their own recalculation yields (#876).
+///
+/// `Closed Area` is not additive (#1281): each `by_layer[].closed_area` is that layer's
+/// *independent* ring area (`LayerTotals::accumulate`), while the drawing's closed area is the
+/// cross-layer union. A room enclosed by walls on two layers belongs to no single layer (a column
+/// sum under-reports it) and an outline redrawn on two layers is counted twice (a column sum
+/// over-reports it), so `=SUM` of the column is never the drawing's total, whatever the values.
+/// The footer instead references the Summary sheet's `Total Net Area` cell and caches that same
+/// value (`drawing_closed_area`), attaches an explanatory note on that cell, and marks the
+/// footer's `Area Certainty` column `union (non-additive)`, so the Layers `Total`, the Summary
+/// and JSON `total_closed_area` agree by construction. When the drawing's area is unavailable the
+/// footer is the static `unavailable` label: never a fabricated `0`, nor the reliable layers'
+/// subtotal (#1193).
+fn measure_layers_footer(
+    by_layer: &[crate::LayerStatRow],
+    layers_start: usize,
+    drawing_closed_area: Option<f64>,
+    summary_net_area_cell: Option<&str>,
+) -> Value {
+    let column_sum = |col: &str, values: Vec<f64>| -> Value {
+        if values.is_empty() {
+            // No data rows: an inverted `B4:B3` range would be wrong, so write the literal result.
+            return json!(0);
+        }
+        let end = layers_start + values.len() - 1;
+        json!({ "f": format!("=SUM({col}{layers_start}:{col}{end})"), "v": sum_of_cells(values) })
+    };
+    let closed_area = match drawing_closed_area.zip(summary_net_area_cell) {
+        Some((area, cell)) if area.is_finite() => json!({
+            "f": format!("={cell}"),
+            "v": area,
+            "comment": format!(
+                "Drawing net area (={cell}), cross-layer union; per-layer closed areas are independent and non-additive."
+            ),
+        }),
+        _ => json!({ "v": CLOSED_AREA_UNAVAILABLE }),
+    };
+    json!({
+        "layer": { "v": "Total" },
+        "entity_count": column_sum("B", by_layer.iter().map(|l| l.entity_count as f64).collect()),
+        "total_length": column_sum("C", by_layer.iter().map(|l| l.total_length).collect()),
+        "closed_area": closed_area,
+        "area_certainty": { "v": CLOSED_AREA_FOOTER_CERTAINTY },
+    })
+}
+
+/// Pin every plain string cell of measure rows to a literal `{ "v": s }` text cell.
+///
+/// In the generic `exportXlsx` spec a bare string that starts with `=` is a formula and its
+/// `{column}` tokens are placeholders: that is the API `cad.exportXlsx` offers its callers. The
+/// measure workbook's strings are drawing data instead (layer, block and attribute names, labels
+/// derived from them), which a third-party or crafted DXF/DWG can start with `=`. Writing them as
+/// typed text keeps them identical to the JSON values (the CSV export carries the same names behind
+/// its #5.23 apostrophe guard), never evaluates them on open, and keeps a name such as `={Foo}`
+/// from failing the whole `measure` run. The workbook's own live totals are
+/// already explicit `{ "f": ... }` cells, so they stay formulas. Keys starting with `_` are row
+/// directives (`_highlight`), not cells.
+fn literal_text_rows(rows: Vec<Value>) -> Vec<Value> {
+    rows.into_iter().map(literal_text_row).collect()
+}
+
+fn literal_text_row(row: Value) -> Value {
+    match row {
+        Value::Object(cells) => Value::Object(
+            cells
+                .into_iter()
+                .map(|(key, cell)| match cell {
+                    Value::String(text) if !key.starts_with('_') => (key, json!({ "v": text })),
+                    other => (key, other),
+                })
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 /// A live formula together with the value it evaluates to.
@@ -1802,7 +1920,7 @@ fn build_measure_summary_rows(
             "notes": format!("Area certainty: {area_certainty}"),
         }),
         json!({
-            "metric": "Total Net Area",
+            "metric": SUMMARY_TOTAL_NET_AREA,
             "value": stats.total_net_area,
             "unit": format!("{}^2", stats.units.name),
             "status": area_status,
@@ -1832,6 +1950,15 @@ mod tests {
         let mut s = String::new();
         entry.read_to_string(&mut s).unwrap();
         s
+    }
+
+    fn read_optional_zip_entry(path: &Path, member: &str) -> Option<String> {
+        let f = File::open(path).unwrap();
+        let mut archive = ZipArchive::new(f).unwrap();
+        let mut entry = archive.by_name(member).ok()?;
+        let mut s = String::new();
+        entry.read_to_string(&mut s).unwrap();
+        Some(s)
     }
 
     #[test]
@@ -2137,6 +2264,230 @@ mod tests {
         let r = wb.worksheet_range("Unknown").unwrap();
         assert_ne!(r.get((3, 3)), Some(&Data::Float(0.0)));
         assert_eq!(r.get((3, 4)), Some(&Data::Float(2.0)));
+    }
+
+    #[test]
+    fn measure_rows_write_drawing_strings_as_literal_text_not_formulas() {
+        // Drawing names that the generic spec would read as formulas or `{column}` placeholders:
+        // a live external link, an unknown placeholder (used to fail with INVALID_ARGS), a
+        // self-referencing placeholder, nested braces, a lone `=`, leading whitespace before `=`,
+        // a CJK placeholder, the other CSV injection prefixes, and a 255-char DXF-limit name.
+        let long_name = format!("={}", "A".repeat(254));
+        let names: Vec<String> = [
+            "=HYPERLINK(\"http://example.invalid/x\",\"open\")",
+            "={Foo}",
+            "={Layer}",
+            "={{Layer}}",
+            "=",
+            "  =1+1",
+            "={净高}*2",
+            "+1",
+            "-1",
+            "@SUM(1+1)",
+            "WALL",
+            long_name.as_str(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let raw_rows: Vec<Value> = names
+            .iter()
+            .map(|n| json!({ "layer": n, "count": 1, "_highlight": false }))
+            .collect();
+        let rows = literal_text_rows(raw_rows);
+        assert_eq!(rows[1]["layer"], json!({ "v": "={Foo}" }));
+        assert_eq!(rows[1]["count"], json!(1), "numbers stay numbers");
+        assert_eq!(rows[1]["_highlight"], json!(false), "row directives are not cells");
+        // Explicit formula cells and array rows are left as the caller wrote them.
+        let kept = literal_text_rows(vec![
+            json!({ "value": { "f": "=SUM(Layers!B4:B5)", "v": 2 } }),
+            json!(["=1+1"]),
+        ]);
+        assert_eq!(kept[0]["value"], json!({ "f": "=SUM(Layers!B4:B5)", "v": 2 }));
+        assert_eq!(kept[1], json!(["=1+1"]));
+
+        let tmp = tempdir().unwrap();
+        let out = tmp.path().join("measure_literal.xlsx");
+        let spec = json!({
+            "sheets": [{
+                "name": "Layers",
+                "headers": [
+                    { "label": "Layer", "key": "layer", "total": "Total" },
+                    { "label": "Count", "key": "count", "total": "sum" }
+                ],
+                "rows": rows
+            }]
+        });
+        let receipt = export_xlsx_spec(&out, &spec, |_| unreachable!()).unwrap();
+        assert_eq!(receipt["sheets"][0]["formula_cells"], json!(1), "only the SUM footer");
+
+        let mut wb: Xlsx<_> = open_workbook(&out).unwrap();
+        let range = wb.worksheet_range("Layers").unwrap();
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(
+                range.get((i + 1, 0)),
+                Some(&Data::String(name.clone())),
+                "row {i} keeps the drawing name verbatim"
+            );
+        }
+        // Header on row 1, data on rows 2..=last_data_row, the live footer right after.
+        let last_data_row = names.len() + 1;
+        let footer_total = match range.get((last_data_row, 1)) {
+            Some(Data::Float(f)) => *f,
+            Some(Data::Int(i)) => *i as f64,
+            other => panic!("expected a cached numeric footer, got {other:?}"),
+        };
+        assert_eq!(footer_total, names.len() as f64);
+        let xml = read_zip_entry(&out, "xl/worksheets/sheet1.xml");
+        assert_eq!(xml.matches("<f>").count(), 1, "xml={xml}");
+        assert!(xml.contains(&format!("<f>SUM(B2:B{last_data_row})</f>")), "xml={xml}");
+    }
+
+    fn layer_row(layer: &str, entity_count: usize, total_length: f64, area: Option<f64>) -> crate::LayerStatRow {
+        crate::LayerStatRow {
+            layer: layer.to_owned(),
+            entity_count,
+            total_length,
+            closed_area: area,
+            area_certainty: crate::scene_ir::AreaCertainty::Exact,
+            types: BTreeMap::new(),
+        }
+    }
+
+    /// Writes a Summary sheet whose `Total Net Area` value sits at `Summary!B5` and a Layers sheet
+    /// carrying `footer`, then returns the Layers sheet's XML, its optional comment XML, and the
+    /// calamine range.
+    fn write_layers_with_footer(
+        dir: &Path,
+        net_area: Option<f64>,
+        rows: &[crate::LayerStatRow],
+        footer: Value,
+    ) -> (String, Option<String>, calamine::Range<Data>) {
+        let out = dir.join("layers_footer.xlsx");
+        let layer_rows: Vec<Value> = rows
+            .iter()
+            .map(|l| json!({ "layer": l.layer, "entity_count": l.entity_count, "total_length": l.total_length, "closed_area": l.closed_area }))
+            .collect();
+        let spec = json!({
+            "sheets": [
+                {
+                    "name": "Summary",
+                    "title": "t",
+                    "subtitle": "s",
+                    "headers": [{ "label": "Metric", "key": "metric" }, { "label": "Value", "key": "value" }],
+                    "rows": [
+                        { "metric": "Total Linear Length", "value": 1.0 },
+                        { "metric": SUMMARY_TOTAL_NET_AREA, "value": net_area }
+                    ]
+                },
+                {
+                    "name": "Layers",
+                    "title": "t",
+                    "subtitle": "s",
+                    "headers": [
+                        { "label": "Layer", "key": "layer" },
+                        { "label": "Entity Count", "key": "entity_count" },
+                        { "label": "Total Length", "key": "total_length" },
+                        { "label": "Closed Area", "key": "closed_area" },
+                        { "label": "Area Certainty", "key": "area_certainty" }
+                    ],
+                    "rows": layer_rows,
+                    "summary_rows": [footer]
+                }
+            ]
+        });
+        export_xlsx_spec(&out, &spec, |_| unreachable!()).unwrap();
+        let xml = read_zip_entry(&out, "xl/worksheets/sheet2.xml");
+        let comments_xml = read_optional_zip_entry(&out, "xl/comments1.xml");
+        let mut wb: Xlsx<_> = open_workbook(&out).unwrap();
+        (xml, comments_xml, wb.worksheet_range("Layers").unwrap())
+    }
+
+    #[test]
+    fn layers_closed_area_footer_mirrors_the_drawing_area_not_a_column_sum() {
+        let tmp = tempdir().unwrap();
+        let expected_comment = "Drawing net area (=Summary!B5), cross-layer union; per-layer closed areas are independent and non-additive.";
+        // Negative (#1281, over-count): the same 10 m x 10 m outline drawn on two layers. Each
+        // layer's independent area is 1e8 mm2, the drawing's union is 1e8 mm2, never 2e8.
+        let overlap = [layer_row("A", 1, 40_000.0, Some(1e8)), layer_row("B", 1, 40_000.0, Some(1e8))];
+        let footer = measure_layers_footer(&overlap, 4, Some(1e8), Some("Summary!B5"));
+        assert_eq!(
+            footer["closed_area"],
+            json!({ "f": "=Summary!B5", "v": 1e8, "comment": expected_comment })
+        );
+        assert_eq!(footer["area_certainty"], json!({ "v": CLOSED_AREA_FOOTER_CERTAINTY }));
+        let (xml, comments_xml, r) = write_layers_with_footer(tmp.path(), Some(1e8), &overlap, footer);
+        assert!(xml.contains("<f>Summary!B5</f>"), "{xml}");
+        assert!(!xml.contains("SUM(D"), "Closed Area must not be a column SUM: {xml}");
+        let comments_xml = comments_xml.expect("expected xl/comments1.xml on Layers footer");
+        assert!(comments_xml.contains("ref=\"D6\""), "{comments_xml}");
+        assert!(comments_xml.contains(expected_comment), "{comments_xml}");
+        assert_eq!(r.get((5, 0)), Some(&Data::String("Total".to_owned())));
+        assert_eq!(r.get((5, 3)), Some(&Data::Float(1e8)));
+        assert_eq!(r.get((5, 4)), Some(&Data::String(CLOSED_AREA_FOOTER_CERTAINTY.to_owned())));
+        // Additive columns stay live SUMs with their real cached totals.
+        assert!(xml.contains("<f>SUM(B4:B5)</f>") && xml.contains("<f>SUM(C4:C5)</f>"), "{xml}");
+        assert_eq!(r.get((5, 1)), Some(&Data::Float(2.0)));
+        assert_eq!(r.get((5, 2)), Some(&Data::Float(80_000.0)));
+
+        // Negative (#1281, under-count): a room closed only by walls on two layers belongs to
+        // neither layer, so the layer areas (0 + 0) say nothing about the drawing's area.
+        let split = [layer_row("WALL-N", 2, 20.0, Some(0.0)), layer_row("WALL-S", 2, 20.0, Some(0.0))];
+        let footer = measure_layers_footer(&split, 4, Some(100.0), Some("Summary!B5"));
+        assert_eq!(
+            footer["closed_area"],
+            json!({ "f": "=Summary!B5", "v": 100.0, "comment": expected_comment })
+        );
+
+        // Positive: disjoint single-layer shapes, where the drawing area happens to equal the sum,
+        // still report that exact drawing area (including a real 0).
+        let disjoint = [layer_row("B", 1, 4.0, Some(1.0)), layer_row("C", 1, 4.0, Some(1.0))];
+        let footer = measure_layers_footer(&disjoint, 4, Some(2.0), Some("Summary!B5"));
+        assert_eq!(footer["closed_area"]["v"], json!(2.0));
+        let footer = measure_layers_footer(&disjoint, 4, Some(0.0), Some("Summary!B5"));
+        assert_eq!(
+            footer["closed_area"],
+            json!({ "f": "=Summary!B5", "v": 0.0, "comment": expected_comment })
+        );
+
+        // Positive (#1193 kept): the drawing area is known while one layer is withheld; the footer
+        // is the drawing area, not the reliable layers' subtotal.
+        let partial = [layer_row("A", 1, 4.0, Some(1.0)), layer_row("B", 1, 4.0, None)];
+        let footer = measure_layers_footer(&partial, 4, Some(3.5), Some("Summary!B5"));
+        assert_eq!(footer["closed_area"]["v"], json!(3.5));
+    }
+
+    #[test]
+    fn layers_closed_area_footer_is_unavailable_without_a_drawing_area() {
+        let tmp = tempdir().unwrap();
+        let expected_comment = "Drawing net area (=Summary!B5), cross-layer union; per-layer closed areas are independent and non-additive.";
+        let withheld = [layer_row("B", 1, 4.0, None), layer_row("C", 1, 4.0, None)];
+        let footer = measure_layers_footer(&withheld, 4, None, Some("Summary!B5"));
+        assert_eq!(footer["closed_area"], json!({ "v": CLOSED_AREA_UNAVAILABLE }));
+        assert_eq!(footer["area_certainty"], json!({ "v": CLOSED_AREA_FOOTER_CERTAINTY }));
+        let (xml, comments_xml, r) = write_layers_with_footer(tmp.path(), None, &withheld, footer);
+        assert!(!xml.contains("Summary!B5") && !xml.contains("SUM(D"), "{xml}");
+        assert!(comments_xml.is_none(), "unexpected comment XML: {comments_xml:?}");
+        assert_eq!(r.get((5, 3)), Some(&Data::String(CLOSED_AREA_UNAVAILABLE.to_owned())));
+        assert_eq!(r.get((5, 4)), Some(&Data::String(CLOSED_AREA_FOOTER_CERTAINTY.to_owned())));
+
+        // No referenced Summary cell, or a non-finite area: never a formula or a number.
+        let footer = measure_layers_footer(&withheld, 4, Some(1.0), None);
+        assert_eq!(footer["closed_area"], json!({ "v": CLOSED_AREA_UNAVAILABLE }));
+        let footer = measure_layers_footer(&withheld, 4, Some(f64::NAN), Some("Summary!B5"));
+        assert_eq!(footer["closed_area"], json!({ "v": CLOSED_AREA_UNAVAILABLE }));
+
+        // No layers at all: additive columns are literal zeros (no inverted range), and the
+        // closed area is still the drawing's own value or `unavailable`, never a fabricated 0.
+        let footer = measure_layers_footer(&[], 4, None, Some("Summary!B5"));
+        assert_eq!(footer["entity_count"], json!(0));
+        assert_eq!(footer["total_length"], json!(0));
+        assert_eq!(footer["closed_area"], json!({ "v": CLOSED_AREA_UNAVAILABLE }));
+        let footer = measure_layers_footer(&[], 4, Some(7.0), Some("Summary!B5"));
+        assert_eq!(
+            footer["closed_area"],
+            json!({ "f": "=Summary!B5", "v": 7.0, "comment": expected_comment })
+        );
     }
 
     #[test]

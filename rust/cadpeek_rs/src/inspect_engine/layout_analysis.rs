@@ -13,10 +13,10 @@ use crate::dimensions_scale::{
     rotate_text_item_copy, CalloutClusterItem, DesignNoteBlock, GridTableItem, NativeTableItem,
     TextRowItem, TitleBlockInfo, VerticalLabelItem,
 };
-use crate::doc_loader::entity_is_visible;
+use crate::doc_loader::entity_can_show;
 use crate::fidelity_ext;
 use crate::geometry_core::{
-    compute_smart_bbox_rs, entity_bbox_rotated_indexed, is_finite_box, BBoxDict, TextItem,
+    compute_smart_bbox_rs, entity_bbox_rotated_indexed_with_layers, is_finite_box, BBoxDict, TextItem,
 };
 use crate::rot_xy;
 use crate::scene_ir;
@@ -41,6 +41,17 @@ pub(crate) struct WipeoutXrefOpts<'a> {
     pub policy: &'a fidelity_ext::XrefSandboxPolicy,
 }
 
+fn record_exact_request_scene(
+    ctx: &DocViewContext<'_>,
+    opts: &WipeoutXrefOpts<'_>,
+    scene: &std::sync::Arc<scene_ir::NormalizedScene>,
+) {
+    crate::doc_loader::record_request_doc_scene(ctx.doc, opts.raw_layout, scene);
+    if !opts.raw_layout.trim().is_empty() && !opts.raw_layout.eq_ignore_ascii_case("auto") {
+        crate::doc_loader::record_request_scene(opts.path_str, opts.raw_layout, opts.auto_rotate, scene);
+    }
+}
+
 /// Reuse the request-scoped `NormalizedScene` for WIPEOUT-only drawings, or build and cache
 /// an XREF-tracked scene once for downstream `domains::` and `command_dispatch` consumers.
 fn resolve_wipeout_scene(
@@ -48,44 +59,120 @@ fn resolve_wipeout_scene(
     opts: &WipeoutXrefOpts<'_>,
     has_xrefs: bool,
     deps: &mut fidelity_ext::XrefDependencies,
-) -> Option<std::sync::Arc<scene_ir::NormalizedScene>> {
+) -> Result<Option<std::sync::Arc<scene_ir::NormalizedScene>>, crate::CadError> {
     if !has_xrefs {
         if let Some(sc) =
             crate::doc_loader::request_cached_scene(opts.path_str, opts.raw_layout, opts.auto_rotate)
+                .filter(|sc| sc.active_layout == opts.raw_layout)
         {
-            return Some(sc);
+            return Ok(Some(sc));
         }
         if !opts.path_str.is_empty() && Path::new(opts.path_str).is_file() {
-            if let Ok(arc) = scene_ir::load_or_build_scene_with_rotate(
+            if let Ok(arc) = scene_ir::load_or_build_scene_exact_with_rotate(
                 opts.path_str,
                 opts.raw_layout,
                 opts.auto_rotate,
             ) {
-                crate::doc_loader::record_request_doc_scene(ctx.doc, opts.raw_layout, &arc);
-                crate::doc_loader::record_request_scene(
-                    opts.path_str,
-                    opts.raw_layout,
-                    opts.auto_rotate,
-                    &arc,
-                );
-                return Some(arc);
+                record_exact_request_scene(ctx, opts, &arc);
+                return Ok(Some(arc));
             }
         }
     }
-    let sc = scene_ir::build_normalized_scene_tracked(
+    let scene = scene_ir::build_normalized_scene_exact_tracked(
         ctx.doc,
-        opts.host,
-        opts.raw_layout,
-        opts.auto_rotate,
-        &[],
-        opts.policy,
+        scene_ir::TrackedSceneOpts {
+            host: opts.host,
+            raw_layout: opts.raw_layout,
+            auto_rotate: opts.auto_rotate,
+            shx_dirs: &[],
+            policy: opts.policy,
+        },
         deps,
-    )
-    .ok()?;
+    );
+    // A failed scene would drop all XREF rows and skip every mask. Preserve
+    // best-effort handling for unrelated errors, but surface exhausted budgets.
+    let sc = match scene {
+        Ok(scene) => scene,
+        Err(err) if err.code() == crate::CadErrorCode::ResourceLimit => return Err(err),
+        Err(_) => return Ok(None),
+    };
     let arc = std::sync::Arc::new(sc);
-    crate::doc_loader::record_request_doc_scene(ctx.doc, opts.raw_layout, &arc);
-    crate::doc_loader::record_request_scene(opts.path_str, opts.raw_layout, opts.auto_rotate, &arc);
-    Some(arc)
+    record_exact_request_scene(ctx, opts, &arc);
+    Ok(Some(arc))
+}
+
+/// Bound the match to the same neighborhood as the original WIPEOUT filter.
+/// Overlap alone cannot identify a repeated insert, so prefer the closest bounds.
+fn occluded_text_distance(t: &TextItem, e: &scene_ir::SceneEntity) -> Option<f64> {
+    let [x0, y0, x1, y1] = e.bbox;
+    let span = (x1 - x0).abs().max((y1 - y0).abs()).max(t.height.abs()).max(1e-9);
+    if let Some([a, b, c, d]) = t.visual_bbox {
+        let eps = span * 0.05;
+        if a > x1 + eps || c < x0 - eps || b > y1 + eps || d < y0 - eps {
+            return None;
+        }
+        return Some((a - x0).hypot(b - y0) + (c - x1).hypot(d - y1));
+    }
+    let pad = span * 0.25;
+    let inside = |x, y| x >= x0 - pad && x <= x1 + pad && y >= y0 - pad && y <= y1 + pad;
+    (inside(t.cx, t.cy) || inside(t.x, t.y)).then(|| {
+        let [x, y] = e.points.first().copied().unwrap_or([x0, y0]);
+        (t.x - x).hypot(t.y - y)
+    })
+}
+
+/// The initial inspect rows belong to the host. XREF rows are appended separately.
+/// Each masked occurrence consumes at most one row, even for identical placements.
+fn remove_occluded_texts(texts: &mut Vec<TextItem>, scene: &scene_ir::NormalizedScene) {
+    let covered = scene.entities.iter().filter(|e| {
+        e.source_document_id == 0 && e.occluded_by_wipeout && e.text.is_some()
+    });
+    let mut rows = std::collections::HashMap::<u64, Vec<usize>>::new();
+    for e in covered.clone() {
+        rows.entry(e.handle).or_default();
+    }
+    if rows.is_empty() {
+        return;
+    }
+    let mut anonymous = Vec::new();
+    for (i, t) in texts.iter().enumerate() {
+        if let Some(h) = &t.handle {
+            if let Some(indices) = u64::from_str_radix(h, 16).ok().and_then(|id| rows.get_mut(&id)) {
+                indices.push(i);
+            }
+        } else {
+            anonymous.push(i);
+        }
+    }
+
+    let mut hidden = vec![false; texts.len()];
+    for e in covered {
+        let candidates = rows.get(&e.handle).into_iter().flatten().chain(&anonymous);
+        let mut best = None;
+        for &i in candidates {
+            let t = &texts[i];
+            if hidden[i] || (t.handle.is_none() && e.text.as_deref() != Some(t.text.as_str())) {
+                continue;
+            }
+            let Some(distance) = occluded_text_distance(t, e) else {
+                continue;
+            };
+            let key = (t.layer != e.layer, distance);
+            if best.is_none_or(|(_, (other_layer, prev))| {
+                key.0.cmp(&other_layer).then_with(|| distance.total_cmp(&prev)).is_lt()
+            }) {
+                best = Some((i, key));
+            }
+            if key == (false, 0.0) {
+                break;
+            }
+        }
+        if let Some((i, _)) = best {
+            hidden[i] = true;
+        }
+    }
+    let mut flags = hidden.into_iter();
+    texts.retain(|_| !flags.next().unwrap_or(false));
 }
 
 /// Apply single-source-of-truth WIPEOUT occlusion & XREF text projection shared with
@@ -95,7 +182,7 @@ pub(crate) fn apply_wipeout_and_xref_texts(
     opts: &WipeoutXrefOpts<'_>,
     deps: &mut fidelity_ext::XrefDependencies,
     texts: &mut Vec<TextItem>,
-) -> WipeoutXrefResult {
+) -> Result<WipeoutXrefResult, crate::CadError> {
     let mut occluded_entities_count = 0usize;
     let mut xref_cycle_cnt = 0usize;
     let xref_names_lower: HashSet<String> = ctx
@@ -107,55 +194,17 @@ pub(crate) fn apply_wipeout_and_xref_texts(
         .collect();
 
     if !scene_ir::doc_has_any_wipeout_or_xref(ctx.doc) {
-        return WipeoutXrefResult {
+        return Ok(WipeoutXrefResult {
             occluded_entities_count,
             xref_cycle_cnt,
-        };
+        });
     }
 
-    if let Some(scene) = resolve_wipeout_scene(ctx, opts, !xref_names_lower.is_empty(), deps) {
+    if let Some(scene) = resolve_wipeout_scene(ctx, opts, !xref_names_lower.is_empty(), deps)? {
         occluded_entities_count = scene.occluded_entities_count;
         xref_cycle_cnt = scene.xref_cycle_count();
         if !opts.include_occluded && occluded_entities_count > 0 {
-            let occ_ents: Vec<&scene_ir::SceneEntity> = scene
-                .entities
-                .iter()
-                .filter(|e| e.occluded_by_wipeout && e.text.is_some())
-                .collect();
-            if !occ_ents.is_empty() {
-                texts.retain(|t| {
-                    let is_occ = occ_ents.iter().any(|oe| {
-                        let handle_match = match t.handle.as_deref() {
-                            Some(h) => h.eq_ignore_ascii_case(&oe.handle_hex),
-                            None => oe.text.as_deref() == Some(t.text.as_str()),
-                        };
-                        if !handle_match {
-                            return false;
-                        }
-                        let oe_span = (oe.bbox[2] - oe.bbox[0])
-                            .abs()
-                            .max((oe.bbox[3] - oe.bbox[1]).abs());
-                        let eps = oe_span.max(t.height.abs()).max(1e-9) * 0.05;
-                        if let Some(vb) = t.visual_bbox {
-                            vb[0] <= oe.bbox[2] + eps
-                                && vb[2] >= oe.bbox[0] - eps
-                                && vb[1] <= oe.bbox[3] + eps
-                                && vb[3] >= oe.bbox[1] - eps
-                        } else {
-                            let pad = oe_span.max(t.height.abs()).max(1e-9) * 0.25;
-                            (t.cx >= oe.bbox[0] - pad
-                                && t.cx <= oe.bbox[2] + pad
-                                && t.cy >= oe.bbox[1] - pad
-                                && t.cy <= oe.bbox[3] + pad)
-                                || (t.x >= oe.bbox[0] - pad
-                                    && t.x <= oe.bbox[2] + pad
-                                    && t.y >= oe.bbox[1] - pad
-                                    && t.y <= oe.bbox[3] + pad)
-                        }
-                    });
-                    !is_occ
-                });
-            }
+            remove_occluded_texts(texts, &scene);
         }
         if !xref_names_lower.is_empty() {
             let any_text_filter: HashSet<String> =
@@ -186,8 +235,7 @@ pub(crate) fn apply_wipeout_and_xref_texts(
                     continue;
                 }
                 let (ax, ay) = se
-                    .points
-                    .first()
+                    .text_anchor()
                     .map(|p| (p[0], p[1]))
                     .unwrap_or_else(|| {
                         (
@@ -226,10 +274,10 @@ pub(crate) fn apply_wipeout_and_xref_texts(
         }
     }
 
-    WipeoutXrefResult {
+    Ok(WipeoutXrefResult {
         occluded_entities_count,
         xref_cycle_cnt,
-    }
+    })
 }
 
 /// Precomputed upright layout artifacts reused when an upright title block or outer border
@@ -312,6 +360,13 @@ pub(crate) struct LayoutAnalysisInput<'a> {
     pub field_needs: LayoutFieldNeeds,
 }
 
+// Allow roundoff from the circular mean, not a range of near-orthogonal slopes.
+fn is_quarter_turn_multiple(angle: f64) -> bool {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let nearest = (angle / FRAC_PI_2).round() * FRAC_PI_2;
+    (angle - nearest).abs() <= PI * f64::EPSILON
+}
+
 fn detect_guarded_layout_rotation(
     ctx: &DocViewContext<'_>,
     input: &LayoutAnalysisInput<'_>,
@@ -325,11 +380,12 @@ fn detect_guarded_layout_rotation(
         ctx.rotation.do_rot,
         ctx.rotation.ucs_deg,
     );
-    // Authoritative PaperSpace PlotSettings orientation: if the PaperSpace layout explicitly
-    // specifies sheet dimensions and 0-deg plot rotation, inner oblique texts must not tilt the sheet.
+    // PlotSettings can only turn a physical sheet by multiples of 90 degrees.
+    // Oblique text visible through a viewport is not evidence of a tilted sheet.
     let mut layout_rot_rad = if !input.raw_layout.eq_ignore_ascii_case("Model")
         && layout_plot_info.as_ref().is_some_and(|pi| {
-            pi.sheet_dimensions_in_paper_units().is_some() && pi.plot_rotation_deg.abs() < 1.0
+            pi.sheet_dimensions_in_paper_units().is_some()
+                && (pi.plot_rotation_deg == 0.0 || !is_quarter_turn_multiple(cand_rot_rad))
         }) {
         0.0
     } else {
@@ -514,6 +570,29 @@ fn extract_frame_semantics(
     }
 }
 
+// A quarter turn preserves axis-aligned bounds. Use the sheet including plotted
+// viewports, which are absent from the individual entity bounds.
+fn rotated_viewport_sheet_bbox(
+    input: &LayoutAnalysisInput<'_>,
+    layout_rot_rad: f64,
+) -> Option<BBoxDict> {
+    let b = input.bbox?;
+    if input.raw_layout.eq_ignore_ascii_case("Model")
+        || !is_quarter_turn_multiple(layout_rot_rad)
+        || !input.ents.iter().any(|e| {
+            matches!(e, EntityType::Viewport(vp) if scene_ir::is_renderable_ps_viewport(vp))
+        })
+    {
+        return None;
+    }
+    // The two opposite corners stay opposite. Exact coefficients avoid expanding
+    // the box due to a residual cos(pi/2) or sin(pi) at large coordinates.
+    let (sin, cos) = (-layout_rot_rad).sin_cos();
+    let (x0, y0) = rot_xy(b.xmin, b.ymin, cos.round(), sin.round());
+    let (x1, y1) = rot_xy(b.xmax, b.ymax, cos.round(), sin.round());
+    Some(BBoxDict::from_bounds(x0, y0, x1, y1))
+}
+
 /// Run reading-order row grouping, vertical labels, grid tables, title block, design notes,
 /// and callout clusters in either the canonical rotated frame or the upright layout frame.
 pub(crate) fn analyze_layout_semantics(
@@ -579,22 +658,16 @@ pub(crate) fn analyze_layout_semantics(
         let mut canon_boxes: Vec<(f64, f64, f64, f64)> =
             Vec::with_capacity(input.visible_entities.min(65536));
         for &e in input.ents {
-            if !entity_is_visible(e, &ctx.layer_states) {
+            if !entity_can_show(e, &ctx.layer_states) {
                 continue;
             }
-            if let Some(eb) = entity_bbox_rotated_indexed(
-                ctx.doc,
-                e,
-                &ctx.blk_bboxes,
-                Some(&ctx.xclip_index),
-                comb_rot.cos_a,
-                comb_rot.sin_a,
-                true,
-            ) {
+            if let Some(eb) = entity_bbox_rotated_indexed_with_layers(ctx.doc, e, &ctx.blk_bboxes, Some(&ctx.layer_states), Some(&ctx.xclip_index), comb_rot.cos_a, comb_rot.sin_a, true) {
                 canon_boxes.push(eb);
             }
         }
-        let canon_bbox = compute_smart_bbox_rs(&canon_boxes).or_else(|| input.bbox.cloned());
+        let canon_bbox = rotated_viewport_sheet_bbox(input, layout_rot_rad)
+            .or_else(|| compute_smart_bbox_rs(&canon_boxes))
+            .or_else(|| input.bbox.cloned());
 
         let out = extract_frame_semantics(
             ctx,

@@ -70,7 +70,6 @@ pub(crate) fn build_dim_item_rs(
     doc: &CadDocument,
     d: &acadrust::entities::Dimension,
     parent_mat: cad_kernel::KernelMat2D,
-    sc: f64,
     do_rot: bool,
     cos_a: f64,
     sin_a: f64,
@@ -78,7 +77,7 @@ pub(crate) fn build_dim_item_rs(
     aci: u16,
     handle: Option<String>,
 ) -> Option<DimItem> {
-    let eff = effective_dim(doc, d, sc);
+    let eff = effective_dim(doc, d, dimension_insert_scale(d, &parent_mat));
     let ov = eff.override_raw.clone();
     let meas = eff.measured_cad;
     let meas_opt = if meas.is_finite() {
@@ -229,8 +228,7 @@ pub(crate) fn push_geom_anchors_for_entity(
             push_poly_pts("LWPOLYLINE", &pts, lp.is_closed);
         }
         EntityType::Polyline2D(p2) => {
-            let pts: Vec<[f64; 2]> = p2
-                .vertices
+            let pts: Vec<[f64; 2]> = cad_kernel::entity_geom::polyline::polyline2d_curve(p2)
                 .iter()
                 .filter_map(|v| {
                     let (ox, oy) = cad_kernel::ocs_to_wcs_2d(
@@ -667,16 +665,21 @@ pub(crate) fn find_table_title_rs(texts: &[TextItem], bbox: [f64; 4], row_h: f64
     best.map(|(_, s)| s)
 }
 
+/// An angular dimension shows an angle, not a length, so it never witnesses a
+/// length scale. The subtype is the protocol fact; the degree glyph covers rows
+/// whose subtype was not recovered.
+pub(crate) fn is_angular_dim(d: &DimItem) -> bool {
+    d.dim_type
+        .as_deref()
+        .is_some_and(|dt| dt.to_ascii_lowercase().contains("angular"))
+        || d.shown.contains('°')
+        || d.shown.to_ascii_lowercase().contains("%%d")
+}
+
 pub(crate) fn compute_calibrated_scale_from_dims(dims: &[DimItem]) -> Option<CalibratedScale> {
     let mut ratios = Vec::new();
     for d in dims {
-        if d.dim_type
-            .as_deref()
-            .is_some_and(|dt| dt.to_ascii_lowercase().contains("angular"))
-        {
-            continue;
-        }
-        if d.shown.contains('°') || d.shown.to_ascii_lowercase().contains("%%d") {
+        if is_angular_dim(d) {
             continue;
         }
         let ov = d.override_txt.trim();
@@ -702,8 +705,7 @@ pub(crate) fn append_render_doc_degraded_reasons(
     xref_status: &[fidelity_ext::XrefStatusItem],
     shx_dir: Option<&str>,
     drawing_path: Option<&std::path::Path>,
-    cycle_refs_count: usize,
-    depth_truncated_count: usize,
+    skipped: crate::rich_ir::BlockSkips,
 ) {
     append_doc_degraded_reasons(reasons, probe, xref_status);
     let mut push_unique = |tag: String| {
@@ -719,17 +721,21 @@ pub(crate) fn append_render_doc_degraded_reasons(
         push_unique(DegradedReasonKind::MissingXrefs.format_with_count(missing_xrefs));
     }
     if probe.invalid_entities > 0 {
-        push_unique(format!("invalid_coordinates({})", probe.invalid_entities));
+        let n = probe.invalid_entities;
+        push_unique(DegradedReasonKind::InvalidCoordinates.format_with_count(n));
     }
     let degen_dropped = probe.degenerate_entities_dropped();
     if degen_dropped > 0 {
         push_unique(format!("degenerate_entities_dropped({degen_dropped})"));
     }
-    if cycle_refs_count > 0 {
-        push_unique(format!("block_cycle_refs({cycle_refs_count})"));
+    if skipped.cycles > 0 {
+        push_unique(format!("block_cycle_refs({})", skipped.cycles));
     }
-    if depth_truncated_count > 0 {
-        push_unique(format!("block_depth_truncated({depth_truncated_count})"));
+    if skipped.depth > 0 {
+        push_unique(format!("block_depth_truncated({})", skipped.depth));
+    }
+    if skipped.unresolved > 0 {
+        push_unique(crate::DegradedReasonKind::UnresolvedBlockRefs.format_with_count(skipped.unresolved));
     }
     let shx_reg = crate::render::cached_shx_registry_for_drawing(
         shx_dir.filter(|s| !s.trim().is_empty()).map(std::path::Path::new),
@@ -872,12 +878,13 @@ pub(crate) fn emit_entity_straight_segs(
             }
         }
         EntityType::Polyline2D(p2) => {
-            let n = p2.vertices.len();
+            let curve = cad_kernel::entity_geom::polyline::polyline2d_curve(p2);
+            let n = curve.len();
             if n >= 2 && max_poly_verts.is_none_or(|cap| n <= cap) {
                 let count = if p2.flags.is_closed() { n } else { n - 1 };
                 for i in 0..count {
-                    let va = &p2.vertices[i];
-                    let vb = &p2.vertices[(i + 1) % n];
+                    let va = &curve[i];
+                    let vb = &curve[(i + 1) % n];
                     if va.bulge.abs() <= bulge_tol {
                         f(
                             mat.apply_ocs_xy(p2.normal, va.location.x, va.location.y, p2.elevation),
@@ -1262,6 +1269,8 @@ pub struct StatsOutput {
     pub depth_truncated_count: usize,
     #[serde(default)]
     pub cycle_refs_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_block_names: Vec<String>,
     #[serde(default)]
     pub invalid_entities_skipped: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1474,7 +1483,8 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
                     }
                     EntityType::MText(m) => {
                         let s = self.decode_ctx.strip_mtext(&m.value, "");
-                        self.push_sample(&mat, m.insertion_point.x, m.insertion_point.y, m.rotation, &s);
+                        let angle = cad_scene_ir::mtext_layout::mtext_rotation(m);
+                        self.push_sample(&mat, m.insertion_point.x, m.insertion_point.y, angle, &s);
                     }
                     EntityType::MultiLeader(ml) => {
                         let s = self.decode_ctx.strip_mtext(&ml.context.text_string, "");
@@ -2005,10 +2015,92 @@ mod tests {
     use acadrust::types::Vector3;
 
     #[test]
+    fn dimension_insert_scale_uses_the_measured_axis_for_calibration() {
+        let mut doc = CadDocument::new();
+        let mut block = acadrust::tables::BlockRecord::new("MEASURE");
+        block.handle = doc.allocate_handle();
+        let owner = block.handle;
+        doc.block_records.add(block).unwrap();
+        // The two extension points are offset. Only their horizontal span is measured.
+        let mut dim = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(100., 60., 0.));
+        dim.definition_point = Vector3::new(100., 80., 0.);
+        dim.base.text = "2 m".into();
+        let mut entity = EntityType::Dimension(Box::new(Dimension::Linear(dim)));
+        entity.common_mut().owner_handle = owner;
+        doc.add_entity(entity).unwrap();
+        let mut ins = acadrust::entities::Insert::new("MEASURE", Vector3::new(800., 900., 0.));
+        ins.set_x_scale(-2.);
+        ins.rotation = std::f64::consts::FRAC_PI_4;
+        doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+        let scene = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).unwrap();
+        assert_eq!(scene.dim_samples.len(), 1);
+        let scale = scene.dim_samples[0].explicit_m_per_cad.unwrap();
+        assert!((scale - 2. / 200.).abs() < 1e-12, "{scale}");
+    }
+
+    #[test]
+    fn dimension_insert_scale_uses_planar_radial_spans_for_calibration() {
+        use acadrust::entities::DimensionRadius;
+        use cad_scene_ir::dimension_insert_scale;
+
+        let mat = cad_kernel::KernelMat2D::from_array([-2., 0., 0., 1., 800., 900.]);
+        let mut r = DimensionRadius::new(Vector3::new(5., 7., 4.), Vector3::new(105., 7., 4.));
+        r.base.text = "2 m".into();
+        let dim = Dimension::Radius(r.clone());
+        let scale = dimension_insert_scale(&dim, &mat);
+        let sample = cad_scene_ir::extract_dim_scale_sample(
+            &CadDocument::new(), &dim, [0., 0., 200., 200.], scale,
+        ).unwrap();
+        assert_eq!(sample.explicit_m_per_cad, Some(2. / 200.));
+
+        r.definition_point.z += 1.;
+        assert_eq!(dimension_insert_scale(&Dimension::Radius(r), &mat), mat.scale_est());
+    }
+
+    #[test]
+    fn dimension_insert_scale_respects_rotated_ordinate_axes() {
+        use acadrust::entities::DimensionOrdinate;
+        use cad_kernel::KernelMat2D;
+        use cad_scene_ir::dimension_insert_scale;
+
+        let mirrored = KernelMat2D::from_array([-2., 0., 0., 1., 800., 900.]);
+        let conformal = KernelMat2D::from_array([0., -3., -3., 0., 800., 900.]);
+        for (is_x, expected) in [(true, 80.), (false, 200.)] {
+            let mut ord = DimensionOrdinate::new(
+                Vector3::new(120., 110., 0.), Vector3::new(130., 150., 0.), is_x,
+            );
+            ord.definition_point = Vector3::new(20., 30., 0.);
+            ord.base.horizontal_direction = std::f64::consts::FRAC_PI_2;
+            ord.base.text = "2 m".into();
+            ord.refresh_measurement();
+            let dim = Dimension::Ordinate(ord);
+            assert_eq!(dimension_insert_scale(&dim, &conformal), conformal.scale_est());
+            let scale = dimension_insert_scale(&dim, &mirrored);
+            let sample = cad_scene_ir::extract_dim_scale_sample(
+                &CadDocument::new(), &dim, [0., 0., 200., 200.], scale,
+            ).unwrap();
+            let meters = sample.explicit_m_per_cad.unwrap();
+            assert!((meters - 2. / expected).abs() < 1e-12, "{is_x}: {meters}");
+        }
+
+        for dim in [
+            Dimension::Radius(Default::default()),
+            Dimension::Diameter(Default::default()),
+            Dimension::Angular3Pt(Default::default()),
+        ] {
+            assert_eq!(dimension_insert_scale(&dim, &mirrored), mirrored.scale_est());
+        }
+    }
+
+    #[test]
     fn resolve_dimension_text_handles_placeholder_dimlfac_empty_and_angular() {
         let mut doc = CadDocument::new();
         let mut ds = DimStyle::new("SCALE_2_5".to_string());
         ds.dimlfac = 2.5;
+        // Block-less linear text follows the style's DIMZIN (#1146); suppress trailing zeros so
+        // this test keeps checking placeholders and DIMLFAC rather than zero padding.
+        ds.dimzin = 8;
         doc.dim_styles.add(ds).unwrap();
 
         // 1. Plain `<>` with dimlfac = 2.5 (40.0 * 2.5 = 100)
@@ -2171,6 +2263,7 @@ mod tests {
         doc.dim_styles.add(ds).unwrap();
         let mut dec = DimStyle::new("DEC");
         dec.dimlunit = 2;
+        dec.dimzin = 8;
         doc.dim_styles.add(dec).unwrap();
 
         let mut radius = acadrust::entities::DimensionRadius::new(

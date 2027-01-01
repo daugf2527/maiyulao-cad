@@ -156,7 +156,7 @@ class TestReforgedFourDimGate(unittest.TestCase):
                 kind = args[args.index("--type") + 1]
                 key = "instances" if kind == "INSERT" else "entities"
                 return 0, {key: rows[kind], "next_offset": None, "truncated": False}, ""
-            if args[0] == "render":
+            if args[0] in ("render", "import-pdf"):
                 Path(args[args.index("-o") + 1]).write_bytes(b"x")
                 return 0, {"mode": "recover", "page": 1, "use_source_identity": True, "source_entities": 2}, ""
             if args[0] == "eval":
@@ -310,6 +310,136 @@ class TestReforgedFourDimGate(unittest.TestCase):
                     "clean/c2000.dwg": "tier3_legacy_import",
                 },
             )
+
+    def test_pdf_roundtrip_parallel_runs_concurrently_and_preserves_order(self) -> None:
+        import threading
+
+        barrier = threading.Barrier(3, timeout=5.0)
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+
+        def runner(args):
+            nonlocal active, peak
+            if args[0] == "inspect":
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    barrier.wait()
+                finally:
+                    with lock:
+                        active -= 1
+                return 0, {"inspect": {"probe": {"pdf_is_raster_only": False}}}, ""
+            return 0, {}, ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            items = []
+            for idx in range(3):
+                p = root / f"doc_{idx}.pdf"
+                p.write_bytes(b"%PDF-1.4\n")
+                items.append(CorpusItem(p, f"doc_{idx}.pdf", ".pdf", "PDF", "tier1_core", 1))
+            tally = Tally()
+            rows = _eval_corpus_pdf_roundtrip_fidelity(runner, items, lambda _p: 0, root / "w", tally, jobs=3)
+        self.assertEqual(rows, [])
+        self.assertGreaterEqual(peak, 3)
+        self.assertEqual([r["id"] for r in tally.records], [f"vector_pdf_triage::doc_{i}.pdf" for i in range(3)])
+
+    def test_four_dim_gate_incremental_partial_report_and_pdf_job_budget(self) -> None:
+        import json
+        import threading
+        from unittest.mock import patch
+
+        import four_dim_gate as gate
+        from ratchet_propose import propose_update
+
+        seen_pdf_jobs: list[int] = []
+        partial_snapshots: list[dict] = []
+        orig_atomic = gate._write_json_atomic
+
+        def spy_atomic(path: Path, payload: dict) -> None:
+            partial_snapshots.append(json.loads(json.dumps(payload)))
+            orig_atomic(path, payload)
+
+        def fake_tally_res(dim_name: str) -> dict:
+            t = Tally()
+            t.record("strict_pass", f"{dim_name}::ok")
+            return {"tally": t.to_dict()}
+
+        dr_pdf_barrier = threading.Barrier(2, timeout=5.0)
+
+        def fake_draw(**_kw):
+            dr_pdf_barrier.wait()
+            return fake_tally_res("draw")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "maiyulao-cad"
+            fake_bin.write_bytes(b"#!/bin/sh\n")
+            fake_bin.chmod(0o755)
+            corpus = root / "corpus"
+            corpus.mkdir()
+            (corpus / "a.dwg").write_bytes(b"AC1032" + b"\x00" * 64)
+            out_json = root / "report.json"
+
+            with (
+                patch.object(gate, "_write_json_atomic", side_effect=spy_atomic),
+                patch.object(gate, "run_draw_suite", side_effect=fake_draw),
+                patch.object(gate, "run_render_suite", side_effect=lambda **_kw: fake_tally_res("render")),
+                patch.object(
+                    gate,
+                    "run_pdf_dwg_suite",
+                    side_effect=lambda **kw: (seen_pdf_jobs.append(kw["jobs"]), dr_pdf_barrier.wait(), fake_tally_res("pdf-dwg"))[2],
+                ),
+                patch.object(gate, "run_takeoff_suite", side_effect=lambda **_kw: fake_tally_res("takeoff")),
+                patch.object(gate, "run_perf_suite", side_effect=lambda **_kw: fake_tally_res("perf")),
+            ):
+                rc = gate.main([
+                    "--bin", str(fake_bin), "--mode", "full", "--jobs", "4",
+                    "--corpus-dir", str(corpus), "--out", str(out_json),
+                ])
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_pdf_jobs, [3])  # 1 slot for draw+render + 3 for pdf-dwg = 4
+            self.assertTrue(any(s.get("partial") is True and s.get("ok") is False for s in partial_snapshots))
+            final_rep = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertIs(final_rep.get("partial"), False)
+            self.assertTrue(final_rep.get("ok"))
+            # Per-dimension wall time (main #1250) survives the concurrent scheduler: every
+            # executed dimension carries a non-negative elapsed_s in partial and final reports.
+            self.assertEqual(sorted(final_rep["dimensions"]), sorted(gate.ALL_DIMS))
+            for dim_name, dim_res in final_rep["dimensions"].items():
+                self.assertIsInstance(dim_res.get("elapsed_s"), (int, float), dim_name)
+                self.assertGreaterEqual(dim_res["elapsed_s"], 0.0, dim_name)
+            for snap in partial_snapshots:
+                if snap.get("partial") is True:
+                    self.assertEqual(sorted(snap["dimensions"]), sorted(snap["completed_dims"]))
+                    for dim_name in snap["completed_dims"]:
+                        self.assertIn("elapsed_s", snap["dimensions"][dim_name], dim_name)
+
+            # Solo pdf-dwg uses the full --jobs budget.
+            seen_pdf_jobs.clear()
+            with patch.object(
+                gate,
+                "run_pdf_dwg_suite",
+                side_effect=lambda **kw: (seen_pdf_jobs.append(kw["jobs"]), fake_tally_res("pdf-dwg"))[1],
+            ):
+                rc2 = gate.main([
+                    "--bin", str(fake_bin), "--mode", "full", "--dims", "pdf-dwg", "--jobs", "4",
+                    "--corpus-dir", str(corpus), "--out", str(out_json),
+                ])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(seen_pdf_jobs, [4])
+            solo_rep = json.loads(out_json.read_text(encoding="utf-8"))
+            # Dimensions that were not requested never appear (no stray elapsed_s stubs).
+            self.assertEqual(list(solo_rep["dimensions"]), ["pdf-dwg"])
+            self.assertGreaterEqual(solo_rep["dimensions"]["pdf-dwg"]["elapsed_s"], 0.0)
+
+        # Ratchet proposer must refuse incomplete partial reports.
+        partial_res = propose_update({"partial": True, "dimensions": {}}, {"ratchet_floors": {"draw": 1}})
+        self.assertEqual(partial_res["status"], "partial")
+        self.assertFalse(partial_res["changed"])
 
 
 if __name__ == "__main__":

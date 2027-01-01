@@ -186,26 +186,20 @@ fn format_rooms_human_summary(
     out
 }
 
-fn filter_rooms_by_bbox(vr: &mut aec_rooms::VirtualRoomsReport, bbox: (f64, f64, f64, f64)) {
-    let (x0, y0, x1, y1) = bbox;
-    vr.virtual_rooms.retain(|r| {
-        r.centroid[0] >= x0 && r.centroid[0] <= x1 && r.centroid[1] >= y0 && r.centroid[1] <= y1
-    });
-    vr.door_openings
-        .retain(|d| d.xy[0] >= x0 && d.xy[0] <= x1 && d.xy[1] >= y0 && d.xy[1] <= y1);
-    vr.virtual_rooms_total_area_m2 = if vr.unit_inferred || vr.virtual_rooms.is_empty() {
-        None
-    } else {
-        Some(
-            (vr.virtual_rooms
-                .iter()
-                .filter_map(|r| r.area_m2)
-                .sum::<f64>()
-                * 1000.0)
-                .round()
-                / 1000.0,
-        )
-    };
+/// Serve one `--limit` page of an already complete, already window-selected list and
+/// return `(total, truncated)`.
+///
+/// This is ordinary pagination: nothing was lost upstream, so a page never marks the
+/// report degraded, never sets the collection-level `door_openings_truncated` flag and
+/// never emits a reason code. Budget caps that drop inputs report their own codes, and
+/// collection loss stays in `rooms_meta`.
+fn page_after_window<T>(items: &mut Vec<T>, limit: usize) -> (usize, bool) {
+    let total = items.len();
+    let truncated = limit > 0 && total > limit;
+    if truncated {
+        items.truncate(limit);
+    }
+    (total, truncated)
 }
 
 fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRoomsBody, CadError> {
@@ -260,8 +254,8 @@ fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRo
         },
     )
     .map_err(CadError::runtime)?;
-    if let Some(bbox) = args.bbox {
-        filter_rooms_by_bbox(&mut vr, bbox);
+    if let Some((x0, y0, x1, y1)) = args.bbox {
+        vr.retain_in_window([x0, y0, x1, y1]);
     }
     let rec = match (cached_inspect.as_ref(), cached_scene.as_ref()) {
         (Some(ins), Some(sc)) => {
@@ -287,18 +281,18 @@ fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRo
         ),
     };
     let room_reconciliation = (rec.schedule_tables_found > 0).then_some(rec);
-    let total = vr.virtual_rooms.len();
-    let truncated = args.limit > 0 && total > args.limit;
-    if truncated {
-        vr.virtual_rooms.truncate(args.limit);
-    }
+    let (total, truncated) = page_after_window(&mut vr.virtual_rooms, args.limit);
     if !args.include_vertices {
         for r in &mut vr.virtual_rooms {
             r.vertices.clear();
             r.holes.clear();
+            r.net_polygons.clear();
+            r.area_evidence = None;
         }
     }
     let returned = vr.virtual_rooms.len();
+    let (door_openings_total, door_openings_truncated) =
+        page_after_window(&mut vr.door_openings, args.limit);
     let meta = VirtualRoomsMeta::from_report(&vr);
     let human_summary = format_rooms_human_summary(
         &active_layout,
@@ -309,7 +303,11 @@ fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRo
         room_reconciliation.as_ref(),
     );
     let mut degraded_reasons = vr.degradation.degraded_reasons.clone();
-    crate::dimensions_scale::append_pdf_degraded_reasons(&mut degraded_reasons, &cached.probe);
+    // An all-pages cache entry serves this sheet too; report the sheet's own scale evidence.
+    crate::dimensions_scale::append_pdf_degraded_reasons(
+        &mut degraded_reasons,
+        &cached.probe.for_layout(&active_layout),
+    );
     let degraded = vr.degradation.degraded || !degraded_reasons.is_empty();
     let degraded_hints =
         crate::response_envelope::degraded_hints_from_strings(&degraded_reasons);
@@ -337,6 +335,9 @@ fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRo
         rooms_total_area_m2: vr.virtual_rooms_total_area_m2,
         rooms_meta,
         rooms,
+        door_openings_total,
+        door_openings_returned: door_openings.len(),
+        door_openings_truncated,
         door_openings,
         room_reconciliation,
         human_summary,
@@ -492,4 +493,27 @@ pub fn install_plugin_host() {
         new_project_facts: new_project_facts_plugin,
         collect_member_facts: collect_member_facts_plugin,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page_after_window;
+
+    #[test]
+    fn a_page_reports_its_window_total_without_losing_order() {
+        let mut items: Vec<u32> = (0..7).collect();
+        assert_eq!(page_after_window(&mut items, 3), (7, true));
+        assert_eq!(items, [0, 1, 2]);
+
+        let mut exact: Vec<u32> = (0..3).collect();
+        assert_eq!(page_after_window(&mut exact, 3), (3, false));
+        assert_eq!(exact, [0, 1, 2]);
+
+        let mut unlimited: Vec<u32> = (0..7).collect();
+        assert_eq!(page_after_window(&mut unlimited, 0), (7, false));
+        assert_eq!(unlimited.len(), 7);
+
+        let mut empty: Vec<u32> = Vec::new();
+        assert_eq!(page_after_window(&mut empty, 1), (0, false));
+    }
 }

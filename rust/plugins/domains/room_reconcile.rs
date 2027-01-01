@@ -14,7 +14,7 @@ use crate::domains::takeoff_defaults::{
     effective_counting_rules, effective_room_closure_rules, effective_schedule_schemas,
 };
 use crate::scene_ir::{
-    list_block_instances_with_opts, point_in_polygon, BlockInstanceQueryOpts, BlockInstanceRow,
+    list_block_instances_with_opts, BlockInstanceQueryOpts, BlockInstanceRow,
 };
 use cad_plugin_api::{CountingRule, RulePack, ScheduleSchemaRule};
 use serde::Serialize;
@@ -909,10 +909,7 @@ fn point_in_virtual_room(x: f64, y: f64, room: &VirtualRoom) -> bool {
     if x < room.bbox[0] || x > room.bbox[2] || y < room.bbox[1] || y > room.bbox[3] {
         return false;
     }
-    if !point_in_polygon(x, y, &room.vertices) {
-        return false;
-    }
-    !room.holes.iter().any(|h| point_in_polygon(x, y, h))
+    room.contains([x, y])
 }
 
 // ---------------------------------------------------------------------------
@@ -1466,6 +1463,7 @@ mod tests {
 
     fn make_vroom(id: usize, name: Option<&str>, labels: &[&str], area_m2: f64, bb: [f64; 4]) -> VirtualRoom {
         VirtualRoom {
+            space: None,
             id,
             name: name.map(str::to_string),
             labels: labels.iter().map(|s| s.to_string()).collect(),
@@ -1477,6 +1475,19 @@ mod tests {
             bbox: bb,
             vertices: vec![[bb[0], bb[1]], [bb[2], bb[1]], [bb[2], bb[3]], [bb[0], bb[3]]],
             holes: Vec::new(),
+            net_polygons: Vec::new(),
+            geometry: Some(cad_kernel::CanonicalGeometry::Polygons {
+                polygons: vec![cad_kernel::CanonicalPolygon {
+                    exterior: vec![
+                        [bb[0], bb[1]],
+                        [bb[2], bb[1]],
+                        [bb[2], bb[3]],
+                        [bb[0], bb[3]],
+                    ],
+                    holes: Vec::new(),
+                }],
+            }),
+            area_evidence: None,
             virtual_bridges_used: 0,
             subtracted_islands: 0,
             axis_location: None,

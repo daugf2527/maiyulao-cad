@@ -5,6 +5,7 @@
 //! (the standalone `maiyulao-cad` CLI additionally uses `mimalloc` on Linux/macOS/Windows, and Bionic Scudo on Android).
 
 pub mod advanced_tables;
+pub mod area_evidence;
 pub mod batch_frames;
 mod frame_viewports;
 mod bbox_overlap;
@@ -134,6 +135,19 @@ pub mod scene_ir {
         cad_scene_ir::scene_ir::load_or_build_scene_with_rotate(path_str, layout, auto_rotate)
     }
 
+    pub fn load_or_build_scene_exact_with_rotate(
+        path_str: &str,
+        raw_layout: &str,
+        auto_rotate: bool,
+    ) -> Result<std::sync::Arc<cad_scene_ir::scene_ir::NormalizedScene>, crate::CadError> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::scene_ir::load_or_build_scene_exact_with_rotate(
+            path_str,
+            raw_layout,
+            auto_rotate,
+        )
+    }
+
     pub fn load_scene_with_hidden_layers(
         path_str: &str,
         layout: &str,
@@ -147,6 +161,7 @@ pub mod scene_ir {
             auto_rotate,
             include_hidden_layers,
         )
+        .map_err(String::from)
     }
 
     pub fn load_scene_snapshot_with_hidden(
@@ -167,6 +182,7 @@ pub mod scene_ir {
             snapshot,
             include_hidden_layers,
         )
+        .map_err(String::from)
     }
 
     pub fn build_normalized_scene_with_hidden_layers(
@@ -186,6 +202,7 @@ pub mod scene_ir {
             shx_dirs,
             include_hidden_layers,
         )
+        .map_err(String::from)
     }
 
     pub fn hidden_layer_summary_for_file(
@@ -195,6 +212,7 @@ pub mod scene_ir {
     ) -> Result<cad_scene_ir::scene_ir::HiddenLayerSummary, String> {
         crate::ensure_domain_hooks_registered();
         cad_scene_ir::scene_ir::hidden_layer_summary_for_file(path_str, layout, auto_rotate)
+            .map_err(String::from)
     }
 
     pub fn decode_cad_text_for_font(raw: &str, font_name: &str) -> String {
@@ -546,8 +564,8 @@ pub(crate) use geometry_core::*;
 pub use geometry_core::{
     collect_layouts, detect_ucs_deg, dxftype_name, eval_spline_2d, layout_entities,
     list_target_layouts_for_all, list_target_layouts_for_all_file, ocs_to_wcs_xy, ocs_xy,
-    resolve_active_layout, resolve_active_layout_with_reason, resolve_measure_layout_with_reason,
-    BBoxDict, LayoutSummary, TextItem,
+    resolve_active_layout, resolve_active_layout_with_reason, resolve_layout_with_selector,
+    resolve_measure_layout_with_reason, BBoxDict, LayoutSelector, LayoutSummary, TextItem,
 };
 pub(crate) mod dimensions_scale;
 pub(crate) use dimensions_scale::*;
@@ -559,7 +577,9 @@ pub use dimensions_scale::{
     StatsOutput, TextRowItem, TitleBlockInfo, TitleCandidate, UnitMismatchWarning,
     VerticalLabelItem,
 };
-pub use json_projection::{apply_token_budget, project_fields};
+pub use json_projection::{
+    apply_token_budget, apply_token_budget_with_context, project_fields, InspectRecoveryContext,
+};
 pub use response_envelope::{
     BlockInstancesPageBody, InspectBody, InspectCliEnvelope, InspectFramesSection,
     MultiLayoutInspectBody, MultiLayoutMeasureBody, QueryPageBody, ResponseEnvelope,

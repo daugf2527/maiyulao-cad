@@ -230,6 +230,8 @@ fn draw_saved_reports_the_source_of_each_entity() {
 }
 
 /// In a script, `line` leads to the call that drew the object, whatever its `index` (#741).
+/// Each link of a member chain is its own call and keeps its own line, as V8
+/// positions a method call at its property name (#1407); links on one line share it.
 #[test]
 fn draw_saved_reports_the_script_line_of_each_entity() {
     let ws = hermetic_tempdir();
@@ -244,6 +246,7 @@ const axis = d.addLine(0, 0, 100, 0);
 d.circle(0, 0, 5)
   .rect(0, 0, 30, 40);
 d.offset(axis, 10, "left");
+d.circle(1, 1, 2).circle(2, 2, 2);
 return d.save("sources.dxf");
 "#;
     let out = hermetic_cmd()
@@ -271,10 +274,98 @@ return d.save("sources.dxf");
         (5, "dimension"),
         (7, "line"),
         (8, "circle"),
-        (8, "polyline"), // a chain is one statement, and starts at line 8
+        (9, "polyline"), // `.rect` is the chain link on line 9, not its head on line 8
         (10, "line"),
+        (11, "circle"), // two links on one line both report that line
+        (11, "circle"),
     ];
     let expected: Vec<(u64, String)> =
         expected.iter().map(|(n, kind)| (*n, format!("{kind:?}"))).collect();
     assert_eq!(sources, expected);
+}
+
+/// Every draw records its own script line, so the stdlib bootstrap stays
+/// host-call free. A first draw with no script frame on the stack (a bound
+/// method run from a promise job) has no line of its own, but must not switch
+/// line attribution off for every draw after it.
+#[test]
+fn draw_saved_keeps_script_lines_after_a_first_draw_without_a_script_frame() {
+    let ws = hermetic_tempdir();
+    let log = ws.path().join("eval.jsonl");
+    let script = r#"const d = new cad.Drawing({ units: "mm" });
+await Promise.resolve().then(d.line.bind(d, [0, 0], [10, 0]));
+d.line([0, 0], [0, 10]);
+d.circle(0, 0, 5);
+return d.save("deferred.dxf");
+"#;
+    let out = hermetic_cmd()
+        .current_dir(ws.path())
+        .env("CADPEEK_TRACE_JSONL", &log)
+        .args(["eval", "--workspace", path_str(ws.path()), "--code", script, "--json"])
+        .output()
+        .expect("spawn eval");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let sources: Vec<(u64, Option<u64>)> = read_jsonl(&log)
+        .iter()
+        .filter(|e| e["data"]["stage"] == "draw.saved")
+        .map(|e| {
+            let d = &e["data"]["detail"];
+            (d["index"].as_u64().expect("index"), d["line"].as_u64())
+        })
+        .collect();
+    assert_eq!(sources, vec![(0, None), (1, Some(3)), (2, Some(4))]);
+}
+
+/// When deferred entities are interleaved with immediate ones and operations follow, each
+/// object keeps its input `index` and the script line of the call that drew it (#1227).
+#[test]
+fn draw_saved_pairs_index_and_line_for_interleaved_deferred_entities() {
+    let ws = hermetic_tempdir();
+    let log = ws.path().join("mixed.jsonl");
+    let script = r#"const d = new cad.Drawing({ units: "mm" });
+d.raw({type: "dimension", axis: "x", from: [0, 0], to: [100, 0], offset: 20});
+d.line(0, 0, 400, 0);
+const a = d.addLine(0, 100, 50, 100);
+d.circle(5, 5, 2);
+const b = d.addLine(60, 110, 60, 200);
+d.raw({type: "dimension", continue_from: 0, to: [500, 0]});
+d.fillet(a, b, 5);
+return d.save("mixed.dxf");
+"#;
+    let out = hermetic_cmd()
+        .current_dir(ws.path())
+        .env("CADPEEK_TRACE_JSONL", &log)
+        .args(["eval", "--workspace", path_str(ws.path()), "--code", script, "--json"])
+        .output()
+        .expect("spawn eval");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let mut sources: Vec<Value> = read_jsonl(&log)
+        .iter()
+        .filter(|e| e["data"]["stage"] == "draw.saved")
+        .map(|e| {
+            let d = &e["data"]["detail"];
+            serde_json::json!([d["index"], d["type"], d["line"]])
+        })
+        .collect();
+    sources.sort_by_key(|row| row[0].as_u64());
+    assert_eq!(
+        serde_json::json!(sources),
+        serde_json::json!([
+            [0, "dimension", 2],
+            [1, "line", 3],
+            [2, "line", 4],
+            [3, "circle", 5],
+            [4, "line", 6],
+            [5, "dimension", 7],
+            [6, "arc", 8]
+        ])
+    );
 }

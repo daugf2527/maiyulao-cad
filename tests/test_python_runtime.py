@@ -17,13 +17,13 @@ import os
 import sys
 
 path = Path(sys.argv[1])
-expected = cadpeek.query_entities(path, limit=2)["entities"]
+expected = cadpeek.query(path, limit=2)["entities"]
 assert expected
 
 def job(i):
     if i % 4 == 0:
         cadpeek.clear_doc_cache()
-    return cadpeek.query_entities(path, limit=2)["entities"]
+    return cadpeek.query(path, limit=2)["entities"]
 
 with ThreadPoolExecutor(max_workers=6) as executor:
     for entities in executor.map(job, range(24)):
@@ -49,7 +49,7 @@ def test_private_python_pool_and_cache_clear(tmp_path, threads):
 
 def test_invalid_python_thread_count_refused():
     result = subprocess.run(
-        [sys.executable, "-c", "import cadpeek; cadpeek.probe_drawing('dummy.dxf')"],
+        [sys.executable, "-c", "import cadpeek; cadpeek.probe('dummy.dxf')"],
         env={**os.environ, "CADPEEK_PYTHON_THREADS": "0"},
         capture_output=True, text=True, timeout=10,
     )
@@ -68,7 +68,7 @@ import cadpeek, os, sys
 
 path, workers = sys.argv[1], int(sys.argv[2])
 try:
-    cadpeek.probe_drawing(path)
+    cadpeek.probe(path)
 except RuntimeError as exc:
     assert "Invalid CADPEEK_PYTHON_THREADS" in str(exc)
 else:
@@ -78,14 +78,14 @@ os.environ["CADPEEK_PYTHON_THREADS"] = "2"
 start = Barrier(workers, timeout=10)
 def probe(_):
     start.wait()
-    return cadpeek.probe_drawing(path)
+    return cadpeek.probe(path)
 
 with ThreadPoolExecutor(max_workers=workers) as executor:
     results = list(executor.map(probe, range(workers)))
 assert all(results)
 # Successful initialization stays cached, even if the environment later changes.
 os.environ["CADPEEK_PYTHON_THREADS"] = "0"
-assert cadpeek.probe_drawing(path)
+assert cadpeek.probe(path)
 """
     subprocess.run(
         [sys.executable, "-c", code, sample, str(workers)],
@@ -97,23 +97,28 @@ assert cadpeek.probe_drawing(path)
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX fork")
-def test_forked_process_does_not_wait_for_parent_threads():
+@pytest.mark.parametrize("entry", ["clear_cache", "eval"])
+def test_forked_process_does_not_wait_for_parent_threads(entry):
     code = r"""
-import cadpeek, os
+import cadpeek, os, signal, sys
 try:
-    cadpeek.probe_drawing("missing.dxf")
+    cadpeek.probe("missing.dxf")
 except FileNotFoundError:
     pass
 pid = os.fork()
 if pid == 0:
+    signal.alarm(5)
     try:
-        cadpeek.clear_doc_cache()
+        if sys.argv[1] == "eval":
+            cadpeek.cad_eval("return 1;", allow_external_xrefs=True)
+        else:
+            cadpeek.clear_doc_cache()
     except RuntimeError as exc:
         os._exit(0 if "spawn" in str(exc) else 1)
     os._exit(1)
 assert os.waitpid(pid, 0)[1] == 0
 """
-    subprocess.run([sys.executable, "-c", code], timeout=10, check=True)
+    subprocess.run([sys.executable, "-c", code, entry], timeout=10, check=True)
 
 
 @pytest.mark.parametrize("when", ["never", "before_import", "after_import"])
@@ -125,7 +130,7 @@ def test_extension_injects_domain_lexicon_ablation(when):
 import cadpeek, os, sys
 if sys.argv[2] == "after_import":
     os.environ["{switch}"] = "1"
-result = cadpeek.inspect_cad(sys.argv[1])
+result = cadpeek.inspect(sys.argv[1])
 assert result["bbox"]
 print("title_block" if result.get("title_block") else "none")
 """

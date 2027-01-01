@@ -4,6 +4,44 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+### 修复
+
+- **水平 MTEXT 按段落缩进、边距和制表位排版 (`#1395`)**: `\p` 段落格式里的首行缩进 `i`、左边距 `l`、右边距 `r` 和制表位 `t`（含 `x` 按字高计量、`tz` 清空）此前被忽略，制表符（含 DXF 控制码 `^I`）只画成一个空格，编号列表和制表对齐的文字挤在一起。现在首行从左边距加首行缩进起排、续行从左边距起排，换行宽度扣除左右边距，居中和右对齐行落在缩进起点与 `宽度 − 右边距` 之间；制表符跳到下一个显式制表位（居中、右对齐和小数点制表位只量到下一个制表符之前的字段），没有可用制表位时先回到左边距、再按 4 倍字高网格取下一格；未写的段落设置跨 `\P` 沿用，显式 0 或 `tz` 才清除；行尾制表符不增加墨迹。`query` 等输出的 `bbox`、图形范围和 SVG/PNG/PDF 渲染随之变化；纯文本 `text` 字段仍把制表符记为空格，竖排 MTEXT 不受影响。
+- **样条拟合 `POLYLINE` 的隐藏控制框不再计入量算 (`#987`)**: 二维与三维样条拟合 `POLYLINE` 的控制框顶点（顶点标志 16，AutoCAD 默认 `SPLFRAME` 0 时不显示）不再计入长度、面积、包围盒、捕捉点、回路/房间量算、标注检查、图框识别、版本比对与查询坐标，只按拟合曲线计算；曲线拟合（70=2）保留全部顶点，只有控制框而没有拟合顶点时照旧按控制框处理。写回的文件仍保留控制框。`diff` 遇到只有隐藏控制框不同（含块内）的对象时，列入 `representation_only_changes` 并说明原因，不算修改。
+- **版本比对按三维多段线的可见顶点判断 (`#987`)**: `diff` 此前只按平面包围盒比较三维 `POLYLINE`(含块内),包围盒不变时内部顶点的移动和高度变化会报为未修改。现在逐点比较可见顶点(含 Z),容差与正反向、闭合起点规则同二维多段线;块内部分按固定量化网格比较,与其他块内对象一致,不随 `--tol` 放宽。
+
+## [14.0.0] - 2026-12-30
+
+本版汇总 `v13.5.0` 之后的全部 120+ 项合入更新。因 `#1253` 完成四大核心模块 API 统一并移除了 4 个旧顶层 JS 导出，按 SemVer 2.0.0 与 `docs/api_stability.md` 规范升为大版本 **`v14.0.0`**：
+
+- **Breaking（升级前请检查调用方式，目标大版本 v14.0.0）**：统一四大核心模块（`view` / `draw` / `pdf` / `qa`）API 并瘦身 `cad.help()` (`#1253`)：
+  - `cad.help()` 改为 ≤2 KiB 的四大模块速查目录，`cad.help('<module|symbol|Class.method>')` 直接从 `compiler.d.ts` 切片；完整声明仍由 `cad.dts()` 返回。
+  - CLI 新增显式 `maiyulao-cad import-pdf <in.pdf> -o <out.dwg|dxf>`，`render` 不再重载 PDF→DWG；CLI、JS `cad.importPdf()` 与 Python `import_pdf()` 默认值统一为 `mode='recover'`、`useSourceIdentity=true`。
+  - JS `CAD_PUBLIC_EXPORTS` 收敛（40 → 37）：移除 `cad.note` / `doc.note`（改用 `cad.annotate()` / `doc.annotate()`）以及重复工厂 `cad.sketch`（改用 `new cad.Sketch()`）、`cad.ir`（改用 `new cad.ConstructionIR()`）、`cad.path`（改用 `new cad.Path()`）。
+  - Python `src/cadpeek/__init__.py` `__all__` 收敛（23 → 19）：统一为 `help`/`dts`/`cad_eval`/`probe`/`inspect`/`query`（`instances=True`）/`render`（按后缀分流）/`measure`（`loops=True`/`rooms=True`）/`audit`/`diff`/`create`/`edit`/`annotate`/`import_pdf`。
+
+### 新增
+
+- **原地编辑已有填充 (`#818`, `#973`)**: 编辑操作 `set` 现在可按句柄修改 HATCH 的图案名(含与 `SOLID`、渐变互换)、`pattern_scale`、`pattern_angle`、`pattern_lines`、`gradient`,并可替换非关联填充的边界。比例和角度为最终值,重复设置结果不变;仅存在于图纸中的自定义图案同样可缩放和旋转。关联填充改图案时保留关联;改边界时按现有规则解除关联并在 `degraded_reasons` 中报告,`strict` 编辑则拒绝。
+- **新增坐标、弧长、折弯半径、折弯线性标注与圆心标记 (`#818`, `#979`)**: `dimension` 增加 `mode: "ordinate" | "arc_length" | "jogged_radius"`（后两者分别保存为 `ARC_DIMENSION`、`LARGE_RADIAL_DIMENSION`，需 AC1018 及以上图纸），线性/对齐标注增加 `jog_at`（AutoCAD `ACAD_DSTYLE_DIMJAG_POSITION` 扩展数据）；新增 `center_mark` 条目，按 `DIMCENTER` 生成普通直线（非关联 `CENTERMARK` 对象）。折弯角按 AutoCAD 方式写为 `ACAD`/`DSTYLE` 的 `DIMJOGANG` 覆盖；新图的 `Standard` 与不基于其他样式的新标注样式的 `DIMCEN` 现按文字高度的一半设置（原为固定 0.09；已有图纸中的样式不变）。JS 侧对应 `ordinateDim` / `arcLengthDim` / `joggedRadiusDim` / `centerMark`，批量 JSON、`cad.Drawing` 与编辑事务均可用。
+- **新增 `cad.place`、示例/文档与治理机制**: 网格与内缩边界定位 `cad.place` (`#1012`)；发布 `cad_eval` API 稳定性与弃用政策 (`#1234`)；新增 `GOVERNANCE.md` 与分目录 `CODEOWNERS` 一致性门禁 (`#1245`)；精简过期文档并对齐四大核心模块 (`#1244`)；`README` 收录 `TZrender` (`#1261`)。
+
+### 算量、几何一致性与 PDF↔DWG 互转
+
+- **统一规范几何贯穿算量、渲染、PDF 与 DWG (`#978`, `#1264`, `#1266`)**: 净面面积证据与 PDF/DWG 来源三元组（`handle`, `insert_path`, `source_doc`）贯通并增加端到端契约测试。
+- **OGC 孔洞提取与柱岛精准扣减 (`#1235`, `#1269`, `#1136`, `#1069`, `#1059`)**: `overlay_ops` 全部改用 `OverlayOptions::ogc()`，切点孔洞不再捏扁外轮廓；房间柱岛扣减改为按实际落入房间内的面积，移除写死的 35% 毛面积硬上限；任意顶点数柱岛按完整边界判重。
+- **比例尺与导出保真 (`#1168`, `#1181`, `#1175`, `#1196`, `#1105`, `#1034`, `#1043`, `#1104`, `#1132`, `#1188`, `#1058`, `#1226`, `#1228`)**: 排除 XREF 文本/标注干扰宿主比例尺校准；手动比例不覆盖 `DIMLFAC` 分区；XLSX 面积不可用时不再写 `=SUM` 伪造 0、来源路径按字面文本写入；非有限凸度多段线跳过并透传 `invalid_coordinates`；零扫角 `ARC`/`ELLIPSE` 记为 `degenerate_entities_dropped`；反编译按 OCS 写入平面 `HATCH`、镜像 `-Z` 标注并如实报告无法归位的 `ATTRIB`；回放 `ACAD_TABLE` 逐行高度与精确列宽；显式房间标签规则优先于内置启发式；保留无样条 `HELIX` 与相邻门洞短墙垛。
+
+### 看图、文字、绘图与 diff 修复
+
+- **多段线中的细线段不再漏画 (`#984`, `#1267`)**: `LWPOLYLINE` 与二维 `POLYLINE` 只有部分线段带宽度时，宽度为 0 的线段按对象的凸度、线型、线宽、图层与颜色画成普通线（PNG / SVG / PDF / 布局出图 / Web 页面一致），带宽度的线段仍按填充绘制，忽略非有限 `constant_width`；二维样条拟合控制框顶点按 `SPLFRAME=0` 不再画出。
+- **文字/属性/图形 OCS 几何与解码对齐 (`#1208`, `#1100`, `#1201`, `#1224`, `#1205`, `#1176`, `#1086`, `#1186`, `#1052`, `#1195`, `#1078`)**: 显式位于原点的对齐点不再误判为未设置；镜像 OCS 下的 `TEXT`/`ATTRIB` 保持在真实前进侧；按法线投影统一计算文字高度；按宿主语法解码 `ATTRIB`/`ATTDEF`/`FIELD`；`SHAPE` 字形偏移经 OCS 任意轴变换且在缩放 `INSERT` 中只缩放一次；`query.missing_shx_fonts` 与 `inspect` 共用字体注册表（`#1077`）；统一代理标注准入与 `WIPEOUT` 逐实例遮罩。
+- **绘图、Web UI 与 diff 稳健性 (`#973`, `#1237`, `#1141`, `#1203`, `#1236`, `#1145`, `#1202`, `#991`, `#1221`, `#1222`, `#1223`, `#976`)**: 只改外观或图案的 `set` 不再被连带解除关联；延迟标注链保留输入下标与绘图顺序；`diff` 沿实际绘制的折线边统计对齐证据并保留重合优先配对（含 `#1145` 拱高容差判直边）；200+ MB DWG 打开与内存峰值优化；Web UI 补齐 stdin 异常监听、批量数组上限与云端地址变更提示；PDF 底图光栅绘制保持在 P2 函数长度上限内。
+
+### CI 与发版门禁
+
+- **主线防饿死、上游对齐与发版 SemVer 守护 (`#1250`, `#1247`, `#1272`, `#1166`)**: `main` push CI 不再被并发取消，补齐 PR 通道 `pytest`/`Web UI` 覆盖，精简 nightly 并将 `upstream-acadrust` 指向真实上游；`sync_versions.py --bump` 强校验 SemVer 递增并修复 `channel_version_watch.py` 严格比较与 `--tag` 解析；新增模块感知 `map_err` 棘轮、`[P2-OVERLAY-OGC-ONLY]`、`[P2-KERNEL-NO-SHADOW-SOLVER]` 及叠单/冻结注册表警告。
+
 ## [13.5.0] - 2026-12-29
 
 本版汇总 `v13.4.0` 之后的全部 26 项合入更新（覆盖 Web UI 大图渐进渲染/多语种/AI 页面登录/算量复核、拆图视口与 CAD 目录规划、PDF/HATCH/OLE 位图预览保真、底层依赖瘦身、示例画廊及算量拟合优化）：

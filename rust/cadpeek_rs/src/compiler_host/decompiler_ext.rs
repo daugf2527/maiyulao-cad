@@ -8,9 +8,10 @@ use serde_json::{json, Value};
 use std::fmt::Write as _;
 
 use super::decompiler::{
-    fmt_num, fmt_num_roundtrip, js_str, finite_parameter, sanitize_single_line_text, Appearance,
+    fmt_num, fmt_num_roundtrip, js_str, finite_parameter, mtext_plain_text, ocs_mirrored,
+    sanitize_mtext_value, wrap_deg, Appearance,
 };
-use crate::drawing::{accepts_hatch_boundary, accepts_hatch_gradient};
+use crate::drawing::{accepts_hatch_boundary, accepts_hatch_style, accepts_table_grid};
 
 fn fmt_pt(x: f64, y: f64) -> Option<String> {
     let qx = finite_parameter(x)?;
@@ -26,33 +27,91 @@ fn fmt_pts(pts: &[[f64; 2]]) -> Option<String> {
     Some(format!("[{}]", out.join(", ")))
 }
 
-fn hatch_edge_json(edge: &BoundaryEdge) -> Option<Value> {
+/// The plan view of a HATCH stored in its OCS. Boundary edges, pattern lines
+/// and the gradient direction are OCS values (DXF group 210 sets the plane).
+/// `cad.Drawing` draws in plan view, so a mirrored -Z plane (AutoCAD MIRROR's
+/// output, where OCS x is WCS -x) is written mirrored into world X, by the
+/// same `ocs_mirrored` rule CIRCLE/ARC/LWPOLYLINE/ELLIPSE/INSERT use and the
+/// renderer's `hatch_plane` applies. A tilted plane has no plan-view form.
+#[derive(Clone, Copy)]
+struct HatchPlan {
+    mirrored: bool,
+}
+
+impl HatchPlan {
+    fn of(h: &Hatch) -> Result<Self, &'static str> {
+        let mirrored = ocs_mirrored(h.normal).ok_or("Hatch(tilted_ocs)")?;
+        Ok(Self { mirrored })
+    }
+
+    /// World x of an OCS x. A zero stays `0.0`, never `-0.0`.
+    fn x(self, x: f64) -> f64 {
+        let v = if self.mirrored { -x } else { x };
+        if v == 0.0 {
+            0.0
+        } else {
+            v
+        }
+    }
+
+    fn pt(self, x: f64, y: f64) -> [f64; 2] {
+        [self.x(x), y]
+    }
+
+    /// A bulge turns the other way once x is mirrored.
+    fn bulge(self, b: f64) -> f64 {
+        self.x(b)
+    }
+
+    /// Stored start/end angles (degrees) and direction of a circular edge.
+    ///
+    /// A ccw edge starts at its stored angle `s`, a clockwise one at `-s`
+    /// (acadrust `CircularArcEdge`). Mirroring x sends the point at angle `p`
+    /// to `180 - p` and reverses the sweep, and in the stored convention of
+    /// the reversed direction both ends become `s + 180`. Both ends move by
+    /// the same half turn, so the sweep, and with it a full circle, is kept.
+    fn arc(self, start_deg: f64, end_deg: f64, ccw: bool) -> (f64, f64, bool) {
+        if !self.mirrored {
+            return (start_deg, end_deg, ccw);
+        }
+        let shift = if start_deg >= 180.0 { -180.0 } else { 180.0 };
+        (start_deg + shift, end_deg + shift, !ccw)
+    }
+}
+
+fn hatch_edge_json(edge: &BoundaryEdge, plan: HatchPlan) -> Option<Value> {
     match edge {
         BoundaryEdge::Line(l) => Some(json!({
             "type": "line",
-            "from": [l.start.x, l.start.y],
-            "to": [l.end.x, l.end.y],
+            "from": plan.pt(l.start.x, l.start.y),
+            "to": plan.pt(l.end.x, l.end.y),
         })),
-        BoundaryEdge::CircularArc(a) => Some(json!({
-            "type": "arc",
-            "center": [a.center.x, a.center.y],
-            "radius": a.radius,
-            "start_deg": a.start_angle.to_degrees(),
-            "end_deg": a.end_angle.to_degrees(),
-            "ccw": a.counter_clockwise,
-        })),
+        BoundaryEdge::CircularArc(a) => {
+            let (start, end, ccw) = plan.arc(a.start_angle.to_degrees(), a.end_angle.to_degrees(), a.counter_clockwise);
+            Some(json!({
+                "type": "arc",
+                "center": plan.pt(a.center.x, a.center.y),
+                "radius": a.radius,
+                "start_deg": start,
+                "end_deg": end,
+                "ccw": ccw,
+            }))
+        }
+        // With the major axis mirrored too, the point at parameter `t` of the
+        // mirrored ellipse is the source point at `t` read the other way round:
+        // the parameters stay and only the direction flips.
         BoundaryEdge::EllipticArc(el) => Some(json!({
             "type": "ellipse",
-            "center": [el.center.x, el.center.y],
-            "major_axis": [el.major_axis_endpoint.x, el.major_axis_endpoint.y],
+            "center": plan.pt(el.center.x, el.center.y),
+            "major_axis": plan.pt(el.major_axis_endpoint.x, el.major_axis_endpoint.y),
             "ratio": el.minor_axis_ratio,
             "start_parameter": el.start_angle,
             "end_parameter": el.end_angle,
-            "ccw": el.counter_clockwise,
+            "ccw": el.counter_clockwise != plan.mirrored,
         })),
         BoundaryEdge::Spline(sp) => {
             if !sp.control_points.is_empty() && sp.knots.len() == sp.control_points.len() + sp.degree as usize + 1 {
-                let cps: Vec<[f64; 2]> = sp.control_points.iter().map(|p| [p.x, p.y]).collect();
+                let cps: Vec<[f64; 2]> = sp.control_points.iter().map(|p| plan.pt(p.x, p.y)).collect();
                 let mut v = json!({
                     "type": "spline",
                     "degree": sp.degree,
@@ -66,7 +125,7 @@ fn hatch_edge_json(edge: &BoundaryEdge) -> Option<Value> {
                 }
                 Some(v)
             } else if sp.fit_points.len() >= 2 {
-                let fps: Vec<[f64; 2]> = sp.fit_points.iter().map(|p| [p.x, p.y]).collect();
+                let fps: Vec<[f64; 2]> = sp.fit_points.iter().map(|p| plan.pt(p.x, p.y)).collect();
                 Some(json!({
                     "type": "spline",
                     "fit_points": fps,
@@ -84,12 +143,12 @@ fn hatch_edge_json(edge: &BoundaryEdge) -> Option<Value> {
 type Ring = (Vec<[f64; 2]>, Vec<f64>);
 
 /// The loop of a path that is one polyline, without the repeated closing point.
-fn polyline_ring(path: &BoundaryPath) -> Option<Ring> {
+fn polyline_ring(path: &BoundaryPath, plan: HatchPlan) -> Option<Ring> {
     let [BoundaryEdge::Polyline(pe)] = path.edges.as_slice() else {
         return None;
     };
-    let mut pts: Vec<[f64; 2]> = pe.vertices.iter().map(|v| [v.x, v.y]).collect();
-    let mut bulges: Vec<f64> = pe.vertices.iter().map(|v| v.z).collect();
+    let mut pts: Vec<[f64; 2]> = pe.vertices.iter().map(|v| plan.pt(v.x, v.y)).collect();
+    let mut bulges: Vec<f64> = pe.vertices.iter().map(|v| plan.bulge(v.z)).collect();
     if pts.len() >= 2 && pts.first() == pts.last() {
         pts.pop();
         bulges.pop();
@@ -131,9 +190,9 @@ fn line_edges(ring: &Ring) -> Vec<Value> {
         .collect()
 }
 
-/// The boundary in a form that `d.hatch` accepts, or `None` if there is none.
-fn hatch_boundary(h: &acadrust::entities::Hatch) -> Option<Value> {
-    let rings: Option<Vec<Ring>> = h.paths.iter().map(polyline_ring).collect();
+/// The boundary in plan view, in a form that `d.hatch` accepts, or `None` if there is none.
+fn hatch_boundary(h: &acadrust::entities::Hatch, plan: HatchPlan) -> Option<Value> {
+    let rings: Option<Vec<Ring>> = h.paths.iter().map(|path| polyline_ring(path, plan)).collect();
     let boundary = if let Some(rings) = rings {
         let (outer, others) = rings.split_first()?;
         let by_points = points_boundary(outer, others);
@@ -147,19 +206,66 @@ fn hatch_boundary(h: &acadrust::entities::Hatch) -> Option<Value> {
         edges_boundary(rings.iter().map(line_edges).collect())
     } else {
         let edges = |path: &BoundaryPath| -> Option<Vec<Value>> {
-            path.edges.iter().map(hatch_edge_json).collect()
+            path.edges.iter().map(|edge| hatch_edge_json(edge, plan)).collect()
         };
         edges_boundary(h.paths.iter().map(edges).collect::<Option<Vec<_>>>()?)
     };
     accepts_hatch_boundary(&boundary).then_some(boundary)
 }
 
-/// The pattern before its scale and angle. The stored lines already have both,
-/// and `d.hatch` applies `scale` and `angleDeg` to the lines it is given.
-fn pattern_before_scale_and_angle(h: &Hatch, scale: Option<f64>, angle: Option<f64>) -> HatchPattern {
-    let mut pattern = h.pattern.clone();
+/// The definition lines the scene draws a hatch with, in its OCS, most
+/// faithful first (`hatch_table::resolve_hatch_lines`): the decoded lines, which
+/// already carry the hatch's scale, angle and origin, then, for a predefined
+/// name, the `acad.pat` lines the renderer falls back to, placed at the same
+/// scale, angle and origin. That fallback also stands in for decoded lines
+/// `d.hatch` cannot take (a non-finite value, too many lines), as the name did.
+///
+/// `scale` and `angle` are the ones written as `scale` / `angleDeg`, so the
+/// `acad.pat` lines are undone by exactly what the replay applies again; a
+/// non-finite angle reads as 0 there, as an omitted `angleDeg` does.
+fn ocs_definitions(h: &Hatch, scale: Option<f64>, angle: Option<f64>) -> Vec<HatchPattern> {
+    let mut definitions = Vec::with_capacity(2);
+    if !h.pattern.lines.is_empty() {
+        definitions.push(h.pattern.clone());
+    }
+    let name = h.pattern.name.trim().to_ascii_uppercase();
+    let builtin = cad_kernel::hatch_patterns::builtin_pat_lines(&name, scale.unwrap_or(1.0), angle.unwrap_or(0.0));
+    if let Some(lines) = builtin {
+        let origin = h.pattern_origin();
+        let origin = if origin.x.is_finite() && origin.y.is_finite() { origin } else { Vector2::ZERO };
+        let mut pattern = h.pattern.clone();
+        pattern.lines.clear();
+        for mut line in lines {
+            line.base_point = line.base_point + origin;
+            pattern.add_line(line);
+        }
+        definitions.push(pattern);
+    }
+    definitions
+}
+
+/// `pattern` before its scale and angle, in plan view, as `pattern_lines`.
+/// `d.hatch` applies `scale` and `angleDeg` to the lines it is given.
+///
+/// A mirrored hatch is drawn as `M·R(a)·S·L` (M: x mirror, R: rotation, S:
+/// scale, L: lines before both). Since `M·R(a) = R(-a)·M`, that is `R(-a)·S·(M·L)`:
+/// the lines are mirrored here and the caller writes `angleDeg` as `-a`.
+fn plan_pattern_lines(mut pattern: HatchPattern, scale: Option<f64>, angle: Option<f64>, plan: HatchPlan) -> Value {
     pattern.update(Vector2::ZERO, -angle.unwrap_or(0.0), scale.unwrap_or(1.0).recip());
-    pattern
+    let line = |ln: &acadrust::entities::hatch::HatchPatternLine| {
+        let (angle, base_x, offset_x) = if plan.mirrored {
+            (std::f64::consts::PI - ln.angle, plan.x(ln.base_point.x), plan.x(ln.offset.x))
+        } else {
+            (ln.angle, ln.base_point.x, ln.offset.x)
+        };
+        json!({
+            "angle_deg": angle.to_degrees(),
+            "base": [base_x, ln.base_point.y],
+            "offset": [offset_x, ln.offset.y],
+            "dashes": ln.dash_lengths,
+        })
+    };
+    Value::Array(pattern.lines.iter().map(line).collect())
 }
 
 fn hatch_to_js_and_json(
@@ -168,20 +274,31 @@ fn hatch_to_js_and_json(
     raw_layer: &str,
     safe_layer: &str,
     style: &ExtStyle<'_>,
-) -> Option<(Value, String)> {
+) -> Result<(Value, String), &'static str> {
+    let unsupported = "Hatch(unsupported)";
+    let plan = HatchPlan::of(h)?;
     let appearance = Appearance::new(&h.common, style.color);
-    let boundary = hatch_boundary(h)?;
+    let boundary = hatch_boundary(h, plan).ok_or(unsupported)?;
 
-    let mut opts = json!({
-        "layer": safe_layer,
-        "pattern": if h.is_solid { "SOLID".to_owned() } else { h.pattern.name.clone() },
-        "style": match h.style {
+    let stored_pattern = if h.is_solid { "SOLID" } else { h.pattern.name.as_str() };
+    // A user-defined or custom pattern can be stored without a name. `d.hatch`
+    // rejects a blank `pattern`, so such a fill is written by its lines alone.
+    let pattern_name = Some(stored_pattern).filter(|name| !name.trim().is_empty());
+    let mut fields = serde_json::Map::new();
+    fields.insert("layer".to_owned(), json!(safe_layer));
+    if let Some(name) = pattern_name {
+        fields.insert("pattern".to_owned(), json!(name));
+    }
+    fields.insert(
+        "style".to_owned(),
+        json!(match h.style {
             HatchStyleType::Outer => "outer",
             HatchStyleType::Ignore => "ignore",
             HatchStyleType::Normal => "normal",
-        },
-        "double": h.is_double,
-    });
+        }),
+    );
+    fields.insert("double".to_owned(), json!(h.is_double));
+    let mut opts = Value::Object(fields);
     if !h.is_solid {
         let scale = Some(h.pattern_scale).filter(|s| s.is_normal() && *s > 0.0);
         let angle = Some(h.pattern_angle).filter(|a| a.is_finite());
@@ -189,33 +306,42 @@ fn hatch_to_js_and_json(
             opts["scale"] = json!(scale);
         }
         if let Some(angle) = angle {
-            opts["angleDeg"] = json!(angle.to_degrees());
+            let deg = angle.to_degrees();
+            opts["angleDeg"] = json!(if plan.mirrored { wrap_deg(-deg) } else { deg });
         }
-        let is_builtin = cad_kernel::hatch_patterns::builtin_pat_lines(&h.pattern.name, 1.0, 0.0).is_some();
-        if !is_builtin && !h.pattern.lines.is_empty() {
-            let lines: Vec<Value> = pattern_before_scale_and_angle(h, scale, angle)
-                .lines
-                .iter()
-                .map(|ln| {
-                    json!({
-                        "angle_deg": ln.angle.to_degrees(),
-                        "base": [ln.base_point.x, ln.base_point.y],
-                        "offset": [ln.offset.x, ln.offset.y],
-                        "dashes": ln.dash_lengths,
-                    })
-                })
-                .collect();
-            opts["pattern_lines"] = json!(lines);
+        // The lines replay what the scene draws, on either plane. A name alone
+        // replays the built-in `acad.pat` lines at the new drawing's
+        // `$MEASUREMENT`, without the pattern origin and unmirrored, so it
+        // draws a decoded definition that differs from them (a PAT file's own
+        // BRICK, an imperial drawing) differently from the scene.
+        let definitions = ocs_definitions(h, scale, angle);
+        let replayable = definitions.iter().map(|p| plan_pattern_lines(p.clone(), scale, angle, plan)).find(|lines| {
+            let mut probe = opts.clone();
+            probe["pattern_lines"] = lines.clone();
+            accepts_hatch_style(&probe)
+        });
+        match replayable {
+            Some(lines) => opts["pattern_lines"] = lines,
+            // A mirrored line pattern is in general not that pattern turned
+            // (BRICK, ZIGZAG, ESCHER), so its name cannot stand in for it.
+            None if plan.mirrored && !definitions.is_empty() => return Err(unsupported),
+            None => {}
         }
     }
     if h.gradient_color.enabled && !h.gradient_color.colors.is_empty() {
-        opts["gradient"] = hatch_gradient(h, opts["pattern"].as_str()?)?;
+        opts["gradient"] = hatch_gradient(h, plan);
+    }
+    // Replaying the line runs the same check. A fill it cannot draw again
+    // (no name and no lines, an unknown name, a gradient over a line pattern)
+    // is counted as a skipped hatch instead of a script that fails on replay.
+    if !accepts_hatch_style(&opts) {
+        return Err(unsupported);
     }
     let mut rec = json!({
         "handle": handle,
         "type": "hatch",
         "layer": raw_layer,
-        "pattern": opts["pattern"],
+        "pattern": stored_pattern,
         "is_solid": h.is_solid,
         "style": opts["style"],
         "double": h.is_double,
@@ -225,23 +351,28 @@ fn hatch_to_js_and_json(
     }
     appearance.options(&mut opts);
     let line = format!("{}.hatch({boundary}, {});", style.target, js_opts(&opts, style.stroke));
-    Some((rec, line))
+    Ok((rec, line))
 }
 
-/// The gradient in a form that `d.hatch` accepts, or `None` if it cannot be drawn again.
-fn hatch_gradient(h: &acadrust::entities::Hatch, pattern: &str) -> Option<Value> {
+/// The gradient in the form of the `gradient` option of `d.hatch`. Its angle is
+/// an OCS direction, so a mirrored hatch runs it at `180 - a` in plan view, as
+/// `rich_ir` maps it through the hatch plane.
+fn hatch_gradient(h: &acadrust::entities::Hatch, plan: HatchPlan) -> Value {
     let gradient = &h.gradient_color;
     let color = |c: &acadrust::entities::hatch::GradientColorEntry| match c.color.true_color_rgb() {
         Some((r, g, b)) => json!({ "pos": c.value, "rgb": [r, g, b] }),
         None => json!({ "pos": c.value, "aci": c.color.index() }),
     };
-    let gradient = json!({
+    json!({
         "name": gradient.name,
-        "angle_deg": gradient.angle.to_degrees(),
+        "angle_deg": if plan.mirrored {
+            wrap_deg(180.0 - gradient.angle.to_degrees())
+        } else {
+            gradient.angle.to_degrees()
+        },
         "shift": gradient.shift,
         "colors": gradient.colors.iter().map(color).collect::<Vec<Value>>(),
-    });
-    accepts_hatch_gradient(pattern, &gradient).then_some(gradient)
+    })
 }
 
 /// What an extended entity carries besides its geometry: target receiver (`"d"`
@@ -253,16 +384,15 @@ fn hatch_gradient(h: &acadrust::entities::Hatch, pattern: &str) -> Option<Value>
 /// the widths cannot be written as stored (a non-finite width, or repeated
 /// vertices that `polyline` would merge), so the caller counts the loss.
 pub(super) fn lwpolyline_width_opt(lp: &acadrust::entities::LwPolyline) -> Result<String, ()> {
-    const THIN: f64 = 1e-6;
     let cw = lp.constant_width;
     if cw.is_nan() {
         return Ok(String::new());
     }
-    if cw.is_finite() && cw.abs() > THIN {
+    if cw.is_finite() && cw.abs() > crate::rich_ir::THIN_WIDTH {
         let w = finite_parameter(cw.abs()).ok_or(())?;
         return Ok(format!(", width: {}", fmt_num(w)));
     }
-    if lp.vertices.iter().all(|v| v.start_width.abs() <= THIN && v.end_width.abs() <= THIN) {
+    if lp.vertices.iter().all(|v| v.start_width.abs() <= crate::rich_ir::THIN_WIDTH && v.end_width.abs() <= crate::rich_ir::THIN_WIDTH) {
         return Ok(String::new());
     }
     let pts: Vec<[f64; 2]> = lp.vertices.iter().map(|v| [v.location.x, v.location.y]).collect();
@@ -280,19 +410,89 @@ pub(super) fn lwpolyline_width_opt(lp: &acadrust::entities::LwPolyline) -> Resul
     Ok(format!(", widths: [{}]", pairs.join(", ")))
 }
 
+/// Write the stroke an object sets itself onto its `entities` record:
+/// `lineweight` (1/100 mm, or "ByBlock"), `linetype` (its stored name),
+/// `linetype_scale` when not 1, and a wide LWPOLYLINE's `width` or `widths`.
+/// ByLayer, a scale of 1 and a thin polyline add nothing, as in `code`.
+pub(super) fn record_stroke(e: &EntityType, rec: &mut Value) {
+    use acadrust::types::LineWeight;
+    let c = e.common();
+    match c.line_weight {
+        LineWeight::Value(n) => rec["lineweight"] = json!(n),
+        LineWeight::ByBlock => rec["lineweight"] = json!("ByBlock"),
+        LineWeight::ByLayer | LineWeight::Default => {}
+    }
+    let name = c.linetype.trim();
+    if !name.is_empty() && !name.eq_ignore_ascii_case("bylayer") {
+        rec["linetype"] = json!(name);
+    }
+    let s = c.linetype_scale;
+    if s.is_finite() && s > 0.0 && s != 1.0 {
+        rec["linetype_scale"] = json!(s);
+    }
+    let EntityType::LwPolyline(lp) = e else { return };
+    const THIN: f64 = 1e-6;
+    let cw = lp.constant_width;
+    if cw.is_finite() && cw.abs() > THIN {
+        rec["width"] = json!(cw.abs());
+    } else if lp.vertices.iter().any(|v| v.start_width.abs() > THIN || v.end_width.abs() > THIN) {
+        let pairs: Vec<[f64; 2]> = lp.vertices.iter().map(|v| [v.start_width.abs(), v.end_width.abs()]).collect();
+        rec["widths"] = json!(pairs);
+    }
+}
+
 pub(super) struct ExtStyle<'a> {
     pub target: &'a str,
     pub color: Option<u8>,
     pub stroke: &'a str,
 }
 
+/// Whether `d.table` can draw the table again: its rows run along +X (DXF 11/21), it lies in the
+/// XY plane facing +Z (210/220/230) and its rows flow down. `d.table` has no option for the rest.
+fn table_is_upright(tb: &acadrust::entities::Table) -> bool {
+    use cad_kernel::transform::is_ocs_normal_standard_z;
+    let h = tb.horizontal_direction;
+    let len = h.length();
+    // A zero direction is drawn along +X, as `Table::bounding_box` does. Otherwise the unit
+    // direction must be +X within the 1e-12 that `is_ocs_normal_standard_z` allows the normal.
+    let along_x = len <= 1e-12
+        || (h.x / len > 0.0 && (h.y / len).abs() < 1e-12 && (h.z / len).abs() < 1e-12);
+    along_x && is_ocs_normal_standard_z(tb.normal) && !tb.rows_flow_up()
+}
+
 fn sanitize_table_cell(raw: &str) -> Result<String, &'static str> {
     let normalized = raw.replace('\r', "").replace('\n', " ").replace('\t', " ");
     let cleaned: String = normalized.chars().filter(|c| !c.is_control()).collect();
-    if cleaned.encode_utf16().count() > 255 {
+    check_table_cell_length(&cleaned)?;
+    Ok(cleaned)
+}
+
+fn check_table_cell_length(text: &str) -> Result<(), &'static str> {
+    if text.encode_utf16().count() > 255 {
         return Err("Table(cell_too_long)");
     }
-    Ok(cleaned)
+    Ok(())
+}
+
+// d.table stores raw MTEXT. Quote literal markup only in the replay script,
+// after the JSON record has captured the visible values.
+fn escape_table_cells(cells: &mut [Vec<String>]) -> Result<(), &'static str> {
+    for text in cells.iter_mut().flatten() {
+        if text.contains(['\\', '{', '}']) {
+            *text = crate::drawing::escape_mtext_literal(text);
+            check_table_cell_length(text)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn table_replay_checks_the_encoded_utf16_length() {
+    let mut cells = [vec![format!("{}X", "{".repeat(127))]];
+    assert_eq!(escape_table_cells(&mut cells), Ok(()));
+    assert_eq!(cells[0][0].encode_utf16().count(), 255);
+    let mut long = [vec![format!("{}😀", "{".repeat(127))]];
+    assert_eq!(escape_table_cells(&mut long), Err("Table(cell_too_long)"));
 }
 
 /// A JSON options object written as a JS literal, followed by `stroke`.
@@ -487,11 +687,10 @@ fn emit_multileader(
     if tips.is_empty() || tips.len() > 32 {
         return Err("MultiLeader(no_tips)");
     }
-    let plain = crate::strip_mtext_formatting(&ml.context.text_string);
-    let text = sanitize_single_line_text(&plain).ok_or("MultiLeader(invalid_text)")?;
-    if text.contains(['\\', '{', '}']) {
-        return Err("MultiLeader(formatted_text)");
-    }
+    // The same reading as MTEXT: `d.multileader()` writes a line break as `\P` and escapes `\`,
+    // `{`, `}`, so the lines and those characters come back exactly.
+    let text = sanitize_mtext_value(&mtext_plain_text(&ml.context.text_string))
+        .ok_or("MultiLeader(invalid_text)")?;
     let h = finite_parameter(ml.context.text_height)
         .filter(|&v| v > 0.0)
         .ok_or("MultiLeader(invalid_height)")?;
@@ -517,17 +716,104 @@ fn emit_multileader(
     ))
 }
 
-/// Try to decompile extended drafting entities into JS + JSON.
-/// Returns `Ok(true)` if emitted, `Ok(false)` if not handled here, or `Err(reason)` to skip.
+pub(super) struct ExtSource<'a> {
+    pub doc: &'a acadrust::CadDocument,
+    pub handle: &'a str,
+    pub raw_layer: &'a str,
+    pub safe_layer: &'a str,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct ExtLosses {
+    pub formula_cells: usize,
+    pub numeric_cells: usize,
+}
+
+fn table_cells(
+    doc: &acadrust::CadDocument,
+    tb: &acadrust::entities::Table,
+    losses: &mut ExtLosses,
+) -> Result<Vec<Vec<String>>, &'static str> {
+    use acadrust::entities::{CellType, CellValueType, TableCellContentType};
+    let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let mut cells = Vec::with_capacity(tb.rows.len());
+    for row in &tb.rows {
+        let mut values = Vec::with_capacity(tb.columns.len());
+        for col in 0..tb.columns.len() {
+            let Some(cell) = row.cells.get(col) else {
+                values.push(String::new());
+                continue;
+            };
+            let text = crate::text_decode::resolve_table_cell_text_with_ctx(doc, &decode, cell);
+            values.push(sanitize_table_cell(&text)?);
+            // A block cell's legacy handle names its block record. A text cell's
+            // handle and per-content FIELD links cannot survive literal replay.
+            let legacy_field = cell.cell_type == CellType::Text
+                && cell.value_handle.is_some_and(|h| h.value() != 0);
+            let content_field = cell.contents.iter().any(|c| {
+                c.content_type == TableCellContentType::Field
+                    || c.field_handle.is_some_and(|h| h.value() != 0)
+            });
+            if legacy_field || content_field {
+                losses.formula_cells += 1;
+            } else if cell.contents.iter().any(|c| {
+                matches!(c.value.value_type, CellValueType::Long | CellValueType::Double)
+                    && c.value.display().is_empty()
+                    && c.value.numeric_value.is_finite()
+            }) {
+                losses.numeric_cells += 1;
+            }
+        }
+        cells.push(values);
+    }
+    Ok(cells)
+}
+
+#[test]
+fn decompiler_table_cells_resolve_links_and_numeric_fallbacks_once() {
+    use acadrust::entities::{CellContent, CellType, CellValueType, TableBuilder};
+    use acadrust::objects::{Field, ObjectType};
+    let mut doc = acadrust::CadDocument::new();
+    let handle = doc.allocate_handle();
+    let mut field = Field::default();
+    field.handle = handle;
+    field.value_string = "42".into();
+    doc.objects.insert(handle, ObjectType::Field(Box::new(field)));
+
+    let mut table = TableBuilder::new(1, 5).build();
+    let mut link = CellContent::text("");
+    link.field_handle = Some(handle);
+    let linked = table.cell_mut(0, 0).unwrap();
+    linked.contents = vec![CellContent::text("Total"), link];
+    linked.value_handle = Some(handle);
+    table.cell_mut(0, 1).unwrap().value_handle = Some(handle);
+    let mut number = CellContent::text("");
+    number.value.value_type = CellValueType::Double;
+    number.value.numeric_value = 12.5;
+    table.cell_mut(0, 2).unwrap().contents = vec![number];
+    let block = table.cell_mut(0, 3).unwrap();
+    block.cell_type = CellType::Block;
+    block.value_handle = Some(doc.allocate_handle());
+    table.rows[0].cells.truncate(4);
+
+    let mut losses = ExtLosses::default();
+    let cells = table_cells(&doc, &table, &mut losses).unwrap();
+    assert_eq!(cells[0], ["Total 42", "42", "12.5", "", ""]);
+    assert_eq!(losses.formula_cells, 2);
+    assert_eq!(losses.numeric_cells, 1);
+}
+
+/// Return losses only for an emitted entity. A refused table is counted once
+/// by its caller even if we had already inspected some of its cells.
 pub(super) fn try_emit_extended(
     e: &EntityType,
-    handle: &str,
-    raw_layer: &str,
-    safe_layer: &str,
+    source: ExtSource<'_>,
     style: &ExtStyle<'_>,
     entities_json: &mut Option<Vec<Value>>,
     code: &mut String,
-) -> Result<bool, &'static str> {
+) -> Result<Option<ExtLosses>, &'static str> {
+    let ExtSource { doc, handle, raw_layer, safe_layer } = source;
+    let mut losses = ExtLosses::default();
     let appearance = Appearance::new(e.common(), style.color);
     let color_opt = appearance.js();
     let receiver = style.target;
@@ -559,7 +845,7 @@ pub(super) fn try_emit_extended(
         }
         EntityType::Ellipse(el) => Some(emit_ellipse(el, handle, raw_layer, safe_layer, style)?),
         EntityType::Spline(sp) => Some(emit_spline(sp, handle, raw_layer, safe_layer, style).ok_or("Spline(unsupported)")?),
-        EntityType::Hatch(h) => Some(hatch_to_js_and_json(h, handle, raw_layer, safe_layer, style).ok_or("Hatch(unsupported)")?),
+        EntityType::Hatch(h) => Some(hatch_to_js_and_json(h, handle, raw_layer, safe_layer, style)?),
         EntityType::Leader(l) => {
             if l.vertices.len() < 2 {
                 return Err("Leader(degenerate)");
@@ -583,49 +869,63 @@ pub(super) fn try_emit_extended(
             if nrows == 0 || ncols == 0 {
                 return Err("Table(empty)");
             }
-            let mut cells = Vec::with_capacity(nrows);
-            for r in 0..nrows {
-                let mut row = Vec::with_capacity(ncols);
-                for c in 0..ncols {
-                    row.push(sanitize_table_cell(tb.cell_text(r, c).unwrap_or(""))?);
-                }
-                cells.push(row);
+            // `table_cells` builds exactly nrows × ncols cells (padding unstored ones), the shape
+            // `d.table` checks on replay, so both sides ask one question before any allocation.
+            if !accepts_table_grid(nrows, ncols) {
+                return Err("Table(too_many_cells)");
             }
-            let widths: Vec<f64> = tb.columns.iter().map(|c| c.width.max(1.0)).collect();
-            let row_h = tb.rows.first().map(|r| r.height).filter(|&h| h > 0.0).unwrap_or(1.0);
+            let mut cells = table_cells(doc, tb, &mut losses)?;
+            // `d.table` replays exact per-column widths and per-row heights; any size it cannot
+            // take (zero, negative, non-finite) is reported instead of being clamped (#1183).
+            let widths: Vec<f64> = tb.columns.iter().map(|c| c.width).collect();
+            let heights: Vec<f64> = tb.rows.iter().map(|r| r.height).collect();
+            if widths.iter().chain(&heights).any(|v| !v.is_finite() || *v <= 0.0) {
+                return Err("Table(invalid)");
+            }
+            if !table_is_upright(tb) {
+                return Err("Table(direction)");
+            }
+            // One height keeps the familiar `row_height`; differing heights need `row_heights`.
+            let (height_key, height_value) = if heights.iter().all(|&h| h == heights[0]) {
+                ("row_height", json!(heights[0]))
+            } else {
+                ("row_heights", json!(heights))
+            };
             let at = [tb.insertion_point.x, tb.insertion_point.y];
             let at_js = fmt_pt(at[0], at[1]).ok_or("Table(invalid)")?;
-            let cells_json = json!(cells);
             let mut opts = json!({
                 "layer": safe_layer,
-                "row_height": row_h,
                 "column_widths": widths,
             });
+            opts[height_key] = height_value.clone();
             appearance.options(&mut opts);
+            let mut rec = json!({
+                "handle": handle,
+                "type": "table",
+                "layer": raw_layer,
+                "at": at,
+                "cells": cells,
+                "column_widths": widths,
+            });
+            rec[height_key] = height_value;
+            escape_table_cells(&mut cells)?;
+            let cells_json = json!(cells);
             Some((
-                json!({
-                    "handle": handle,
-                    "type": "table",
-                    "layer": raw_layer,
-                    "at": at,
-                    "cells": cells_json,
-                    "row_height": row_h,
-                    "column_widths": widths,
-                }),
+                rec,
                 format!("{receiver}.table({at_js}, {cells_json}, {});", js_opts(&opts, style.stroke)),
             ))
         }
         _ => None,
     };
     let Some((mut rec, line)) = emitted else {
-        return Ok(false);
+        return Ok(None);
     };
     appearance.record(&mut rec);
     if let Some(list) = entities_json.as_mut() {
         list.push(rec);
     }
     let _ = writeln!(code, "{line}");
-    Ok(true)
+    Ok(Some(losses))
 }
 
 pub(super) fn decompile_angular_3pt_dim(

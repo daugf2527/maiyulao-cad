@@ -1,10 +1,10 @@
 //! Ordered command scope. Resolve request aliases to native handles before recording edits.
 use super::{
-    derive, document, entities, layout_space,
+    document, entities, layout_space,
     lineage::{Event, Op},
     schema::{Item, Shape},
     snap,
-    transforms::{Change, Operation, Outcome},
+    transforms::Change,
 };
 use acadrust::{CadDocument, EntityType, Handle};
 use serde_json::{json, Value};
@@ -14,6 +14,7 @@ pub(super) fn hex(h: Handle) -> String {
     format!("{:X}", h.value())
 }
 
+mod dispatch;
 mod sequence;
 
 const MAX_EXPANDED_BLOCK_COST: usize = 500_000;
@@ -86,6 +87,9 @@ pub(super) struct Batch {
     budget: usize,
     max_entities: usize,
     aliases: HashMap<String, Handle>,
+    /// An `id` that names several objects made by one request, such as the lines of a
+    /// center mark. Each member is also bound on its own as `id.0`, `id.1`, ...
+    groups: HashMap<String, Vec<Handle>>,
     created: Vec<(usize, String, Option<String>, Handle)>,
     /// The script line that drew the entity with this index in `created`, in a traced run.
     pub source_lines: HashMap<usize, u64>,
@@ -109,6 +113,7 @@ pub(super) struct Batch {
     pub dimension_parts: HashMap<Handle, Vec<Handle>>,
     pub deleted: HashSet<Handle>,
     pub similarities: HashMap<Handle, super::associative::Similarity>,
+    pub late_fills: HashMap<Handle, super::associative::LateFill>,
     touch_counts: HashMap<Handle, usize>,
     pub pending_hatches: Vec<super::associative::NewHatch>,
     pub new_hatches: super::associative::Created,
@@ -211,9 +216,24 @@ impl Batch {
     pub(super) fn created_count(&self) -> usize {
         self.created.len()
     }
+    /// Next zero-based input index after recorded items, counting multi-entity
+    /// inputs such as `center_mark` once instead of once per emitted object.
+    pub(super) fn next_input_index(&self) -> usize {
+        self.created
+            .iter()
+            .map(|(i, _, _, _)| i.saturating_add(1))
+            .max()
+            .unwrap_or(0)
+    }
     pub(super) fn record_immediate(&mut self, i: usize, kind: String, h: Handle) {
         self.created.push((i, kind, None, h));
     }
+    /// The session writes two ordered runs. Restore receipt order before appending operations.
+    pub(super) fn restore_input_order(&mut self) {
+        // Stable: the parts of one request (a center mark's lines) keep their order.
+        self.created.sort_by_key(|row| row.0);
+    }
+
     pub(super) fn created_handles(&self) -> Vec<Handle> {
         self.created.iter().map(|(_, _, _, h)| *h).collect()
     }
@@ -228,12 +248,27 @@ impl Batch {
         if let Some(h) = self.aliases.get(key) {
             return Ok(*h);
         }
+        if let Some(members) = self.groups.get(key) {
+            // One target cannot stand for several objects: say how to pick one.
+            return Err(format!(
+                "{key} names {} objects; use {key}.0 to {key}.{} for one of them, or {key} in refs for all",
+                members.len(),
+                members.len() - 1
+            ));
+        }
         if self.editing {
             if let Ok(h) = handle(key) {
                 return Ok(h);
             }
         }
         Err(format!("unknown or forward reference {key}"))
+    }
+    /// Every object `key` names: each member of a group, otherwise the one object.
+    pub fn references(&self, key: &str) -> Result<Vec<Handle>, crate::CadError> {
+        match self.groups.get(key) {
+            Some(members) => Ok(members.clone()),
+            None => self.reference(key).map(|h| vec![h]).map_err(crate::CadError::invalid_args),
+        }
     }
     /// An object that the current operation takes a point or an edge from.
     pub fn source<'a>(&self, doc: &'a CadDocument, key: &str) -> Result<&'a EntityType, String> {
@@ -261,10 +296,69 @@ impl Batch {
         self.space
     }
     pub fn bind(&mut self, id: &str, h: Handle) -> Result<(), String> {
-        if !entities::valid_name(id) || self.aliases.insert(id.to_owned(), h).is_some() {
+        if !entities::valid_name(id)
+            || self.groups.contains_key(id)
+            || self.aliases.insert(id.to_owned(), h).is_some()
+        {
             return Err(format!("invalid or duplicate id {id}"));
         }
         Ok(())
+    }
+    /// Name everything one request made, and return the name of each object in order:
+    /// `id` for a single object; otherwise `id.0`, `id.1`, ... for each one and `id` for
+    /// the group.
+    pub(super) fn bind_all(
+        &mut self,
+        id: &str,
+        members: &[Handle],
+    ) -> Result<Vec<String>, crate::CadError> {
+        if let [only] = members {
+            self.bind(id, *only).map_err(crate::CadError::invalid_args)?;
+            return Ok(vec![id.to_owned()]);
+        }
+        if members.is_empty()
+            || !entities::valid_name(id)
+            || self.aliases.contains_key(id)
+            || self.groups.contains_key(id)
+        {
+            return Err(crate::CadError::invalid_args(format!("invalid or duplicate id {id}")));
+        }
+        let names: Vec<String> = (0..members.len()).map(|n| format!("{id}.{n}")).collect();
+        for (name, &h) in names.iter().zip(members) {
+            self.bind(name, h).map_err(crate::CadError::invalid_args)?;
+        }
+        self.groups.insert(id.to_owned(), members.to_vec());
+        Ok(names)
+    }
+    /// The number of objects a group `id` names, or `None` for any other key.
+    fn group_len(&self, key: &str) -> Option<usize> {
+        self.groups.get(key).map(Vec::len)
+    }
+    /// Replace each group in a list of references with its members, so an operation
+    /// that takes several objects takes all of them.
+    fn expand_group_lists(&self, raw: &mut Value) {
+        let Some(obj) = raw.as_object_mut() else {
+            return;
+        };
+        for key in ["refs", "handles", "below"] {
+            let Some(Value::Array(list)) = obj.get_mut(key) else {
+                continue;
+            };
+            if !list.iter().any(|v| v.as_str().is_some_and(|s| self.groups.contains_key(s))) {
+                continue;
+            }
+            let old = std::mem::take(list);
+            for v in old {
+                let name = v.as_str().map(str::to_owned);
+                match name.as_deref().and_then(|s| self.group_len(s)) {
+                    Some(n) => {
+                        let name = name.unwrap_or_default();
+                        list.extend((0..n).map(|k| json!(format!("{name}.{k}"))));
+                    }
+                    None => list.push(v),
+                }
+            }
+        }
     }
     /// Defer restyling until geometry and incoming links have been checked.
     pub(super) fn record_geometry_kept(&mut self, original: &CadDocument) {
@@ -416,6 +510,10 @@ impl Batch {
         } else {
             None
         };
+        if kind == "center_mark" {
+            super::center_mark::resolve(doc, self, &mut raw)
+                .map_err(|e| e.message().to_owned())?;
+        }
         let snaps = snap::points(doc, self, &mut raw)?;
         let item: Item = serde_json::from_value(raw).map_err(|e| e.to_string())?;
         let weight = match &item.shape {
@@ -450,8 +548,14 @@ impl Batch {
             }
             _ => document::weight(&item),
         };
-        self.reserve(1, weight)?;
-        let h = entities::add_item(doc, item, self.space, self.next_dim)?;
+        // The limits count objects, and a center mark is two or six lines. Reserve
+        // what it adds, so a mark near the limit is not refused for lines it never draws.
+        let planned = super::center_mark::object_count(doc, &item).map_err(|e| e.message().to_owned())?;
+        self.reserve(planned, weight)?;
+        let added = super::center_mark::add_items(doc, item, self.space, self.next_dim)
+            .map_err(|e| e.message().to_owned())?;
+        self.give_back(planned.saturating_sub(added.len()), weight);
+        let h = *added.first().ok_or("nothing was added")?;
         if !snaps.is_empty() {
             self.snaps.insert(h, snaps);
         }
@@ -459,10 +563,19 @@ impl Batch {
             self.chains.insert(axis, h);
             self.indexed.insert(i, h);
         }
-        if let Some(name) = &id {
-            self.bind(name, h)?;
+        // Every object of a center mark is named, so each one can be edited or deleted.
+        let names: Vec<Option<String>> = match &id {
+            Some(name) => self
+                .bind_all(name, &added)
+                .map_err(|e| e.message().to_owned())?
+                .into_iter()
+                .map(Some)
+                .collect(),
+            None => vec![None; added.len()],
+        };
+        for (&part, name) in added.iter().zip(names) {
+            self.created.push((i, kind.clone(), name, part));
         }
-        self.created.push((i, kind, id, h));
         Ok(h)
     }
 
@@ -498,121 +611,15 @@ impl Batch {
         self.editing = editing;
         let single_edit = editing && ops.len() == 1;
         let mut seen = HashSet::new();
-        let base = self.created.len();
-        for (i, mut raw) in (offset..).zip(ops) {
+        let base = self.next_input_index();
+        for (i, raw) in (offset..).zip(ops) {
             crate::cache_version::check_cancelled()?;
             let checkpoint = self.lineage.len();
-            let run = || -> Result<Value, String> {
-                if editing
-                    && raw
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .and_then(|s| handle(s).ok())
-                        .is_some_and(|h| doc.get_entity(h).is_some())
-                {
-                    return Err("id shadows an existing handle".into());
-                }
-                self.space = layout_space::of_operation(doc, self, &mut raw, editing)?;
-                if raw["op"] == "add" {
-                    raw.as_object_mut().ok_or("expected object")?.remove("op");
-                    let id = raw.get("id").cloned();
-                    let h = self.add(doc, raw, base + i)?;
-                    self.record_lineage(Op::Add, &[], &[h]);
-                    return Ok(json!({"op":"add","handle_hex":hex(h),"id":id}));
-                }
-                if raw["op"] == "draw_order" {
-                    return super::draw_order::apply(doc, self, raw);
-                }
-                super::field_aliases::normalize(&mut raw);
-                let id = take_id(&mut raw)?;
-                let snaps = snap::points(doc, self, &mut raw)?;
-                self.resolve_handle(&mut raw)?;
-                let (mut change, outputs, existing) =
-                    if matches!(raw["on_association"].as_str(), Some("rebind" | "reconnect" | "repair" | "merge_hatches")) {
-                        let result = super::relink::adjust(doc, self, raw, single_edit)?;
-                        for &h in &self.reconnected {
-                            *self.touch_counts.entry(h).or_insert(0) += 1;
-                        }
-                        result
-                    } else if matches!(raw["op"].as_str(), Some("bind_parameter" | "set_parameter")) {
-                        let before_mod = self.modified.clone();
-                        let (receipt, h) = super::parameters::apply(doc, self, raw)?;
-                        self.record_non_similarity_touches(&before_mod, &[h]);
-                        (receipt, vec![h], 1)
-                    } else if matches!(raw["op"].as_str(), Some("rename_block" | "blockify")) {
-                        super::block_ops::apply(doc, self, raw)
-                            .map_err(|e| e.message().to_owned())?
-                    } else if raw["op"].as_str() == Some("stretch") {
-                        super::stretch::apply(doc, self, raw)
-                            .map_err(|e| e.message().to_owned())?
-                    } else if raw["op"].as_str() == Some("explode") {
-                        super::explode::apply(doc, self, raw)
-                            .map_err(|e| e.message().to_owned())?
-                    } else if matches!(
-                        raw["op"].as_str(),
-                        Some(
-                            "set"
-                                | "stretch_rect_edge"
-                                | "offset"
-                                | "trim"
-                                | "extend"
-                                | "join"
-                                | "break"
-                                | "fillet"
-                                | "chamfer"
-                                | "mirror"
-                                | "array"
-                        )
-                    ) {
-                        let before_mod = self.modified.clone();
-                        let done = derive::apply(doc, self, raw, single_edit)?;
-                        // A linked hatch has to follow a move, but not a new color or layer.
-                        if !done.appearance_only {
-                            self.record_non_similarity_touches(&before_mod, &done.handles);
-                        }
-                        (done.receipt, done.handles, done.existing)
-                    } else {
-                        self.apply_transform_op(doc, raw, &mut seen, single_edit)?
-                    };
-                if let Some(id) = &id {
-                    if outputs.is_empty() {
-                        return Err("cannot name a deleted object".into());
-                    }
-                    for (n, h) in outputs.iter().enumerate() {
-                        let name = if outputs.len() == 1 {
-                            id.clone()
-                        } else {
-                            format!("{id}.{n}")
-                        };
-                        self.bind(&name, *h)?;
-                    }
-                    change["id"] = json!(id);
-                }
-                // Retained handles come first. Never report an in-place edit as a creation.
-                for (n, &h) in outputs.iter().enumerate().skip(existing) {
-                    let kind = doc
-                        .get_entity(h)
-                        .ok_or("missing command result")?
-                        .as_entity()
-                        .entity_type()
-                        .to_ascii_lowercase();
-                    let name = id.as_ref().map(|s| {
-                        if outputs.len() == 1 {
-                            s.clone()
-                        } else {
-                            format!("{s}.{n}")
-                        }
-                    });
-                    self.created.push((base + i, kind, name, h));
-                }
-                if !snaps.is_empty() {
-                    change["snaps"] = Value::Array(snaps)
-                }
-                Ok(change)
-            };
-            let change = run().map_err(|e| {
+            let mut ctx = dispatch::OpContext { index: base + i, editing, single_edit, seen: &mut seen };
+            let result = self.apply_op(doc, raw, &mut ctx);
+            let change = result.map_err(|e| {
                 self.lineage.truncate(checkpoint);
-                format!("InvalidArgs: operations[{i}]: {e}")
+                format!("InvalidArgs: operations[{i}]: {}", e.message())
             })?;
             self.targets.check(i, &self.lineage[checkpoint..])?;
             if crate::cad_trace::is_enabled() { self.trace_ends.push(self.lineage.len()); }
@@ -626,47 +633,6 @@ impl Batch {
         super::parameters::check(doc)
             .map_err(|e| format!("InvalidArgs: parameter validation: {e}"))?;
         Ok(())
-    }
-
-    fn apply_transform_op(
-        &mut self,
-        doc: &mut CadDocument,
-        raw: Value,
-        seen: &mut HashSet<Handle>,
-        single_edit: bool,
-    ) -> Result<(Value, Vec<Handle>, usize), String> {
-        let op: Operation = serde_json::from_value(raw).map_err(|e| e.to_string())?;
-        let action = Change::resolve(doc, op, seen)?;
-        if action.detach_target().is_some() && !single_edit {
-            return Err("detach requires a single delete or move operation".into());
-        }
-        if let Some(h) = action.deletion() {
-            super::leaders::unlink(doc, self, h);
-        }
-        if let Some(h) = action.modifies_original() {
-            self.modified.insert(h);
-            *self.touch_counts.entry(h).or_insert(0) += 1;
-            if let Some(sim) = action.similarity() {
-                self.similarities.insert(h, sim);
-            } else {
-                self.similarities.remove(&h);
-            }
-        }
-        let (result, outcome) = action.apply(doc)?;
-        let (outputs, existing) = match outcome {
-            Outcome::InPlace(h) => (vec![h], 1),
-            Outcome::Copied { source, new } => {
-                self.record_lineage(Op::Copy, &[source], &[new]);
-                (vec![new], 0)
-            }
-            Outcome::Deleted(h) => {
-                self.deleted.insert(h);
-                self.record_lineage(Op::Delete, &[h], &[]);
-                (vec![], 0)
-            }
-        };
-        self.actions.push(action);
-        Ok((result, outputs, existing))
     }
 }
 
@@ -832,4 +798,162 @@ mod tests {
             assert!(err.contains("requires the same transform on all 2 boundary handles"), "{err}");
         }
     }
+
+    fn mark(id: &str, center: [f64; 2], radius: f64, size: f64) -> Value {
+        json!({"op": "add", "id": id, "type": "center_mark", "layer": "0",
+            "center": center, "radius": radius, "size": size})
+    }
+
+    fn lines(doc: &CadDocument) -> Vec<[f64; 4]> {
+        doc.entities()
+            .filter_map(|e| match e {
+                EntityType::Line(l) => Some([l.start.x, l.start.y, l.end.x, l.end.y]),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn line(id: &str) -> Value {
+        json!({"op": "add", "id": id, "type": "line", "layer": "0", "from": [0, 0], "to": [1, 0]})
+    }
+
+    #[test]
+    fn a_center_mark_id_names_the_mark_and_each_of_its_lines() {
+        let (doc, batch) = run(&[
+            mark("cm", [0., 0.], 10., -1.),
+            mark("small", [50., 0.], 10., 1.),
+            // No room for center lines when the radius is not larger than the mark.
+            mark("tight", [100., 0.], 10., -10.),
+        ])
+        .unwrap();
+        let parts: Vec<Handle> = (0..6).map(|n| batch.reference(&format!("cm.{n}")).unwrap()).collect();
+        assert_eq!(parts.iter().collect::<HashSet<_>>().len(), 6);
+        assert!(parts.iter().all(|h| matches!(doc.get_entity(*h), Some(EntityType::Line(_)))));
+        assert_eq!(batch.references("cm").unwrap(), parts);
+        assert_eq!(batch.references("cm.4").unwrap(), [parts[4]]);
+        assert_eq!(batch.references("small").unwrap().len(), 2);
+        assert_eq!(batch.references("tight").unwrap().len(), 2);
+        for (key, message) in [
+            ("cm", "cm names 6 objects; use cm.0 to cm.5"),
+            ("small", "small names 2 objects; use small.0 to small.1"),
+            ("cm.6", "unknown or forward reference cm.6"),
+            ("tight.2", "unknown or forward reference tight.2"),
+        ] {
+            let err = batch.reference(key).unwrap_err();
+            assert!(err.contains(message), "{key}: {err}");
+        }
+        // The receipt and the list of new objects give every line and its name.
+        let receipt = &batch.changes[0];
+        assert_eq!(receipt["handle_hex"], json!(hex(parts[0])));
+        assert_eq!(receipt["id"], "cm");
+        assert_eq!(receipt["handles"], json!(parts.iter().map(|h| hex(*h)).collect::<Vec<_>>()));
+        assert_eq!(receipt["ids"], json!((0..6).map(|n| format!("cm.{n}")).collect::<Vec<_>>()));
+        let rows = batch.entities(&doc);
+        let ids: Vec<&str> = rows.as_array().unwrap().iter().filter_map(|r| r["id"].as_str()).collect();
+        let expected = ["cm.0", "cm.1", "cm.2", "cm.3", "cm.4", "cm.5", "small.0", "small.1", "tight.0", "tight.1"];
+        assert_eq!(ids, expected);
+        assert_eq!(batch.lineage.len(), 10, "one add per line");
+
+        // One object, or a mark with no id, keeps the plain receipt.
+        let (_, plain) = run(&[line("wall"), json!({"op": "add", "type": "center_mark", "layer": "0", "center": [0, 0], "size": 1})])
+            .unwrap();
+        let wall = hex(plain.reference("wall").unwrap());
+        assert_eq!(plain.changes[0], json!({"op": "add", "handle_hex": wall, "id": "wall"}));
+        assert!(plain.changes[1].get("ids").is_none(), "{}", plain.changes[1]);
+        assert_eq!(plain.changes[1]["handles"].as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn an_operation_on_a_center_mark_reaches_every_line() {
+        let original = lines(&run(&[mark("cm", [0., 0.], 10., -1.)]).unwrap().0);
+        assert_eq!(original.len(), 6);
+        let (doc, batch) = run(&[
+            mark("cm", [0., 0.], 10., -1.),
+            json!({"op": "copy", "id": "up", "ref": "cm", "etype": "LINE", "delta": [0, 100]}),
+            shift("up", "LINE", 5.),
+        ])
+        .unwrap();
+        let now = lines(&doc);
+        assert_eq!(now.len(), 12, "{now:?}");
+        let moved = original.iter().map(|[a, b, c, d]| [a + 5., b + 100., c + 5., d + 100.]);
+        for l in original.iter().copied().chain(moved) {
+            assert!(now.contains(&l), "{l:?} in {now:?}");
+        }
+        // The copy of a group is a group, named member by member.
+        assert_eq!(batch.references("up").unwrap().len(), 6);
+        assert_eq!(batch.changes[1]["id"], "up");
+        assert_eq!(batch.changes[1]["ref"], "cm");
+        assert_eq!(batch.changes[1]["parts"].as_array().map(Vec::len), Some(6));
+        assert_eq!(batch.changes[2]["parts"].as_array().map(Vec::len), Some(6));
+
+        // One member is one line.
+        let (doc, _) = run(&[mark("cm", [0., 0.], 10., -1.), json!({"op": "delete", "ref": "cm.0", "etype": "LINE"})])
+            .unwrap();
+        let now = lines(&doc);
+        assert_eq!(now.len(), 5, "{now:?}");
+        assert!(!now.contains(&[-1., 0., 1., 0.]), "{now:?}");
+
+        // Deleting the group deletes every line, with one lineage event each.
+        let (doc, batch) = run(&[mark("cm", [0., 0.], 10., -1.), json!({"op": "delete", "ref": "cm", "etype": "LINE"})])
+            .unwrap();
+        assert!(lines(&doc).is_empty());
+        let events = serde_json::to_value(&batch.lineage).unwrap();
+        let deletes = events.as_array().unwrap().iter().filter(|e| e["op"] == "delete").count();
+        assert_eq!(deletes, 6);
+
+        // A list of references takes the whole group.
+        let (doc, _) = run(&[
+            mark("cm", [0., 0.], 10., 1.),
+            json!({"op": "mirror", "refs": ["cm"], "axis": [[20, 0], [20, 1]], "keep_source": false}),
+        ])
+        .unwrap();
+        let mut ends: Vec<[f64; 4]> = lines(&doc);
+        ends.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(ends.len(), 2);
+        assert!(ends.iter().flatten().step_by(2).all(|x| (39.0..=41.0).contains(x)), "{ends:?}");
+    }
+
+    #[test]
+    fn a_center_mark_id_is_one_name_and_one_target_is_refused() {
+        for (ops, message) in [
+            (vec![mark("cm", [0., 0.], 10., -1.), line("cm")], "duplicate id cm"),
+            (vec![mark("cm", [0., 0.], 10., -1.), line("cm.3")], "duplicate id cm.3"),
+            (vec![line("cm.1"), mark("cm", [0., 0.], 10., -1.)], "duplicate id cm.1"),
+            (vec![line("cm"), mark("cm", [0., 0.], 10., 1.)], "duplicate id cm"),
+            (vec![mark("cm", [0., 0.], 10., 1.), mark("cm", [9., 0.], 10., 1.)], "duplicate id cm"),
+            (
+                vec![mark("cm", [0., 0.], 10., -1.), json!({"op": "add", "type": "center_mark", "layer": "0", "of": "cm", "size": 1})],
+                "cm names 6 objects",
+            ),
+            (
+                vec![
+                    mark("cm", [0., 0.], 10., -1.),
+                    mark("cm2", [0., 0.], 10., 1.),
+                    json!({"op": "copy", "id": "cm2", "ref": "cm", "etype": "LINE", "delta": [0, 1]}),
+                ],
+                "duplicate id cm2",
+            ),
+            (
+                vec![mark("cm", [0., 0.], 10., -1.), json!({"op": "delete", "id": "gone", "ref": "cm", "etype": "LINE"})],
+                "cannot name a deleted object",
+            ),
+        ] {
+            let err = run(&ops).err().unwrap_or_else(|| panic!("accepted: {ops:?}"));
+            assert!(err.contains(message), "{message}: {err}");
+        }
+    }
+
+    /// A receipt names an `id` only when a later operation can use it.
+    #[test]
+    fn a_group_receipt_names_only_a_bound_id() {
+        let mark = json!({"op":"add","id":"m","type":"center_mark","center":[0,0],"radius":10,"size":2});
+        let array = json!({"op":"array","id":"row","ref":"m","rows":1,"cols":3,"spacing":[50,0]});
+        let copy = json!({"op":"copy","id":"twin","ref":"m","etype":"LINE","delta":[0,50]});
+        let (_, batch) = run(&[mark, array, copy]).unwrap();
+        for (at, id, bound) in [(1, "row", false), (2, "twin", true)] {
+            assert_eq!(batch.references(id).is_ok(), bound, "{id}");
+            assert_eq!(batch.changes[at]["id"].is_string(), bound, "{:?}", batch.changes[at]);
+        }
+    }
 }
+

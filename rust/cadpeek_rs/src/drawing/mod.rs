@@ -1,6 +1,7 @@
 //! Model-space drawing commands shared by CLI, MCP and PyO3.
 mod associative;
 mod attributes;
+pub(crate) use attributes::{created_mirror_text, created_text, derived_attribute, CreatedText};
 mod batch;
 mod blocked;
 mod block_ops;
@@ -9,7 +10,10 @@ mod curves;
 mod dependencies;
 mod derive;
 mod dimensions;
+mod center_mark;
+mod dim_jog;
 mod dim_links;
+mod dim_modes;
 pub(crate) mod geometry;
 mod hatch_loop;
 mod document;
@@ -17,6 +21,8 @@ mod draw_order;
 mod dyn_block_eval;
 pub(crate) mod edit_lossy;
 mod entities;
+#[cfg(feature = "agent-compiler")]
+pub(crate) use entities::escape_mtext_literal;
 pub(crate) use entities::{valid_name, MTEXT_ATTACH};
 mod erase;
 mod evidence;
@@ -48,15 +54,20 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{io::Read, path::Path};
 pub use suggestions::suggest_links;
+pub use lineage::area::{export_net_drawing, replay_areas, pdf::export_evidence_pdf};
 pub use dependencies::dependencies;
-pub(crate) use curves::accepts_hatch_boundary;
-pub(crate) use properties::accepts_hatch_gradient;
+pub(crate) use curves::{accepts_hatch_boundary, check_hatch_boundary};
+pub(crate) use entities::accepts_table_grid;
+pub(crate) use properties::{accepts_hatch_style, check_lineweight, check_text};
 pub(crate) use parameters::APP as PARAM_APP;
 pub use transaction::{create_blank_web_drawing, edit, edit_and_warm_cache_typed};
 
 /// Shared cap on model + operation + block-definition entities when creating or exporting a drawing.
 /// Nested block expansion remains independently bounded by `Batch::budget` (500,000) and `MAX_BLOCK_DEPTH`.
 pub(crate) const MAX_DRAWING_ENTITIES: usize = 120_000;
+
+/// Maximum number of cells accepted by a single drawing table.
+pub(crate) const MAX_TABLE_CELLS: usize = 4096;
 
 pub fn create_from_file(input: &str, out: &str) -> Result<Value, String> {
     create_from_file_with_version_typed(input, out, None).map_err(String::from)
@@ -205,6 +216,15 @@ pub fn create_with_version_typed(
     out: &str,
     dwg_version: Option<&str>,
 ) -> Result<Value, crate::CadError> {
+    create_verified(spec, out, dwg_version, |_, _| Ok(()))
+}
+
+fn create_verified(
+    spec: &Value,
+    out: &str,
+    dwg_version: Option<&str>,
+    attach: impl FnOnce(&mut acadrust::CadDocument, &batch::Batch) -> Result<(), crate::CadError>,
+) -> Result<Value, crate::CadError> {
     let (target, format) = new_target(out).map_err(crate::CadError::from)?;
     let mut drawing = Drawing::deserialize(spec).map_err(|e| {
         let detail = locate_spec_error(spec).unwrap_or_else(|| format!("drawing: {e}"));
@@ -225,6 +245,7 @@ pub fn create_with_version_typed(
     });
     let (mut doc, mut batch) = build(drawing).map_err(crate::CadError::invalid_args)?;
     lineage::created(&mut doc, &mut batch)?;
+    attach(&mut doc, &batch)?;
     let published = publish_created(target, &format, &doc, &batch)?;
     result["version"] = json!(document::format_dwg_version(doc.version));
     result["readback_verified"] = json!(true);

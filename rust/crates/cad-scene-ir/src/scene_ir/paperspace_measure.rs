@@ -110,7 +110,7 @@ pub(super) fn prepare_model_region_contours(
         gap_tol,
         include_occluded,
     } = *opts;
-    let input_degraded = collect_scene_input_degradations(model_scene);
+    let input_degraded = collect_view_input_degradations(model_scene, frozen_layers);
     if !input_degraded.is_empty() {
         return PreparedModelRegionContours {
             contours: Vec::new(),
@@ -325,6 +325,16 @@ pub(super) fn disjoint_area_floor(nodes: &[&ContourNode]) -> f64 {
 }
 
 pub(super) fn compute_level_overlay_steps(nodes: &[&ContourNode]) -> OverlaySampling {
+    overlay_plan(nodes, false)
+}
+
+/// The complete same-depth union is at least as large as its largest input.
+/// This lower bound does not hold after clipping to a viewport.
+pub(super) fn union_overlay_steps(nodes: &[&ContourNode]) -> OverlaySampling {
+    overlay_plan(nodes, true)
+}
+
+fn overlay_plan(nodes: &[&ContourNode], whole_union: bool) -> OverlaySampling {
     let max_area = nodes.iter().map(|n| n.area).fold(0.0, f64::max);
     let conic_area: f64 = nodes
         .iter()
@@ -358,9 +368,20 @@ pub(super) fn compute_level_overlay_steps(nodes: &[&ContourNode]) -> OverlaySamp
     // The area lost to n chords is bounded by |det| * angle^3 / (12 n^2).
     // Allocate n proportional to the cube root of that coefficient, retaining
     // the same total area tolerance even for short arcs on very large circles.
-    if count > MAX_OVERLAY_CONIC_POINTS && max_area > 0.0 && weight.is_finite() && weight > 0.0 {
-        let area_floor = disjoint_area_floor(nodes).max(max_area);
+    let oversized = count > MAX_OVERLAY_CONIC_POINTS;
+    if (oversized || whole_union) && max_area.is_finite() && max_area > 0.0
+        && weight.is_finite() && weight > 0.0
+    {
+        // Two overlapping inputs cannot improve on the largest area.
+        let area_floor = if oversized || nodes.len() > 2 {
+            disjoint_area_floor(nodes).max(max_area)
+        } else {
+            max_area
+        };
         let factor = (weight / (12.0 * AREA_REL_ERROR * area_floor)).sqrt();
+        if !factor.is_finite() || factor <= 0. {
+            return plan;
+        }
         plan.weighted = Some(factor);
         plan.estimated = plan.total_samples(nodes);
         if plan.estimated > MAX_OVERLAY_CONIC_POINTS {
@@ -374,7 +395,8 @@ pub(super) fn compute_level_overlay_steps(nodes: &[&ContourNode]) -> OverlaySamp
                         }).take(4).collect::<Vec<_>>())))).collect::<Vec<_>>());
         }
         crate::cad_trace!("area.adaptive_sampling", "nodes" => nodes.len(),
-            "uniform_points" => count, "weighted_points" => weight * factor);
+            "uniform_points" => count, "weighted_points" => plan.estimated,
+            "area_floor" => area_floor, "conic_allowance" => area_floor * AREA_REL_ERROR);
     }
     plan
 }
@@ -840,7 +862,9 @@ fn resolve_model_scene_for_ps(
     doc: &CadDocument,
     scene_ps: &NormalizedScene,
 ) -> Result<Arc<NormalizedScene>, CadError> {
-    if let Some(sc) = try_cached_model_scene(doc, scene_ps) {
+    let model = crate::model_layout_name(doc)
+        .ok_or_else(|| CadError::invalid_args("Missing model space layout"))?;
+    if let Some(sc) = try_cached_model_scene(doc, scene_ps, &model) {
         return Ok(sc);
     }
     let parent_path_opt = (!scene_ps.path.is_empty()).then(|| Path::new(scene_ps.path.as_str()));
@@ -851,23 +875,30 @@ fn resolve_model_scene_for_ps(
         build_scene_with_references(
             doc,
             parent_path_opt,
-            "Model",
+            &model,
             false,
-            &default_shx_dirs(),
+            &[],
             &model_xrefs,
         )
         .map_err(|e| CadError::from_message(&e))?,
     ))
 }
 
-fn try_cached_model_scene(doc: &CadDocument, scene_ps: &NormalizedScene) -> Option<Arc<NormalizedScene>> {
+fn try_cached_model_scene(
+    doc: &CadDocument, scene_ps: &NormalizedScene, model: &str,
+) -> Option<Arc<NormalizedScene>> {
     if scene_ps.path.is_empty() || doc.block_records.iter().any(crate::fidelity_ext::is_xref_block) {
         return None;
     }
-    if !Path::new(&scene_ps.path).is_file() {
+    // A single-page PDF snapshot has an empty Model placeholder. Never cache it
+    // as the first page when measuring independent sheets in the same process.
+    let path = Path::new(&scene_ps.path);
+    if !path.is_file() || (path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        && doc.model_space_entities().next().is_none())
+    {
         return None;
     }
-    load_or_build_scene_with_rotate(&scene_ps.path, "Model", false).ok()
+    load_or_build_scene_with_rotate(&scene_ps.path, model, false).ok()
 }
 
 struct VpCullInput<'a> {
@@ -1005,7 +1036,7 @@ pub fn paperspace_measure_with_opts(
     };
     let area_scale = s_mult * s_mult;
     let paper_units = resolve_space_units(doc, raw_layout);
-    let model_units = resolve_space_units(doc, "Model");
+    let model_units = resolve_drawing_units(doc);
 
     // Locate layout entities & collect viewport clip-boundary handles so clip definitions don't pollute `paper`.
     let layer_states = crate::build_layer_states(doc);
@@ -1091,12 +1122,7 @@ pub fn paperspace_measure_with_opts(
         model_scene.unit_note_texts(include_occluded),
         false,
     );
-    let model_scene_evidence = crate::scale_consensus::SceneScaleEvidence::extract(
-        &model_scene.entities,
-        None,
-        include_occluded,
-        false,
-    );
+    let model_scene_evidence = model_scene.host_scale_evidence(None, include_occluded);
     let (model_to_m, _cal_scale, model_scale_source, model_m2_reason, _emit_warn) =
         crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             explicit_to_m,
@@ -1425,13 +1451,10 @@ pub fn paperspace_measure_with_opts(
         _ => None,
     };
     let mut combined_degraded_reasons = std::mem::take(&mut paper_summary.degraded_reasons);
-    for vp in &viewport_entries {
-        for r in &vp.degraded_reasons {
-            if !combined_degraded_reasons.contains(r) {
-                combined_degraded_reasons.push(r.clone());
-            }
-        }
-    }
+    merge_viewport_reasons(
+        &mut combined_degraded_reasons,
+        viewport_entries.iter().map(|vp| vp.degraded_reasons.as_slice()),
+    );
     if any_vp_noding_degraded
         && !combined_degraded_reasons
             .iter()
@@ -1557,9 +1580,8 @@ pub fn extract_closed_loops_with_opts(
         let layer_states = crate::build_layer_states(doc);
         crate::resolve_measure_layout_with_reason(doc, layout, &layer_states)?
     };
-    let is_paperspace = !effective_layout.eq_ignore_ascii_case("Model");
     let scene = load_scene_snapshot(path, &effective_layout, auto_rotate, Some((&cached_doc, version)))?;
-    let mut res = if is_paperspace {
+    let mut res = if !scene.is_model_space {
         let (bd, native) = paperspace_measure_with_opts(
             &cached_doc.doc,
             &effective_layout,
@@ -1772,11 +1794,11 @@ fn collect_layout_viewports(
     canon_layers: &HashMap<String, String>,
     raw_layout: &str,
 ) -> Result<Vec<PaperViewportDescriptor>, crate::CadError> {
-    if raw_layout.eq_ignore_ascii_case("Model") {
+    let (_, block, raw_ents, _) =
+        crate::resolve_active_layout(doc, raw_layout, layer_states).map_err(crate::CadError::runtime)?;
+    if Some(block) == crate::model_block_handle(doc) {
         return Ok(Vec::new());
     }
-    let (_, _, raw_ents, _) =
-        crate::resolve_active_layout(doc, raw_layout, layer_states).map_err(crate::CadError::runtime)?;
     let mut out = Vec::new();
     for e in raw_ents {
         let EntityType::Viewport(vp_box) = e else {
@@ -1844,16 +1866,15 @@ pub fn extract_paperspace_viewports(
     let layer_states = crate::build_layer_states(doc);
     let canon_layers = build_layer_canon_map(doc);
     if layout.eq_ignore_ascii_case("all") {
-        let (_, _, _, summaries) =
-            crate::resolve_active_layout(doc, "Model", &layer_states).map_err(crate::CadError::runtime)?;
+        let model = crate::model_block_handle(doc);
         let mut all = Vec::new();
-        for s in summaries {
-            if !s.name.eq_ignore_ascii_case("Model") {
+        for (raw_name, block) in crate::collect_layouts(doc) {
+            if Some(block) != model {
                 all.extend(collect_layout_viewports(
                     doc,
                     &layer_states,
                     &canon_layers,
-                    &s.name,
+                    &raw_name,
                 )?);
             }
         }
@@ -1862,6 +1883,60 @@ pub fn extract_paperspace_viewports(
     let (active_layout, _, _, _) =
         crate::resolve_active_layout(doc, layout, &layer_states).map_err(crate::CadError::runtime)?;
     collect_layout_viewports(doc, &layer_states, &canon_layers, &active_layout)
+}
+
+/// Name of a counted reason such as `unresolved_block_refs` in `unresolved_block_refs(2)`.
+fn counted_reason_name(reason: &str) -> Option<&str> {
+    let (name, rest) = reason.split_once('(')?;
+    let count = rest.strip_suffix(')')?;
+    (!name.is_empty() && !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(name)
+}
+
+/// Fold every viewport's reasons into the layout's reasons.
+///
+/// The paper scene walks the ModelSpace once per viewport, so its counted reasons
+/// (`unresolved_block_refs(N)`, `missing_xrefs(N)`, `block_cycle_refs(N)`, ...) already total
+/// every viewport. A viewport's model region does not walk on its own: its input reasons come
+/// from the single ModelSpace scene shared by every viewport (`prepare_model_region_contours`
+/// via `collect_view_input_degradations`), so each viewport repeats that one walk's count, less
+/// what it freezes. Adding it beside the layout's total would publish two different counts for
+/// one cause, so the layout's count wins. A counted kind the layout lacks (the paper walk never
+/// reached it) is published once with the largest viewport count at the position it first
+/// appeared; summing would multiply the one ModelSpace walk by the viewport count. Every other
+/// reason is added once.
+fn merge_viewport_reasons<'a>(
+    layout: &mut Vec<String>,
+    viewports: impl IntoIterator<Item = &'a [String]>,
+) {
+    let layout_kinds: std::collections::HashSet<String> = layout
+        .iter()
+        .filter_map(|r| counted_reason_name(r).map(str::to_owned))
+        .collect();
+    // Viewport-only counted kind -> (index in `layout`, largest viewport count).
+    let mut largest: std::collections::HashMap<String, (usize, usize)> = Default::default();
+    for reason in viewports.into_iter().flatten() {
+        match counted_reason_name(reason) {
+            Some(name) if layout_kinds.contains(name) => {}
+            Some(name) => {
+                // `counted_reason_name` admits only ASCII digits, so a failed parse is overflow.
+                let count = reason[name.len() + 1..reason.len() - 1]
+                    .parse::<usize>()
+                    .unwrap_or(usize::MAX);
+                if let Some((_, max)) = largest.get_mut(name) {
+                    *max = (*max).max(count);
+                } else {
+                    largest.insert(name.to_owned(), (layout.len(), count));
+                    layout.push(String::new());
+                }
+            }
+            None if layout.contains(reason) => {}
+            None => layout.push(reason.clone()),
+        }
+    }
+    for (name, (index, max)) in largest {
+        layout[index] = format!("{name}({max})");
+    }
 }
 
 #[cfg(test)]
@@ -1883,6 +1958,108 @@ mod tests {
         doc.add_entity(EntityType::LwPolyline(p)).unwrap();
     }
 
+    #[test]
+    fn counted_reason_name_accepts_only_whole_decimal_counts() {
+        assert_eq!(counted_reason_name("unresolved_block_refs(2)"), Some("unresolved_block_refs"));
+        assert_eq!(counted_reason_name("missing_xrefs(0)"), Some("missing_xrefs"));
+        assert_eq!(
+            counted_reason_name(&format!("block_cycle_refs({})", usize::MAX)),
+            Some("block_cycle_refs"),
+        );
+        for raw in [
+            "unresolved_block_refs",
+            "unresolved_block_refs()",
+            "unresolved_block_refs(-1)",
+            "unresolved_block_refs(2",
+            "unresolved_block_refs(2) ",
+            "(2)",
+            "ctb_unreadable(a.ctb: 404)",
+            "unresolved_block_refs(1e3)",
+            "viewport_model_loops_incomplete",
+        ] {
+            assert_eq!(counted_reason_name(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn viewport_reasons_keep_the_layout_count_of_each_counted_kind() {
+        let mut layout = vec!["unresolved_block_refs(2)".to_string(), "missing_xrefs(4)".to_string()];
+        let first = [
+            "unresolved_block_refs(1)".to_string(),
+            "missing_xrefs(2)".to_string(),
+            "block_cycle_refs(1)".to_string(),
+            "unresolved_curve_containment".to_string(),
+        ];
+        let third = ["block_cycle_refs(3)".to_string()];
+        merge_viewport_reasons(&mut layout, [&first[..], &first[..], &third[..]]);
+        // The layout's counted kinds keep its own totals; a kind only the viewports report takes
+        // the largest viewport count (max(1, 1, 3)), never the first one and never a sum.
+        assert_eq!(
+            layout,
+            [
+                "unresolved_block_refs(2)",
+                "missing_xrefs(4)",
+                "block_cycle_refs(3)",
+                "unresolved_curve_containment",
+            ],
+        );
+
+        // Nothing from the paper scene: a single viewport's reasons are published once as-is.
+        let mut empty = Vec::new();
+        merge_viewport_reasons(&mut empty, [&first[..], &[][..]]);
+        assert_eq!(empty, first);
+
+        // No viewports at all leaves the layout untouched.
+        let mut untouched = vec!["unresolved_block_refs(2)".to_string()];
+        merge_viewport_reasons(&mut untouched, std::iter::empty::<&[String]>());
+        assert_eq!(untouched, ["unresolved_block_refs(2)"]);
+    }
+
+    #[test]
+    fn viewport_only_counted_kinds_are_never_multiplied_by_the_viewport_count() {
+        // Every viewport repeats the one ModelSpace walk's reasons: N identical copies publish
+        // the count once, exactly as when there is a single viewport.
+        let shared = ["unresolved_block_refs(1)".to_string(), "missing_xrefs(2)".to_string()];
+        for n in [1, 2, 5] {
+            let mut layout = Vec::new();
+            merge_viewport_reasons(&mut layout, std::iter::repeat(&shared[..]).take(n));
+            assert_eq!(layout, shared, "{n} viewports");
+        }
+
+        // Two different viewport-only kinds interleaved with plain reasons keep first-seen order.
+        let mut layout = vec!["unresolved_curve_containment".to_string()];
+        merge_viewport_reasons(
+            &mut layout,
+            [
+                &["missing_xrefs(2)".to_string(), "unresolved_curve_containment".to_string()][..],
+                &["block_cycle_refs(1)".to_string(), "missing_xrefs(3)".to_string()][..],
+                &["conic_overlay_point_budget".to_string(), "block_cycle_refs(4)".to_string()][..],
+            ],
+        );
+        assert_eq!(
+            layout,
+            [
+                "unresolved_curve_containment",
+                "missing_xrefs(3)",
+                "block_cycle_refs(4)",
+                "conic_overlay_point_budget",
+            ],
+        );
+
+        // The largest count wins at the extremes, and an over-long digit run counts as usize::MAX.
+        let mut huge = Vec::new();
+        let max = format!("missing_xrefs({})", usize::MAX);
+        merge_viewport_reasons(
+            &mut huge,
+            [
+                &[max.clone()][..],
+                &["missing_xrefs(7)".to_string()][..],
+                &["block_cycle_refs(99999999999999999999999999)".to_string()][..],
+            ],
+        );
+        assert_eq!(huge, [max, format!("block_cycle_refs({})", usize::MAX)]);
+    }
+
     fn ensure_layer(doc: &mut CadDocument, name: &str) -> acadrust::Handle {
         if let Some(l) = doc.layers.get(name) {
             return l.handle;
@@ -1892,6 +2069,199 @@ mod tests {
         let h = l.handle;
         doc.layers.add(l).unwrap();
         h
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GhostRef {
+        /// A missing block definition inserted on GHOST.
+        Missing,
+        /// A missing block definition inserted on explicit layer DOORS inside block OUTER, whose
+        /// INSERT sits on GHOST: freezing GHOST skips OUTER and everything in it.
+        NestedMissing,
+        /// An unresolved XREF inserted on GHOST.
+        Xref,
+    }
+
+    /// A 10x10 square on layer 0 plus a dangling reference reached through layer GHOST, seen
+    /// through two viewports over the same model window; `frozen[i]` freezes GHOST in viewport
+    /// `i`. `kind` picks the dangling reference.
+    fn ghost_reference_case(
+        frozen: [bool; 2],
+        kind: GhostRef,
+    ) -> (CadDocument, NormalizedScene, PaperSpaceMeasureBreakdown) {
+        let mut doc = CadDocument::new();
+        let ghost = ensure_layer(&mut doc, "GHOST");
+        add_rect(&mut doc, "0", 0., 0., 10., 10.);
+        if kind == GhostRef::Xref {
+            let mut xr = acadrust::tables::BlockRecord::new("XR");
+            xr.handle = doc.allocate_handle();
+            xr.flags.is_xref = true;
+            doc.block_records.add(xr).unwrap();
+        }
+        if kind == GhostRef::NestedMissing {
+            ensure_layer(&mut doc, "DOORS");
+            let mut inner = acadrust::entities::Insert::new("MISSING", acadrust::Vector3::ZERO);
+            inner.common.layer = "Doors".into();
+            let h = doc.add_entity(EntityType::Insert(inner)).unwrap();
+            // Move the nested INSERT from *Model_Space into OUTER.
+            if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
+                ms.entity_handles.retain(|e| *e != h);
+            }
+            let mut outer = acadrust::tables::BlockRecord::new("OUTER");
+            outer.handle = doc.allocate_handle();
+            outer.entity_handles.push(h);
+            doc.block_records.add(outer).unwrap();
+        }
+        let name = match kind {
+            GhostRef::Missing => "MISSING",
+            GhostRef::NestedMissing => "OUTER",
+            GhostRef::Xref => "XR",
+        };
+        let mut ins = acadrust::entities::Insert::new(name, acadrust::Vector3::new(5., 5., 0.));
+        // The INSERT names the layer in another case than the layer table does.
+        ins.common.layer = "Ghost".into();
+        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        for (i, (id, px)) in [(2, 50.0), (3, 150.0)].into_iter().enumerate() {
+            let mut vp = Viewport::new();
+            vp.id = id;
+            vp.width = 40.;
+            vp.height = 40.;
+            vp.view_height = 40.;
+            vp.center = acadrust::Vector3::new(px, 50., 0.);
+            vp.view_center = acadrust::Vector3::new(5., 5., 0.);
+            if frozen[i] {
+                vp.frozen_layers.push(ghost);
+            }
+            doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1").unwrap();
+        }
+        let paper = build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap();
+        let (bd, _) =
+            paperspace_measure_with_opts(&doc, "Layout1", &paper, &Default::default()).unwrap();
+        (doc, paper, bd)
+    }
+
+    fn reasons_of_kind(reasons: &[String], kind: &str) -> Vec<String> {
+        reasons.iter().filter(|r| counted_reason_name(r) == Some(kind)).cloned().collect()
+    }
+
+    #[test]
+    fn missing_definition_on_a_layer_every_viewport_freezes_is_reported_nowhere() {
+        for kind in [GhostRef::Missing, GhostRef::NestedMissing] {
+            missing_definition_frozen_in_every_viewport(kind);
+        }
+    }
+
+    fn missing_definition_frozen_in_every_viewport(kind: GhostRef) {
+        let (doc, paper, bd) = ghost_reference_case([true, true], kind);
+        // The ModelSpace itself still holds the dangling reference ...
+        let model = resolve_model_scene_for_ps(&doc, &paper).unwrap();
+        assert_eq!(model.unresolved_blocks.count, 1, "{kind:?}");
+        let gates: &[&str] = match kind {
+            GhostRef::NestedMissing => &["doors", "ghost"],
+            _ => &["ghost"],
+        };
+        let key: Vec<String> = gates.iter().map(|g| g.to_string()).collect();
+        assert_eq!(model.unresolved_blocks.gate_layers.get(&key), Some(&1), "{kind:?}");
+        // ... but no viewport reaches it, so stats, viewports and the layout all agree on zero.
+        assert_eq!(paper.unresolved_blocks.count, 0);
+        assert!(reasons_of_kind(&paper.degraded_reasons(), "unresolved_block_refs").is_empty());
+        assert_eq!(bd.viewports.len(), 2);
+        for vp in &bd.viewports {
+            assert!(
+                reasons_of_kind(&vp.degraded_reasons, "unresolved_block_refs").is_empty(),
+                "vp {}: {:?}",
+                vp.id,
+                vp.degraded_reasons
+            );
+            let net = vp.model.total_net_area.expect("frozen reference keeps the area");
+            assert!((net - 100.0).abs() < 1e-9, "vp {} net={net}", vp.id);
+        }
+        assert!(
+            reasons_of_kind(&bd.paper_degraded_reasons, "unresolved_block_refs").is_empty(),
+            "{:?}",
+            bd.paper_degraded_reasons
+        );
+        let union = bd.model_visible_union.total_net_area.expect("union area");
+        assert!((union - 100.0).abs() < 1e-9, "union net={union}");
+    }
+
+    #[test]
+    fn missing_definition_counts_only_in_the_viewports_that_show_its_layer() {
+        for kind in [GhostRef::Missing, GhostRef::NestedMissing] {
+            missing_definition_shown_in_some_viewports(kind);
+        }
+    }
+
+    fn missing_definition_shown_in_some_viewports(kind: GhostRef) {
+        for frozen in [[true, false], [false, true]] {
+            let (_, paper, bd) = ghost_reference_case(frozen, kind);
+            let case = format!("{kind:?} frozen={frozen:?}");
+            // One viewport walk reaches the reference.
+            assert_eq!(paper.unresolved_blocks.count, 1, "{case}");
+            for (vp, hidden) in bd.viewports.iter().zip(frozen) {
+                let refs = reasons_of_kind(&vp.degraded_reasons, "unresolved_block_refs");
+                if hidden {
+                    assert!(refs.is_empty(), "{case} vp {}: {refs:?}", vp.id);
+                    let net = vp.model.total_net_area.expect("hidden reference keeps the area");
+                    assert!((net - 100.0).abs() < 1e-9, "{case} vp {} net={net}", vp.id);
+                } else {
+                    assert_eq!(refs, ["unresolved_block_refs(1)"], "{case} vp {}", vp.id);
+                    assert_eq!(vp.model.total_net_area, None, "{case} vp {}", vp.id);
+                }
+            }
+            assert_eq!(
+                reasons_of_kind(&bd.paper_degraded_reasons, "unresolved_block_refs"),
+                ["unresolved_block_refs(1)"],
+                "{case}"
+            );
+        }
+
+        // Shown in both viewports: each walk counts it once and the layout total is published once.
+        let (_, paper, bd) = ghost_reference_case([false, false], kind);
+        assert_eq!(paper.unresolved_blocks.count, 2);
+        for vp in &bd.viewports {
+            assert_eq!(
+                reasons_of_kind(&vp.degraded_reasons, "unresolved_block_refs"),
+                ["unresolved_block_refs(1)"],
+                "vp {}",
+                vp.id
+            );
+        }
+        assert_eq!(
+            reasons_of_kind(&bd.paper_degraded_reasons, "unresolved_block_refs"),
+            ["unresolved_block_refs(2)"]
+        );
+    }
+
+    #[test]
+    fn viewport_only_missing_xrefs_keep_the_single_model_walk_count() {
+        // The paper walk never reaches the XREF, so only the viewports report it. They repeat
+        // the one ModelSpace walk, so the layout publishes that count once, never twice.
+        let (doc, paper, bd) = ghost_reference_case([true, true], GhostRef::Xref);
+        assert_eq!(paper.missing_xrefs_count, 0);
+        let model = resolve_model_scene_for_ps(&doc, &paper).unwrap();
+        assert!(model.missing_xrefs_count > 0);
+        let expected = [format!("missing_xrefs({})", model.missing_xrefs_count)];
+        for vp in &bd.viewports {
+            let xrefs = reasons_of_kind(&vp.degraded_reasons, "missing_xrefs");
+            assert_eq!(xrefs, expected, "vp {}", vp.id);
+        }
+        assert_eq!(reasons_of_kind(&bd.paper_degraded_reasons, "missing_xrefs"), expected);
+    }
+
+    #[test]
+    fn paper_model_scene_ignores_unused_shx_styles() {
+        let mut doc = CadDocument::new();
+        add_rect(&mut doc, "0", 0., 0., 10., 10.);
+        let mut style = acadrust::tables::TextStyle::new("UNUSED");
+        style.font_file = "unused_model_1077.shx".into();
+        doc.text_styles.add(style).unwrap();
+
+        // No file path forces a fresh model scene for the paper-space measurement.
+        let paper = build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap();
+        let model = resolve_model_scene_for_ps(&doc, &paper).unwrap();
+        assert!(model.missing_shx_fonts.is_empty(), "{:?}", model.missing_shx_fonts);
+        assert!(paper.missing_shx_fonts.is_empty());
     }
 
     #[test]
@@ -1966,6 +2336,44 @@ mod tests {
             let reg = evaluate_clipped_model_region(&unculled, &[clip_model], false);
             assert!((reg.net_area.unwrap() - entry.model.total_net_area.unwrap()).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn paper_named_model_keeps_its_viewport_bound_to_the_model_record() {
+        let mut doc = CadDocument::new();
+        add_rect(&mut doc, "0", 0., 0., 100., 50.);
+        let mut vp = Viewport::new();
+        vp.id = 2;
+        vp.width = 120.;
+        vp.height = 80.;
+        vp.view_height = 80.;
+        vp.view_center = acadrust::Vector3::new(50., 25., 0.);
+        doc.add_paper_space_entity(EntityType::Viewport(Box::new(vp))).unwrap();
+
+        // Simulate a missing reverse link: only LAYOUT identifies its owning record.
+        let model = doc.block_records.get_mut("*Model_Space").unwrap();
+        model.layout = Handle::NULL;
+        for obj in doc.objects.values_mut() {
+            if let acadrust::objects::ObjectType::Layout(layout) = obj {
+                layout.name = if layout.block_record == model.handle { "Modelo" } else { "Model" }.into();
+            }
+        }
+        doc.header.show_model_space = false;
+        let states = crate::build_layer_states(&doc);
+        let (name, reason, active) = crate::resolve_measure_layout_with_reason(&doc, "auto", &states).unwrap();
+        assert_eq!(name, "Modelo");
+        assert_eq!(reason, "measure_defaults_to_model_space");
+        assert_eq!(active.as_deref(), Some("Model"));
+        assert!(crate::resolve_measure_layout_with_reason(&doc, "missing", &states).is_err());
+
+        let paper = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+        assert!(!paper.is_model_space);
+        assert_eq!(paper.units.units_source, "plot_settings");
+        let (bd, _) = paperspace_measure_with_opts(&doc, "Model", &paper, &Default::default()).unwrap();
+        assert_eq!(bd.viewports.len(), 1);
+        assert_eq!(bd.model_visible_union.total_net_area, Some(5000.));
+        assert_eq!(bd.model_visible_union.units_source, "insunits");
+        assert_eq!(extract_paperspace_viewports(&doc, "all").unwrap().len(), 1);
     }
 
     #[test]

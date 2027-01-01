@@ -7,6 +7,7 @@ import { AiError, type Session } from './adapter.ts'
 import { CadProgram, cadProgramsGone, cadProgramsLeft, killCadPrograms } from './cadProgram.ts'
 import { claude } from './claude/run.ts'
 import { killPrograms, programsGone, programsLeft } from './claude/program.ts'
+import { forgetUntil, lastBegun, type Memory } from './memory.ts'
 import { personFor, type Waiting } from './person.ts'
 import { INSTRUCTIONS, wordsFor } from './prompt.ts'
 import { scriptsOf } from './scripts.ts'
@@ -25,11 +26,8 @@ type Chat = Waiting & {
   own: Folder
   program: CadProgram
   copy?: { of: string; name: string }
-  session?: Session
-  /** What the last answer was about. Not known after an answer that was stopped, because the AI may remember a part of it. */
-  seen?: string
-  /** At least one answer was complete, so there is something to lose. */
-  hasAnswered?: boolean
+  /** By the turn that the page made. Also those that the person went back from: the page brings them back when a new answer does not begin. */
+  memories: Map<string, Memory>
   lastUsed: number
   answer?: { stop: AbortController; ended: Promise<unknown> }
 }
@@ -54,7 +52,7 @@ const stopping = () => new CliError('HELPER_DOWN', 'The local helper is stopping
 async function openChat(id: string): Promise<Chat> {
   const [drawing, own] = await Promise.all([createFolder(), createFolder()])
   await mkdir(path.join(own.path, 'work'))
-  const chat: Chat = { id, drawing, own, program: new CadProgram(drawing.path), lastUsed: Date.now(), requests: new Map(), askedUntil: 0 }
+  const chat: Chat = { id, drawing, own, program: new CadProgram(drawing.path), memories: new Map(), lastUsed: Date.now(), requests: new Map(), askedUntil: 0 }
   open.add(chat)
   return chat
 }
@@ -208,7 +206,7 @@ async function withModel(question: Question): Promise<Question> {
 
 const isLost = (error: unknown) => error instanceof AiError && error.code === 'AI_CHAT_LOST'
 
-async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, selected, service, model, effort, search = false, files = [] }: Question, signal: AbortSignal, send: (event: ChatEvent) => void, onCost: (cost: number) => void) {
+async function makeAnswer(chat: Chat, doc: StoredDoc, { turn: id, after, question, layout, selected, service, model, effort, search = false, files = [] }: Question, signal: AbortSignal, send: (event: ChatEvent) => void, onCost: (cost: number) => void) {
   signal.throwIfAborted()
   if (chat.copy?.of !== doc.id) chat.copy = { of: doc.id, name: await chat.drawing.keepCopy(doc) }
   const { name } = chat.copy
@@ -218,7 +216,7 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, select
   const begin: Begin = (about) => {
     const id = ++steps
     send({ type: 'step', step: { id, ...about } })
-    return (failed) => send({ type: 'step-end', id, failed })
+    return (failed, shown) => send({ type: 'step-end', id, failed, ...(shown && { shown }) })
   }
   const over = new AbortController()
   const person = personFor(chat, search, AbortSignal.any([signal, over.signal]), send)
@@ -227,28 +225,37 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { question, layout, select
     toolsFor({ doc, layout, selected, signal, run: scripts.run }, begin, person).map((tool) => withoutPaths(tool, chat.drawing.path, path.dirname(chat.drawing.path))),
   )
   const seen = `${doc.id} ${layout}`
-  try {
+  const before = after.findLast((earlier) => chat.memories.has(earlier))
+  const memory: Memory = { before: before === undefined ? undefined : chat.memories.get(before) }
+  chat.memories.set(id, memory)
+  const answerAfter = async (from: Memory | undefined): Promise<void> => {
     const turn = {
-      question: wordsFor(question, { changed: chat.session !== undefined && chat.seen !== seen, selected: selected.length, search, files: files.length }),
-      files, askedUntil: () => (chat.requests.size > 0 ? Date.now() : chat.askedUntil), instructions: INSTRUCTIONS, service, model, effort, search, session: chat.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
+      question: wordsFor(question, { changed: from !== undefined && from.seen !== seen, selected: selected.length, search, files: files.length }),
+      files, service, askedUntil: () => (chat.requests.size > 0 ? Date.now() : chat.askedUntil), instructions: INSTRUCTIONS, model, effort, search, session: from?.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
       onSearch: (words: string) => begin({ tool: 'search', title: shortTitle(words) }),
       onCost,
       onText: (text: string) => send({ type: 'text', text }),
-      onSession: (session: Session) => {
-        chat.session = session
-        chat.seen = undefined
-      },
+      onSession: (session: Session) => (memory.session = session),
     }
-    await claude.answer(turn).catch((error: unknown) => {
-      if (!isLost(error)) throw error
-      chat.session = undefined
-      // Only a first answer that was stopped very early, so nothing is lost and the person need not know.
-      if (!chat.hasAnswered) return claude.answer({ ...turn, session: undefined })
-      chat.hasAnswered = false
+    try {
+      await claude.answer(turn)
+    } catch (error) {
+      if (!from || !isLost(error)) throw error
+      // An answer that was stopped very early may not be saved. Nothing is lost then, and the person need not know.
+      if (!from.isComplete) return answerAfter(lastBegun(from.before))
+      // The next try starts again from nothing. What came after this place stays, because the page shows it again.
+      forgetUntil(from)
       throw error
-    })
-    chat.seen = seen
-    chat.hasAnswered = true
+    }
+  }
+  try {
+    await answerAfter(lastBegun(memory.before))
+    memory.seen = seen
+    memory.isComplete = true
+  } catch (error) {
+    // The session holds what the AI could not take, so every answer that goes on in it would fail too.
+    if (error instanceof AiError && error.code === 'AI_TOO_MUCH') memory.session = undefined
+    throw error
   } finally {
     // Also ends what still waits for the person. A program that died cannot hear the reply.
     over.abort()

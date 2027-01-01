@@ -137,6 +137,9 @@ impl Envelope {
                     }
                 }
                 for a in &ins.attributes {
+                    if !cad_kernel::attrib_display_visible(a, doc.header.attribute_visibility) {
+                        continue;
+                    }
                     if a.common.xdictionary_handle.is_some() || a.is_multiline {
                         return None;
                     }
@@ -152,7 +155,15 @@ impl Envelope {
                 EntityType::Point(p) => self.add(p.location.x, p.location.y)?,
                 EntityType::AttributeDefinition(t) if !t.flags.constant => continue,
                 EntityType::Text(t) => self.text(crate::text_visual_corners_2d(t, decode)?)?,
-                EntityType::MText(t) => self.text(crate::mtext_visual_corners_2d(t, crate::TextSource { doc, decode })?)?,
+                EntityType::MText(t) => {
+                    // Abandon the whole window optimization on incomplete bounds.
+                    // The ordinary walk reports the limit for visible cells only.
+                    let source = crate::TextSource { doc, decode };
+                    let Ok(Some(corners)) = crate::mtext_visual_corners_2d(t, source) else {
+                        return None;
+                    };
+                    self.text(corners)?;
+                }
                 EntityType::Circle(_) | EntityType::Arc(_) | EntityType::Ellipse(_) => {
                     let m = Mat4::IDENTITY;
                     let arc = match e {

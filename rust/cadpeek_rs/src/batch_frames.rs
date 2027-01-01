@@ -16,7 +16,7 @@ use crate::pdf_export::{
 };
 use crate::doc_loader::load_cached_doc;
 use crate::{
-    build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_is_visible,
+    build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_can_show, entity_is_visible,
     extract_design_notes_rs, extract_title_block_layered_rs, inspect_doc_rs, inspect_impl,
     load_cad_doc, maybe_trim_heap, resolve_active_layout, rot_xy, search_file_rs,
     BBoxDict, DesignNoteBlock, DimItem, GridTableItem, InspectOutput, LayerState, NativeTableItem,
@@ -82,6 +82,8 @@ pub struct FrameInfo {
     pub design_notes: Vec<DesignNoteBlock>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub design_note_indices: Vec<usize>,
+    #[serde(flatten)]
+    pub design_note_counts: DesignNoteCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inferred_scale: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -92,6 +94,35 @@ pub struct FrameInfo {
     pub total_sub_views_detected: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_block: Option<TitleBlockInfo>,
+}
+
+/// A frame's own note and index counts before any output cap, so a `--fields frames`
+/// reader can tell a short list from a cut one. Detection records the totals, so every
+/// consumer of [`FramesOutput`] (CLI, MCP, PyO3, in-process) reports the same counts;
+/// the inspect output cap only sets the `*_truncated` flags.
+#[derive(Serialize, Clone, Default)]
+pub struct DesignNoteCounts {
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub design_notes_total: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub design_notes_truncated: bool,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub design_note_indices_total: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub design_note_indices_truncated: bool,
+}
+
+impl DesignNoteCounts {
+    /// Totals of a frame's lists as detected, with nothing cut yet. Every `FrameInfo`
+    /// constructor records them, so no consumer (detection, the smart-bbox fallback,
+    /// split-frame export) can publish a list without its total.
+    fn uncapped(notes: &[DesignNoteBlock], indices: &[usize]) -> Self {
+        Self {
+            design_notes_total: notes.len(),
+            design_note_indices_total: indices.len(),
+            ..Self::default()
+        }
+    }
 }
 
 fn is_zero_usize(v: &usize) -> bool {
@@ -593,8 +624,7 @@ fn block_looks_like_border(
                     self.check_poly_pts(&pts, lp.is_closed);
                 }
                 EntityType::Polyline2D(p2) if p2.vertices.len() >= 4 => {
-                    let pts: Vec<(f64, f64)> = p2
-                        .vertices
+                    let pts: Vec<(f64, f64)> = cad_kernel::entity_geom::polyline::polyline2d_curve(p2)
                         .iter()
                         .map(|v| xf.apply_ocs_xy(p2.normal, v.location.x, v.location.y, p2.elevation))
                         .collect();
@@ -1477,12 +1507,13 @@ fn is_subview_title_text(
 }
 
 fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
-    let std_scales = [
-        0.001, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0,
-        1000.0,
-    ];
-    let mut counts: Vec<(f64, usize)> = Vec::new();
+    let mut ratios: Vec<f64> = Vec::with_capacity(sub_dims.len());
     for d in sub_dims {
+        // An angle is not a length. Its degrees over its measurement would
+        // still vote as a scale, so skip it as `calibrated_scale` does.
+        if crate::dimensions_scale::is_angular_dim(d) {
+            continue;
+        }
         let Some(m) = d
             .measured_cad
             .filter(|v| v.is_finite() && v.abs() > f64::MIN_POSITIVE * 1e16)
@@ -1490,29 +1521,28 @@ fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
             continue;
         };
         let eff_m = m.abs() * d.dimlfac.unwrap_or(1.0);
-        let Some(cap) = crate::topology::parse_first_number(&d.shown) else {
+        // A dimension can start with a constraint name or a count; imperial feet-inches
+        // and DIMALT dual-unit text resolve to the primary value, not its first digit.
+        let shown = d.shown.trim();
+        if shown.starts_with('-') {
+            continue;
+        }
+        let Some(cap) = crate::cad_protocol::parse_dim_physical_value(shown)
+            .or_else(|| crate::topology::parse_first_number(shown))
+        else {
             continue;
         };
         if !cap.is_finite() || cap <= 0.0 {
             continue;
         }
         let r = cap / eff_m;
-        if !(1e-4..=1e5).contains(&r) {
-            continue;
-        }
-        let snapped = std_scales
-            .iter()
-            .copied()
-            .find(|&s| (r - s).abs() / s <= 0.025)
-            .unwrap_or_else(|| (r * 100.0).round() / 100.0);
-        if let Some(entry) = counts.iter_mut().find(|(s, _)| (snapped - *s).abs() / s.max(1e-6) <= 0.02) {
-            entry.1 += 1;
-        } else {
-            counts.push((snapped, 1));
+        if (1e-4..=1e5).contains(&r) {
+            ratios.push(r);
         }
     }
-    counts.sort_by(|a, b| b.1.cmp(&a.1));
-    counts.first().map(|(s, _)| *s)
+    crate::scale_consensus::cluster_scale_ratios(&ratios)
+        .first()
+        .map(|(s, _)| *s)
 }
 
 struct SubViewExtractionResult {
@@ -2034,11 +2064,11 @@ fn collect_raw_frame_candidates(
                 }
             }
             EntityType::Polyline2D(p2) => {
-                if p2.vertices.len() < 2 {
+                let curve = cad_kernel::entity_geom::polyline::polyline2d_curve(p2);
+                if curve.len() < 2 {
                     continue;
                 }
-                let pts: Vec<(f64, f64)> = p2
-                    .vertices
+                let pts: Vec<(f64, f64)> = curve
                     .iter()
                     .map(|v| {
                         let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(p2.normal, v.location.x, v.location.y, p2.elevation);
@@ -2046,9 +2076,9 @@ fn collect_raw_frame_candidates(
                     })
                     .collect();
                 let mut matched_rect = false;
-                if p2.vertices.len() >= 4
-                    && p2.vertices.len() <= 6
-                    && !p2.vertices.iter().any(|v| v.bulge.abs() > 0.05)
+                if curve.len() >= 4
+                    && curve.len() <= 6
+                    && !curve.iter().any(|v| v.bulge.abs() > 0.05)
                 {
                     let p_span = poly_span(&pts);
                     let close_tol = cad_kernel::ScaleContext::relative_span_eps(p_span, 0.015);
@@ -2341,18 +2371,10 @@ pub fn detect_frames_from_loaded(
         }
         let mut canon_rows = Vec::with_capacity(inspect.entity_rows.len());
         for &e in &ents {
-            if !entity_is_visible(e, &layer_states) {
+            if !entity_can_show(e, &layer_states) {
                 continue;
             }
-            if let Some(eb) = crate::entity_bbox_rotated_indexed(
-                doc,
-                e,
-                &blk_bboxes,
-                Some(&xclip_index),
-                cos_a,
-                sin_a,
-                true,
-            ) {
+            if let Some(eb) = crate::geometry_core::entity_bbox_rotated_indexed_with_layers(doc, e, &blk_bboxes, Some(&layer_states), Some(&xclip_index), cos_a, sin_a, true) {
                 let h_hex = format!("{:X}", e.common().handle.value());
                 let dt = crate::dxftype_name(e).to_string();
                 let ly = e.common().layer.clone();
@@ -2602,6 +2624,7 @@ pub fn detect_frames_from_loaded(
         let _ = (&frame_dims, &excl);
         let cand_bbox = cand.bbox;
         let (bbox, width, height) = published_frame_geometry(cand.bbox);
+        let design_note_counts = DesignNoteCounts::uncapped(&frame_notes, &design_note_indices);
         let frame_info = FrameInfo {
             index: 0,
             bbox,
@@ -2625,6 +2648,7 @@ pub fn detect_frames_from_loaded(
             table_indices,
             design_notes: frame_notes,
             design_note_indices,
+            design_note_counts,
             inferred_scale: frame_inferred_scale,
             sub_views: Vec::new(),
             sub_views_truncated: false,
@@ -2880,6 +2904,8 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo
     let fallback_table_indices: Vec<usize> =
         (0..(inspect.native_tables.len() + inspect.grid_tables.len())).collect();
     let fallback_note_indices: Vec<usize> = (0..inspect.design_notes.len()).collect();
+    let fallback_note_counts =
+        DesignNoteCounts::uncapped(&inspect.design_notes, &fallback_note_indices);
     let dim_refs: Vec<&DimItem> = inspect.dims.iter().collect();
     let fallback_scale = infer_subview_scale(&dim_refs);
     let mut table_titles: Vec<String> = inspect
@@ -2932,6 +2958,7 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo
             table_indices: fallback_table_indices,
             design_notes: inspect.design_notes.clone(),
             design_note_indices: fallback_note_indices,
+            design_note_counts: fallback_note_counts,
             inferred_scale: fallback_scale,
             sub_views: sv_res.sub_views,
             sub_views_truncated: sv_res.truncated,
@@ -3282,8 +3309,7 @@ pub fn split_frames_export_with_opts(
         &detected.frames
     };
     let out_root = Path::new(opts.out_dir);
-    fs::create_dir_all(out_root)
-        .map_err(|e| crate::CadError::from(format!("Failed creating output dir {}: {e}", opts.out_dir)))?;
+    create_output_dir(SPLIT_FRAMES_OUT_LABEL, opts.out_dir)?;
 
     let frames_json = out_root.join("frames.json");
     let all_pdf = out_root.join("frames_all.pdf");
@@ -3375,7 +3401,7 @@ fn assemble_split_frame_items(
                     layers: None,
                     physical: false,
                     stb_layers: None,
-                    shx_dir: None,
+                    shx_dir: opts.shx_dir,
                     lines_merge: false,
                 },
                 Some((frame.bbox[0], frame.bbox[1], frame.bbox[2], frame.bbox[3])),
@@ -3426,6 +3452,7 @@ fn finalize_split_frames_manifest(
     let frames_json = out_root.join("frames.json");
     let mut pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport> = None;
     let mut pdf_degraded_reasons: Vec<String> = Vec::new();
+    let mut ok = items.iter().all(|item| item.error.is_none());
     let combined_pdf_path = if opts.export_pdf && !pdf_frame_args.is_empty() {
         let all_pdf_str = all_pdf.to_string_lossy().into_owned();
         match export_pdf_frame_crops(&PdfFrameCropsOpts {
@@ -3437,13 +3464,20 @@ fn finalize_split_frames_manifest(
             frames: pdf_frame_args,
             font_path: opts.font_path,
             ctb_path: opts.ctb_path,
+            shx_dir: opts.shx_dir,
+            coord_grid: opts.grid,
         }) {
             Ok(outcome) => {
                 pdf_missing_glyphs = outcome.missing_glyphs.clone();
                 pdf_degraded_reasons = outcome.degraded_reasons.clone();
                 Some(all_pdf_str)
             }
-            Err(_) => None,
+            Err(e) => {
+                // A custom combined destination makes this legacy copy optional.
+                ok &= !opts.require_default_combined_pdf;
+                pdf_degraded_reasons.push(format!("frames_all.pdf: {e}"));
+                None
+            }
         }
     } else {
         None
@@ -3451,7 +3485,7 @@ fn finalize_split_frames_manifest(
 
     let frames_json_str = frames_json.to_string_lossy().into_owned();
     let outcome = SplitFramesOutcome {
-        ok: true,
+        ok,
         file: opts.path_str.to_string(),
         out_dir: opts.out_dir.to_string(),
         active_layout: detected.active_layout,
@@ -3624,6 +3658,12 @@ struct UnifiedPdfCtx<'a> {
     theme: &'a str,
     ctb_path: Option<&'a str>,
     font_path: Option<&'a str>,
+    /// Same SHX search directory the per-frame raster/PDF export uses, so a
+    /// custom combined PDF resolves the same compiled fonts and reports the
+    /// same `missing_shx_fonts(N)` diagnostics as `frames_all.pdf`.
+    shx_dir: Option<&'a str>,
+    /// `--grid`, drawn on the combined PDF exactly as on the per-frame JPG/PDF of the same run.
+    grid: bool,
 }
 
 impl UnifiedPdfCtx<'_> {
@@ -3644,6 +3684,8 @@ impl UnifiedPdfCtx<'_> {
             frames,
             font_path: self.font_path,
             ctb_path: self.ctb_path,
+            shx_dir: self.shx_dir,
+            coord_grid: self.grid,
         })?;
         Ok(Some((
             custom_pdf.to_string(),
@@ -3654,6 +3696,11 @@ impl UnifiedPdfCtx<'_> {
 }
 
 /// Unified sheet-frame detection + optional JPEG/PDF export backed by `detect_frames_rs`.
+///
+/// `shx_dir` is the explicit SHX search directory (`--shx-dir`); `None` keeps the
+/// renderer's default SHX lookup (`MAIYULAO_SHX_DIR` / `CADPEEK_SHX_DIR`).
+/// It is honoured by every artifact of the run: per-frame JPG/PDF, `frames_all.pdf`
+/// and the custom combined PDF, together with their `missing_shx_fonts` diagnostics.
 #[allow(clippy::too_many_arguments)]
 pub fn export_frames_unified_rs(
     path_str: &str,
@@ -3667,6 +3714,7 @@ pub fn export_frames_unified_rs(
     ctb_path: Option<&str>,
     font_path: Option<&str>,
     grid: bool,
+    shx_dir: Option<&str>,
 ) -> Result<UnifiedFramesOutcome, String> {
     let custom_pdf = export_pdf_path.filter(|s| !s.trim().is_empty());
     if let Some(target) = custom_pdf.filter(|s| Path::new(s).is_dir()) {
@@ -3681,6 +3729,8 @@ pub fn export_frames_unified_rs(
         theme,
         ctb_path,
         font_path,
+        shx_dir,
+        grid,
     };
     if let Some(dir) = export_dir.filter(|s| !s.trim().is_empty()) {
         // A caller asking for a custom combined PDF does not require the
@@ -3698,7 +3748,7 @@ pub fn export_frames_unified_rs(
             ctb_path,
             font_path,
             grid,
-            None,
+            shx_dir,
             default_combined_required,
         )?;
         let mut combined_pdf_path = split.combined_pdf_path.clone();
@@ -3795,33 +3845,91 @@ pub fn export_frames_unified_rs(
     })
 }
 
-pub fn validate_cad_dir_path(cad_dir: &str) -> Result<(), crate::CadError> {
-    let trimmed = cad_dir.trim();
-    if trimmed.is_empty() {
+/// CLI/MCP label of the `--split-frames` output directory, as named in `INVALID_ARGS` messages.
+pub const SPLIT_FRAMES_OUT_LABEL: &str = "--split-frames out (-o)";
+/// CLI/MCP label of the `--tiles` output directory, as named in `INVALID_ARGS` messages.
+pub const TILES_OUT_LABEL: &str = "--tiles out (-o)";
+/// CLI label of the directory catalog output directory, as named in `INVALID_ARGS` messages.
+pub const CATALOG_OUT_LABEL: &str = "catalog out (-o)";
+const EXPORT_CAD_DIR_LABEL: &str = "export-cad-dir";
+
+/// True when `path` names an entry that can never be used as a directory: an existing file
+/// (or other non-directory), or a dangling symlink. Unreadable entries are left to the OS.
+fn is_non_directory_entry(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(meta) => !meta.is_dir(),
+        Err(_) => fs::symlink_metadata(path).is_ok(),
+    }
+}
+
+/// Reject an output directory argument that `create_dir_all` can never create: the path itself
+/// already exists and is not a directory (`EEXIST`), or one of its ancestors is (`ENOTDIR`).
+/// Call it while routing, before any drawing is loaded, so a usage error exits 2 with
+/// `INVALID_ARGS` naming `label` rather than 1 with `RUNTIME_ERROR` after the work ran (#997).
+///
+/// The check inspects exactly the path the writers hand to `create_dir_all` / `Path::join`.
+/// Leading or trailing whitespace is part of a POSIX/NTFS file name, so trimming it here would
+/// judge a different entry than the one later created: `"out "` would be refused because a file
+/// `out` exists although `out ` is creatable, and a file named `out ` would slip past routing
+/// and fail at `mkdir` with exit 1. Only a whitespace-only value counts as "not given".
+pub fn validate_output_dir_path(label: &str, dir: &str) -> Result<(), crate::CadError> {
+    if dir.trim().is_empty() {
         return Ok(());
     }
-    let cad_root = Path::new(trimmed);
-    if cad_root.exists() && !cad_root.is_dir() {
+    let root = Path::new(dir);
+    if is_non_directory_entry(root) {
         return Err(crate::CadError::invalid_args(format!(
-            "export-cad-dir '{trimmed}' must be a directory, but is not a directory"
+            "{label} '{dir}' must be a directory, but is not a directory"
         )));
     }
-    if cad_root.join("frames.json").is_dir() {
-        return Err(crate::CadError::invalid_args(format!(
-            "split-frame CAD manifest '{trimmed}/frames.json' must be a file, but is a directory"
-        )));
-    }
-    if let Some(bad_parent) = cad_root
+    if let Some(bad_parent) = root
         .ancestors()
         .skip(1)
-        .find(|anc| !anc.as_os_str().is_empty() && anc.exists() && !anc.is_dir())
+        .find(|anc| !anc.as_os_str().is_empty() && is_non_directory_entry(anc))
     {
         return Err(crate::CadError::invalid_args(format!(
-            "export-cad-dir parent '{}' exists and is not a directory",
+            "{label} parent '{}' exists and is not a directory",
             bad_parent.display()
         )));
     }
     Ok(())
+}
+
+/// `fs::create_dir_all` for a user-supplied output directory. When creation fails because the
+/// path (or an ancestor) is not a directory — including one turned into a file after routing —
+/// the error is `INVALID_ARGS` naming `label`; it is decided from the filesystem, not from the OS
+/// error text or kind, which differ across platforms. Every other failure stays a runtime error.
+pub fn create_output_dir(label: &str, dir: &str) -> Result<(), crate::CadError> {
+    fs::create_dir_all(Path::new(dir)).map_err(|e| {
+        validate_output_dir_path(label, dir)
+            .err()
+            .unwrap_or_else(|| {
+                crate::CadError::runtime(format!("Failed creating output dir {dir}: {e}"))
+            })
+    })
+}
+
+/// Rejects a split-frame manifest path `<dir>/frames.json` that is a directory. Like
+/// [`validate_output_dir_path`], it checks the literal `dir` the writer joins `frames.json` onto.
+fn validate_frames_manifest_slot(dir: &str, what: &str) -> Result<(), crate::CadError> {
+    if !dir.trim().is_empty() && Path::new(dir).join("frames.json").is_dir() {
+        return Err(crate::CadError::invalid_args(format!(
+            "{what} '{dir}/frames.json' must be a file, but is a directory"
+        )));
+    }
+    Ok(())
+}
+
+/// Route-time check of the `--split-frames` output directory (`-o` / MCP `out`): it must be
+/// creatable as a directory and its `frames.json` manifest slot must not be a directory.
+pub fn validate_split_frames_out_dir(out_dir: &str) -> Result<(), crate::CadError> {
+    validate_output_dir_path(SPLIT_FRAMES_OUT_LABEL, out_dir)?;
+    validate_frames_manifest_slot(out_dir, "split-frame output")
+}
+
+pub fn validate_cad_dir_path(cad_dir: &str) -> Result<(), crate::CadError> {
+    validate_output_dir_path(EXPORT_CAD_DIR_LABEL, cad_dir)?;
+    validate_frames_manifest_slot(cad_dir, "split-frame CAD manifest")
 }
 
 fn normalize_cad_export_format(cad_format: &str) -> Result<(&'static str, bool), crate::CadError> {
@@ -4020,17 +4128,13 @@ pub fn write_frame_cad_files(
     let (fmt, is_dwg) = normalize_cad_export_format(job.cad_format)?;
     validate_cad_dir_path(job.export_cad_dir)?;
     let export_cad_dir = job.export_cad_dir;
+    // A directory replaced by a file after the route-time check is still a usage error (#997).
     let cad_root = Path::new(export_cad_dir);
-    fs::create_dir_all(cad_root).map_err(|e| {
-        crate::CadError::runtime(format!(
-            "Failed creating CAD export dir {export_cad_dir}: {e}"
-        ))
-    })?;
+    create_output_dir(EXPORT_CAD_DIR_LABEL, export_cad_dir)?;
 
     let (doc_arc, _probe, _hit) =
         load_cached_doc(Path::new(job.path_str)).map_err(crate::CadError::from)?;
     let layer_states = build_layer_states(&doc_arc);
-    let blk_bboxes = compute_block_bboxes(&doc_arc, &layer_states);
     let (raw_layout, active_br_h, layout_ents, _) =
         resolve_active_layout(&doc_arc, job.layout_arg, &layer_states)
             .map_err(crate::CadError::from)?;
@@ -4039,13 +4143,19 @@ pub fn write_frame_cad_files(
     let rad = -job.ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
 
+    // CAD membership must survive thawing or switching layers on after export.
+    // An empty lookup hides no layers. Passing None to the exact INSERT walk
+    // would reapply the source layer table, unlike the cache and viewport index.
+    let export_layers = HashMap::new();
+    let blk_bboxes = compute_block_bboxes(&doc_arc, &export_layers);
     let views = crate::frame_viewports::FrameViews::build(
         &doc_arc,
         &layout_ents,
-        &layer_states,
+        &export_layers,
         if do_rot { (cos_a, sin_a) } else { (1., 0.) },
     );
     let mut paper_defaults = Vec::new();
+    let mut unresolved = Vec::new();
     let mut ent_boxes: Vec<(Handle, Option<(f64, f64, f64, f64)>, Option<(f64, f64, f64, f64)>)> =
         Vec::with_capacity(layout_ents.len());
     for &e in &layout_ents {
@@ -4056,14 +4166,33 @@ pub fn write_frame_cad_files(
             }
             continue;
         }
-        let rot_b = crate::entity_bbox_rotated(&doc_arc, e, &blk_bboxes, cos_a, sin_a, do_rot);
+        let bounds = |cos, sin, rotate| {
+            crate::geometry_core::entity_bbox_rotated_indexed_with_layers(
+                &doc_arc,
+                e,
+                &blk_bboxes,
+                Some(&export_layers),
+                None,
+                cos,
+                sin,
+                rotate,
+            )
+        };
+        let rot_b = bounds(cos_a, sin_a, do_rot);
         let raw_b = if do_rot {
-            crate::entity_bbox_rotated(&doc_arc, e, &blk_bboxes, 1.0, 0.0, false)
+            bounds(1.0, 0.0, false)
         } else {
             rot_b
         };
+        // An attached attribute can provide a box even when the block body failed.
+        if cad_kernel::as_insert(e).is_some_and(|ins| !blk_bboxes.contains_key(&ins.block_name))
+            || (rot_b.is_none() && matches!(e, EntityType::MText(_) | EntityType::Dimension(_)))
+        {
+            unresolved.push(e);
+        }
         ent_boxes.push((h, rot_b, raw_b));
     }
+    crate::geometry_core::check_unresolved_cad_bounds(&doc_arc, &unresolved)?;
     let inputs = FrameCadInputs {
         path_str: job.path_str,
         doc: &doc_arc,
@@ -4162,6 +4291,7 @@ pub fn export_frames_unified_with_cad_rs(
     ctb_path: Option<&str>,
     font_path: Option<&str>,
     grid: bool,
+    shx_dir: Option<&str>,
 ) -> Result<UnifiedFramesOutcome, String> {
     let mut outcome = export_frames_unified_rs(
         path_str,
@@ -4175,6 +4305,7 @@ pub fn export_frames_unified_with_cad_rs(
         ctb_path,
         font_path,
         grid,
+        shx_dir,
     )?;
 
     let Some(cad_dir_str) = export_cad_dir.filter(|s| !s.trim().is_empty()) else {
@@ -4246,6 +4377,20 @@ struct ProjectWalk {
     depth_limited: bool,
 }
 
+/// Format a root-relative path losslessly: on Unix, literal backslashes are valid
+/// filename characters and must stay distinct from nested `/` directories (#1606).
+fn format_rel_path(root: &Path, path: &Path) -> String {
+    let raw = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
+    #[cfg(windows)]
+    {
+        raw.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        raw.into_owned()
+    }
+}
+
 fn collect_cad_files_walk(
     root: &Path,
     cur: &Path,
@@ -4261,11 +4406,7 @@ fn collect_cad_files_walk(
             if cur == root {
                 return Err(format!("Failed reading directory {}: {e}", cur.display()));
             }
-            let rel = cur
-                .strip_prefix(root)
-                .unwrap_or(cur)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = format_rel_path(root, cur);
             skipped_dirs.push(SkippedDirEntry {
                 path: rel,
                 error: e.to_string(),
@@ -4278,11 +4419,7 @@ fn collect_cad_files_walk(
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                let rel = cur
-                    .strip_prefix(root)
-                    .unwrap_or(cur)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let rel = format_rel_path(root, cur);
                 skipped_dirs.push(SkippedDirEntry {
                     path: rel,
                     error: format!("Failed reading directory entry: {e}"),
@@ -4296,11 +4433,7 @@ fn collect_cad_files_walk(
         let ft = match entry.file_type() {
             Ok(ft) => ft,
             Err(e) => {
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let rel = format_rel_path(root, &path);
                 skipped_dirs.push(SkippedDirEntry {
                     path: rel,
                     error: format!("Failed reading file type: {e}"),
@@ -4331,11 +4464,7 @@ fn collect_cad_files_walk(
             .unwrap_or(false);
         let is_dst = ext.is_some_and(|ext| ext.eq_ignore_ascii_case("dst"));
         if is_cad || (is_dst && walk.dst_files.is_some()) {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = format_rel_path(root, &path);
             match walk.dst_files.as_mut() {
                 Some(dst_files) if is_dst => dst_files.push((rel, path)),
                 _ => out.push((rel, path)),
@@ -4649,6 +4778,9 @@ fn process_single_catalog_file(
             return Err("InputChanged: drawing changed during request".into());
         }
         let project_probe = with_graph.then(|| probe.clone());
+        // The project graph keeps the book-level probe; the catalog row reports its own sheet.
+        let mut probe = probe;
+        probe.project_layout(layout_arg);
         let (catalog, project) = crate::doc_loader::with_request_version(&file_str, version, || {
             let catalog = inspect_doc_rs(&file_str, &doc, probe, layout_arg, auto_rotate);
             let project = project_probe
@@ -4872,8 +5004,7 @@ fn catalog_impl(
     let DiscoveredCadFiles { files, skipped_dirs, total_found, dst_files, .. } =
         discover_cad_files(input_dir, Path::new(out_dir), recursive, max_files, with_graph)?;
     let out_root = Path::new(out_dir);
-    fs::create_dir_all(out_root)
-        .map_err(|e| format!("Failed creating output dir {out_dir}: {e}"))?;
+    create_output_dir(CATALOG_OUT_LABEL, out_dir).map_err(String::from)?;
 
     use crate::cache_version::{check_cancelled, wait_for_key};
     use tempfile::NamedTempFile;
@@ -6273,6 +6404,39 @@ mod tests {
         assert_eq!(crate::symbol_match::bbox_iou(symbol, symbol), area / (2e-9 - area));
     }
 
+    #[test]
+    fn subview_scale_reads_imperial_and_dual_unit_dimension_text() {
+        let dim = |shown: &str, measured: f64| DimItem {
+            shown: shown.to_string(),
+            measured_cad: Some(measured),
+            ..DimItem::default()
+        };
+        // 1:1 imperial details: the primary value, not the first digit or the
+        // DIMALT conversion, decides the scale.
+        let imperial = [
+            dim(r#"9'-0" [2743]"#, 108.0),
+            dim(r#"8'-8"\P[2642]"#, 104.0),
+            dim(r#"0'-4""#, 4.0),
+        ];
+        let refs: Vec<&DimItem> = imperial.iter().collect();
+        assert_eq!(infer_subview_scale(&refs), Some(1.0));
+        // A 1:50 metric detail keeps reading the plain number.
+        let metric = [dim("2000", 40.0), dim("1500", 30.0), dim("%%c20", 0.4)];
+        let refs: Vec<&DimItem> = metric.iter().collect();
+        assert_eq!(infer_subview_scale(&refs), Some(50.0));
+        // A note or DIMPOST suffix around the conversion does not drop the
+        // label to its first digit (9 / 108 would snap to 0.08, not 1:1).
+        for shown in [
+            r#"9'-0" [2 PLACES]"#,
+            r#"9'-0" TYP [2743]"#,
+            r#"9'-0" [2743]\PTYP"#,
+        ] {
+            let note = [dim(shown, 108.0)];
+            let refs: Vec<&DimItem> = note.iter().collect();
+            assert_eq!(infer_subview_scale(&refs), Some(1.0), "{shown}");
+        }
+    }
+
     fn text_at(x: f64, y: f64, height: f64) -> TextItem {
         let mut text = TextItem::default();
         text.cx = x;
@@ -7321,6 +7485,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(res.frame_count, 2);
@@ -7425,8 +7590,7 @@ mod tests {
         assert!(fr.frames.iter().all(|f| (f.height - 594.0).abs() < 0.01));
     }
 
-    #[test]
-    fn test_sub_views_in_frame_and_scale_separation() {
+    fn dimensioned_subviews(left: &str, right: &str) -> FramesOutput {
         use acadrust::entities::{Dimension, DimensionAligned, Line, LwPolyline, LwVertex, Text};
         let mut doc = CadDocument::new();
 
@@ -7441,7 +7605,7 @@ mod tests {
         ];
         doc.add_entity(EntityType::LwPolyline(border)).unwrap();
 
-        // Left sub-view A-A [50..350, 200..600] with 1:100 dim
+        // Left sub-view A-A [50..350, 200..600]
         let mut rect_a = LwPolyline::new();
         rect_a.is_closed = true;
         rect_a.vertices = vec![
@@ -7454,12 +7618,12 @@ mod tests {
         doc.add_entity(EntityType::Line(Line::from_coords(50.0, 390.0, 0.0, 350.0, 390.0, 0.0))).unwrap();
         doc.add_entity(EntityType::Line(Line::from_coords(200.0, 220.0, 0.0, 200.0, 560.0, 0.0))).unwrap();
         let mut dim_a = DimensionAligned::new(Vector3::new(50.0, 220.0, 0.0), Vector3::new(350.0, 220.0, 0.0));
-        dim_a.base.text = "30000".to_string(); // 100x
+        dim_a.base.text = left.to_string();
         dim_a.base.text_middle_point = Vector3::new(200.0, 250.0, 0.0);
         doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim_a)))).unwrap();
         doc.add_entity(EntityType::Text(Text::with_value("A-A".to_string(), Vector3::new(190.0, 580.0, 0.0)).with_height(14.0))).unwrap();
 
-        // Right sub-view 键槽大样图 [600..900, 220..560] with 1:10 dim
+        // Right sub-view 键槽大样图 [600..900, 220..560]
         let mut rect_b = LwPolyline::new();
         rect_b.is_closed = true;
         rect_b.vertices = vec![
@@ -7472,14 +7636,131 @@ mod tests {
         doc.add_entity(EntityType::Line(Line::from_coords(600.0, 390.0, 0.0, 900.0, 390.0, 0.0))).unwrap();
         doc.add_entity(EntityType::Line(Line::from_coords(750.0, 220.0, 0.0, 750.0, 560.0, 0.0))).unwrap();
         let mut dim_b = DimensionAligned::new(Vector3::new(600.0, 220.0, 0.0), Vector3::new(900.0, 220.0, 0.0));
-        dim_b.base.text = "3000".to_string(); // 10x
+        dim_b.base.text = right.to_string();
         dim_b.base.text_middle_point = Vector3::new(750.0, 250.0, 0.0);
         doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim_b)))).unwrap();
         doc.add_entity(EntityType::Text(Text::with_value("键槽大样图".to_string(), Vector3::new(720.0, 580.0, 0.0)).with_height(14.0))).unwrap();
 
         let probe = crate::ProbeInfo::default();
         let ins = inspect_doc_rs("subview_test.dxf", &doc, probe, "Model", false).unwrap();
-        let fr = detect_frames_from_loaded("subview_test.dxf", &doc, &ins, "Model", false).unwrap();
+        detect_frames_from_loaded("subview_test.dxf", &doc, &ins, "Model", false).unwrap()
+    }
+
+    #[test]
+    fn test_sub_views_parse_physical_dimensions_before_voting() {
+        // Both spans are 300 units. The label digit and the foot count
+        // must not outvote 25 feet, or 300 inches, at full scale.
+        let fr = dimensioned_subviews(r#"Room3=25'-0""#, r#"25'-0""#);
+        assert_eq!(fr.frames.len(), 1);
+        assert_eq!(fr.frames[0].inferred_scale, Some(1.0));
+        assert_eq!(fr.sub_views.len(), 2);
+        for view in &fr.sub_views {
+            assert_eq!(view.inferred_scale, Some(1.0));
+        }
+
+        let scale = |shown: &str, measured, factor| infer_subview_scale(&[&DimItem {
+            shown: shown.to_string(),
+            measured_cad: Some(measured),
+            dimlfac: Some(factor),
+            ..Default::default()
+        }]);
+        assert_eq!(scale(r#"12'-0""#, 3.0, 1.0), Some(48.0));
+        assert_eq!(scale(r#"12'-6 1/2""#, 75.25, 2.0), Some(1.0));
+        assert_eq!(scale(r#"12'-0""#, 2.999, 1.0), Some(48.0));
+        assert_eq!(scale("4910", 100.0, 1.0), Some(50.0));
+        assert_eq!(scale("10", 20.0, 1.0), Some(0.5));
+        assert_eq!(scale("4x500=2000", 20.0, 1.0), Some(100.0));
+        assert_eq!(scale("100", 0.0, 1.0), None);
+        assert_eq!(scale("-100", 10.0, 1.0), None);
+        assert_eq!(scale("NTS", 10.0, 1.0), None);
+    }
+
+    #[test]
+    fn test_infer_subview_scale_preserves_enlargement_precision() {
+        let scale = |shown: &str, measured, factor| infer_subview_scale(&[&DimItem {
+            dim_type: Some("linear".to_string()),
+            shown: shown.to_string(),
+            measured_cad: Some(measured),
+            dimlfac: Some(factor),
+            ..Default::default()
+        }]);
+        for (shown, expected) in [
+            ("0.5", 0.001),
+            ("1", 0.002),
+            ("1.5", 0.003),
+            ("2", 0.004),
+            ("2.5", 0.005),
+            ("5", 0.01),
+            ("0.05", 0.0001),
+        ] {
+            let got = scale(shown, 500.0, 1.0).expect("scale");
+            assert!(
+                (got - expected).abs() <= 1e-12,
+                "shown={shown}: expected {expected}, got {got}"
+            );
+        }
+        // Standard snap targets remain unchanged within the 2.5% tolerance.
+        assert_eq!(scale("0.505", 500.0, 1.0), Some(0.001));
+        assert_eq!(scale("4.95", 500.0, 1.0), Some(0.01));
+        // Non-terminating enlargement ratios keep scale-invariant precision.
+        let third = scale("1", 300.0, 1.0).expect("1/300");
+        assert!((third - cad_kernel::round_sig12(1.0 / 300.0)).abs() <= 1e-15);
+        // Clustering groups close non-snapped enlargement ratios.
+        let d1 = DimItem {
+            dim_type: Some("linear".to_string()),
+            shown: "1".to_string(),
+            measured_cad: Some(500.0),
+            dimlfac: Some(1.0),
+            ..Default::default()
+        };
+        let d2 = DimItem {
+            dim_type: Some("linear".to_string()),
+            shown: "1.005".to_string(),
+            measured_cad: Some(500.0),
+            dimlfac: Some(1.0),
+            ..Default::default()
+        };
+        let d3 = DimItem {
+            dim_type: Some("linear".to_string()),
+            shown: "2.5".to_string(),
+            measured_cad: Some(500.0),
+            dimlfac: Some(1.0),
+            ..Default::default()
+        };
+        assert_eq!(infer_subview_scale(&[&d1, &d2, &d3]), Some(0.002));
+    }
+
+    #[test]
+    fn test_sub_views_ignore_angular_dimensions_when_voting() {
+        let dim = |kind: Option<&str>, shown: &str, measured: f64| DimItem {
+            dim_type: kind.map(str::to_string),
+            shown: shown.to_string(),
+            measured_cad: Some(measured),
+            ..Default::default()
+        };
+        // Three angles in radians agree on 180/pi and would outvote two
+        // full-scale lengths.
+        let dims = [
+            dim(Some("linear"), "300", 300.0),
+            dim(Some("aligned"), "300", 300.0),
+            dim(Some("angular_3pt"), "90", std::f64::consts::FRAC_PI_2),
+            dim(Some("angular_2ln"), "45", std::f64::consts::FRAC_PI_4),
+            dim(None, "30°", std::f64::consts::FRAC_PI_6),
+        ];
+        let refs: Vec<&DimItem> = dims.iter().collect();
+        assert_eq!(infer_subview_scale(&refs), Some(1.0));
+        assert_eq!(infer_subview_scale(&refs[2..]), None);
+
+        // Degree text marks an angle even without the subtype.
+        let marked = dim(None, "%%D45", 45.0);
+        assert_eq!(infer_subview_scale(&[&marked]), None);
+        let length = dim(Some("linear"), "4500", 90.0);
+        assert_eq!(infer_subview_scale(&[&length]), Some(50.0));
+    }
+
+    #[test]
+    fn test_sub_views_in_frame_and_scale_separation() {
+        let fr = dimensioned_subviews("30000", "3000");
         assert_eq!(fr.frame_count, 1);
         assert!(
             fr.sub_views.len() >= 2,
@@ -7873,6 +8154,137 @@ mod tests {
             assert!(((bb.3 - bb.1) / (7.0 * k) - 1.0).abs() < 1e-9, "height drift at k={k}");
             let (inter, union) = intersection_union(bb.into(), bb.into(), 0.0);
             assert!((box_iou(inter, union, f64::MIN_POSITIVE) - 1.0).abs() < 1e-9, "box_iou drift at k={k}");
+        }
+    }
+
+    /// #997: output directories that can never be created are usage errors, both when checked
+    /// up front and when `create_dir_all` hits them (a file appearing after routing).
+    #[test]
+    fn output_dir_validation_and_creation_classify_non_directories_as_invalid_args() {
+        use crate::CadErrorCode;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("occupied");
+        fs::write(&file, b"x").expect("write file");
+        let mut deep = file.clone();
+        for level in 0..96 {
+            deep.push(format!("z{level}"));
+        }
+        for bad in [file.clone(), file.join("child"), deep] {
+            let bad_s = bad.to_str().unwrap();
+            for result in [
+                validate_output_dir_path(TILES_OUT_LABEL, bad_s),
+                create_output_dir(TILES_OUT_LABEL, bad_s),
+                validate_split_frames_out_dir(bad_s),
+                validate_cad_dir_path(bad_s),
+            ] {
+                let err = result.unwrap_err();
+                assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{bad:?}: {err}");
+                assert!(err.to_string().contains(file.to_str().unwrap()), "{err}");
+            }
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"x", "the occupying file is never touched");
+
+        // Empty / whitespace-only paths are left to the caller's own required-argument check.
+        assert!(validate_output_dir_path(TILES_OUT_LABEL, "").is_ok());
+        assert!(validate_output_dir_path(TILES_OUT_LABEL, "   ").is_ok());
+
+        // Creatable paths: an existing directory and a deep, missing, non-ASCII nest.
+        let mut fresh = dir.path().join("出图 out");
+        for level in 0..32 {
+            fresh.push(format!("n{level}"));
+        }
+        for good in [dir.path().to_path_buf(), fresh.clone()] {
+            let good_s = good.to_str().unwrap();
+            validate_output_dir_path(SPLIT_FRAMES_OUT_LABEL, good_s).expect("valid dir");
+            create_output_dir(SPLIT_FRAMES_OUT_LABEL, good_s).expect("create dir");
+            assert!(good.is_dir());
+        }
+        // Idempotent on an existing directory.
+        create_output_dir(SPLIT_FRAMES_OUT_LABEL, fresh.to_str().unwrap()).expect("re-create");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_dir_validation_rejects_dangling_symlink_and_accepts_symlinked_dir() {
+        use crate::CadErrorCode;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("missing-target"), &dangling).unwrap();
+        let err = create_output_dir(CATALOG_OUT_LABEL, dangling.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{err}");
+
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        let nested = linked.join("a").join("b");
+        create_output_dir(CATALOG_OUT_LABEL, nested.to_str().unwrap()).expect("through symlink");
+        assert!(real.join("a").join("b").is_dir());
+    }
+
+    /// #997: the route-time check must judge the very path the writers create. Surrounding
+    /// whitespace is part of a POSIX file name, so `"occupied "` is a different (creatable)
+    /// entry from the file `occupied`, and a file literally named `"padded "` must be refused.
+    /// (Win32 strips trailing blanks itself, so these names are only exercised on unix.)
+    #[cfg(unix)]
+    #[test]
+    fn output_dir_validation_checks_the_literal_path_including_surrounding_whitespace() {
+        use crate::CadErrorCode;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().to_str().unwrap();
+        fs::write(dir.path().join("occupied"), b"x").expect("write file");
+        fs::write(dir.path().join("padded "), b"y").expect("write padded file");
+        fs::write(dir.path().join(" lead"), b"z").expect("write leading-blank file");
+
+        // Negative: an existing file whose own name carries blanks, as the path, as an ancestor
+        // (one level and 40 levels down), for every validator and for creation itself.
+        for name in ["padded ", " lead"] {
+            let file = format!("{base}/{name}");
+            let mut deep = format!("{file}/sub");
+            for level in 0..40 {
+                deep.push_str(&format!("/w{level}"));
+            }
+            for bad in [file.clone(), format!("{file}/sub"), deep] {
+                for result in [
+                    validate_output_dir_path(TILES_OUT_LABEL, &bad),
+                    create_output_dir(TILES_OUT_LABEL, &bad),
+                    validate_split_frames_out_dir(&bad),
+                    validate_cad_dir_path(&bad),
+                ] {
+                    let err = result.unwrap_err();
+                    assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{bad:?}: {err}");
+                    assert!(err.to_string().contains(&format!("'{file}")), "{err}");
+                }
+            }
+        }
+
+        // Positive: padding a file's name yields a different, creatable directory; the file
+        // itself and the padded directory both survive side by side.
+        for good in [
+            format!("{base}/occupied "),
+            format!("{base}/ occupied"),
+            format!("{base}/occupied /n1/n2"),
+        ] {
+            validate_output_dir_path(SPLIT_FRAMES_OUT_LABEL, &good).expect("creatable padded");
+            validate_split_frames_out_dir(&good).expect("creatable padded split out");
+            validate_cad_dir_path(&good).expect("creatable padded cad dir");
+            create_output_dir(SPLIT_FRAMES_OUT_LABEL, &good).expect("create padded");
+            assert!(Path::new(&good).is_dir(), "{good:?}");
+        }
+        assert_eq!(fs::read(dir.path().join("occupied")).unwrap(), b"x");
+
+        // The manifest slot is judged under the literal directory too.
+        let slot = format!("{base}/slot ");
+        fs::create_dir_all(Path::new(&slot).join("frames.json")).unwrap();
+        let err = validate_split_frames_out_dir(&slot).unwrap_err();
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{err}");
+        assert!(err.to_string().contains(&format!("'{slot}/frames.json'")), "{err}");
+        validate_split_frames_out_dir(&format!("{base}/slot")).expect("unpadded slot is free");
+
+        // Whitespace-only values remain "not given" for the caller's own required-arg check.
+        for blank in ["", " ", "\t", "  \n "] {
+            assert!(validate_output_dir_path(TILES_OUT_LABEL, blank).is_ok(), "{blank:?}");
+            assert!(validate_split_frames_out_dir(blank).is_ok(), "{blank:?}");
         }
     }
 }

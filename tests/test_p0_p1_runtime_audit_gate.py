@@ -447,7 +447,7 @@ def test_g15_tri_surface_contract_parity(tmp_path: Path) -> None:
     bin_path = _resolve_cli_bin()
     _, _, _, m_cli = _run_cli("measure", PUB_DWGS / "lineweights.dwg", "--json")
     assert (m_cli or {}).get("ok") is True
-    assert cadpeek.inspect_cad(PUB_DWGS / "lineweights.dwg").get("ok") is True
+    assert cadpeek.inspect(PUB_DWGS / "lineweights.dwg").get("ok") is True
 
     dm = ezdxf.new("R2007")
     dm.modelspace().add_lwpolyline(
@@ -633,8 +633,11 @@ def test_g19_budget_tokens_prunes_ole_and_syncs_design_note_indices(tmp_path: Pa
     dn_len = len(ins.get("design_notes") or [])
     fr0 = ((ins.get("frames") or {}).get("frames") or [{}])[0]
     dangling = [idx for idx in (fr0.get("design_note_indices") or []) if idx >= dn_len]
+    # Preserving the full input path in `retrieval_hints.reload` (#1550) adds the
+    # parent directory length relative to the old basename-only hint.
+    path_overhead = max(0, len(str(p).encode("utf-8")) - len(p.name.encode("utf-8")))
     compact_bytes = len(json.dumps(ins, ensure_ascii=False).encode("utf-8"))
-    assert compact_bytes <= 2400
+    assert compact_bytes <= 2400 + path_overhead
     assert dangling == []
 
 

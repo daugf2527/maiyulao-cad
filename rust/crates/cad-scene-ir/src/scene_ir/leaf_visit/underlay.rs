@@ -1,8 +1,7 @@
 //! Bounds of PDF, DWF and DGN underlays.
 use super::*;
-use acadrust::entities::{Underlay, UnderlayDisplayFlags};
-use acadrust::types::{Vector2, Vector3};
-use std::borrow::Cow;
+use crate::underlay::clip_outline;
+use acadrust::entities::Underlay;
 
 const EXTENT_UNKNOWN: &str = "underlay_extent_unknown";
 
@@ -18,67 +17,6 @@ pub(in crate::scene_ir) fn split_reasons(
 
 pub(in crate::scene_ir) fn unknown_extents_reason(count: usize) -> Option<String> {
     (count > 0).then(|| format!("{EXTENT_UNKNOWN}({count})"))
-}
-
-/// An inverted clip shows the page outside its boundary, out to the edges of the page.
-fn clip_is_inverted(underlay: &Underlay) -> bool {
-    underlay.clip_inverted || underlay.flags.contains(UnderlayDisplayFlags::CLIP_INSIDE)
-}
-
-/// The same points multiplied by one power of two that brings the largest magnitude near one.
-/// Multiplying by a power of two is exact, so the orientation of the result is the orientation
-/// of the stored points at any scale, and products of tiny coordinates no longer underflow.
-fn unit_scaled(points: &[Vector2]) -> Option<Vec<[f64; 2]>> {
-    if !points.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
-        return None;
-    }
-    let largest = points.iter().flat_map(|p| [p.x.abs(), p.y.abs()]).fold(0.0, f64::max);
-    if largest == 0.0 {
-        return None;
-    }
-    // Two factors, so neither leaves the finite range for any exponent of a finite double.
-    let exponent = largest.log2().floor() as i32;
-    let (first, second) = (2f64.powi(-exponent / 2), 2f64.powi(exponent / 2 - exponent));
-    Some(points.iter().map(|p| [p.x * first * second, p.y * first * second]).collect())
-}
-
-/// True when the vertices enclose an area: finite, and not all on one line.
-fn spans_area(vertices: &[Vector2]) -> bool {
-    let Some(points) = unit_scaled(vertices) else { return false };
-    let first = points[0];
-    let Some(&second) = points.iter().find(|&&p| p != first) else { return false };
-    points.iter().any(|&p| cad_kernel::orient2d(first, second, p) != 0.0)
-}
-
-/// True when the placement maps an area of the page to an area of the owner.
-fn placement_is_regular(underlay: &Underlay) -> bool {
-    [underlay.x_scale, underlay.y_scale].iter().all(|s| s.is_finite() && *s != 0.0)
-        && underlay.rotation.is_finite()
-}
-
-/// The clip boundary in the coordinates of the owner. Without an active, outward and regular
-/// one the visible part of the page reaches its edges, and the drawing does not store its size.
-fn clip_outline(underlay: &Underlay) -> Option<Vec<Vector3>> {
-    if !underlay.flags.contains(UnderlayDisplayFlags::CLIPPING) || clip_is_inverted(underlay) {
-        return None;
-    }
-    let vertices: Cow<[Vector2]> = match underlay.clip_boundary_vertices.as_slice() {
-        [] | [_] => return None,
-        // Opposite corners of a rectangle along the axes of the page.
-        &[a, b] => Cow::Owned(vec![a, Vector2::new(b.x, a.y), b, Vector2::new(a.x, b.y)]),
-        all => Cow::Borrowed(all),
-    };
-    if !spans_area(&vertices) || !placement_is_regular(underlay) {
-        return None;
-    }
-    Some(match vertices {
-        Cow::Borrowed(_) => underlay.world_clip_boundary(),
-        Cow::Owned(rectangle) => {
-            let mut page = underlay.clone();
-            page.clip_boundary_vertices = rectangle;
-            page.world_clip_boundary()
-        }
-    })
 }
 
 impl BuildCtx<'_> {
@@ -126,7 +64,8 @@ impl BuildCtx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acadrust::entities::{Insert, Line, UnderlayType};
+    use acadrust::entities::{Insert, Line, UnderlayDisplayFlags, UnderlayType};
+    use acadrust::types::{Vector2, Vector3};
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2};
 
     const UNKNOWN_ONE: [&str; 1] = ["underlay_extent_unknown(1)"];
@@ -278,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn an_underlay_outside_the_safe_coordinates_is_skipped_and_not_counted() {
+    fn an_underlay_outside_the_safe_coordinates_degrades_the_scene() {
         for page in [underlay(1e16, 0.0), underlay(f64::NAN, 0.0), {
             let mut far = clipped(0.0, 0.0, &[Vector2::new(0.0, 0.0), Vector2::new(1.0, 1.0)]);
             far.set_scale(1e16);
@@ -287,7 +226,10 @@ mod tests {
             let scene = scene_of(page);
             assert!(boxes(&scene).is_empty());
             assert_eq!(scene.invalid_entities_skipped, 1);
-            assert!(scene.degraded_reasons().is_empty(), "{:?}", scene.degraded_reasons());
+            let expected = ["skipped_scene_inputs(1)"];
+            assert_eq!(scene.degraded_reasons(), expected);
+            assert_eq!(scene.quantity_degradations(), expected);
+            assert_eq!(scene.canonical_scene().diagnostics.degraded_reasons, expected);
         }
     }
 

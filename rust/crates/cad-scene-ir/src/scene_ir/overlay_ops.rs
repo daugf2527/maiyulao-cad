@@ -7,13 +7,26 @@
 use crate::CadError;
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
-use i_overlay::float::overlay::FloatOverlay;
+use i_overlay::float::overlay::{FloatOverlay, OverlayOptions};
 use i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
 
 use super::{contour_signed_area, SINGLE_THREAD_OVERLAY_SOLVER};
 
 /// Safe coordinate magnitude ceiling before invoking `i_overlay` integer adapters.
 const MAX_OVERLAY_ABS_COORD: f64 = 1e12;
+
+/// Extraction options for every solver whose shapes become [`OverlayPolygon`]s
+/// (exterior + holes) or HATCH parity rings.
+///
+/// The default extractor may close a hole that touches its shell at one vertex into the
+/// shell itself, emitting one self-touching exterior and no hole (#1230). OGC Simple
+/// Features (06-103r4 §6.1.11.1) rejects such a ring, and so do `geo::Validation` and every
+/// downstream consumer of `polygons`. `ogc` extraction emits the same region as a simple
+/// shell plus a hole tangent to it, or as separate shells when the touch disconnects the
+/// interior; area, perimeter and the fill under either rule are unchanged.
+fn polygon_output_options<I: i_overlay::core::integer::OverlayInt>() -> OverlayOptions<f64, I> {
+    OverlayOptions::ogc()
+}
 
 /// Supported 2D polygon Boolean operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,8 +66,9 @@ impl Default for PolygonOffsetOptions {
 }
 
 /// One 2D polygon with an oriented CCW exterior ring and zero or more CW hole rings.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct OverlayPolygon {
+    #[serde(rename = "points")]
     pub exterior: Vec<[f64; 2]>,
     pub holes: Vec<Vec<[f64; 2]>>,
 }
@@ -96,6 +110,21 @@ fn overlay_polygons_perimeter(polys: &[OverlayPolygon]) -> f64 {
         .sum()
 }
 
+fn overlay_polygons_area(polys: &[OverlayPolygon]) -> f64 {
+    polys
+        .iter()
+        .map(|polygon| {
+            let exterior = contour_signed_area(&polygon.exterior).abs();
+            let holes = polygon
+                .holes
+                .iter()
+                .map(|hole| contour_signed_area(hole).abs())
+                .sum::<f64>();
+            (exterior - holes).max(0.0)
+        })
+        .sum()
+}
+
 /// Outcome of a 2D polygon Boolean difference `subject \ (⋃ clips)`.
 #[derive(Debug, Clone)]
 pub struct DifferenceOutcome {
@@ -115,21 +144,18 @@ fn ring_is_finite(ring: &[[f64; 2]]) -> bool {
 }
 
 /// Compute `subject \ (⋃ clips)` via single-threaded `i_overlay::FloatOverlay` in a
-/// local frame shifted by `-origin`, returning total net area and the largest resulting
-/// shape (re-translated back to world coordinates).
+/// local frame shifted by `-origin`, returning all net components in descending area order
+/// (re-translated back to world coordinates).
 ///
 /// Both `subj_ccw` and `clips` are automatically oriented CCW in the local frame before
 /// running `OverlayRule::Difference` under `FillRule::NonZero`.
-pub fn polygon_difference_net_and_largest_shell(
+pub fn polygon_difference_components(
     subj_ccw: &[[f64; 2]],
     clips: &[&[[f64; 2]]],
     origin: [f64; 2],
-) -> DifferenceOutcome {
+) -> BooleanPolygonsResult {
     if !origin[0].is_finite() || !origin[1].is_finite() || !ring_is_finite(subj_ccw) {
-        return DifferenceOutcome {
-            net_area: 0.0,
-            largest_shell: None,
-        };
+        return BooleanPolygonsResult { polygons: Vec::new(), area: 0., perimeter: 0. };
     }
     let [ox, oy] = origin;
     let mut subj_local: Vec<[f64; 2]> = subj_ccw
@@ -141,10 +167,7 @@ pub fn polygon_difference_net_and_largest_shell(
     }
     let subj_area = contour_signed_area(&subj_local).abs();
     if !(subj_area > 0.0 && subj_area.is_finite()) {
-        return DifferenceOutcome {
-            net_area: 0.0,
-            largest_shell: None,
-        };
+        return BooleanPolygonsResult { polygons: Vec::new(), area: 0., perimeter: 0. };
     }
 
     let raw_clips: Vec<Vec<[f64; 2]>> = clips
@@ -163,9 +186,10 @@ pub fn polygon_difference_net_and_largest_shell(
             .into_iter()
             .map(|p| [p[0] + ox, p[1] + oy])
             .collect();
-        return DifferenceOutcome {
-            net_area: subj_area,
-            largest_shell: Some(vec![world_subj]),
+        return BooleanPolygonsResult {
+            area: subj_area,
+            perimeter: super::polyline_perimeter(&world_subj, true),
+            polygons: vec![OverlayPolygon { exterior: world_subj, holes: Vec::new() }],
         };
     }
 
@@ -177,37 +201,100 @@ pub fn polygon_difference_net_and_largest_shell(
     // `i32` preserves 28+ bits of relative precision across the local bbox (~60 nm on
     // a 16.5 m room) while converging in milliseconds.
     let mut overlay = FloatOverlay::<[f64; 2], i32>::new_empty(
-        Default::default(),
+        polygon_output_options(),
         SINGLE_THREAD_OVERLAY_SOLVER,
         0,
     );
     overlay.reinit_with_subj_and_clip(&subj, &raw_clips);
     let shapes = overlay.overlay(OverlayRule::Difference, FillRule::NonZero);
 
-    let mut sum_net = 0.0_f64;
-    let mut best_shell: Option<(f64, Vec<Vec<[f64; 2]>>)> = None;
-    for sh in shapes {
-        if sh.is_empty() {
+    let (polygons, area) = shapes_to_overlay_polygons(shapes, origin);
+    let perimeter = overlay_polygons_perimeter(&polygons);
+    BooleanPolygonsResult { polygons, area, perimeter }
+}
+
+/// Compatibility view for callers that only need a representative interior point.
+pub fn polygon_difference_net_and_largest_shell(
+    subj_ccw: &[[f64; 2]],
+    clips: &[&[[f64; 2]]],
+    origin: [f64; 2],
+) -> DifferenceOutcome {
+    let result = polygon_difference_components(subj_ccw, clips, origin);
+    DifferenceOutcome {
+        net_area: result.area,
+        largest_shell: result.polygons.into_iter().next().map(|polygon| {
+            std::iter::once(polygon.exterior).chain(polygon.holes).collect()
+        }),
+    }
+}
+
+/// Outcome of a 2D polygon Boolean intersection `subject ∩ clip`.
+#[derive(Debug, Clone, Default)]
+pub struct IntersectionOutcome {
+    /// Total net positive area of all resulting shapes in CAD drawing units².
+    pub net_area: f64,
+    /// Every resulting shape (`rings[0]` CCW outer ring + `rings[1..]` holes) in world
+    /// coordinates (re-translated by `+origin` after the local-frame overlay).
+    pub shapes: Vec<Vec<Vec<[f64; 2]>>>,
+}
+
+/// Compute `subject ∩ clip` with the same single-threaded `i32` `FloatOverlay` in a local
+/// frame shifted by `-origin` as [`polygon_difference_net_and_largest_shell`], so clipping a
+/// column outline to a room ring shares the difference pass's precision and convergence
+/// guarantees on real (near-collinear, far-from-origin) CAD rings.
+pub fn polygon_intersection_shapes(
+    subj: &[[f64; 2]],
+    clip: &[[f64; 2]],
+    origin: [f64; 2],
+) -> IntersectionOutcome {
+    if !origin[0].is_finite()
+        || !origin[1].is_finite()
+        || !ring_is_finite(subj)
+        || !ring_is_finite(clip)
+    {
+        return IntersectionOutcome::default();
+    }
+    let [ox, oy] = origin;
+    let to_local_ccw = |ring: &[[f64; 2]]| -> Vec<[f64; 2]> {
+        let mut v: Vec<[f64; 2]> = ring.iter().map(|p| [p[0] - ox, p[1] - oy]).collect();
+        if contour_signed_area(&v) < 0.0 {
+            v.reverse();
+        }
+        v
+    };
+    let subj_local = to_local_ccw(subj);
+    let clip_local = to_local_ccw(clip);
+    let positive = |r: &[[f64; 2]]| {
+        let a = contour_signed_area(r).abs();
+        a > 0.0 && a.is_finite()
+    };
+    if !positive(&subj_local) || !positive(&clip_local) {
+        return IntersectionOutcome::default();
+    }
+    let mut overlay = FloatOverlay::<[f64; 2], i32>::new_empty(
+        polygon_output_options(),
+        SINGLE_THREAD_OVERLAY_SOLVER,
+        0,
+    );
+    overlay.reinit_with_subj_and_clip(&subj_local, &clip_local);
+    let mut net_area = 0.0_f64;
+    let mut shapes: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+    for sh in overlay.overlay(OverlayRule::Intersect, FillRule::NonZero) {
+        if sh.is_empty() || sh[0].len() < 3 {
             continue;
         }
-        let a_pos = cad_kernel::geom2d::shape_net_area(&sh);
-        sum_net += a_pos;
-        if a_pos > best_shell.as_ref().map_or(0.0, |(area, _)| *area) && sh[0].len() >= 3 {
-            best_shell = Some((a_pos, sh));
+        let a = cad_kernel::geom2d::shape_net_area(&sh);
+        if !(a > 0.0) {
+            continue;
         }
+        net_area += a;
+        shapes.push(
+            sh.into_iter()
+                .map(|ring| ring.into_iter().map(|p| [p[0] + ox, p[1] + oy]).collect())
+                .collect(),
+        );
     }
-
-    let largest_shell = best_shell.map(|(_, shape)| {
-        shape
-            .into_iter()
-            .map(|ring| ring.into_iter().map(|p| [p[0] + ox, p[1] + oy]).collect())
-            .collect()
-    });
-
-    DifferenceOutcome {
-        net_area: sum_net,
-        largest_shell,
-    }
+    IntersectionOutcome { net_area, shapes }
 }
 
 fn validate_ring_coords(ring: &[[f64; 2]], label: &str) -> Result<(), CadError> {
@@ -246,7 +333,7 @@ fn bbox_center_of_points<'a>(pts: impl Iterator<Item = &'a [f64; 2]>) -> Option<
     Some((origin, diag))
 }
 
-fn clean_local_ring(ring: &[[f64; 2]], origin: [f64; 2], eps: f64, want_ccw: bool) -> Vec<[f64; 2]> {
+fn clean_local_ccw_ring(ring: &[[f64; 2]], origin: [f64; 2], eps: f64) -> Vec<[f64; 2]> {
     let [ox, oy] = origin;
     let mut local: Vec<[f64; 2]> = Vec::with_capacity(ring.len());
     for &[x, y] in ring {
@@ -272,10 +359,7 @@ fn clean_local_ring(ring: &[[f64; 2]], origin: [f64; 2], eps: f64, want_ccw: boo
     if local.len() < 3 {
         return Vec::new();
     }
-    let signed = contour_signed_area(&local);
-    if want_ccw && signed < 0.0 {
-        local.reverse();
-    } else if !want_ccw && signed > 0.0 {
+    if contour_signed_area(&local) < 0.0 {
         local.reverse();
     }
     local
@@ -287,7 +371,6 @@ fn shapes_to_overlay_polygons(
 ) -> (Vec<OverlayPolygon>, f64) {
     let [ox, oy] = origin;
     let mut scored: Vec<(f64, OverlayPolygon)> = Vec::with_capacity(shapes.len());
-    let mut total_area = 0.0_f64;
     for shape in shapes {
         let Some(first_ring) = shape.first() else {
             continue;
@@ -299,8 +382,6 @@ fn shapes_to_overlay_polygons(
         if net_pos <= 0.0 || !net_pos.is_finite() {
             continue;
         }
-        total_area += net_pos;
-
         let mut ext: Vec<[f64; 2]> = first_ring.iter().map(|p| [p[0] + ox, p[1] + oy]).collect();
         if contour_signed_area(first_ring) < 0.0 {
             ext.reverse();
@@ -319,7 +400,8 @@ fn shapes_to_overlay_polygons(
         scored.push((net_pos, OverlayPolygon { exterior: ext, holes }));
     }
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let polygons = scored.into_iter().map(|(_, p)| p).collect();
+    let polygons: Vec<OverlayPolygon> = scored.into_iter().map(|(_, p)| p).collect();
+    let total_area = overlay_polygons_area(&polygons);
     (polygons, total_area)
 }
 
@@ -373,7 +455,7 @@ pub fn offset_closed_polygon_i_overlay(
         });
     };
     let eps = (diag * 1e-11).max(1e-12);
-    let local = clean_local_ring(ring, origin, eps, true);
+    let local = clean_local_ccw_ring(ring, origin, eps);
     if local.len() < 3 {
         return Ok(OffsetContoursResult {
             contours: Vec::new(),
@@ -384,7 +466,7 @@ pub fn offset_closed_polygon_i_overlay(
 
     // Normalize & remove input self-intersections via i_overlay before offsetting.
     let mut clean_overlay = FloatOverlay::<[f64; 2], i64>::new_empty(
-        Default::default(),
+        polygon_output_options(),
         SINGLE_THREAD_OVERLAY_SOLVER,
         0,
     );
@@ -404,7 +486,7 @@ pub fn offset_closed_polygon_i_overlay(
     } else {
         let style = build_outline_style(delta, opts);
         let mut out_overlay = FloatOverlay::<[f64; 2], i64>::new_empty(
-            Default::default(),
+            polygon_output_options(),
             SINGLE_THREAD_OVERLAY_SOLVER,
             0,
         );
@@ -424,6 +506,23 @@ pub fn offset_closed_polygon_i_overlay(
         polygons,
         area,
     })
+}
+
+/// Resolve one hatch before combining it with other Boolean inputs. Keep the
+/// solver's grouping of shells and holes when restoring each local origin.
+pub fn hatch_fill_polygons(
+    rings: Vec<std::borrow::Cow<'_, [[f64; 2]]>>,
+    style: acadrust::entities::HatchStyleType,
+) -> Result<Vec<OverlayPolygon>, CadError> {
+    for ring in &rings {
+        validate_ring_coords(ring, "hatch ring")?;
+    }
+    let mut polygons = Vec::new();
+    super::solve_components(rings, style, |bb, shapes| {
+        let (group, _) = shapes_to_overlay_polygons(shapes, [bb[0], bb[1]]);
+        polygons.extend(group);
+    });
+    Ok(polygons)
 }
 
 /// Run a 2D polygon Boolean operation (`Union`, `Difference`, `Intersection`, `Xor`) via
@@ -463,33 +562,8 @@ pub fn boolean_polygons_i_overlay(
     };
     let eps = (diag * 1e-11).max(1e-12);
 
-    let mut subj_rings: Vec<Vec<[f64; 2]>> = Vec::new();
-    for p in subjects {
-        let ext = clean_local_ring(&p.exterior, origin, eps, true);
-        if ext.len() >= 3 {
-            subj_rings.push(ext);
-            for h in &p.holes {
-                let hole = clean_local_ring(h, origin, eps, false);
-                if hole.len() >= 3 {
-                    subj_rings.push(hole);
-                }
-            }
-        }
-    }
-    let mut clip_rings: Vec<Vec<[f64; 2]>> = Vec::new();
-    for p in clips {
-        let ext = clean_local_ring(&p.exterior, origin, eps, true);
-        if ext.len() >= 3 {
-            clip_rings.push(ext);
-            for h in &p.holes {
-                let hole = clean_local_ring(h, origin, eps, false);
-                if hole.len() >= 3 {
-                    clip_rings.push(hole);
-                }
-            }
-        }
-    }
-
+    let subj_rings = material_rings(subjects, origin, eps)?;
+    let clip_rings = material_rings(clips, origin, eps)?;
     let empty = match op {
         PolygonBoolOp::Intersection => subj_rings.is_empty() || clip_rings.is_empty(),
         PolygonBoolOp::Difference => subj_rings.is_empty(),
@@ -510,7 +584,7 @@ pub fn boolean_polygons_i_overlay(
         PolygonBoolOp::Xor => OverlayRule::Xor,
     };
     let mut overlay = FloatOverlay::<[f64; 2], i64>::new_empty(
-        Default::default(),
+        polygon_output_options(),
         SINGLE_THREAD_OVERLAY_SOLVER,
         0,
     );
@@ -523,6 +597,41 @@ pub fn boolean_polygons_i_overlay(
         area,
         perimeter,
     })
+}
+
+/// Resolve each exterior against the union of its own holes. Flattening raw
+/// holes first lets negative winding become material or cancel a sibling.
+fn material_rings(
+    polygons: &[OverlayPolygon],
+    origin: [f64; 2],
+    eps: f64,
+) -> Result<Vec<Vec<[f64; 2]>>, CadError> {
+    let mut rings = Vec::with_capacity(polygons.len());
+    for polygon in polygons {
+        let exterior = clean_local_ccw_ring(&polygon.exterior, origin, eps);
+        if exterior.is_empty() {
+            continue;
+        }
+        let holes: Vec<_> = polygon.holes.iter()
+            .map(|h| clean_local_ccw_ring(h, origin, eps))
+            .filter(|h| !h.is_empty())
+            .collect();
+        if holes.is_empty() {
+            rings.push(exterior);
+            continue;
+        }
+        // All clips wind alike. Difference emits CCW shells and CW holes,
+        // including every component when a cut splits the exterior.
+        // Keep the grid within the existing cleanup tolerance. A full
+        // i64 grid can stall on near-collinear clips, while i32 loses thin cuts.
+        let scale = 2_f64.powf(-eps.log2().floor());
+        let mut overlay = FloatOverlay::<[f64; 2], i64>::from_subj_and_clip_fixed_scale_custom(
+            &exterior, &holes, polygon_output_options(), SINGLE_THREAD_OVERLAY_SOLVER, scale,
+        ).map_err(|e| CadError::runtime(format!("Cannot scale polygon holes: {e:?}")))?;
+        let shapes = overlay.overlay(OverlayRule::Difference, FillRule::NonZero);
+        rings.extend(shapes.into_iter().flatten());
+    }
+    Ok(rings)
 }
 
 /// PDF path-painting fill rule (ISO 32000-2:2020 §8.5.3.3).
@@ -575,7 +684,7 @@ pub fn resolve_fill_rule_rings(
         .collect();
     // `i32` in the origin-shifted local frame: see `polygon_difference_net_and_largest_shell`.
     let mut overlay = FloatOverlay::<[f64; 2], i32>::new_empty(
-        Default::default(),
+        polygon_output_options(),
         SINGLE_THREAD_OVERLAY_SOLVER,
         0,
     );
@@ -722,6 +831,9 @@ fn nested_orientation_alternates(rings: &[Vec<[f64; 2]>], boxes: &[[f64; 4]]) ->
 }
 
 #[cfg(test)]
+mod hole_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -848,6 +960,21 @@ mod tests {
     }
 
     #[test]
+    fn fill_rule_tangent_hole_resolves_to_simple_shell_and_hole_issue_1230() {
+        // The CW diamond touches the CCW square only at (50, 0): the rings touch, so the
+        // overlay runs, and it must not merge the hole into one self-touching shell.
+        let outer = rect_ccw(0.0, 0.0, 100.0, 100.0);
+        let diamond = vec![[50.0, 0.0], [40.0, 10.0], [50.0, 20.0], [60.0, 10.0]];
+        for rule in [PathFillRule::NonZero, PathFillRule::EvenOdd] {
+            let out = resolve_fill_rule_rings(vec![outer.clone(), diamond.clone()], rule);
+            assert_eq!(out.len(), 2, "{rule:?}: {out:?}");
+            assert!(out.iter().all(|r| !ring_self_touches(r)), "{rule:?}: {out:?}");
+            let areas: Vec<f64> = out.iter().map(|r| contour_signed_area(r)).collect();
+            assert_eq!(areas, vec![10000.0, -200.0], "{rule:?}");
+        }
+    }
+
+    #[test]
     fn difference_net_area_and_shell_preserve_large_origin_precision() {
         let base_outer = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
         let base_hole_cw = [[3.0, 3.0], [3.0, 7.0], [7.0, 7.0], [7.0, 3.0]];
@@ -861,6 +988,31 @@ mod tests {
             assert_eq!(shell.len(), 2, "expected outer + 1 hole ring");
             assert!((shell[0][0][0] - offset).abs() <= 10.0 + 1e-4);
         }
+    }
+
+    #[test]
+    fn intersection_clips_straddling_ring_and_rejects_tangent_or_degenerate_inputs() {
+        let room = [[0.0, 0.0], [10000.0, 0.0], [10000.0, 8000.0], [0.0, 8000.0]];
+        for offset in [0.0, 1e9] {
+            let sh = |[x, y]: [f64; 2]| [x + offset, y + offset];
+            let room_s = room.map(sh);
+            // Wall-straddling column (CW on purpose): only the interior half survives.
+            let col = [[-300.0, 3000.0], [-300.0, 3600.0], [300.0, 3600.0], [300.0, 3000.0]].map(sh);
+            let out = polygon_intersection_shapes(&col, &room_s, [offset, offset]);
+            assert!((out.net_area - 300.0 * 600.0).abs() < 1e-3, "offset={offset} area={}", out.net_area);
+            assert_eq!(out.shapes.len(), 1);
+            assert_eq!(out.shapes[0].len(), 1, "a clipped rectangle has no hole ring");
+            assert!(out.shapes[0][0].iter().all(|p| p[0] >= offset - 1e-6));
+            // Exterior-tangent column (shares the wall face only) has no interior overlap.
+            let tangent = [[-600.0, 3000.0], [0.0, 3000.0], [0.0, 3600.0], [-600.0, 3600.0]].map(sh);
+            let t = polygon_intersection_shapes(&tangent, &room_s, [offset, offset]);
+            assert!(t.net_area.abs() < 1e-6 && t.shapes.is_empty(), "tangent={t:?}");
+        }
+        let nan = [[f64::NAN, 0.0], [1.0, 0.0], [1.0, 1.0]];
+        assert!(polygon_intersection_shapes(&nan, &room, [0.0, 0.0]).shapes.is_empty());
+        let flat = [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]];
+        assert_eq!(polygon_intersection_shapes(&flat, &room, [0.0, 0.0]).net_area, 0.0);
+        assert!(polygon_intersection_shapes(&room, &room, [f64::INFINITY, 0.0]).shapes.is_empty());
     }
 
     #[test]
@@ -958,5 +1110,9 @@ mod tests {
         );
         assert!(t0.elapsed() < std::time::Duration::from_secs(1), "took {:?}", t0.elapsed());
         assert!(out.net_area.is_finite());
+
+        let polygon = OverlayPolygon { exterior: subj, holes: clips };
+        let cut = boolean_polygons_i_overlay(PolygonBoolOp::Union, &[polygon], &[]).unwrap();
+        assert!(cut.area.is_finite());
     }
 }

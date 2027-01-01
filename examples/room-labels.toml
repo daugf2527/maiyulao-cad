@@ -1,0 +1,14 @@
+# Optional residential plan conventions. Copy and adapt to your project.
+# maiyulao-cad measure plan.dxf --rooms --context examples/room-labels.toml --json
+# Only room name selection changes. The raw label list and wall evidence are preserved.
+# Match trimmed labels. Exclusions win over preferences. Anchor expressions for whole names.
+# A preferred label is accepted even when it is a short code or a number, such as WC or 101.
+[takeoff.room_labels]
+exclude_regex = '''(?ix)
+^(
+  蒸烤箱 | 冰箱 | 洗衣机 | 下沉
+  | .* (地砖 | 铺贴 | 背景墙)
+  | ((LDH | MH | CH | H1 | H2 | FL) \s* [:：] | 下沉)
+    \s* [±+-]? \s* ([0-9]+ (\.[0-9]*)? | \.[0-9]+) \s* (MM | CM | M | 毫米 | 厘米 | 公分 | 米)?
+)$'''
+prefer_regex = '^(露台|家政|庭院)$'

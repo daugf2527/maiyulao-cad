@@ -10,7 +10,7 @@ pub use crate::render_vello::RenderBackend;
 use crate::ctb::CtbMap;
 use crate::rich_ir::{
     build_rich_scene_ir_prepared_with_font, PreparedLayout, ResolvedColor, RichBuildOptions, RichFillRule,
-    RichPrimitive, RichSceneIR, StyleEntry,
+    GradientFillMeta, RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::rot_xy;
 use acadrust::{CadDocument, Color, Handle};
@@ -233,13 +233,14 @@ pub(crate) use cad_shx::cached_shx_registry;
 pub(crate) use cad_shx::cached_shx_registry_for_drawing;
 
 pub(crate) fn build_text_style_font_map(doc: &CadDocument) -> HashMap<String, (String, String)> {
-    let mut m = HashMap::with_capacity(doc.text_styles.len());
+    let mut m = HashMap::with_capacity(doc.text_styles.len() + 1);
     for ts in doc.text_styles.iter() {
         m.insert(
             ts.name.to_ascii_lowercase(),
             (ts.font_file.clone(), ts.big_font_file.clone()),
         );
     }
+    crate::text_decode::alias_empty_text_style_to_standard(&mut m);
     m
 }
 
@@ -1339,6 +1340,103 @@ pub(crate) fn intersect_polygon_rect_f64(
     clip_polygon_with_margin_f64(ring, rect, 0.0)
 }
 
+/// An output space text is culled in: the world-to-output projection together with the
+/// smallest clipped extent, in that space's own unit, still counted as visible. The unit
+/// belongs to the space (raster pixels, PDF points), never to the shared culler (#1426).
+pub(crate) trait ClipSpace {
+    fn project(&self, wx: f64, wy: f64) -> (f64, f64);
+    fn min_visible_extent(&self) -> f64;
+}
+
+impl<S: ClipSpace + ?Sized> ClipSpace for &S {
+    #[inline]
+    fn project(&self, wx: f64, wy: f64) -> (f64, f64) {
+        (**self).project(wx, wy)
+    }
+
+    #[inline]
+    fn min_visible_extent(&self) -> f64 {
+        (**self).min_visible_extent()
+    }
+}
+
+impl ClipSpace for Viewport {
+    #[inline]
+    fn project(&self, wx: f64, wy: f64) -> (f64, f64) {
+        self.to_px_f64(wx, wy)
+    }
+
+    /// Half a raster pixel: a sliver thinner than that lights no pixel (`--labels-json` rule).
+    #[inline]
+    fn min_visible_extent(&self) -> f64 {
+        0.5
+    }
+}
+
+/// Positive polygons of each primitive's clip chain, projected once into one output space.
+/// Normalization culls paper viewports with a deliberately loose box, so model text beyond a
+/// viewport edge still arrives carrying that viewport's clip. `--labels-json`, SVG, PDF and the
+/// web binary all ask this one question, and text entirely outside its clip is never written,
+/// rather than kept hidden but searchable (#1426). It stays a conservative box test, not a glyph
+/// coverage test: partly visible text is kept and the clip itself trims it. The culler owns its
+/// space, so the cached polygons can never be projected by one mapping and queried by another.
+pub(crate) struct ClipChainCuller<'a, S: ClipSpace> {
+    space: S,
+    regions: &'a [crate::rich_ir::ClipRegion],
+    projected: Vec<std::cell::OnceCell<Vec<(f64, f64)>>>,
+}
+
+impl<'a, S: ClipSpace> ClipChainCuller<'a, S> {
+    pub(crate) fn new(space: S, regions: &'a [crate::rich_ir::ClipRegion]) -> Self {
+        Self {
+            space,
+            regions,
+            projected: (0..regions.len()).map(|_| std::cell::OnceCell::new()).collect(),
+        }
+    }
+
+    /// Intersect `bbox` (in the culler's output space) with each positive clip polygon, not
+    /// with its outer bounds: concave viewport cutouts would otherwise keep invisible text.
+    ///
+    /// The sliver rule only judges what a clip cut away: an axis is dropped when clipping
+    /// left it below the space's visible extent *and* below its own unclipped size. A run
+    /// that is tiny to begin with but wholly inside its clip is kept exactly as unclipped
+    /// text of the same size is, since vector output can be zoomed and searched.
+    pub(crate) fn clipped_bounds(&self, mut bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
+        let min_extent = self.space.min_visible_extent();
+        let min_w = min_extent.min(bbox[2] - bbox[0]);
+        let min_h = min_extent.min(bbox[3] - bbox[1]);
+        for id in crate::rich_ir::clip_chain(self.regions, clip_id) {
+            let reg = &self.regions[id as usize];
+            if reg.inverted || reg.polygon_world.len() < 3 {
+                continue;
+            }
+            let polygon = self.projected[id as usize].get_or_init(|| {
+                reg.polygon_world.iter().map(|p| self.space.project(p[0], p[1])).collect()
+            });
+            let intersection = intersect_polygon_rect_f64(polygon, bbox);
+            if intersection.len() < 3 {
+                return None;
+            }
+            bbox = intersection.iter().fold(
+                [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+                |[x0, y0, x1, y1], &(x, y)| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+            );
+            if bbox[2] - bbox[0] < min_w || bbox[3] - bbox[1] < min_h {
+                return None;
+            }
+        }
+        Some(bbox)
+    }
+
+    /// Whether conservative text run bounds, already limited to the page, reach the
+    /// visible part of their clip chain.
+    pub(crate) fn keeps_run(&self, run: tiny_skia::Rect, clip_id: Option<u32>) -> bool {
+        let bbox = [run.left(), run.top(), run.right(), run.bottom()].map(f64::from);
+        self.clipped_bounds(bbox, clip_id).is_some()
+    }
+}
+
 fn clip_polygon_with_margin_f64(
     ring: &[(f64, f64)],
     rect: [f64; 4],
@@ -1459,28 +1557,38 @@ pub fn register_linetype_name_fallback(f: LinetypeNameFallbackFn) {
     let _ = LINETYPE_NAME_FALLBACK.set(f);
 }
 
-pub(crate) fn name_fallback_dash_px(lt_lower: &str) -> Option<Vec<f32>> {
+/// Keep an explicitly solid line distinct from a dash pattern we could not resolve.
+pub(crate) enum DashPattern {
+    Solid,
+    Dashes(Vec<f32>),
+    Unresolved,
+}
+
+fn solid_linetype(name: &str) -> bool {
+    matches!(name, "" | "continuous" | "continous" | "solid" | "bylayer" | "byblock")
+}
+
+/// Whether a name draws solid before any `LTYPE` lookup, with the same
+/// spellings and xref prefixes as `resolve_linetype_pattern`.
+pub(crate) fn is_solid_linetype_name(name: &str) -> bool {
+    solid_linetype(&strip_linetype_xref_prefix(name).to_ascii_lowercase())
+}
+
+fn name_fallback_dash_px(lt_lower: &str, scale: f32) -> DashPattern {
     let base = strip_linetype_xref_prefix(lt_lower);
-    if base.is_empty()
-        || base == "continuous"
-        || base == "continous"
-        || base == "solid"
-        || base == "bylayer"
-        || base == "byblock"
-    {
-        return None;
+    if solid_linetype(base) {
+        return DashPattern::Solid;
     }
     if crate::domain_lexicons_disabled() {
-        return None;
+        return DashPattern::Unresolved;
     }
     crate::ensure_domain_hooks_registered();
-    if let Some(hook) = LINETYPE_NAME_FALLBACK.get() {
-        if let Some(res) = hook(base) {
-            return res;
-        }
+    match LINETYPE_NAME_FALLBACK.get().and_then(|hook| hook(base)) {
+        Some(Some(v)) if (scale - 1.0).abs() <= 1e-6 => DashPattern::Dashes(v),
+        Some(Some(v)) => DashPattern::Dashes(v.into_iter().map(|x| x * scale).collect()),
+        Some(None) => DashPattern::Solid,
+        None => DashPattern::Unresolved,
     }
-    // AutoCAD spec: unknown/custom unresolved linetypes render Continuous (solid), never dashed.
-    None
 }
 
 /// Shared linetype scaling context across raster (`render.rs`), SVG (`svg_labels.rs`),
@@ -1496,6 +1604,14 @@ pub(crate) struct LinetypeScaleCtx<'a> {
     pub(crate) paper_space_linetype_scaling: bool,
     pub(crate) measurement_metric: bool,
     pub(crate) fallback_scale: f32,
+}
+
+struct RasterFill<'a> {
+    rgba: (u8, u8, u8, u8),
+    blend_mode: BlendMode,
+    rule: RichFillRule,
+    gradient: Option<&'a GradientFillMeta>,
+    anti_alias: bool,
 }
 
 /// Shared stroke appearance primitive across raster (`render.rs`) and SVG (`svg_labels.rs`) backends.
@@ -1557,15 +1673,16 @@ pub(crate) struct RenderResources<'a> {
 /// protocol (`$LTSCALE`, `$CELTSCALE`, `$PSLTSCALE`, `$MEASUREMENT`) and physical stroke-gap
 /// resolvability (`max_gap_pt > max(0.03 pt, 0.35 * stroke_width_pt)` and `cycles <= 10_000`).
 pub(crate) fn resolve_linetype_dash_vector(ctx: &LinetypeScaleCtx<'_>) -> Option<Vec<f32>> {
+    match resolve_linetype_pattern(ctx) {
+        DashPattern::Dashes(v) => Some(v),
+        DashPattern::Solid | DashPattern::Unresolved => None,
+    }
+}
+
+pub(crate) fn resolve_linetype_pattern(ctx: &LinetypeScaleCtx<'_>) -> DashPattern {
     let trimmed = ctx.lt_lower.trim();
-    if trimmed.is_empty()
-        || trimmed == "continuous"
-        || trimmed == "continous"
-        || trimmed == "solid"
-        || trimmed == "bylayer"
-        || trimmed == "byblock"
-    {
-        return None;
+    if solid_linetype(trimmed) {
+        return DashPattern::Solid;
     }
     let elems_opt = ctx.linetypes.get(trimmed).or_else(|| {
         let base = strip_linetype_xref_prefix(trimmed);
@@ -1576,46 +1693,21 @@ pub(crate) fn resolve_linetype_dash_vector(ctx: &LinetypeScaleCtx<'_>) -> Option
         }
     });
     if let Some(elems) = elems_opt {
-        return elems_to_vector_dash_vec(
-            elems,
-            ctx.world_lt_scale,
-            ctx.pt_per_world_unit,
-            ctx.stroke_width_pt,
-            ctx.path_len_pt,
-            ctx.paper_space_linetype_scaling,
-            ctx.measurement_metric,
-        );
+        return elems_to_vector_dash_vec(elems, ctx);
     }
-    name_fallback_dash_px(trimmed).map(|v| {
-        if (ctx.fallback_scale - 1.0).abs() <= 1e-6 {
-            v
-        } else {
-            v.into_iter().map(|x| x * ctx.fallback_scale).collect()
-        }
-    })
+    name_fallback_dash_px(trimmed, ctx.fallback_scale)
 }
 
-fn elems_to_vector_dash_vec(
-    elems: &[f64],
-    world_lt_scale: f64,
-    pt_per_world_unit: f64,
-    stroke_width_pt: f32,
-    path_len_pt: f64,
-    paper_space_linetype_scaling: bool,
-    measurement_metric: bool,
-) -> Option<Vec<f32>> {
-    if elems.len() < 2
-        || !world_lt_scale.is_finite()
-        || world_lt_scale <= 0.0
-        || !pt_per_world_unit.is_finite()
-        || pt_per_world_unit <= 0.0
-    {
-        return None;
-    }
+/// One cycle of an `LTYPE` pattern as alternating `(pen_down, is_dot, world_length)` runs that
+/// start with pen-down, plus the world length a dot is drawn at. This is the part of
+/// [`elems_to_vector_dash_vec`] that no scale, zoom or backend changes: `Err(Solid)` for a
+/// pattern that never lifts or never lowers the pen, `Err(Unresolved)` for one that cannot be
+/// brought into a dash/gap cycle or whose lengths all vanish.
+fn normalize_linetype_cycle(elems: &[f64]) -> Result<(Vec<(bool, bool, f64)>, f64), DashPattern> {
     let mut norm: Vec<(bool, bool, f64)> = Vec::with_capacity(elems.len() + 1);
     for &v in elems {
         if !v.is_finite() {
-            return None;
+            return Err(DashPattern::Unresolved);
         }
         let is_dash = v >= 0.0;
         let is_dot = v == 0.0;
@@ -1631,7 +1723,7 @@ fn elems_to_vector_dash_vec(
     }
     // Authoritative solid check: no pen-down/pen-up alternation -> strictly solid.
     if norm.len() < 2 {
-        return None;
+        return Err(DashPattern::Solid);
     }
     // Cyclic normalization: if the pattern begins with a gap, rotate it to the end and
     // coalesce with a trailing gap so [gap, dash, gap] becomes [dash, gap1+gap2].
@@ -1663,18 +1755,57 @@ fn elems_to_vector_dash_vec(
         }
     }
     if norm.len() < 2 || norm.len() % 2 != 0 {
-        return None;
+        return Err(DashPattern::Unresolved);
     }
     let min_nz_world = norm
         .iter()
         .filter(|x| !x.1 && x.2 > 1e-12)
         .map(|x| x.2)
         .fold(f64::INFINITY, f64::min);
-    let dot_world = if min_nz_world.is_finite() {
-        min_nz_world * 0.24
-    } else {
-        return None;
+    if !min_nz_world.is_finite() {
+        return Err(DashPattern::Unresolved);
+    }
+    Ok((norm, min_nz_world * 0.24))
+}
+
+/// Whether a resolved linetype name can draw a gap at any scale, in any backend. `false` for
+/// the solid spellings and for an `LTYPE` pattern that [`normalize_linetype_cycle`] rejects
+/// (no gap, no dash, or only vanishing lengths): every backend then strokes it solid, exactly
+/// like `CONTINUOUS`. A name with no `LTYPE` entry follows the same name fallback as
+/// [`resolve_linetype_pattern`].
+pub(crate) fn linetype_can_dash(linetypes: &HashMap<String, Vec<f64>>, name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if solid_linetype(&lower) {
+        return false;
+    }
+    let base = strip_linetype_xref_prefix(&lower);
+    match linetypes.get(lower.as_str()).or_else(|| linetypes.get(base)) {
+        Some(elems) => normalize_linetype_cycle(elems).is_ok(),
+        None => matches!(name_fallback_dash_px(&lower, 1.0), DashPattern::Dashes(_)),
+    }
+}
+
+fn elems_to_vector_dash_vec(elems: &[f64], ctx: &LinetypeScaleCtx<'_>) -> DashPattern {
+    let LinetypeScaleCtx {
+        world_lt_scale,
+        pt_per_world_unit,
+        stroke_width_pt,
+        path_len_pt,
+        paper_space_linetype_scaling,
+        measurement_metric,
+        ..
+    } = *ctx;
+    let (norm, dot_world) = match normalize_linetype_cycle(elems) {
+        Ok(cycle) => cycle,
+        Err(pattern) => return pattern,
     };
+    if !world_lt_scale.is_finite()
+        || world_lt_scale <= 0.0
+        || !pt_per_world_unit.is_finite()
+        || pt_per_world_unit <= 0.0
+    {
+        return DashPattern::Unresolved;
+    }
     let min_gap_pt = (0.03_f64).max(0.35 * (stroke_width_pt.max(0.05) as f64));
 
     let eval_at_scale = |scale_pt: f64| -> Option<Vec<f32>> {
@@ -1723,7 +1854,7 @@ fn elems_to_vector_dash_vec(
     };
 
     if let Some(arr) = eval_at_scale(world_lt_scale * pt_per_world_unit) {
-        return Some(arr);
+        return DashPattern::Dashes(arr);
     }
     // AutoCAD ModelSpace Fit-to-Page paper-space linetype scaling (`$PSLTSCALE == 1`):
     // When a large real-world ModelSpace drawing (e.g. 60m building plan plotted shrunk onto
@@ -1736,9 +1867,11 @@ fn elems_to_vector_dash_vec(
         } else {
             72.0
         };
-        return eval_at_scale(world_lt_scale * beta_paper);
+        if let Some(arr) = eval_at_scale(world_lt_scale * beta_paper) {
+            return DashPattern::Dashes(arr);
+        }
     }
-    None
+    DashPattern::Unresolved
 }
 
 // ---------------------------------------------------------------------------
@@ -2116,16 +2249,13 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         }
     }
 
-    pub(crate) fn fill_contours(
+    fn fill_contours(
         &mut self,
         contours: &[Vec<[f64; 2]>],
-        rgba: (u8, u8, u8, u8),
-        blend_mode: BlendMode,
-        rule: RichFillRule,
-        gradient: Option<&crate::rich_ir::GradientFillMeta>,
+        fill: RasterFill<'_>,
         clip_mask: Option<&Mask>,
     ) {
-        let (red, green, blue, alpha) = rgba;
+        let (red, green, blue, alpha) = fill.rgba;
         let clip_rect = self.proj.clip_rect();
         let mut pb = PathBuilder::new();
         let mut any = false;
@@ -2168,10 +2298,10 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         }
         if let Some(path) = pb.finish() {
             let mut paint = Paint::default();
-            paint.anti_alias = true;
-            paint.blend_mode = blend_mode;
+            paint.anti_alias = fill.anti_alias;
+            paint.blend_mode = fill.blend_mode;
             let mut used_grad = false;
-            if let Some(g) = gradient {
+            if let Some(g) = fill.gradient {
                 if let Some(shader) = Self::build_skia_gradient(
                     g,
                     self.lut,
@@ -2186,7 +2316,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             if !used_grad {
                 paint.set_color(SkColor::from_rgba8(red, green, blue, alpha));
             }
-            let sk_rule = match rule {
+            let sk_rule = match fill.rule {
                 RichFillRule::EvenOdd => FillRule::EvenOdd,
                 RichFillRule::Winding => FillRule::Winding,
             };
@@ -2839,6 +2969,77 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         self.draw_text_styled_u(placement, rgb, clip_mask, clip_rect_opt);
     }
 
+    fn emit_filled_contours(
+        &mut self,
+        prim: &RichPrimitive,
+        contours: &[Vec<[f64; 2]>],
+        fill_rule: RichFillRule,
+        use_fill_palette: bool,
+        alpha_override: Option<u8>,
+        gradient: Option<&GradientFillMeta>,
+        style: &StyleEntry,
+        clip_mask: Option<&Mask>,
+    ) {
+        let canonical = prim
+            .canonical_geometry()
+            .map(|geometry| cad_kernel::canonical_fill_rings(&geometry));
+        let contours = canonical
+            .as_deref()
+            .filter(|rings| !rings.is_empty())
+            .unwrap_or(contours);
+        let rgb = if use_fill_palette {
+            self.lut.resolve_fill_resolved(style.color)
+        } else {
+            self.lut.resolve_resolved(style.color)
+        };
+        self.fill_contours(
+            contours,
+            RasterFill {
+                rgba: (rgb.0, rgb.1, rgb.2, alpha_override.unwrap_or(style.alpha)),
+                blend_mode: BlendMode::SourceOver,
+                rule: fill_rule,
+                gradient,
+                anti_alias: true,
+            },
+            clip_mask,
+        );
+    }
+
+    fn emit_wipeout_mask(
+        &mut self,
+        prim: &RichPrimitive,
+        polygon: &[[f64; 2]],
+        clip_mask: Option<&Mask>,
+    ) {
+        let canonical = prim
+            .canonical_geometry()
+            .map(|geometry| cad_kernel::canonical_fill_rings(&geometry));
+        let polygon = canonical
+            .as_deref()
+            .and_then(|rings| rings.first())
+            .map_or(polygon, Vec::as_slice);
+        let (rgba, blend_mode) = if self.transparent_bg {
+            ((0, 0, 0, 255), BlendMode::DestinationOut)
+        } else if self.lut.theme == ThemeMode::Dark {
+            ((0, 0, 0, 255), BlendMode::SourceOver)
+        } else {
+            ((255, 255, 255, 255), BlendMode::SourceOver)
+        };
+        self.fill_contours(
+            std::slice::from_ref(&polygon.to_vec()),
+            RasterFill {
+                rgba,
+                blend_mode,
+                rule: RichFillRule::EvenOdd,
+                gradient: None,
+                // Adjacent masks must agree on which one covers each sample.
+                // Two half-covered edges blended separately leave 25% of the ink.
+                anti_alias: false,
+            },
+            clip_mask,
+        );
+    }
+
     pub(crate) fn emit_primitive(
         &mut self,
         prim: &RichPrimitive,
@@ -2993,40 +3194,18 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 alpha_override,
                 gradient,
                 ..
-            } => {
-                let rgb = if *use_fill_palette {
-                    self.lut.resolve_fill_resolved(style.color)
-                } else {
-                    self.lut.resolve_resolved(style.color)
-                };
-                let alpha = alpha_override.unwrap_or(style.alpha);
-                self.fill_contours(
-                    contours,
-                    (rgb.0, rgb.1, rgb.2, alpha),
-                    BlendMode::SourceOver,
-                    *fill_rule,
-                    gradient.as_deref(),
-                    clip_mask,
-                );
-            }
+            } => self.emit_filled_contours(
+                prim,
+                contours,
+                *fill_rule,
+                *use_fill_palette,
+                *alpha_override,
+                gradient.as_deref(),
+                style,
+                clip_mask,
+            ),
             RichPrimitive::WipeoutMask { polygon, .. } => {
-                // A transparent tile has no background color to paint over
-                // previous entities. Remove their covered pixels instead.
-                let (rgba, blend_mode) = if self.transparent_bg {
-                    ((0, 0, 0, 255), BlendMode::DestinationOut)
-                } else if self.lut.theme == ThemeMode::Dark {
-                    ((0, 0, 0, 255), BlendMode::SourceOver)
-                } else {
-                    ((255, 255, 255, 255), BlendMode::SourceOver)
-                };
-                self.fill_contours(
-                    std::slice::from_ref(polygon),
-                    rgba,
-                    blend_mode,
-                    RichFillRule::EvenOdd,
-                    None,
-                    clip_mask,
-                );
+                self.emit_wipeout_mask(prim, polygon, clip_mask);
             }
             RichPrimitive::RasterQuad(rq) => {
                 self.draw_raster_quad(&rq.spec, &rq.decoded, clip_mask);
@@ -3965,7 +4144,7 @@ impl<'a> PreparedFrameRenderBatch<'a> {
             &ir_opts,
             self.font.as_deref(),
         );
-        ir.check_text_layout()?;
+        ir.check_publish_limits()?;
         let mut glyph_cache = HashMap::with_capacity(256);
         let mut emitter = RasterEmitter::new(
             RenderResources {
@@ -4123,16 +4302,11 @@ fn compute_scene_and_target_bboxes(
     Ok((scene_bbox, target_bbox))
 }
 
-fn resolve_initial_fallback_reason(
-    probe: &crate::ProbeInfo,
-    has_underlay: bool,
-) -> Option<String> {
+fn resolve_initial_fallback_reason(probe: &crate::ProbeInfo) -> Option<String> {
     if probe.tianzheng_suspected {
         Some("tianzheng_suspected".to_string())
     } else if probe.unknown_entities > 0 {
         Some(format!("unknown_entities={}", probe.unknown_entities))
-    } else if has_underlay {
-        Some("unsupported_UNDERLAY".to_string())
     } else {
         None
     }
@@ -4311,7 +4485,7 @@ fn execute_raster_emit(pixmap: Pixmap, input: &RasterEmitInput<'_>) -> RasterEmi
 fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, crate::CadError> {
     validate_bbox_override(opts.bbox_override)?;
     let path = Path::new(opts.path);
-    let (doc, probe, doc_hit) = load_cached_doc(path)?;
+    let (doc, mut probe, doc_hit) = load_cached_doc(path)?;
     let prepared = PreparedLayout::prepare_cached(
         &doc,
         path,
@@ -4319,9 +4493,11 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         opts.auto_rotate,
         opts.bbox_override.is_none(),
     )?;
+    // Project onto the sheet actually rendered, so an all-pages cache entry reports its scale.
+    probe.project_layout(&prepared.raw_layout);
     let (scene_bbox, target_bbox) =
         compute_scene_and_target_bboxes(&prepared, opts.bbox_override)?;
-    let initial_fallback = resolve_initial_fallback_reason(&probe, prepared.has_underlay);
+    let initial_fallback = resolve_initial_fallback_reason(&probe);
 
     crate::error_classify::validate_theme_typed(opts.theme)?;
     let theme_mode = ThemeMode::parse(opts.theme);
@@ -4365,7 +4541,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         &ir_opts,
         font_pair.as_ref().map(|(f, _)| f.as_ref()),
     );
-    ir.check_text_layout()?;
+    ir.check_publish_limits()?;
     let font = font_pair.map(|(f, _)| f);
     let shx_reg = shx_registry_for_render(opts.shx_dir, path);
     let missing_glyphs = scan_ir_missing_glyphs(
@@ -4401,6 +4577,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         prepared.visible_entities,
     );
     let drawn_primitives = emit_out.drawn_no_3d.saturating_add(zbuf_3d_tris);
+    ir.wide_dash_fallbacks.append_reasons(&mut degraded_reasons);
     let out_bb = crate::round_bbox4_like_inspect([
         scene_bbox.0,
         scene_bbox.1,
@@ -4408,6 +4585,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         scene_bbox.3,
     ]);
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
+    ir.hatch_limits.append_reason(&mut degraded_reasons);
     crate::append_render_doc_degraded_reasons(
         &mut degraded_reasons,
         &doc,
@@ -4415,9 +4593,9 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         &xref_status,
         opts.shx_dir,
         Some(path),
-        ir.cycle_refs_count,
-        ir.depth_truncated_count,
+        ir.block_skips(),
     );
+    ir.linetype_rep_limits.append_reason(&mut degraded_reasons);
     if let Some(mg) = &missing_glyphs {
         degraded_reasons.push(missing_glyphs_degraded_reason(mg));
     }
@@ -4632,10 +4810,25 @@ pub(crate) fn clamp_wide_stroke_mul(cw_mul: f32, base_mul: f32, max_mul: f32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rich_ir::normalize::{cap_proxy_text_height, should_skip_proxy_stub_text};
+    use crate::fidelity_ext::{cap_proxy_text_height, should_skip_proxy_stub_text};
     use acadrust::entities::{Circle, Insert, Line};
     use acadrust::tables::BlockRecord;
     use acadrust::{DxfWriter, EntityType, Vector3};
+
+    #[test]
+    fn text_style_font_map_reads_an_empty_style_name_as_standard() {
+        let mut doc = CadDocument::new();
+        {
+            let st = doc.text_styles.get_mut("Standard").expect("Standard");
+            st.font_file = "tssdeng.shx".to_string();
+            st.big_font_file = "gbcbig.shx".to_string();
+        }
+        let m = build_text_style_font_map(&doc);
+        let want = ("tssdeng.shx".to_string(), "gbcbig.shx".to_string());
+        assert_eq!(m.get(""), Some(&want));
+        assert_eq!(m.get("standard"), Some(&want));
+        assert_eq!(crate::inspect_engine::resolve_primary_style_font(&m, ""), "tssdeng.shx");
+    }
 
     #[test]
     fn fast_png_matches_skia_for_opaque_and_premultiplied_colors() {
@@ -5520,5 +5713,119 @@ mod tests {
         assert_eq!(mem_out.width, file_out.width);
         assert_eq!(mem_out.height, file_out.height);
         assert_eq!(mem_out.bbox, file_out.bbox);
+    }
+
+    fn clip(points: &[[f64; 2]], inverted: bool, parent_clip: Option<u32>) -> crate::rich_ir::ClipRegion {
+        crate::rich_ir::ClipRegion { polygon_world: points.to_vec(), inverted, parent_clip }
+    }
+
+    fn run(l: f32, t: f32, r: f32, b: f32) -> tiny_skia::Rect {
+        tiny_skia::Rect::from_ltrb(l, t, r, b).expect("valid run")
+    }
+
+    /// A test output space: world points scaled by `scale`, slivers measured in its own unit.
+    #[derive(Clone, Copy)]
+    struct ScaledSpace {
+        scale: f64,
+        min_extent: f64,
+    }
+
+    impl ClipSpace for ScaledSpace {
+        fn project(&self, wx: f64, wy: f64) -> (f64, f64) {
+            (self.scale * wx, self.scale * wy)
+        }
+
+        fn min_visible_extent(&self) -> f64 {
+            self.min_extent
+        }
+    }
+
+    const SAME: ScaledSpace = ScaledSpace { scale: 1., min_extent: 0.5 };
+
+    #[test]
+    fn clip_chain_culler_drops_text_only_when_it_misses_the_visible_clip() {
+        // An L-shaped viewport: the top-right quarter of its bounding box is cut away.
+        let concave = [[0., 0.], [200., 0.], [200., 100.], [100., 100.], [100., 200.], [0., 200.]];
+        let regions = [clip(&concave, false, None)];
+        let culler = ClipChainCuller::new(SAME, &regions);
+        assert!(culler.keeps_run(run(20., 20., 60., 30.), Some(0)));
+        // Partly visible text is kept for the clip to trim, on a straight edge and at the notch.
+        assert!(culler.keeps_run(run(190., 20., 230., 30.), Some(0)));
+        assert!(culler.keeps_run(run(80., 150., 130., 160.), Some(0)));
+        // Wholly outside, past an edge or inside the notch of the bounding box (#1426).
+        assert!(!culler.keeps_run(run(230., 20., 280., 30.), Some(0)));
+        assert!(!culler.keeps_run(run(20., -60., 60., -40.), Some(0)));
+        assert!(!culler.keeps_run(run(120., 120., 160., 135.), Some(0)));
+        // Unclipped text and an unknown clip id keep the old page-only behavior.
+        assert!(culler.keeps_run(run(230., 20., 280., 30.), None));
+        assert!(culler.keeps_run(run(230., 20., 280., 30.), Some(9)));
+        assert_eq!(
+            culler.clipped_bounds([190., 20., 230., 30.], Some(0)),
+            Some([190., 20., 200., 30.]),
+        );
+    }
+
+    #[test]
+    fn clip_chain_culler_follows_the_parent_chain_and_ignores_inverted_holes() {
+        let square = |a: f64, b: f64| [[a, a], [b, a], [b, b], [a, b]];
+        let regions = [
+            clip(&square(0., 10.), false, None),
+            clip(&square(5., 20.), false, Some(0)),
+            clip(&square(0., 10.), true, None),
+        ];
+        let culler = ClipChainCuller::new(SAME, &regions);
+        assert!(culler.keeps_run(run(6., 6., 8., 8.), Some(1)));
+        // Inside the nested clip but outside its parent viewport.
+        assert!(!culler.keeps_run(run(12., 12., 15., 15.), Some(1)));
+        // An inverted XCLIP hole stays a conservative keep; the clip path still hides it.
+        assert!(culler.keeps_run(run(2., 2., 4., 4.), Some(2)));
+        // A projection maps world clips into the run's own output space.
+        let scaled = ClipChainCuller::new(ScaledSpace { scale: 2., min_extent: 0.5 }, &regions);
+        assert!(scaled.keeps_run(run(14., 14., 16., 16.), Some(0)));
+        assert!(!scaled.keeps_run(run(24., 24., 30., 30.), Some(0)));
+    }
+
+    #[test]
+    fn clip_chain_culler_measures_slivers_in_its_own_space_unit() {
+        // The run overlaps the clip edge at x = 10 by 0.4 world units.
+        let regions = [clip(&[[0., 0.], [10., 0.], [10., 10.], [0., 10.]], false, None)];
+        // A 0.4-unit sliver is below the 0.5 rule of a pixel space but above a finer space's rule.
+        let sliver = run(9.6, 2., 14., 4.);
+        assert!(!ClipChainCuller::new(SAME, &regions).keeps_run(sliver, Some(0)));
+        let fine = ScaledSpace { scale: 1., min_extent: 0.25 };
+        assert!(ClipChainCuller::new(fine, &regions).keeps_run(sliver, Some(0)));
+        // An overlap exactly at the space's threshold is visible; a coarser threshold drops it.
+        let half = run(9.5, 2., 14., 4.);
+        assert!(ClipChainCuller::new(SAME, &regions).keeps_run(half, Some(0)));
+        let coarse = ScaledSpace { scale: 1., min_extent: 0.6 };
+        assert!(!ClipChainCuller::new(coarse, &regions).keeps_run(half, Some(0)));
+        // At 2x the clip edge sits at x = 20 and the overlap is measured after projection.
+        let doubled = ClipChainCuller::new(ScaledSpace { scale: 2., min_extent: 0.5 }, &regions);
+        assert!(doubled.keeps_run(run(19.4, 4., 28., 8.), Some(0)));
+        assert!(!doubled.keeps_run(run(19.6, 4., 28., 8.), Some(0)));
+        // A run wholly past the edge has no clipped bounds in any space.
+        assert_eq!(ClipChainCuller::new(fine, &regions).clipped_bounds([20., 20., 30., 30.], Some(0)), None);
+    }
+
+    #[test]
+    fn clip_chain_culler_keeps_tiny_runs_the_clip_does_not_cut() {
+        let square = |a: f64, b: f64| [[a, a], [b, a], [b, b], [a, b]];
+        let regions = [clip(&square(0., 10.), false, None), clip(&square(1., 9.), false, Some(0))];
+        let culler = ClipChainCuller::new(SAME, &regions);
+        // Thinner than the half-unit rule on both axes, wholly inside every clip of the chain:
+        // kept, like the same run without a clip (#1426 review).
+        let tiny = run(4., 4., 4.3, 4.2);
+        assert!(culler.keeps_run(tiny, None));
+        assert!(culler.keeps_run(tiny, Some(0)));
+        assert!(culler.keeps_run(tiny, Some(1)));
+        assert_eq!(culler.clipped_bounds([4., 4., 4.3, 4.2], Some(1)), Some([4., 4., 4.3, 4.2]));
+        // Only one axis tiny, the other far inside: still kept.
+        assert!(culler.keeps_run(run(2., 4., 7., 4.1), Some(1)));
+        // A tiny run the clip does cut is judged again: its clipped sliver is below both the
+        // rule and its own size, so it is dropped.
+        assert!(!culler.keeps_run(run(8.8, 4., 9.1, 4.2), Some(1)));
+        // A normal run cut to a sliver keeps the old rule.
+        assert!(!culler.keeps_run(run(8.7, 4., 14., 6.), Some(1)));
+        assert!(culler.keeps_run(run(8.5, 4., 14., 6.), Some(1)));
     }
 }

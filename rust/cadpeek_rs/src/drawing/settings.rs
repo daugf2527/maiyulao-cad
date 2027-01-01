@@ -4,7 +4,10 @@ use super::{
     schema::{LayerSpec, TextStyleSpec},
 };
 use crate::CadError;
-use acadrust::{tables::TextStyle, CadDocument, Layer, Vector2};
+use acadrust::{
+    tables::{DimStyle, TextStyle},
+    CadDocument, Layer, Vector2,
+};
 use serde_json::Value;
 
 pub(super) fn new_document(
@@ -63,6 +66,9 @@ pub(super) fn infer_dimension_height(entities: &[Value]) -> f64 {
         .unwrap_or(2.5)
 }
 
+/// DIMCEN over DIMTXT, as in AutoCAD's imperial Standard style (0.09 to 0.18).
+pub(super) const CENTER_MARK_PER_HEIGHT: f64 = 0.5;
+
 pub(super) fn set_dimension_height(doc: &mut CadDocument, h: f64) -> Result<(), CadError> {
     let style = doc
         .dim_styles
@@ -75,8 +81,32 @@ pub(super) fn set_dimension_height(doc: &mut CadDocument, h: f64) -> Result<(), 
     style.dimasz = h * 0.7;
     style.dimexe = h * 0.5;
     style.dimexo = h * 0.25;
+    style.dimcen = h * CENTER_MARK_PER_HEIGHT;
     style.dimgap = 0.0;
     Ok(())
+}
+
+/// The Standard dimension style of a drawing created with
+/// `dimension_height: h`, which is all `cad.Drawing` lets a script set of it.
+pub(crate) fn created_standard_dim_style(h: f64) -> Result<DimStyle, CadError> {
+    let mut doc = super::document::init_created_doc(None, "mm")?;
+    set_dimension_height(&mut doc, h)?;
+    doc.dim_styles
+        .get("Standard")
+        .cloned()
+        .ok_or_else(|| CadError::invalid_args("missing Standard dimension style"))
+}
+
+/// Whether dimensions drawn with `a` and with `b` get the same sizes and
+/// number format: the DIMSCALE in effect and every variable
+/// `set_dimension_height` writes, compared exactly. Keep it in step with
+/// `set_dimension_height`.
+pub(crate) fn same_dimension_sizes(a: &DimStyle, b: &DimStyle) -> bool {
+    use super::dimensions::dimension_scale;
+    dimension_scale(a) == dimension_scale(b)
+        && (a.dimtxt, a.dimasz, a.dimexe, a.dimexo, a.dimcen, a.dimgap)
+            == (b.dimtxt, b.dimasz, b.dimexe, b.dimexo, b.dimcen, b.dimgap)
+        && (a.dimzin, a.dimdec, a.dimadec) == (b.dimzin, b.dimdec, b.dimadec)
 }
 
 pub(super) fn add_layer(doc: &mut CadDocument, layer: LayerSpec) -> Result<(), CadError> {

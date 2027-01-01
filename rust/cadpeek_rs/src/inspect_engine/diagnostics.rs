@@ -25,6 +25,24 @@ pub(crate) struct Solid3DDominance {
     pub reason: Option<String>,
 }
 
+/// Pure threshold check shared between full `inspect` and doc-only Web fast open.
+pub(crate) fn solid_3d_dominance_from_counts(
+    solid_3d_count: usize,
+    denom_3d: usize,
+    texts_len: usize,
+) -> Solid3DDominance {
+    let denom_3d = denom_3d.max(1);
+    let dominant = solid_3d_count >= 5
+        && (solid_3d_count * 2 >= denom_3d || (solid_3d_count >= 20 && texts_len < 15));
+    let reason = dominant.then(|| format!("3d_solid_dominant({solid_3d_count}/{denom_3d})"));
+    Solid3DDominance {
+        solid_3d_count,
+        denom_3d,
+        dominant,
+        reason,
+    }
+}
+
 /// Evaluate whether 3D solids dominate the drawing (optionally scanning `*Model_Space` when the
 /// active layout is PaperSpace with at least one `VIEWPORT`).
 pub(crate) fn compute_3d_solid_dominance(
@@ -76,15 +94,7 @@ pub(crate) fn compute_3d_solid_dominance(
         }
     }
 
-    let dominant = solid_3d_count >= 5
-        && (solid_3d_count * 2 >= denom_3d || (solid_3d_count >= 20 && dedup_texts_len < 15));
-    let reason = dominant.then(|| format!("3d_solid_dominant({solid_3d_count}/{denom_3d})"));
-    Solid3DDominance {
-        solid_3d_count,
-        denom_3d,
-        dominant,
-        reason,
-    }
+    solid_3d_dominance_from_counts(solid_3d_count, denom_3d, dedup_texts_len)
 }
 
 /// Build `rich_other_layouts` and `other_layouts` hints from layout summaries and discovered
@@ -117,7 +127,7 @@ pub(crate) fn build_other_layout_hints(
         .map(|l| OtherLayoutHint {
             name: l.name.clone(),
             entities: l.entities,
-            texts: l.annotations,
+            texts: l.direct_texts,
             direct_native_tables: l.direct_native_tables,
             drawing_title: paper_titles.get(l.name.as_str()).copied().cloned(),
             hint: format!("Re-run with --layout \"{}\"", l.name),
@@ -466,10 +476,11 @@ pub(crate) fn collect_inspect_diagnostics(
         ));
     }
     if input.probe.invalid_entities > 0 {
-        degraded_reasons.push(format!(
-            "invalid_coordinates({})",
-            input.probe.invalid_entities
-        ));
+        let tag =
+            DegradedReasonKind::InvalidCoordinates.format_with_count(input.probe.invalid_entities);
+        if !degraded_reasons.iter().any(|r| r == &tag) {
+            degraded_reasons.push(tag);
+        }
     }
     if degen_dropped > 0 {
         degraded_reasons.push(format!("degenerate_entities_dropped({degen_dropped})"));
@@ -500,6 +511,7 @@ pub(crate) fn collect_inspect_diagnostics(
     if cycle_refs_count > 0 {
         degraded_reasons.push(format!("block_cycle_refs({cycle_refs_count})"));
     }
+    degraded_reasons.extend(accum.publish_unresolved_blocks());
     if !missing_shx_fonts.is_empty() {
         degraded_reasons.push(format!("missing_shx_fonts({})", missing_shx_fonts.len()));
     }

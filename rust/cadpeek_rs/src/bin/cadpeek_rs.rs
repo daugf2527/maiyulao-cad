@@ -448,7 +448,22 @@ struct MeasureArgs {
     /// Extract semantic enclosed rooms (excluding Axes/grid seams, bridging open doorways) with schedule reconciliation
     #[arg(long, conflicts_with_all = ["source", "loops", "symbols", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "xlsx", "block"])]
     rooms: bool,
-    /// Count exploded vector symbols via structural legend-table matching and 0-layer unsupervised clustering
+    /// Create a new DWG/DXF in millimeters with replayable net areas and source instances.
+    #[arg(long, requires_all = ["rooms", "json"], conflicts_with_all = ["no_vertices", "save_context"])]
+    net_drawing: Option<String>,
+    /// Recompute embedded net areas and verify all recorded output identities and geometry.
+    #[arg(long, requires = "json", conflicts_with_all = [
+        "rooms", "source", "loops", "symbols", "instances", "line_faces", "mixed_faces", "only",
+        "layer", "block", "bbox", "norm", "unit", "scale", "csv_dir", "xlsx", "no_vertices",
+        "layout", "offset", "limit", "context", "save_context", "no_rotate", "gap_tol", "min_area",
+        "include_occluded", "include_nonplot_layers"
+    ])]
+    replay_areas: bool,
+    /// Include the original boundaries, deductions and instance history in a new PDF.
+    #[arg(long, requires = "replay_areas")]
+    evidence_pdf: Option<String>,
+    /// Count exploded vector symbols via legend matching and 0-layer clustering.
+    /// Page field instances across groups, then unmatched legend summaries (one slot each).
     #[arg(long, conflicts_with_all = ["source", "loops", "rooms", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "xlsx", "block"])]
     symbols: bool,
     /// Report LINE-only faces before gap repair, hole deduction and area filters. Use --loops for details.
@@ -457,8 +472,8 @@ struct MeasureArgs {
     /// Compare current and source-curve faces per local partition. Does not affect quantities.
     #[arg(long, requires = "json", conflicts_with = "instances")]
     mixed_faces: bool,
-    /// Skip area solving. Return grouped blocks or Model lengths for one layout.
-    #[arg(long, value_parser = ["blocks", "lengths"], conflicts_with_all = [
+    /// Return grouped blocks, Model lengths or independent Model layer areas without a whole drawing union.
+    #[arg(long, value_parser = ["blocks", "lengths", "layer-areas"], conflicts_with_all = [
         "source", "loops", "rooms", "symbols", "instances", "line_faces", "mixed_faces", "csv_dir", "xlsx", "gap_tol", "block",
     ])]
     only: Option<String>,
@@ -495,7 +510,7 @@ struct MeasureArgs {
     /// Zero-based offset for instances or LINE face details (does not page ordinary loops)
     #[arg(long, default_value_t = 0)]
     offset: usize,
-    /// Maximum number of loops or instances to return (0 = unlimited)
+    /// Maximum results per list (0 = unlimited). With --rooms, cap rooms and door openings separately
     #[arg(long, default_value_t = 200)]
     limit: usize,
     /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
@@ -543,7 +558,7 @@ struct RenderArgs {
     /// Target max JPEG size in KB (use <=100 for VLM context windows)
     #[arg(long, default_value_t = 100)]
     max_kb: usize,
-    /// Overlay CAD world coordinate ruler grid
+    /// Overlay CAD world coordinate ruler grid (.jpg/.png/.pdf and --split-frames, incl. combined frame PDFs; not .svg, --tiles, or --export-cad-dir without a .pdf output)
     #[arg(long)]
     grid: bool,
     /// Optional explicit TTF/TTC/OTF CJK font file path
@@ -552,7 +567,7 @@ struct RenderArgs {
     /// Directory containing AutoCAD .shx fonts (overrides/augments MAIYULAO_SHX_DIR / CADPEEK_SHX_DIR)
     #[arg(long)]
     shx_dir: Option<String>,
-    /// Export grounded pixel/world bounding boxes for visible text/labels to JSON
+    /// Export grounded pixel/world bounding boxes for visible text/labels to JSON (single .jpg/.png render only)
     #[arg(long)]
     labels_json: Option<String>,
     /// Auto-detect all drawing frames and export one JPEG, PDF, or CAD sheet per frame
@@ -611,6 +626,51 @@ struct QueryRowArgs {
     /// With --json: include raw unstripped `raw_text` on formatted MTEXT, TOLERANCE and ProxyText rows
     #[arg(long)]
     include_raw_text: bool,
+}
+
+#[derive(Args)]
+struct ImportPdfArgs {
+    /// Path to source .pdf file
+    file: String,
+    /// Output .dwg or .dxf path (must be a new file)
+    #[arg(short = 'o', long = "out")]
+    out: String,
+    /// 1-based page number to import (conflicts with --layout)
+    #[arg(long, conflicts_with = "layout")]
+    page: Option<usize>,
+    /// Page selector: auto (page 1), "Page N", or N with N >= 1
+    #[arg(long, default_value = "auto")]
+    layout: String,
+    /// Import mode: recover (default: reconstruct dims/dashed/blocks) | visual (raw strokes)
+    #[arg(long, default_value = "recover", value_parser = ["recover", "visual"])]
+    mode: String,
+    /// Scale policy: auto (default), paper, or positive finite ratio
+    #[arg(long, default_value = "auto")]
+    scale: String,
+    /// Curve representation: native (default) | biarc
+    #[arg(long = "curve-mode", default_value = "native", value_parser = ["native", "biarc"])]
+    curve_mode: String,
+    /// Embedded raster image handling: sidecar (default) | skip
+    #[arg(long, default_value = "sidecar", value_parser = ["sidecar", "skip"])]
+    images: String,
+    /// Disable V1 source-identity lineage verification/recovery
+    #[arg(long = "no-source-identity")]
+    no_source_identity: bool,
+    /// Keep recovered dimension primitives separate instead of collapsing
+    #[arg(long = "separate-dimensions")]
+    separate_dimensions: bool,
+    /// Preserve coincident line segments instead of deduplicating
+    #[arg(long = "preserve-coincident-lines")]
+    preserve_coincident_lines: bool,
+    /// Export vector overlays even when the page is raster-only or mostly scanned
+    #[arg(long = "allow-partial-hybrid")]
+    allow_partial_hybrid: bool,
+    /// Write an explicitly empty drawing for a blank source page
+    #[arg(long = "allow-empty-page")]
+    allow_empty_page: bool,
+    /// Output machine-readable JSON metadata
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -812,6 +872,7 @@ EXAMPLES:
   maiyulao-cad measure drawing.dwg --json
   maiyulao-cad measure drawing.dwg --layer A-WALL --csv-dir ./bom_csv --json
   maiyulao-cad measure drawing.dwg --only lengths --layout Model --json
+  maiyulao-cad measure drawing.dwg --only layer-areas --layout Model --json
   maiyulao-cad measure drawing.dwg --only blocks --json
   maiyulao-cad measure drawing.dwg --loops --layer A-AREA --min-area 10.0 --json
   maiyulao-cad measure drawing.dwg --instances --block DOOR --json
@@ -830,17 +891,26 @@ EXAMPLES:
   maiyulao-cad render multi.dwg -o ./frames_dir --split-frames --json
   maiyulao-cad render multi.dwg -o ./frames_dir --split-frames --format pdf --json
   maiyulao-cad render map.dwg -o ./tiles --tiles --min-zoom 0 --max-zoom 4 --json
-  maiyulao-cad render input.pdf -o recovered.dwg --layout \"Page 1\" --json
 AI AGENT NOTES:
   Routes automatically by --tiles, --split-frames, or -o file extension:
     * --tiles        -> Slippy XYZ or Deep-Zoom tile pyramid + tilemap.json + Leaflet viewer
     * --split-frames -> -o is ALWAYS an output directory; use --format jpg (default), png, or pdf (writes per-frame PDFs + <out>/frames_all.pdf)
-    * -o *.dwg/.dxf (from .pdf input) -> vector PDF->CAD import of ONE whole page (defaults to mode='recover', useSourceIdentity=true; JS cad.importPdf defaults to mode='visual' — pass { mode: 'recover' } to match).
-                         --layout takes 'auto' (page 1), 'Page N' or N with N >= 1; 'all', other names, --bbox/--norm and raster-only options are refused before anything is written
     * -o *.pdf       -> searchable vector PDF (supports --layout all)
     * -o *.svg       -> layer-grouped vector SVG
-    * -o *.jpg/.png  -> VLM-optimized raster crop")]
+    * -o *.jpg/.png  -> VLM-optimized raster crop
+  For vector PDF -> DWG/DXF import, use `maiyulao-cad import-pdf <in.pdf> -o <out.dwg|dxf>`.")]
     Render(Box<RenderArgs>),
+    /// Import one whole vector PDF page into an editable .dwg or .dxf (defaults: --mode recover, useSourceIdentity=true)
+    #[command(name = "import-pdf", after_long_help = "\
+EXAMPLES:
+  maiyulao-cad import-pdf sheet.pdf -o recovered.dwg --json
+  maiyulao-cad import-pdf sheet.pdf -o page2.dwg --page 2 --mode visual --json
+  maiyulao-cad import-pdf sheet.pdf -o out.dxf --scale paper --no-source-identity --json
+AI AGENT NOTES:
+  * Matches JS `cad.importPdf(pdfPath, outPath, opts)` and Python `cadpeek.import_pdf(pdf_path, out_path, **opts)` identically.
+  * Defaults to `--mode recover` and `useSourceIdentity=true`; pass `--mode visual` for raw unrecovered strokes or `--no-source-identity` to skip V1 lineage verification.
+  * Imports one whole page per drawing (`--page N` or `--layout \"Page N\"`); refuses `--layout all`.")]
+    ImportPdf(Box<ImportPdfArgs>),
     /// Unified engineering QA audit (with objective hygiene findings)
     #[command(after_long_help = "\
 EXAMPLES:
@@ -923,7 +993,7 @@ AI AGENT NOTES:
         file_a: String,
         /// Revised (new) .dwg or .dxf file
         file_b: String,
-        /// Layout name (default: auto)
+        /// Layout name (default: auto = Model whenever Model has visible entities, as in measure/audit)
         #[arg(long, default_value = "auto")]
         layout: String,
         /// Disable automatic UCS rotation normalization
@@ -1761,29 +1831,58 @@ fn execute_crop_cmd(
     Ok(())
 }
 
-/// `render <in>.pdf -o <out>.dwg|.dxf`: import the one page `validate_and_route` resolved.
-/// The trajectory records the requested layout, the page it resolved to and the region policy,
-/// so a caller can check from `flow.trajectory` which page was written and that it is whole.
-fn execute_pdf_import_cmd(
-    req: &RenderRequest<'_>,
-    page: command_dispatch::PdfImportPage,
-    json: bool,
-) -> Result<(), CadError> {
+/// `import-pdf <in>.pdf -o <out>.dwg|.dxf`: import one whole PDF page with the same defaults as
+/// JS `cad.importPdf` (`mode='recover'`, `useSourceIdentity=true`).
+fn execute_pdf_import_cmd(args: &ImportPdfArgs) -> Result<(), CadError> {
     use _rust_core::cad_trace::record_step;
+    let (layout_label, page) = match args.page {
+        Some(0) => {
+            return Err(CadError::invalid_args(
+                "import-pdf --page must be >= 1",
+            ));
+        }
+        Some(n) => (
+            format!("Page {n}"),
+            command_dispatch::PdfImportPage {
+                page: n,
+                auto: false,
+            },
+        ),
+        None => (
+            args.layout.clone(),
+            command_dispatch::PdfImportPage::parse(&args.layout)?,
+        ),
+    };
+    let scale_val = parse_import_scale_arg(&args.scale)?;
     let requested = format!("page={}", page.page);
     record_step(
         "pdf_import.select",
-        req.layout,
+        &layout_label,
         &format!("{requested} ({})", page.selection()),
     );
     record_step("pdf_import.region", "bbox=none norm=none", "full_page");
     let mut opts = serde_json::Map::new();
     opts.insert("page".into(), json!(page.page));
-    opts.insert("mode".into(), json!("recover"));
-    opts.insert("useSourceIdentity".into(), json!(true));
+    opts.insert("mode".into(), json!(args.mode));
+    opts.insert("scale".into(), scale_val);
+    opts.insert("curveMode".into(), json!(args.curve_mode));
+    opts.insert("images".into(), json!(args.images));
+    opts.insert("useSourceIdentity".into(), json!(!args.no_source_identity));
+    if args.separate_dimensions {
+        opts.insert("separateDimensions".into(), json!(true));
+    }
+    if args.preserve_coincident_lines {
+        opts.insert("preserveCoincidentLines".into(), json!(true));
+    }
+    if args.allow_partial_hybrid {
+        opts.insert("allowPartialHybrid".into(), json!(true));
+    }
+    if args.allow_empty_page {
+        opts.insert("allowEmptyPage".into(), json!(true));
+    }
     let val = _rust_core::compiler_host::pdf_import::import_pdf_in_process(
-        Path::new(req.file),
-        Path::new(req.out),
+        Path::new(&args.file),
+        Path::new(&args.out),
         Some(&opts),
     )
     .map_err(|e| {
@@ -1800,7 +1899,7 @@ fn execute_pdf_import_cmd(
             val["format"].as_str().unwrap_or("?")
         ),
     );
-    if json {
+    if args.json {
         print_json_pretty(&val)?;
     } else {
         println!(
@@ -1809,6 +1908,24 @@ fn execute_pdf_import_cmd(
         );
     }
     Ok(())
+}
+
+fn parse_import_scale_arg(raw: &str) -> Result<Value, CadError> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(json!("auto"));
+    }
+    if trimmed.eq_ignore_ascii_case("paper") {
+        return Ok(json!("paper"));
+    }
+    if let Ok(n) = trimmed.parse::<f64>() {
+        if n.is_finite() && n > 0.0 {
+            return Ok(json!(n));
+        }
+    }
+    Err(CadError::invalid_args(format!(
+        "import-pdf --scale must be 'auto', 'paper', or a positive finite number (got '{raw}')"
+    )))
 }
 
 fn execute_pdf_cmd(
@@ -1959,6 +2076,17 @@ fn execute_tile_cmd(
     Ok(())
 }
 
+fn print_audit_spec(path: &Path) -> Result<(), CadError> {
+    let report = _rust_core::audit_dxf_spec_path(path)?;
+    println!(
+        "DXF Spec    : {} errors, {} warnings{}",
+        report.error_count,
+        report.warning_count,
+        if report.truncated { " (truncated)" } else { "" }
+    );
+    Ok(())
+}
+
 fn print_audit_native(native: &native_enablers_bridge::AuditNativeEnrichments) {
     if let Some(ref sa) = native.standards_audit {
         if let Ok(v) = serde_json::to_value(sa) {
@@ -2023,9 +2151,9 @@ fn run_cli() -> Result<(), CadError> {
     ) {
         configure_global_rayon_pool()?;
     }
-    if cli.allow_external_xrefs {
-        _rust_core::fidelity_ext::set_allow_external_xrefs(true);
-    }
+    // Scoped RAII guard for CLI/eval; `web` and `mcp` carry `allow_external_xrefs` explicitly
+    // into their per-request guards instead of mutating process-global state.
+    let _xrefs = _rust_core::fidelity_ext::enter_allow_external_xrefs(cli.allow_external_xrefs);
     // Replay never opens a writer, even when the same log is configured for tracing.
     if let Commands::Doctor(DoctorArgs { replay: Some(path), trace_id, source, offset, limit, .. }) = &cli.command {
         let result = _rust_core::trace_journal::replay(
@@ -2276,7 +2404,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 InspectTarget::FileSingleLayout => {
                 let (cached, _) = load_cad_doc_cached_with_hit(&file)?;
                 let tb_aliases = rule_pack_ctx::compile_titleblock_aliases_arc(&pack);
-                let (res, frames_out) = inspect_for_output_with_aliases(
+                let (res, mut frames_out) = inspect_for_output_with_aliases(
                     &file,
                     &cached,
                     InspectOutputOpts {
@@ -2286,6 +2414,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         fields: fields.as_deref(),
                         include_entities,
                         single_layout: true,
+                        exact_raw_layout: false,
                         tb_aliases,
                     },
                 )?;
@@ -2348,6 +2477,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 maybe_trim_heap(100_000);
                 if json {
                     let doc_id = inspect_doc_id(&res, &file);
+                    if let Some(fr) = &mut frames_out {
+                        fr.limit_inspect_notes(full, max_texts);
+                    }
                     let fmt_opts = InspectFormatOpts {
                         frames_out: frames_out.as_ref(),
                         fields: fields.as_deref(),
@@ -2372,10 +2504,16 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             context_env,
                         );
                         if let Some(bt) = budget_tokens.filter(|&n| n > 0) {
-                            _rust_core::json_projection::apply_token_budget(
+                            let recovery = _rust_core::json_projection::InspectRecoveryContext {
+                                file_hint: &file,
+                                raw_layout: Some(&res.raw_layout),
+                                layout_selection_reason: Some(&res.layout_selection_reason),
+                                include_occluded,
+                            };
+                            _rust_core::json_projection::apply_token_budget_with_context(
                                 &mut inspect_val,
                                 bt,
-                                &file,
+                                recovery,
                                 false,
                             );
                         }
@@ -2771,6 +2909,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 no_rotate,
                 block,
                 loops,
+                net_drawing,
+                replay_areas,
+                evidence_pdf,
                 rooms,
                 symbols,
                 line_faces,
@@ -2792,6 +2933,15 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 save_context,
                 json,
             } = *boxed;
+            if replay_areas {
+                if let Some(out) = evidence_pdf {
+                    return print_json_pretty(&_rust_core::drawing::export_evidence_pdf(&file, &out)?).map_err(CadError::from);
+                }
+                return print_json_pretty(&_rust_core::drawing::replay_areas(&file)?).map_err(CadError::from);
+            }
+            if net_drawing.is_some() && layout.eq_ignore_ascii_case("all") {
+                return Err(CadError::invalid_args("--net-drawing requires one layout"));
+            }
             let flags = MeasureFlagSpec {
                 layout: &layout,
                 only: only.as_deref(),
@@ -2829,7 +2979,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 rule_pack_ctx::resolve_measure_priors(unit.as_deref(), scale, &pack);
             let finalize = MeasureFinalizeOpts {
                 file: &file, active_layout: Some("all"), unit_name: None, region_bbox: None,
-                skip_block_enrichments: false, unit_from_context,
+                skip_block_enrichments: false, insert_handles: None, unit_from_context,
                 source_file: source_file.as_deref(), pack: &pack, save_context,
             };
             let layers = parse_csv_list(&layer);
@@ -2839,7 +2989,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 options: command_dispatch::LayoutMeasureRequest {
                     file: &file, auto_rotate: !no_rotate, layers: &layers, layer_csv: layer_csv.as_deref(),
                     min_area, include_vertices: !no_vertices, limit, unit: eff_unit, scale: eff_scale,
-                    include_nonplot_layers, gap_tol, include_occluded, unit_from_context,
+                    include_nonplot_layers, gap_tol, include_occluded, unit_from_context, skip_closed_loops: false,
                 },
             };
             let bounds = |lay: &str| resolve_bbox_or_norm_opts(
@@ -2878,6 +3028,11 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             }
             let (active, reason) = command_dispatch::resolve_measure_norm_layout(&file, &layout)?;
             let bb = bounds(&active)?;
+            if let Some(out) = net_drawing {
+                let report = request.rooms(bb)?;
+                let receipt = _rust_core::drawing::export_net_drawing(&file, &report, &out)?;
+                return print_json_pretty(&receipt).map_err(CadError::from);
+            }
             let region = command_dispatch::measure::MeasureRegion {
                 layout: &active, reason: reason.as_deref(), bbox: bb,
             };
@@ -2922,6 +3077,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         "  [{}] {} => count={} (legend_excluded={})",
                         s.source, s.label, s.field_count, s.legend_excluded_count
                     );
+                }
+                if let Some(next) = body.next_offset {
+                    println!("  More symbol results available with --offset {next}");
                 }
             } else if rooms {
                 let body = request.rooms(bb)?;
@@ -2987,9 +3145,6 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 },
             };
             let route = req.validate_and_route()?;
-            if let RenderRoute::PdfImport(page) = route {
-                return execute_pdf_import_cmd(&req, page, args.common.json);
-            }
             if let (RenderRoute::Source, Some(id)) = (route, req.source) {
                 use _rust_core::scene_ir::source::{run, Action};
                 let val = run(
@@ -3016,9 +3171,6 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             let v7_ctx = Some((source_file.as_deref(), &pack, args.save_context));
             match route {
                 RenderRoute::Source => return Err(CadError::invalid_args("missing source")),
-                RenderRoute::PdfImport(_) => {
-                    return Err(CadError::runtime("PDF to CAD import is dispatched before rule-pack resolution"))
-                }
                 RenderRoute::Preview => {
                     let res = _rust_core::rich_ir::explode_bridge::extract_dwg_preview_file(req.file, req.out)?;
                     if args.common.json {
@@ -3064,10 +3216,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         .and_then(|e| e.to_str())
                         .map(|e| e.eq_ignore_ascii_case("pdf"))
                         .unwrap_or(false);
-                    let fmt_is_pdf = req
-                        .format
-                        .is_some_and(|f| f.eq_ignore_ascii_case("pdf"));
-                    let out_is_pdf = ext_is_pdf || fmt_is_pdf;
+                    let out_is_pdf = req.export_cad_writes_pdf();
                     let pdf_target = if out_is_pdf && !ext_is_pdf && out_path.is_dir() {
                         Some(out_path.join("frames.pdf").to_string_lossy().into_owned())
                     } else {
@@ -3089,6 +3238,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         req.ctb,
                         req.font,
                         req.grid,
+                        req.shx_dir,
                     )?;
                     if args.common.json {
                         print_render_outcome(&res, &res.active_layout, req.file, v7_ctx)?;
@@ -3225,6 +3375,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             let (source_file, pack) =
                 rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             if Path::new(&file).is_dir() || project_audit::is_dst_path(Path::new(&file)) {
+                if spec {
+                    return Err(CadError::invalid_args("audit: --spec requires a single drawing"));
+                }
                 project_audit::validate_project_audit_region(bbox.is_some(), norm.is_some())?;
                 let opts = ProjectAuditOptions { recursive: recursive && !no_recursive, max_files };
                 let val = project_audit::audit_project_graph_path(Path::new(&file), &opts)?;
@@ -3286,7 +3439,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         multi_body.native = Some(&native);
                         let env = ResponseEnvelope::with_context(
                             doc_id,
-                            multi_body,
+                            command_dispatch::with_drawing_spec(multi_body, Path::new(&file), spec)?,
                             envelope.unwrap_or_default(),
                         );
                         print_json_pretty(&env)?;
@@ -3301,6 +3454,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             multi_body.dim_chain_anomalies_total
                         );
                         print_audit_native(&native);
+                        if spec {
+                            print_audit_spec(Path::new(&file))?;
+                        }
                     }
                 } else {
                     let norm_layout = if norm.is_some() && layout.eq_ignore_ascii_case("auto") {
@@ -3417,13 +3573,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             );
                             print_audit_native(&native);
                             if spec {
-                                let report = _rust_core::audit_dxf_spec_path(Path::new(&file))?;
-                                println!(
-                                    "DXF Spec    : {} errors, {} warnings{}",
-                                    report.error_count,
-                                    report.warning_count,
-                                    if report.truncated { " (truncated)" } else { "" }
-                                );
+                                print_audit_spec(Path::new(&file))?;
                             }
                         }
                     } else {
@@ -3450,13 +3600,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             res.total_net_area_cad
                         );
                         if spec {
-                            let report = _rust_core::audit_dxf_spec_path(Path::new(&file))?;
-                            println!(
-                                "DXF Spec    : {} errors, {} warnings{}",
-                                report.error_count,
-                                report.warning_count,
-                                if report.truncated { " (truncated)" } else { "" }
-                            );
+                            print_audit_spec(Path::new(&file))?;
                         }
                         for a in res.dim_anomalies.iter().take(15) {
                             println!(
@@ -3686,7 +3830,10 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 print_annotate_human_summary(&res);
             }
         }
-        Commands::Web(args) => run_web_cmd(*args)?,
+        Commands::ImportPdf(args) => execute_pdf_import_cmd(&args)?,
+        Commands::Web(args) => {
+            run_web_cmd(*args, _rust_core::fidelity_ext::allow_external_xrefs_enabled())?
+        }
     }
     _rust_core::cad_trace::record_step("cli.exit", "ok", "ok");
     Ok(())
@@ -3713,7 +3860,7 @@ fn print_annotate_human_summary(res: &_rust_core::health_annotate::AnnotateRevie
     }
 }
 
-fn run_web_cmd(args: WebArgs) -> Result<(), CadError> {
+fn run_web_cmd(args: WebArgs, allow_external_xrefs: bool) -> Result<(), CadError> {
     #[cfg(feature = "web")]
     {
         _rust_core::web_host::run_web_cli(_rust_core::web_host::WebCliOptions {
@@ -3726,11 +3873,12 @@ fn run_web_cmd(args: WebArgs) -> Result<(), CadError> {
             samples_dir: args.samples_dir,
             dev_proxy: args.dev_proxy,
             json: args.json,
+            allow_external_xrefs,
         })
     }
     #[cfg(not(feature = "web"))]
     {
-        let _ = args;
+        let _ = (args, allow_external_xrefs);
         Err(CadError::invalid_args(
             "This build was compiled without the `web` feature; rebuild with `--features cli` or `--features web`.",
         ))
@@ -4145,8 +4293,8 @@ mod tests {
         assert_eq!(
             visible,
             vec![
-                "annotate", "audit", "diff", "doctor", "eval", "inspect", "mcp", "measure",
-                "query", "render", "web",
+                "annotate", "audit", "diff", "doctor", "eval", "import-pdf", "inspect", "mcp",
+                "measure", "query", "render", "web",
             ]
         );
 
@@ -4190,6 +4338,13 @@ mod tests {
                 "--instances", "--block", "VALVE", "--json",
             ]).unwrap().command,
             Commands::Measure(ref a) if a.instances && a.csv_dir.is_some() && a.block.is_some()
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "maiyulao-cad", "import-pdf", "sheet.pdf", "-o", "out.dwg",
+                "--page", "2", "--mode", "visual", "--no-source-identity", "--scale", "paper", "--json",
+            ]).unwrap().command,
+            Commands::ImportPdf(ref a) if a.page == Some(2) && a.mode == "visual" && a.no_source_identity && a.scale == "paper" && a.json
         ));
         assert!(matches!(
             Cli::try_parse_from([

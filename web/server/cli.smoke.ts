@@ -40,7 +40,8 @@ before(async () => {
 
 after(() => {
   vite.kill('SIGKILL')
-  rmSync(temp, { recursive: true, force: true })
+  // When a test failed, programs that the helper started may still write into the folder for a moment, as in `cleanUp`.
+  rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
 })
 
 async function ask(url: string, init: RequestInit = {}) {
@@ -178,7 +179,7 @@ test('the AI gets real numbers, also after a change, and cannot leave its folder
   const chat = randomUUID()
   const count = 'return doc.rawEntities({ type: "LINE", layer: "0" }).length'
   const answers = async (id: string, question: string) => {
-    const text = await (await post(`/docs/${id}/ask`, { chat, question, layout: 'Model', selected: [], service: 'Anthropic' })).text()
+    const text = await (await post(`/docs/${id}/ask`, { chat, turn: randomUUID(), after: [], question, layout: 'Model', selected: [], service: 'Anthropic' })).text()
     const end = JSON.parse(text.trimEnd().split('\n').at(-1)!) as { type: string; problem?: string }
     assert.equal(end.type, 'end')
     assert.equal(end.problem, undefined)
@@ -193,7 +194,7 @@ test('the AI gets real numbers, also after a change, and cannot leave its folder
 
   // The real program can write files, also over the drawing it has open. The next script must not see that.
   const one = JSON.stringify({ units: 'mm', entities: [{ type: 'line', start: [0, 0], end: [1, 1], layer: '0' }] })
-  const harm = `USE ask \`cad.create(${one}, "extra.dxf"); return cad.note("extra.dxf", doc.path, [{ x: 1, y: 1, message: "x" }]).ok\``
+  const harm = `USE ask \`cad.create(${one}, "extra.dxf"); return cad.annotate("extra.dxf", doc.path, [{ x: 1, y: 1, message: "x" }]).ok\``
   const [bad, afterBad, lookAgain] = (await answers(doc.id, `${harm} USE ask \`${count}\` USE look`)).slice(-3)
   assert.equal(bad!.text, 'true', 'the script did write over it')
   assert.equal(afterBad!.text, before!.text)
@@ -275,10 +276,15 @@ test('every drawing is deleted when the program is stopped', { timeout: 20_000, 
   // Several commands are in the middle of their work, and would write into the folder again.
   const { id } = await open('canteen.dwg')
   const busy = ['pdf', 'svg', 'notes-dwg', 'notes-dxf'].map((kind) => post(`/docs/${id}/export`, { kind, layout: 'Model' }).catch(() => {}))
-  const answer = await post(`/docs/${id}/ask`, { chat: randomUUID(), question: 'FOREVER', layout: 'Model', selected: [], service: 'Anthropic' })
+  const answer = await post(`/docs/${id}/ask`, { chat: randomUUID(), turn: randomUUID(), after: [], question: 'FOREVER', layout: 'Model', selected: [], service: 'Anthropic' })
   await answer.body!.getReader().read()
   const log = () => readFileSync(aiLog, 'utf8').trim().split('\n').map((entry) => JSON.parse(entry) as { pid?: number; cwd?: string; purge?: string })
-  const { pid, cwd } = log().findLast((entry) => entry.pid)!
+  const { pid, cwd: answering } = log().findLast((entry) => entry.pid)!
+  // Every chat of this run is forgotten when the helper stops, not only the last one. Each purge is a program of its own
+  // that goes on after the helper and writes to the log, so the folder may only be deleted once all of them are done.
+  const chats = [...new Set(log().flatMap(({ cwd }) => (cwd ? [cwd] : [])))]
+  // Without the folder of the chat that is still answering, an empty list would let the check below pass with nothing to wait for.
+  assert.ok(answering && chats.includes(answering), `no folder of the open chat in the log: ${JSON.stringify(chats)}`)
   vite.kill('SIGTERM')
   await once(vite, 'exit')
   await Promise.all(busy)
@@ -293,8 +299,12 @@ test('every drawing is deleted when the program is stopped', { timeout: 20_000, 
       return true
     }
   }
-  const purged = () => log().some(({ purge }) => purge === cwd)
+  const unpurged = () => {
+    const purges = new Set(log().map(({ purge }) => purge))
+    return chats.filter((cwd) => !purges.has(cwd))
+  }
+  const purged = () => unpurged().length === 0
   for (let i = 0; i < 50 && !(gone() && purged()); i++) await new Promise((resolve) => setTimeout(resolve, 50))
   assert.ok(gone(), 'AI helper still running after shutdown')
-  assert.ok(purged(), 'chat purge missing after shutdown')
+  assert.deepEqual(unpurged(), [], 'chat purge missing after shutdown')
 })

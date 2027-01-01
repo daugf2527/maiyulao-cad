@@ -2988,11 +2988,18 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let font = load_tile_font(font_path);
     let fallback_fonts = crate::render::load_fallback_fonts(font_path);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
-    ir.check_text_layout()?;
+    ir.check_publish_limits()?;
+    let mut tile_degraded_reasons: Vec<String> = mapper
+        .as_ref()
+        .map(|m| m.degraded_reasons.clone())
+        .unwrap_or_default();
+    ir.wide_dash_fallbacks.append_reasons(&mut tile_degraded_reasons);
+    ir.hatch_limits.append_reason(&mut tile_degraded_reasons);
 
     if fmt == "geojson" {
         let out_root = Path::new(out_dir);
-        fs::create_dir_all(out_root).map_err(|e| format!("mkdir {out_dir} failed: {e}"))?;
+        crate::batch_frames::create_output_dir(crate::batch_frames::TILES_OUT_LABEL, out_dir)
+            .map_err(String::from)?;
         let gj_path = out_root.join("features.geojson");
         let gj_stats =
             export_ir_to_geojson(&ir, mapper.as_ref(), do_rot, cos_a, sin_a, &gj_path)?;
@@ -3007,12 +3014,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             ([cad_box.0, cad_box.1, cad_box.2, cad_box.3], None, None)
         };
         let tilemap_path = out_root.join("tilemap.json");
-        let mut degradation = cad_kernel::DegradationMeta::from_reasons(
-            mapper
-                .as_ref()
-                .map(|m| m.degraded_reasons.clone())
-                .unwrap_or_default(),
-        );
+        let mut degradation = cad_kernel::DegradationMeta::from_reasons(tile_degraded_reasons);
         let gj_truncated =
             gj_stats.dropped_features > 0 || gj_stats.truncated_segment_features > 0;
         if gj_stats.dropped_features > 0 {
@@ -3075,10 +3077,6 @@ pub fn generate_tiles_with_opts_and_layers_rs(
 
     crate::error_classify::validate_theme(theme)?;
     let theme_mode = ThemeMode::parse(theme);
-    let mut tile_degraded_reasons: Vec<String> = mapper
-        .as_ref()
-        .map(|m| m.degraded_reasons.clone())
-        .unwrap_or_default();
     let ctb_map: Option<CtbMap> = match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(cp) => match crate::ctb::parse_ctb_file_checked(Path::new(cp)) {
             Ok(m) => Some(m),
@@ -3089,6 +3087,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         },
         None => None,
     };
+    ir.linetype_rep_limits.append_reason(&mut tile_degraded_reasons);
     let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
 
     // Collect visible text labels from RichSceneIR and build spatial RTree
@@ -3264,7 +3263,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         cull_tiles_with_rtree(&rtree, candidates, 0.06, MAX_TILES_HARD_CAP);
 
     let out_root = Path::new(out_dir);
-    fs::create_dir_all(out_root).map_err(|e| format!("mkdir {out_dir} failed: {e}"))?;
+    crate::batch_frames::create_output_dir(crate::batch_frames::TILES_OUT_LABEL, out_dir)
+        .map_err(String::from)?;
 
     let mut dirs = HashSet::new();
     for job in &jobs {

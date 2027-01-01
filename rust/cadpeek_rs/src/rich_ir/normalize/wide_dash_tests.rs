@@ -1,0 +1,347 @@
+use super::*;
+use acadrust::entities::{polyline::Vertex2D, Polyline2D, PolylineFlags};
+use acadrust::tables::LineTypeElement;
+use acadrust::Vector2;
+
+#[cfg(test)]
+fn dashed_scene(mut entity: EntityType) -> RichSceneIR {
+    let mut doc = CadDocument::new();
+    let mut lt = LineType::new("TEST_DASH");
+    for length in [6.0, -4.0] {
+        lt.elements.push(LineTypeElement {
+            length,
+            complex: None,
+        });
+    }
+    doc.line_types.add(lt).unwrap();
+    entity.common_mut().linetype = "TEST_DASH".into();
+    entity.common_mut().linetype_scale = 2.0;
+    doc.add_entity(entity).unwrap();
+    build_rich_scene_ir(&doc, Path::new("wide.dxf"), "Model", false, None).unwrap()
+}
+
+#[test]
+fn equal_width_encodings_keep_the_same_dashed_stroke() {
+    let mut constant = LwPolyline::from_points(vec![Vector2::new(0., 0.), Vector2::new(40., 0.)]);
+    let mut per_vertex = constant.clone();
+    constant.constant_width = 5.;
+    per_vertex.vertices[0].start_width = 5.;
+    per_vertex.vertices[0].end_width = 5.;
+    let mut classic = Polyline2D::new();
+    for x in [0., 40.] {
+        classic
+            .vertices
+            .push(Vertex2D::new(Vector3::new(x, 0., 0.)));
+    }
+    classic.vertices[0].start_width = 5.;
+    classic.vertices[0].end_width = 5.;
+
+    for entity in [
+        EntityType::LwPolyline(constant),
+        EntityType::LwPolyline(per_vertex),
+        EntityType::Polyline2D(classic),
+    ] {
+        let ir = dashed_scene(entity);
+        assert!(ir.canonical_scene().diagnostics.degraded_reasons.is_empty());
+        let [RichPrimitive::StrokePolyline {
+            style,
+            force_solid,
+            explicit_dash_px,
+            constant_width_world,
+            ..
+        }] = ir.primitives.as_slice()
+        else {
+            panic!("expected a single dashed stroke, got {:?}", ir.primitives);
+        };
+        assert_eq!(*constant_width_world, 5.);
+        let dash = crate::render::resolve_ir_dash_vec(
+            &ir,
+            ir.styles.get(*style).unwrap(),
+            *force_solid,
+            *explicit_dash_px,
+            1.,
+            5.,
+        );
+        assert_eq!(dash, Some(vec![12., 8.]));
+    }
+}
+
+#[test]
+fn tapered_dashes_keep_phase_across_vertices_and_interpolate_at_each_cut() {
+    // The first 12-unit dash crosses a vertex. Width increases from 2 to 6 over 40 units.
+    let mut lp = LwPolyline::from_points(vec![
+        Vector2::new(0., 0.),
+        Vector2::new(7., 0.),
+        Vector2::new(40., 0.),
+    ]);
+    lp.vertices[0].start_width = 2.;
+    lp.vertices[0].end_width = 2.7;
+    lp.vertices[1].start_width = 2.7;
+    lp.vertices[1].end_width = 6.;
+    let ir = dashed_scene(EntityType::LwPolyline(lp));
+    assert!(ir.canonical_scene().diagnostics.degraded_reasons.is_empty());
+    let [RichPrimitive::FilledContours { contours, .. }] = ir.primitives.as_slice() else {
+        panic!("expected dashed outlines, got {:?}", ir.primitives);
+    };
+    assert_eq!(contours.len(), 2, "{contours:?}");
+    for start in [0., 20.] {
+        let ring = contours
+            .iter()
+            .find(|ring| {
+                ring.iter()
+                    .all(|p| p[0] >= start - 1e-6 && p[0] <= start + 12. + 1e-6)
+            })
+            .expect("each dash must leave the next eight units unpainted");
+        for x in [start, start + 12.] {
+            let half_width = 1. + 0.05 * x;
+            for y in [-half_width, half_width] {
+                assert!(
+                    ring.iter().any(|p| (p[0] - x).hypot(p[1] - y) < 1e-6),
+                    "missing edge at ({x}, {y}) in {ring:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tapered_budget_fallback_reports_loss_and_keeps_the_entire_outline() {
+    let mut lp = LwPolyline::from_points(vec![Vector2::new(0., 0.), Vector2::new(300_000., 0.)]);
+    lp.vertices[0].start_width = 2.;
+    lp.vertices[0].end_width = 6.;
+    let ir = dashed_scene(EntityType::LwPolyline(lp));
+    let [RichPrimitive::FilledContours { contours, .. }] = ir.primitives.as_slice() else {
+        panic!("expected fallback outline");
+    };
+    assert_eq!(contours.len(), 1);
+    assert!(contours[0].iter().any(|p| p[0] == 300_000.));
+    assert_eq!(
+        ir.canonical_scene().diagnostics.degraded_reasons,
+        ["wide_dash_cut_budget"]
+    );
+}
+
+#[test]
+fn tapered_solid_definitions_are_distinct_from_an_unknown_linetype() {
+    for name in [
+        "CONTINUOUS",
+        "SOLID",
+        "XREF|CONTINUOUS",
+        "EMPTY",
+        "NO_GAPS",
+        "MISSING_1072",
+    ] {
+        let mut doc = CadDocument::new();
+        doc.line_types.add(LineType::new("EMPTY")).unwrap();
+        let mut no_gaps = LineType::new("NO_GAPS");
+        no_gaps.add_element(LineTypeElement::dash(1.));
+        no_gaps.add_element(LineTypeElement::dash(2.));
+        doc.line_types.add(no_gaps).unwrap();
+        let mut lp = LwPolyline::from_points(vec![Vector2::new(0., 0.), Vector2::new(40., 0.)]);
+        lp.vertices[0].start_width = 2.;
+        lp.vertices[0].end_width = 6.;
+        lp.common.linetype = name.into();
+        doc.add_entity(EntityType::LwPolyline(lp)).unwrap();
+        let ir = build_rich_scene_ir(&doc, Path::new("wide.dxf"), "Model", false, None).unwrap();
+        let reasons = &ir.canonical_scene().diagnostics.degraded_reasons;
+        if name == "MISSING_1072" {
+            assert_eq!(reasons, &["wide_dash_pattern_unresolved"]);
+        } else {
+            assert!(reasons.is_empty(), "{name}: {reasons:?}");
+        }
+    }
+}
+
+#[test]
+fn uniform_width_ignores_only_the_open_end_vertex() {
+    let polyline = |closed: bool, plinegen: bool| {
+        let mut lp = LwPolyline::from_points(vec![
+            Vector2::new(0., 0.),
+            Vector2::new(40., 0.),
+            Vector2::new(40., 40.),
+        ]);
+        lp.is_closed = closed;
+        lp.plinegen = plinegen;
+        for v in &mut lp.vertices {
+            v.start_width = 5.;
+            v.end_width = 5.;
+        }
+        // An open polyline never draws this width; a closed one draws it on the closing edge.
+        lp.vertices[2].start_width = 9.;
+        lp.vertices[2].end_width = 9.;
+        dashed_scene(EntityType::LwPolyline(lp))
+    };
+    // Open, every drawn segment is 5 wide: one stroke with PLINEGEN on, and one per
+    // segment with it off, the pattern restarting at (40, 0) (#1243).
+    for (plinegen, strokes) in [(true, 1), (false, 2)] {
+        let open = polyline(false, plinegen);
+        assert_eq!(open.primitives.len(), strokes, "{:?}", open.primitives);
+        assert!(
+            open.primitives.iter().all(|p| matches!(
+                p,
+                RichPrimitive::StrokePolyline { constant_width_world, force_solid: false, .. }
+                    if *constant_width_world == 5.
+            )),
+            "{:?}",
+            open.primitives
+        );
+    }
+    let closed = polyline(true, false);
+    let [RichPrimitive::FilledContours { contours, .. }] = closed.primitives.as_slice() else {
+        panic!("a closed taper must cut its dashes, got {:?}", closed.primitives);
+    };
+    assert!(contours.len() > 1, "{contours:?}");
+    assert!(closed.canonical_scene().diagnostics.degraded_reasons.is_empty());
+}
+
+#[test]
+fn tapered_dash_phase_continues_around_a_corner() {
+    // 7 units along x, then 33 along y. The first dash turns the corner and
+    // ends at arc length 12; the second covers 20 to 32.
+    let mut lp = LwPolyline::from_points(vec![
+        Vector2::new(0., 0.),
+        Vector2::new(7., 0.),
+        Vector2::new(7., 33.),
+    ]);
+    lp.vertices[0].start_width = 2.;
+    lp.vertices[0].end_width = 2.7;
+    lp.vertices[1].start_width = 2.7;
+    lp.vertices[1].end_width = 6.;
+    let ir = dashed_scene(EntityType::LwPolyline(lp));
+    assert!(ir.canonical_scene().diagnostics.degraded_reasons.is_empty());
+    let [RichPrimitive::FilledContours { contours, .. }] = ir.primitives.as_slice() else {
+        panic!("expected dashed outlines, got {:?}", ir.primitives);
+    };
+    assert_eq!(contours.len(), 2, "{contours:?}");
+    let has = |x: f64, y: f64| {
+        contours
+            .iter()
+            .flatten()
+            .any(|p| (p[0] - x).hypot(p[1] - y) < 1e-6)
+    };
+    // Half width is 1 + s / 20 at arc length s.
+    for (x, y) in [(0., -1.), (0., 1.), (5.4, 5.), (8.6, 5.), (5., 13.), (9., 13.), (4.4, 25.), (9.6, 25.)] {
+        assert!(has(x, y), "missing edge at ({x}, {y}) in {contours:?}");
+    }
+    // Nothing is painted in the gap between arc lengths 12 and 20.
+    assert!(
+        !contours
+            .iter()
+            .flatten()
+            .any(|p| p[1] > 5. + 1e-6 && p[1] < 13. - 1e-6),
+        "{contours:?}"
+    );
+}
+
+#[test]
+fn named_solid_linetypes_keep_the_continuous_outline() {
+    let kind = |name: &str, constant: bool| {
+        let mut doc = CadDocument::new();
+        let mut lp = LwPolyline::from_points(vec![Vector2::new(0., 0.), Vector2::new(40., 0.)]);
+        if constant {
+            lp.constant_width = 5.;
+        } else {
+            lp.vertices[0].start_width = 5.;
+            lp.vertices[0].end_width = 5.;
+        }
+        lp.common.linetype = name.into();
+        doc.add_entity(EntityType::LwPolyline(lp)).unwrap();
+        let ir = build_rich_scene_ir(&doc, Path::new("wide.dxf"), "Model", false, None).unwrap();
+        assert!(ir.canonical_scene().diagnostics.degraded_reasons.is_empty(), "{name}");
+        match ir.primitives.as_slice() {
+            [RichPrimitive::FilledContours { contours, .. }] => contours.len(),
+            other => panic!("{name}: expected the continuous outline, got {other:?}"),
+        }
+    };
+    for constant in [true, false] {
+        let continuous = kind("CONTINUOUS", constant);
+        for name in ["SOLID", "Continous", "XREF|CONTINUOUS", "XREF$0$CONTINUOUS", "ByBlock"] {
+            assert_eq!(kind(name, constant), continuous, "{name}");
+        }
+    }
+}
+
+#[test]
+fn classic_default_widths_follow_the_same_rules_as_vertex_widths() {
+    // Groups 40/41 on the POLYLINE apply to every vertex that sets no width.
+    let classic = |start: f64, end: f64, plinegen: bool| {
+        let mut p = Polyline2D::new();
+        for x in [0., 7., 40.] {
+            p.vertices.push(Vertex2D::new(Vector3::new(x, 0., 0.)));
+        }
+        p.start_width = start;
+        p.end_width = end;
+        if plinegen {
+            p.flags = PolylineFlags::LINETYPE_CONTINUOUS;
+        }
+        dashed_scene(EntityType::Polyline2D(p))
+    };
+    // Evenly wide: every stroke keeps the default width and the 12/8 pattern. With
+    // PLINEGEN on one pattern runs along the whole polyline; off, the pattern restarts
+    // at the vertex x = 7 exactly as for vertex widths (#1243).
+    for (plinegen, runs) in [
+        (true, vec![vec![[0., 0.], [7., 0.], [40., 0.]]]),
+        (false, vec![vec![[0., 0.], [7., 0.]], vec![[7., 0.], [40., 0.]]]),
+    ] {
+        let uniform = classic(5., 5., plinegen);
+        assert!(uniform.canonical_scene().diagnostics.degraded_reasons.is_empty());
+        let mut got = Vec::new();
+        for primitive in &uniform.primitives {
+            let RichPrimitive::StrokePolyline {
+                pts,
+                closed,
+                style,
+                force_solid,
+                explicit_dash_px,
+                constant_width_world,
+                ..
+            } = primitive
+            else {
+                panic!("expected dashed strokes only, got {:?}", uniform.primitives);
+            };
+            assert!(!*closed, "{primitive:?}");
+            assert_eq!(*constant_width_world, 5., "{primitive:?}");
+            let dash = crate::render::resolve_ir_dash_vec(
+                &uniform,
+                uniform.styles.get(*style).unwrap(),
+                *force_solid,
+                *explicit_dash_px,
+                1.,
+                5.,
+            );
+            assert_eq!(dash, Some(vec![12., 8.]), "{primitive:?}");
+            got.push(pts.clone());
+        }
+        assert_eq!(got, runs, "plinegen = {plinegen}");
+    }
+
+    // Each segment tapers from 2 to 6, so the cut dashes restart the width at x = 7.
+    // PLINEGEN does not apply to tapered segments: the flag changes nothing.
+    let tapered = classic(2., 6., false);
+    assert_eq!(
+        format!("{:?}", tapered.primitives),
+        format!("{:?}", classic(2., 6., true).primitives)
+    );
+    assert!(tapered.canonical_scene().diagnostics.degraded_reasons.is_empty());
+    let [RichPrimitive::FilledContours { contours, .. }] = tapered.primitives.as_slice() else {
+        panic!("expected dashed outlines, got {:?}", tapered.primitives);
+    };
+    assert_eq!(contours.len(), 2, "{contours:?}");
+    let has = |x: f64, y: f64| {
+        contours
+            .iter()
+            .flatten()
+            .any(|p| (p[0] - x).hypot(p[1] - y) < 1e-6)
+    };
+    // Half width is 1 + 2 * s / len on a segment of length len, at distance s from its start.
+    let half = |x: f64| if x <= 7. { 1. + 2. * x / 7. } else { 1. + 2. * (x - 7.) / 33. };
+    for x in [0., 7., 12., 20., 32.] {
+        for y in [-half(x), half(x)] {
+            assert!(has(x, y), "missing edge at ({x}, {y}) in {contours:?}");
+        }
+    }
+    assert!(
+        !contours.iter().flatten().any(|p| p[0] > 12. + 1e-6 && p[0] < 20. - 1e-6),
+        "{contours:?}"
+    );
+}

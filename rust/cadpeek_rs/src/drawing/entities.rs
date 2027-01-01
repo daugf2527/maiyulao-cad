@@ -1,10 +1,9 @@
 use super::{
-    dimensions::dimension,
     schema::{Item, Point, Shape},
 };
 use crate::expander::{insert_entity, resolve_block_record};
 use acadrust::{
-    entities::multileader::{MultiLeader, TextAlignmentType, TextAttachmentPointType},
+    entities::multileader::{MultiLeader, TextAlignmentType, TextAttachmentPointType, TextAttachmentType},
     tables::BlockRecord, CadDocument, EntityType, Handle, LwPolyline, Vector2, Vector3,
 };
 
@@ -41,10 +40,19 @@ fn text_beside_lines(ml: &mut MultiLeader, on_left: bool) {
     };
     // AutoCAD draws the text from this corner. The builder leaves it at the center.
     (ml.text_attachment_point, ml.text_alignment) = (corner, align);
+    // The builder attaches the lines to the middle of the whole text. With more than one line,
+    // AutoCAD would put that middle at the lines and move the text down. The middle of the first
+    // line is where they end below, for one line as well, where both are the same place, as in
+    // AutoCAD's Standard style. So the place never depends on the first words, and `set` with
+    // `value` can give any new leader more lines or fewer.
+    let at = TextAttachmentType::MiddleOfTopLine;
+    (ml.text_left_attachment, ml.text_right_attachment) = (at, at);
+    (ml.context.text_left_attachment, ml.context.text_right_attachment) = (at, at);
     let c = &mut ml.context;
     (c.text_attachment_point, c.text_alignment) = (corner, align);
     c.landing_gap = c.text_height * TEXT_GAP;
-    // Attached at its middle, so the top of the text is half its height above the lines.
+    // Attached at the middle of its first line, so the top of the text is half the height of a
+    // line above the lines.
     let by = Vector3::new(side * c.landing_gap, c.text_height * 0.5, 0.);
     c.text_location = c.content_base_point + by;
     for root in &mut c.leader_roots {
@@ -109,24 +117,85 @@ fn resolve_default_text_style_handle(doc: &CadDocument) -> Option<Handle> {
 struct TableBuildSpec {
     at: Point,
     cells: Vec<Vec<String>>,
-    row_height: f64,
+    row_height: Option<f64>,
+    row_heights: Option<Vec<f64>>,
     column_width: Option<f64>,
     column_widths: Option<Vec<f64>>,
     text_height: Option<f64>,
     style: Option<String>,
 }
 
+impl TableBuildSpec {
+    fn from_shape(shape: Shape) -> Option<Self> {
+        let Shape::Table {
+            at,
+            cells,
+            row_height,
+            row_heights,
+            column_width,
+            column_widths,
+            text_height,
+            style,
+        } = shape
+        else {
+            return None;
+        };
+        Some(Self {
+            at,
+            cells,
+            row_height,
+            row_heights,
+            column_width,
+            column_widths,
+            text_height,
+            style,
+        })
+    }
+}
+
+/// Whether [`build_table_entity`] takes a `rows` × `cols` grid: no empty side and at most
+/// [`MAX_TABLE_CELLS`](super::MAX_TABLE_CELLS) cells. `decompile()` asks the same question of
+/// each ACAD_TABLE before replaying it, so both sides count cells one way (#1448).
+pub(crate) fn accepts_table_grid(rows: usize, cols: usize) -> bool {
+    rows > 0 && cols > 0 && rows.checked_mul(cols).is_some_and(|n| n <= super::MAX_TABLE_CELLS)
+}
+
+#[test]
+fn table_grid_rule_counts_rows_times_columns_without_overflow() {
+    for (rows, cols) in [(1, 1), (64, 64), (1, 4096), (4096, 1), (2, 2048)] {
+        assert!(accepts_table_grid(rows, cols), "{rows}x{cols}");
+    }
+    // Empty sides, one cell past the limit, and products that would wrap a usize are refused.
+    for (rows, cols) in [(0, 1), (1, 0), (65, 64), (1, 4097), (4097, 1), (usize::MAX, 2), (2, usize::MAX / 2 + 1)] {
+        assert!(!accepts_table_grid(rows, cols), "{rows}x{cols}");
+    }
+}
+
 fn build_table_entity(doc: &CadDocument, spec: TableBuildSpec) -> Result<EntityType, String> {
     use acadrust::entities::table::{CellStyle, CellStylePropertyFlags as P, CellStyleType};
 
     let cols = spec.cells.first().map_or(0, Vec::len);
-    if cols == 0
-        || spec.cells.len().saturating_mul(cols) > 4096
-        || spec.cells.iter().any(|r| r.len() != cols)
-    {
-        return Err("expected rectangular table up to 4096 cells".into());
+    if !accepts_table_grid(spec.cells.len(), cols) || spec.cells.iter().any(|r| r.len() != cols) {
+        return Err(format!("expected rectangular table up to {} cells", super::MAX_TABLE_CELLS));
     }
-    let row_height = positive(spec.row_height, "row_height")?;
+    let rows = spec.cells.len();
+    let heights = match (spec.row_height, spec.row_heights) {
+        (Some(h), None) => vec![positive(h, "row_height")?; rows],
+        (None, Some(hs)) => {
+            if hs.len() != rows {
+                return Err("row_heights length must match table row count".into());
+            }
+            hs.into_iter()
+                .map(|h| positive(h, "row_heights"))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        (None, None) => return Err("table requires row_height or row_heights".into()),
+        (Some(_), Some(_)) => {
+            return Err("use either row_height or row_heights on table, not both".into());
+        }
+    };
+    // Defaults for text and margins fit the lowest row, which is every row when they are equal.
+    let row_height = heights.iter().copied().fold(f64::INFINITY, f64::min);
     let widths = match (spec.column_width, spec.column_widths) {
         (Some(w), None) => vec![positive(w, "column_width")?; cols],
         (None, Some(ws)) => {
@@ -154,7 +223,7 @@ fn build_table_entity(doc: &CadDocument, spec: TableBuildSpec) -> Result<EntityT
         .map(|s| s.handle)
         .filter(|h| !h.is_null());
 
-    let mut table = acadrust::entities::TableBuilder::new(spec.cells.len(), cols)
+    let mut table = acadrust::entities::TableBuilder::new(rows, cols)
         .at(point(spec.at))
         .column_width(widths[0])
         .row_height(row_height);
@@ -172,6 +241,9 @@ fn build_table_entity(doc: &CadDocument, spec: TableBuildSpec) -> Result<EntityT
     );
     for (col, w) in built.columns.iter_mut().zip(widths) {
         col.width = w;
+    }
+    for (row, h) in heights.into_iter().enumerate() {
+        built.set_row_height(row, h);
     }
     let style_flags =
         P::ALIGNMENT | P::MARGIN_LEFT | P::MARGIN_TOP | P::MARGIN_RIGHT | P::MARGIN_BOTTOM;
@@ -222,18 +294,26 @@ pub(super) fn encode_mtext_content(value: &str) -> Result<String, String> {
     {
         return Err("invalid multiline text".into());
     }
-    Ok(value
+    Ok(escape_mtext_literal(value))
+}
+
+pub(crate) fn escape_mtext_literal(value: &str) -> String {
+    value
         .replace('\\', "\\\\")
         .replace('{', "\\{")
         .replace('}', "\\}")
-        .replace('\n', "\\P"))
+        .replace('\n', "\\P")
 }
 
+/// A name `cad.Drawing` writes as a symbol-table record (layer, block, linetype,
+/// text or dimension style): nonempty, no surrounding whitespace, within the
+/// extended-name length, and free of the characters `audit --spec` checks, so a
+/// record the Drawing creates never fails its own audit.
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.trim() == name
-        && name.encode_utf16().count() <= 255
-        && !name.contains(|c: char| c.is_control() || r#"<>/\":;?*|,=`"#.contains(c))
+        && name.encode_utf16().count() <= crate::writeback::spec_audit::SYMBOL_LEN_EXTNAMES
+        && !name.contains(crate::writeback::spec_audit::is_illegal_symbol_char)
 }
 
 pub(super) fn block_record(
@@ -545,9 +625,9 @@ pub(super) fn add_item(
                 points, bulges, holes, hole_bulges, edges, hole_edges,
             })?;
             if let EntityType::Hatch(h) = &mut hatch {
-                super::properties::pattern(
+                super::properties::pattern_in(
+                    doc,
                     h,
-                    doc.header.measurement,
                     super::properties::HatchStyleOpts {
                         name: pattern.as_deref(),
                         scale: pattern_scale,
@@ -558,7 +638,7 @@ pub(super) fn add_item(
                         custom_lines: pattern_lines.as_deref(),
                         gradient: gradient.as_ref(),
                     },
-                )?;
+                ).map_err(|e| e.message().to_owned())?;
             }
             hatch
         }
@@ -607,17 +687,16 @@ pub(super) fn add_item(
             height,
             arrow_size,
         } => {
-            super::properties::check_text(&value)?;
-            if !(1..=32).contains(&points.len())
-                || points.contains(&at)
-                || value.contains(['\\', '{', '}'])
-            {
-                return Err("expected 1..32 tips and plain multileader text".into());
+            // The text is MTEXT content, so it takes the same plain text as `mtext`: a line break
+            // is written as `\P`, and `\`, `{`, `}` are escaped, as `set` with `value` does.
+            let content = encode_mtext_content(&value)?;
+            if !(1..=32).contains(&points.len()) || points.contains(&at) {
+                return Err("expected 1..32 tips apart from the text point".into());
             }
             // A line that ends inside the gap on the right does not reach a text on the right.
             let on_left = points.iter().all(|tip| tip[0] - at[0] > height * TEXT_GAP);
             let mut builder = acadrust::entities::MultiLeaderBuilder::new()
-                .text(&value, point(at))
+                .text(&content, point(at))
                 .text_height(positive(height, "height")?)
                 .arrowhead_size(positive(arrow_size.unwrap_or(height), "arrow_size")?)
                 .landing(false)
@@ -635,56 +714,13 @@ pub(super) fn add_item(
             text_beside_lines(&mut ml, on_left);
             EntityType::MultiLeader(Box::new(ml))
         }
-        Table {
-            at,
-            cells,
-            row_height,
-            column_width,
-            column_widths,
-            text_height,
-            style,
-        } => build_table_entity(
-            doc,
-            TableBuildSpec {
-                at,
-                cells,
-                row_height,
-                column_width,
-                column_widths,
-                text_height,
-                style,
-            },
-        )?,
-        Dimension {
-            vertex,
-            text_override,
-            mode,
-            style,
-            from,
-            to,
-            axis,
-            rotation_deg,
-            dim_line_point,
-            text_middle_point,
-            ext_line_rotation_deg,
-            offset,
-        } => dimension(
-            doc,
-            mode,
-            vertex,
-            from,
-            to,
-            axis,
-            rotation_deg,
-            dim_line_point,
-            text_middle_point,
-            ext_line_rotation_deg,
-            offset,
-            index,
-            &layer,
-            style.as_deref().unwrap_or("Standard"),
-            text_override,
-        )?,
+        table @ Table { .. } => {
+            let spec = TableBuildSpec::from_shape(table).ok_or("expected a table")?;
+            build_table_entity(doc, spec)?
+        }
+        shape @ Dimension { .. } => super::dim_modes::entity(doc, shape, &layer, index)
+            .map_err(|e| e.message().to_owned())?,
+        CenterMark { .. } => return Err("center_mark is added as lines".into()),
     };
     super::properties::apply(
         doc,
@@ -778,11 +814,55 @@ impl MtextLayout {
             m.attachment_point = acadrust::entities::AttachmentPoint::from(code as i16 + 1);
         }
         if let Some(f) = self.line_spacing {
-            if !f.is_finite() || !(0.25..=4.0).contains(&f) {
+            if !cad_kernel::is_valid_mtext_line_spacing_factor(f) {
                 return Err(CadError::invalid_args("mtext line_spacing must be a finite number in [0.25, 4]"));
             }
             m.line_spacing_factor = f;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod name_rule_tests {
+    use super::valid_name;
+    use crate::writeback::spec_audit::{audit_dxf_spec, ILLEGAL_SYMBOL_CHARS};
+    use acadrust::{tables::Layer, CadDocument, DxfVersion};
+
+    #[test]
+    fn symbol_names_follow_the_spec_audit_charset_1300() {
+        for c in ILLEGAL_SYMBOL_CHARS.chars().chain(['\t', '\n', '\u{7f}']) {
+            let name = format!("A{c}B");
+            assert!(!valid_name(&name), "{name:?}");
+        }
+        // Autodesk allows the apostrophe in extended names (review of #1387).
+        for name in ["Owner's", "'", "OWNER'S", "云 墙-1", "$PLAN_01", "#1 (B)", "Café-€", "A-WALL 2", "0", "a.b+c~d"] {
+            assert!(valid_name(name), "{name}");
+        }
+        let (long_ascii, long_emoji) = ("x".repeat(256), "😀".repeat(128));
+        for name in ["", " A", "A ", long_ascii.as_str(), long_emoji.as_str()] {
+            assert!(!valid_name(name), "{name:?}");
+        }
+        assert!(valid_name(&"x".repeat(255)));
+        assert!(valid_name(&"墙".repeat(255)));
+    }
+
+    /// `valid_name` and `audit --spec` agree name by name: what the Drawing
+    /// accepts the audit passes, and what it refuses the audit flags.
+    #[test]
+    fn valid_name_agrees_with_the_spec_audit_1300() {
+        let names = ["Owner's", "'", "云 墙-1", "a.b+c~d", "A,B", "x`y", "a;b", "a=b", "A<B"];
+        for name in names {
+            let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+            doc.header.extended_names = true;
+            let mut layer = Layer::new(name);
+            layer.handle = doc.allocate_handle();
+            doc.layers.add(layer).expect("add layer");
+            let flagged = audit_dxf_spec(&doc)
+                .findings
+                .iter()
+                .any(|f| f.code == "symbol_name_illegal_char");
+            assert_eq!(flagged, !valid_name(name), "{name}");
+        }
     }
 }

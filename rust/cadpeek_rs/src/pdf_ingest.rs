@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -46,20 +46,29 @@ use rayon::prelude::*;
 use crate::error_classify::CadError;
 use crate::pdf_clip::{ClipRegion, ClipRule, RectRelation, StrokeCut};
 use crate::pdf_curves::{
-    bez_to_biarc_polyline, bez_to_clamped_cubic_spline, classify_loop_external_flags,
+    bez_to_biarc_polyline, bez_to_clamped_cubic_splines, classify_loop_external_flags,
     fit_circle_or_arc_exact, fit_ellipse_exact, FittedCurve, PdfCurveMode,
     BIARC_MAX_ERROR_PAPER_MM,
 };
 use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleResolution, PdfScaleText};
 
 pub(crate) const DIMENSION_TAG: &[u8] = b"MaiyulaoDimensionV1";
-// sanitize_layer_name removes control characters. This internal key can
-// never alias a PDF layer, even during overprint removal or glyph merging.
+// OCG keys start with `OCG_KEY_PREFIX` (see `extract_ocg_name`), so this
+// internal key can never alias a PDF layer, even during overprint removal or
+// glyph merging.
 const DIMENSION_PREFIX: char = '\0';
+/// Leads every OCG layer key, so no OCG, whatever its name (`0` included),
+/// shares a key with unlayered content, whose key is the bare `0`.
+const OCG_KEY_PREFIX: char = '\u{2}';
+/// Base layer name for an OCG whose name has no character legal in a layer
+/// name; each such OCG still gets its own layer through the usual suffix.
+const NAMELESS_OCG_LAYER: &str = "PDF-OCG";
 
 #[derive(Default)]
 pub(crate) struct PdfMaterialization {
     pub capture_images: bool,
+    pub image_byte_budget: Option<usize>,
+    pub image_seen_keys: Option<Arc<HashSet<PathBuf>>>,
     pub separate_dimensions: bool,
     pub preserve_coincident_lines: bool,
     pub use_source_identity: bool,
@@ -94,7 +103,7 @@ pub(crate) enum PdfPageContent {
     /// Raster imagery only: a scanned sheet that belongs to a multimodal VLM, not CAD.
     RasterOnly,
     /// Paint was seen but none of it could be materialized: unsupported shadings or tiling
-    /// patterns, or an entity budget exhausted before the first entity. Not blank.
+    /// patterns, unmappable glyphs, or an exhausted entity budget. Not blank.
     Unmaterialized,
     /// Nothing visible was painted: an empty content stream, or paint that is invisible,
     /// fully transparent or clipped away entirely (ISO 32000-2 §8.5.4, §9.3.6, §11).
@@ -158,10 +167,12 @@ pub(crate) fn valid_import_scale(scale: f64) -> bool {
 /// Result of decoding a single PDF page into a fresh `*Model_Space` `AC1027` `CadDocument`.
 #[derive(Debug)]
 pub(crate) struct PdfExportOutcome {
+    pub area_data: Option<Vec<u8>>,
     pub doc: CadDocument,
     pub placement_paths: HashMap<u128, Vec<u128>>,
     pub page_1based: usize,
     pub page_count: usize,
+    pub page_size_mm: [f64; 2],
     pub vector_entities: usize,
     pub text_entities: usize,
     pub source_entities: usize,
@@ -173,6 +184,7 @@ pub(crate) struct PdfExportOutcome {
     pub stroked_text_suspected: bool,
     pub unsupported_shadings: usize,
     pub unsupported_patterns: usize,
+    pub skipped_unmapped_glyphs: usize,
     /// Clip operations or clipped paints that exceeded the exact-clip budget and were
     /// approximated by their bounding box (#896); 0 means every clip was applied exactly.
     pub approximate_clips: usize,
@@ -414,6 +426,7 @@ impl ExactLineKey {
 }
 
 struct PdfVectorCollector<'b> {
+    preserve_area_vertices: bool,
     page_bbox_mm: Rect,
     page_area_mm2: f64,
     local_budget_remaining: usize,
@@ -438,6 +451,10 @@ struct PdfVectorCollector<'b> {
     glyphs: Vec<RawGlyph>,
     images: Vec<crate::pdf_images::RawRasterImage>,
     capture_images: bool,
+    image_byte_budget: Option<usize>,
+    image_seen_keys: Option<Arc<HashSet<PathBuf>>>,
+    image_bytes_used: usize,
+    image_reservations: Vec<cad_runtime::memory_budget::Reservation<'static>>,
     skipped_raster_images: usize,
     next_stream_seq: usize,
     short_strokes: usize,
@@ -445,6 +462,7 @@ struct PdfVectorCollector<'b> {
     raster_area_mm2: f64,
     unsupported_shadings: usize,
     unsupported_patterns: usize,
+    skipped_unmapped_glyphs: usize,
     last_fill_glyph_run: Option<GlyphRunSig>,
     truncated_entities: bool,
     curve_mode: PdfCurveMode,
@@ -485,6 +503,7 @@ impl<'b> PdfVectorCollector<'b> {
             separate_dimensions: false,
             dimension_depth: None,
             use_source_identity: false,
+            preserve_area_vertices: false,
             source: None,
             source_depth: None,
             source_error: None,
@@ -500,6 +519,10 @@ impl<'b> PdfVectorCollector<'b> {
             glyphs: Vec::new(),
             images: Vec::new(),
             capture_images: false,
+            image_byte_budget: None,
+            image_seen_keys: None,
+            image_bytes_used: 0,
+            image_reservations: Vec::new(),
             skipped_raster_images: 0,
             next_stream_seq: 0,
             short_strokes: 0,
@@ -507,6 +530,7 @@ impl<'b> PdfVectorCollector<'b> {
             raster_area_mm2: 0.0,
             unsupported_shadings: 0,
             unsupported_patterns: 0,
+            skipped_unmapped_glyphs: 0,
             last_fill_glyph_run: None,
             truncated_entities: false,
             curve_mode: PdfCurveMode::Native,
@@ -730,35 +754,22 @@ impl<'b> PdfVectorCollector<'b> {
         fk
     }
 
-    fn resolve_glyph_text(&mut self, g: &Glyph<'_>) -> String {
-        match g.as_unicode() {
-            Some(BfString::Char(c)) => return c.to_string(),
-            Some(BfString::String(s)) => return s,
-            None => {}
-        }
-        // When a PDF omits CID entries from `/ToUnicode`, fall back to the embedded
-        // font's own non-symbol Unicode `cmap` keyed by the resolved glyph ID before
-        // resorting to raw ASCII byte codes (which misread e.g. GID 0x28 as '(' instead of 'E').
-        if let Glyph::Outline(og) = g {
+    fn resolve_glyph_text(&mut self, g: &Glyph<'_>) -> Option<String> {
+        glyph_text(g.as_unicode(), g.char_code(), || {
+            let Glyph::Outline(og) = g else {
+                return None;
+            };
             let gid = og.glyph_id();
-            if gid != hayro_interpret::font::GlyphId::NOTDEF {
-                if let Some(fd) = og.font_data() {
-                    let map = self
-                        .font_gid_to_unicode
-                        .entry(fd.cache_key)
-                        .or_insert_with(|| build_gid_to_unicode_map((*fd.data).as_ref()));
-                    if let Some(&ch) = map.get(&gid.to_u32()) {
-                        return ch.to_string();
-                    }
-                }
+            if gid == hayro_interpret::font::GlyphId::NOTDEF {
+                return None;
             }
-        }
-        let cc = g.char_code();
-        if (0x20..=0x7E).contains(&cc) {
-            char::from_u32(cc).map(|c| c.to_string()).unwrap_or_default()
-        } else {
-            String::new()
-        }
+            let fd = og.font_data()?;
+            self.font_gid_to_unicode
+                .entry(fd.cache_key)
+                .or_insert_with(|| build_gid_to_unicode_map((*fd.data).as_ref()))
+                .get(&gid.to_u32())
+                .copied()
+        })
     }
 
     /// True when any opaque `SolidHatch` emitted strictly after `prev_seq` intersects `bb`.
@@ -803,7 +814,40 @@ fn raw_geom_bbox(geom: &RawGeom) -> Option<Rect> {
     }
 }
 
-/// Count paper-space sub-segments whose physical length sits in the CAD lettering stroke band.
+fn is_unmapped_char(ch: char) -> bool {
+    matches!(
+        ch,
+        char::REPLACEMENT_CHARACTER
+            | '\u{E000}'..='\u{F8FF}'
+            | '\u{F0000}'..='\u{FFFFD}'
+            | '\u{100000}'..='\u{10FFFD}'
+    )
+}
+
+/// ToUnicode may expand one glyph into several characters. Keep a valid
+/// mapping intact and consult the font only if the whole mapping is unusable.
+fn glyph_text(
+    mapped: Option<BfString>,
+    code: u32,
+    from_gid: impl FnOnce() -> Option<char>,
+) -> Option<String> {
+    let missing = mapped.is_none();
+    match mapped {
+        Some(BfString::Char(c)) if !is_unmapped_char(c) => return Some(c.to_string()),
+        Some(BfString::String(s)) if !s.chars().any(is_unmapped_char) => return Some(s),
+        _ => {}
+    }
+    // A bad explicit mapping provides no evidence that the PDF character
+    // code is ASCII. Preserve the legacy ASCII fallback only for absent entries.
+    if let Some(ch) = from_gid() {
+        return Some(ch.to_string());
+    }
+    if missing && (0x20..=0x7E).contains(&code) {
+        return char::from_u32(code).map(|ch| ch.to_string());
+    }
+    None
+}
+
 fn build_gid_to_unicode_map(bytes: &[u8]) -> HashMap<u32, char> {
     use skrifa::MetadataProvider;
     use std::collections::hash_map::Entry;
@@ -823,7 +867,7 @@ fn build_gid_to_unicode_map(bytes: &[u8]) -> HashMap<u32, char> {
         let Some(ch) = char::from_u32(cp) else {
             continue;
         };
-        if ch.is_control() || ('\u{E000}'..='\u{F8FF}').contains(&ch) {
+        if ch.is_control() || is_unmapped_char(ch) {
             continue;
         }
         match out.entry(gid_u32) {
@@ -840,6 +884,7 @@ fn build_gid_to_unicode_map(bytes: &[u8]) -> HashMap<u32, char> {
     out
 }
 
+/// Count paper-space sub-segments whose physical length sits in the CAD lettering stroke band.
 fn count_glyph_sized_strokes(geom: &RawGeom) -> usize {
     match geom {
         RawGeom::Line { p0, p1 } => {
@@ -898,25 +943,102 @@ fn count_glyph_sized_strokes(geom: &RawGeom) -> usize {
     }
 }
 
+/// Map a decoded OCG name onto a valid extended LAYER record name: the illegal
+/// set and the UTF-16 length limit are the ones `audit --spec` enforces on the
+/// output, so an OCG such as `A,B` never yields a layer the audit flags.
 fn sanitize_layer_name(raw: &str) -> Option<String> {
+    use crate::writeback::spec_audit::{is_illegal_symbol_char, SYMBOL_LEN_EXTNAMES};
     let cleaned: String = raw
         .trim()
         .chars()
-        .map(|c| {
-            if c.is_control()
-                || matches!(c, '<' | '>' | '/' | '\\' | '"' | ':' | ';' | '?' | '*' | '|' | '=' | '`')
-            {
-                '_'
-            } else {
-                c
-            }
+        .map(|c| if is_illegal_symbol_char(c) { '_' } else { c })
+        .collect();
+    let mut units = 0;
+    let bounded: String = cleaned
+        .trim_matches(|c: char| c == '_' || c.is_whitespace())
+        .chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= SYMBOL_LEN_EXTNAMES
         })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('_');
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.chars().take(128).collect())
+    let name = bounded.trim_end();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Layer names for the layer keys of one import, shared by all of its pages so
+/// an OCG keeps one layer across them. Unlayered content keeps layer `0`, which
+/// no OCG ever joins: an OCG named `0` becomes `0_2`, and one whose name has
+/// nothing legal in it becomes `PDF-OCG` (`PDF-OCG_2`, ... for the next ones).
+/// Distinct OCG names stay distinct layers even when sanitizing (`A,B` and
+/// `A_B`) or the case-insensitive layer table (`Wall` and `WALL`) would fold
+/// them together: the later one gets the `_2`, `_3`, ... suffix
+/// `sanitize_cad_name` uses. Pages resolve in page order, so the suffixes are
+/// deterministic.
+struct PdfLayerNames {
+    by_key: HashMap<String, String>,
+    used: HashSet<String>,
+}
+
+impl Default for PdfLayerNames {
+    fn default() -> Self {
+        // Layer 0 belongs to unlayered content from the start.
+        let used = HashSet::from([acadrust::tables::normalize_name("0")]);
+        Self { by_key: HashMap::new(), used }
+    }
+}
+
+impl PdfLayerNames {
+    fn resolve(&mut self, key: &str) -> String {
+        let Some(ocg) = key.strip_prefix(OCG_KEY_PREFIX) else {
+            // Only unlayered content has a key without the OCG prefix.
+            debug_assert_eq!(key, "0", "unprefixed PDF layer key");
+            return "0".to_owned();
+        };
+        if let Some(name) = self.by_key.get(ocg) {
+            return name.clone();
+        }
+        let base = sanitize_layer_name(ocg).unwrap_or_else(|| NAMELESS_OCG_LAYER.to_owned());
+        let name = self.unique(base);
+        self.by_key.insert(ocg.to_owned(), name.clone());
+        name
+    }
+
+    fn unique(&mut self, base: String) -> String {
+        use crate::writeback::spec_audit::SYMBOL_LEN_EXTNAMES;
+        use acadrust::tables::normalize_name;
+        if self.used.insert(normalize_name(&base)) {
+            return base;
+        }
+        let mut n = 2usize;
+        loop {
+            let suffix = format!("_{n}");
+            let mut units = suffix.len();
+            let head: String = base
+                .chars()
+                .take_while(|c| {
+                    units += c.len_utf16();
+                    units <= SYMBOL_LEN_EXTNAMES
+                })
+                .collect();
+            let candidate = format!("{}{suffix}", head.trim_end());
+            if self.used.insert(normalize_name(&candidate)) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+}
+
+/// Replace every OCG key on `page` with its layer name, keeping the dimension marker.
+fn resolve_layer_names(page: &mut DecodedPdfPage, names: &mut PdfLayerNames) {
+    for layer in page.paths.iter_mut().map(|p| &mut p.layer)
+        .chain(page.texts.iter_mut().map(|t| &mut t.layer))
+        .chain(page.images.iter_mut().map(|i| &mut i.layer))
+    {
+        let marked = layer.starts_with(DIMENSION_PREFIX);
+        let name = names.resolve(layer.strip_prefix(DIMENSION_PREFIX).unwrap_or(layer.as_str()));
+        *layer = if marked { format!("{DIMENSION_PREFIX}{name}") } else { name };
     }
 }
 
@@ -982,33 +1104,39 @@ fn collect_font_descriptor_caps(fonts: &Dict<'_>, out: &mut HashMap<String, f64>
     }
 }
 
+/// The key an OCG is layered by: `OCG_KEY_PREFIX` and its decoded name,
+/// trimmed, even when no character of the name survives into a layer name.
+/// OCGs share a layer only when their keys match; [`PdfLayerNames`] turns keys
+/// into layer names. The prefix keeps every key apart from unlayered content
+/// (`0`) and from the dimension marker, so a NUL inside the name needs no
+/// escaping.
 fn extract_ocg_name(dict: &Dict<'_>) -> Option<String> {
-    if let Some(s) = dict.get::<PdfString<'_>>(NAME) {
-        let raw = decode_pdf_text_bytes(&s);
-        if let Some(clean) = sanitize_layer_name(&raw) {
-            return Some(clean);
-        }
-    }
-    if let Some(ocg) = dict.get::<Dict<'_>>(b"OCG") {
-        if let Some(s) = ocg.get::<PdfString<'_>>(NAME) {
-            let raw = decode_pdf_text_bytes(&s);
-            if let Some(clean) = sanitize_layer_name(&raw) {
-                return Some(clean);
-            }
-        }
-    }
-    None
+    let name = |d: &Dict<'_>| {
+        let bytes = d.get::<PdfString<'_>>(NAME)?;
+        let raw = decode_pdf_text_bytes(&bytes)?;
+        Some(format!("{OCG_KEY_PREFIX}{}", raw.trim()))
+    };
+    name(dict).or_else(|| name(&dict.get::<Dict<'_>>(b"OCG")?))
 }
 
-fn decode_pdf_text_bytes(bytes: &[u8]) -> String {
-    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-        let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&u16s);
+fn decode_pdf_text_bytes(bytes: &[u8]) -> Option<String> {
+    if let Some(data) = bytes.strip_prefix(b"\xFE\xFF") {
+        // Preserve readable spans on either side of an unpaired surrogate.
+        let units = data.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]]));
+        return Some(
+            char::decode_utf16(units)
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect(),
+        );
     }
-    String::from_utf8_lossy(bytes).into_owned()
+    // Some exporters omit the UTF-8 BOM. Only prefer that interpretation when
+    // the entire unmarked string is valid multibyte UTF-8.
+    if !bytes.is_ascii() && !bytes.starts_with(b"\xEF\xBB\xBF") {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return Some(text.to_owned());
+        }
+    }
+    lopdf::decode_text_string(&lopdf::Object::string_literal(bytes)).ok()
 }
 
 enum ResolvedPaint {
@@ -1172,6 +1300,33 @@ fn flatten_with_spacing(bez: &BezPath, tol: f64, dedup_eps: f64) -> Vec<[f64; 2]
     pts
 }
 
+// Evidence exports contain closed, linear fills. Check their actual vertex
+// sequence before display-oriented dedup removes collapsed spikes or corners.
+fn evidence_fill(path: &BezPath, ctx: &SubpathCtx) -> Option<RawGeom> {
+    if ctx.exact_clip.is_some() || !matches!(ctx.fill_rule, ClipRule::EvenOdd) {
+        return None;
+    }
+    let mut loops = Vec::new();
+    for (_, subpath) in split_raw_and_transformed_subpaths(path, ctx.transform) {
+        let [PathEl::MoveTo(first), lines @ .., PathEl::ClosePath] = subpath.as_slice() else {
+            return None;
+        };
+        let mut ring = vec![[first.x, first.y]];
+        for el in lines {
+            let PathEl::LineTo(p) = el else { return None };
+            ring.push([p.x, p.y]);
+        }
+        if ring.first() == ring.last() {
+            ring.pop();
+        }
+        if ring.len() < 3 || ring.iter().any(|p| !ctx.clip.contains((p[0], p[1]))) {
+            return None;
+        }
+        loops.push(ring);
+    }
+    (!loops.is_empty()).then_some(RawGeom::SolidHatch { loops })
+}
+
 fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
     let subpaths = split_raw_and_transformed_subpaths(path, ctx.transform);
     if ctx.is_fill_only {
@@ -1190,7 +1345,8 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
             }
             // Fill implicitly closes every subpath. A short closing edge is still an
             // edge, even when much smaller than the curve flattening tolerance.
-            let mut pts = flatten_with_spacing(&bez, adaptive_flatten_tol(bb), 0.0);
+            let tol = crate::pdf_clip::fill_flatten_tol(bez.elements(), adaptive_flatten_tol(bb));
+            let mut pts = flatten_with_spacing(&bez, tol, 0.0);
             pts = if ctx.clip.contains_rect(bb) {
                 crate::pdf_guard::dedup_closed_polygon(pts)
             } else {
@@ -1253,13 +1409,15 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
                 continue;
             }
             let general = match ctx.curve_mode {
-                PdfCurveMode::Native => bez_to_clamped_cubic_spline(&sp, explicit_closed),
+                PdfCurveMode::Native => bez_to_clamped_cubic_splines(&sp, explicit_closed),
                 PdfCurveMode::Biarc => {
                     bez_to_biarc_polyline(&sp, explicit_closed, BIARC_MAX_ERROR_PAPER_MM)
+                        .into_iter()
+                        .collect()
                 }
             };
-            if let Some(c) = general {
-                out.push(fitted_to_raw(c));
+            if !general.is_empty() {
+                out.extend(general.into_iter().map(fitted_to_raw));
                 continue;
             }
         }
@@ -1578,7 +1736,13 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 line_cap: Cap::Butt,
                 stroke_width_mm: None,
             };
-            for g in convert_subpaths(path, &ctx) {
+            let fills = if self.preserve_area_vertices && self.source.is_some()
+                && ctx.exact_clip.is_none() {
+                evidence_fill(path, &ctx).map_or_else(|| convert_subpaths(path, &ctx), |g| vec![g])
+            } else {
+                convert_subpaths(path, &ctx)
+            };
+            for g in fills {
                 self.push_geom(
                     g,
                     PathDrawStyle {
@@ -1713,7 +1877,10 @@ impl Device<'_> for PdfVectorCollector<'_> {
         let layer = self.current_layer();
         for g in glyph_run.glyphs() {
             let text_str = self.resolve_glyph_text(g);
-            if text_str.is_empty() || text_str.chars().all(|c| c.is_control()) {
+            if text_str
+                .as_ref()
+                .is_some_and(|s| s.chars().all(char::is_control))
+            {
                 continue;
             }
             let full = props.transform * g.transform();
@@ -1752,7 +1919,10 @@ impl Device<'_> for PdfVectorCollector<'_> {
             };
             let adv_mm = match pdf_adv_units.filter(|w| w.is_finite() && *w > 0.0) {
                 Some(w) => (w as f64) * (sx / UNITS_PER_EM_F64),
-                None => estimate_glyph_advance_mm(&text_str, height_mm) * width_factor,
+                None => {
+                    estimate_glyph_advance_mm(text_str.as_deref().unwrap_or_default(), height_mm)
+                        * width_factor
+                }
             };
             let endpoint = origin + kurbo::Vec2::new(ux * adv_mm, uy * adv_mm);
             let up = kurbo::Vec2::new(-uy * height_mm, ux * height_mm);
@@ -1763,6 +1933,11 @@ impl Device<'_> for PdfVectorCollector<'_> {
             {
                 continue;
             }
+            // Count only glyphs that survive the same clip as visible text.
+            let Some(text_str) = text_str else {
+                self.skipped_unmapped_glyphs = self.skipped_unmapped_glyphs.saturating_add(1);
+                continue;
+            };
             let font_key = match &**g {
                 Glyph::Outline(og) => Some(self.observe_outline_font_cap(og, &text_str)),
                 Glyph::Type3(_) => None,
@@ -1812,13 +1987,25 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let seq = self.next_stream_seq;
             self.next_stream_seq = self.next_stream_seq.saturating_add(1);
             let layer = self.current_layer();
-            match crate::pdf_images::extract_raw_raster_image(
+            let remaining = self
+                .image_byte_budget
+                .map(|cap| cap.saturating_sub(self.image_bytes_used));
+            let empty_seen = HashSet::new();
+            let budget = remaining.map(|cap| {
+                (cap, self.image_seen_keys.as_deref().unwrap_or(&empty_seen))
+            });
+            match crate::pdf_images::extract_raw_raster_image_budgeted(
                 image,
                 props.transform,
                 Some(clip_rect),
                 layer,
+                budget,
             ) {
-                Some(mut ri) => {
+                Some((mut ri, reservation, already_seen)) => {
+                    if !already_seen {
+                        self.image_bytes_used = self.image_bytes_used.saturating_add(ri.rgba.len());
+                    }
+                    self.image_reservations.push(reservation);
                     ri.stream_seq = seq;
                     self.seen_round_dots.clear();
                     self.seen_lines.clear();
@@ -2235,6 +2422,21 @@ fn vp_measure_unit_to_mm(raw_unit: &str) -> Option<f64> {
     }
 }
 
+fn parse_nf_scale_mm(arr: &Array<'_>) -> Option<f64> {
+    let nf = arr.filter_iter::<Dict<'_>>().next()?;
+    let c = nf.get::<f64>(b"C").filter(|v| v.is_finite() && *v > 0.0)?;
+    let unit_str = nf
+        .get::<PdfString<'_>>(b"U")
+        .and_then(|s| decode_pdf_text_bytes(&s))
+        .or_else(|| {
+            nf.get::<Name<'_>>(b"U")
+                .map(|n| String::from_utf8_lossy(n.as_ref()).into_owned())
+        })?;
+    let unit_to_mm = vp_measure_unit_to_mm(&unit_str)?;
+    let mm_per_pt = c * unit_to_mm;
+    (mm_per_pt.is_finite() && mm_per_pt > 0.0).then_some(mm_per_pt)
+}
+
 fn parse_single_vp_measure(vp_dict: &Dict<'_>) -> Option<Result<(f64, f64), &'static str>> {
     let bbox_arr = vp_dict.get::<Array<'_>>(b"BBox")?;
     let coords: Vec<f64> = bbox_arr.filter_iter::<f64>().take(5).collect();
@@ -2256,20 +2458,19 @@ fn parse_single_vp_measure(vp_dict: &Dict<'_>) -> Option<Result<(f64, f64), &'st
             return Some(Err("anisotropic_vp_uncalibrated"));
         }
     }
-    let x_arr = m_dict
-        .get::<Array<'_>>(b"X")
-        .or_else(|| m_dict.get::<Array<'_>>(b"D"))?;
-    let nf = x_arr.filter_iter::<Dict<'_>>().next()?;
-    let c = nf.get::<f64>(b"C").filter(|v| v.is_finite() && *v > 0.0)?;
-    let unit_str = nf
-        .get::<PdfString<'_>>(b"U")
-        .map(|s| decode_pdf_text_bytes(&s))
-        .or_else(|| {
-            nf.get::<Name<'_>>(b"U")
-                .map(|n| String::from_utf8_lossy(n.as_ref()).into_owned())
-        })?;
-    let unit_to_mm = vp_measure_unit_to_mm(&unit_str)?;
-    Some(Ok((vp_area, c * unit_to_mm)))
+    // ISO 32000-1/2 §12.9 Table 262: only /X and /Y convert from default user space.
+    // Never fall back to /D (which is relative to /X[0], typically C = 1).
+    let x_arr = m_dict.get::<Array<'_>>(b"X")?;
+    let x_mm = parse_nf_scale_mm(&x_arr)?;
+    if let Some(y_arr) = m_dict.get::<Array<'_>>(b"Y") {
+        let Some(y_mm) = parse_nf_scale_mm(&y_arr) else {
+            return Some(Err("anisotropic_vp_uncalibrated"));
+        };
+        if !viewport_scales_agree(x_mm, y_mm) {
+            return Some(Err("anisotropic_vp_uncalibrated"));
+        }
+    }
+    Some(Ok((vp_area, x_mm)))
 }
 
 /// Shared /VP consensus, also used to corroborate nominal printed ratios
@@ -2360,6 +2561,7 @@ struct DecodedPdfPage {
     page_area_mm2: f64,
     unsupported_shadings: usize,
     unsupported_patterns: usize,
+    skipped_unmapped_glyphs: usize,
     approximate_clips: usize,
     truncated_entities: bool,
     scale: PdfScaleResolution,
@@ -2377,7 +2579,9 @@ impl DecodedPdfPage {
             self.paths.len(),
             self.texts.len(),
             self.raster_images,
-            self.unsupported_shadings.saturating_add(self.unsupported_patterns),
+            self.unsupported_shadings
+                .saturating_add(self.unsupported_patterns)
+                .saturating_add(self.skipped_unmapped_glyphs),
             self.truncated_entities,
         )
     }
@@ -2428,6 +2632,7 @@ fn strip_pdfshx2_overlay_strokes(
 }
 
 struct PdfDecodeOpts<'a> {
+    preserve_area_vertices: bool,
     page_idx: usize,
     page_entity_budget: usize,
     shared_budget: Option<&'a AtomicUsize>,
@@ -2436,17 +2641,33 @@ struct PdfDecodeOpts<'a> {
     materialization: PdfMaterialization,
 }
 
+impl<'a> PdfDecodeOpts<'a> {
+    fn single(page_idx: usize, page_entity_budget: usize, settings: &'a InterpreterSettings) -> Self {
+        Self {
+            page_idx,
+            page_entity_budget,
+            settings,
+            shared_budget: None,
+            curve_mode: PdfCurveMode::Native,
+            materialization: PdfMaterialization::default(),
+            preserve_area_vertices: false,
+        }
+    }
+}
+
 /// Decode a single PDF page with a dedicated ephemeral `InterpreterCache`.
 fn decode_single_pdf_page(
     pdf: &Pdf,
     page: &Page<'_>,
     opts: &PdfDecodeOpts<'_>,
 ) -> Result<DecodedPdfPage, CadError> {
-    crate::pdf_guard::preflight_page_q_depth(page)?;
+    // Holds the decoded content's working-set charge for the whole interpretation (#1008).
+    let _content_budget = crate::pdf_guard::preflight_page_content(page)?;
     let user_unit = read_page_user_unit(page);
     let pt_to_mm = PT_TO_MM * user_unit;
     let (w_pt, h_pt) = page.render_dimensions();
-    let page_bbox_mm = Rect::new(0.0, 0.0, w_pt as f64 * pt_to_mm, h_pt as f64 * pt_to_mm);
+    let [w_mm, h_mm] = page_size_mm(page);
+    let page_bbox_mm = Rect::new(0.0, 0.0, w_mm, h_mm);
     let init_aff =
         Affine::scale(pt_to_mm) * Affine::new(page.initial_transform(false).as_coeffs());
 
@@ -2467,8 +2688,11 @@ fn decode_single_pdf_page(
     );
     collector.curve_mode = opts.curve_mode;
     collector.capture_images = opts.materialization.capture_images;
+    collector.image_byte_budget = opts.materialization.image_byte_budget;
+    collector.image_seen_keys = opts.materialization.image_seen_keys.clone();
     collector.separate_dimensions = opts.materialization.separate_dimensions;
     collector.use_source_identity = opts.materialization.use_source_identity;
+    collector.preserve_area_vertices = opts.preserve_area_vertices;
     collector.preserve_coincident_lines = opts.materialization.preserve_coincident_lines;
     interpret_page(page, &mut context, &mut collector);
     if let Some(err) = collector.source_error {
@@ -2511,6 +2735,7 @@ fn decode_single_pdf_page(
         page_area_mm2: collector.page_area_mm2,
         unsupported_shadings: collector.unsupported_shadings,
         unsupported_patterns: collector.unsupported_patterns,
+        skipped_unmapped_glyphs: collector.skipped_unmapped_glyphs,
         approximate_clips: collector.approximate_clips,
         truncated_entities: collector.truncated_entities,
         scale,
@@ -2662,13 +2887,11 @@ fn append_decoded_page_to_doc(
     coord_scale_override: Option<f64>,
 ) -> MaterializedPage {
     let force_model = coord_scale_override.is_some();
-    let coord_scale = coord_scale_override.unwrap_or_else(|| {
-        if decoded.page_idx == 0 {
-            decoded.scale.ratio.unwrap_or(1.0)
-        } else {
-            1.0
-        }
-    });
+    // Geometry and text arrive in paper mm on every page; `coord_scale` converts calibrated pages
+    // into model mm (`1.0` leaves uncalibrated/NTS pages in paper mm). Physical sheet dimensions
+    // stay unscaled in `layout.paper_width`/`paper_height` (`plot_paper_units = 1` = mm);
+    // calibration and NTS status live on `probe.pdf_scale_ratio` and `degraded_reasons`.
+    let coord_scale = coord_scale_override.or(decoded.scale.ratio).unwrap_or(1.0);
     let layout_name = if force_model || decoded.page_idx == 0 {
         None
     } else {
@@ -2743,6 +2966,7 @@ struct PdfParallelFoldResult {
     truncated_pages: bool,
     truncated_entities: bool,
     primary_scale: PdfScaleResolution,
+    layout_scales: Vec<PdfScaleResolution>,
 }
 
 fn decode_all_pdf_pages_parallel(
@@ -2752,6 +2976,7 @@ fn decode_all_pdf_pages_parallel(
     settings: &InterpreterSettings,
     doc: &mut CadDocument,
     known_layers: &mut HashSet<String>,
+    layer_names: &mut PdfLayerNames,
     has_dashed: &mut bool,
 ) -> Result<PdfParallelFoldResult, CadError> {
     let total_pages = pages.len();
@@ -2767,6 +2992,7 @@ fn decode_all_pdf_pages_parallel(
         max_raster_coverage_ratio: 0.0,
         truncated_pages: false,
         truncated_entities: false,
+        layout_scales: Vec::new(),
         primary_scale: PdfScaleResolution {
             ratio: None,
             is_nts: false,
@@ -2791,6 +3017,7 @@ fn decode_all_pdf_pages_parallel(
                             pdf,
                             &pages[idx],
                             &PdfDecodeOpts {
+                                preserve_area_vertices: false,
                                 page_idx: idx,
                                 page_entity_budget: entity_budget,
                                 shared_budget: Some(&shared_budget),
@@ -2804,9 +3031,12 @@ fn decode_all_pdf_pages_parallel(
             });
 
         for decoded_res in batch_decoded {
-            let decoded = decoded_res?;
+            let mut decoded = decoded_res?;
             if decoded.page_idx == 0 {
                 out.primary_scale = decoded.scale.clone();
+            } else {
+                // Batches are folded in page order. Keep metadata, never the decoded paths.
+                out.layout_scales.push(decoded.scale.clone());
             }
             let ratio = decoded.raster_coverage_ratio();
             out.max_raster_coverage_ratio = out.max_raster_coverage_ratio.max(ratio);
@@ -2816,6 +3046,7 @@ fn decode_all_pdf_pages_parallel(
                 out.total_short_strokes.saturating_add(decoded.short_strokes);
             out.total_rasters = out.total_rasters.saturating_add(decoded.raster_images);
             out.truncated_entities |= decoded.truncated_entities;
+            resolve_layer_names(&mut decoded, layer_names);
             append_decoded_page_to_doc(doc, known_layers, has_dashed, decoded, None);
         }
         page_start = page_end;
@@ -2830,6 +3061,7 @@ fn decode_all_pdf_pages_parallel(
 struct SinglePageFoldOut<'a> {
     doc: &'a mut CadDocument,
     known_layers: &'a mut HashSet<String>,
+    layer_names: &'a mut PdfLayerNames,
     has_dashed: &'a mut bool,
 }
 
@@ -2850,6 +3082,7 @@ fn decode_single_pdf_page_fold(
         max_raster_coverage_ratio: 0.0,
         truncated_pages: false,
         truncated_entities: false,
+        layout_scales: Vec::new(),
         primary_scale: PdfScaleResolution {
             ratio: None,
             is_nts: false,
@@ -2858,10 +3091,11 @@ fn decode_single_pdf_page_fold(
     };
     if let Some(page) = pages.get(target_idx) {
         crate::cache_version::check_cancelled_typed()?;
-        let decoded = decode_single_pdf_page(
+        let mut decoded = decode_single_pdf_page(
             pdf,
             page,
             &PdfDecodeOpts {
+                preserve_area_vertices: false,
                 page_idx: target_idx,
                 page_entity_budget: entity_budget,
                 shared_budget: None,
@@ -2877,6 +3111,7 @@ fn decode_single_pdf_page_fold(
         single.total_rasters = decoded.raster_images;
         single.truncated_entities = decoded.truncated_entities;
         single.primary_scale = decoded.scale.clone();
+        resolve_layer_names(&mut decoded, out.layer_names);
         append_decoded_page_to_doc(
             out.doc,
             out.known_layers,
@@ -2886,6 +3121,22 @@ fn decode_single_pdf_page_fold(
         );
     }
     Ok(single)
+}
+
+/// Index the unscaled physical sheet (mm, `plot_paper_units = 1`) without decoding its contents
+/// or applying the drawing scale. Page geometry is scaled into model mm separately when calibrated.
+fn add_pdf_layout(doc: &mut CadDocument, page: &Page<'_>, number: usize) -> Result<(), CadError> {
+    let name = format!("Page {number}");
+    let handle = doc.add_layout(&name).map_err(|err| CadError::parse_error(err.to_string()))?;
+    let Some(acadrust::objects::ObjectType::Layout(layout)) = doc.objects.get_mut(&handle) else {
+        return Err(CadError::parse_error(format!("Missing PDF layout {name}")));
+    };
+    let (width, height) = page.render_dimensions();
+    let mm_per_point = PT_TO_MM * read_page_user_unit(page);
+    layout.plot_paper_units = 1;
+    layout.paper_width = width as f64 * mm_per_point;
+    layout.paper_height = height as f64 * mm_per_point;
+    Ok(())
 }
 
 /// Load a vector PDF file via `hayro-interpret` with full page-directory indexing and either
@@ -2915,16 +3166,14 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
     // Index the complete page directory (`Model` + `Page 2` .. `Page N`) upfront with zero
     // arbitrary 100-page truncation so callers can inspect the full catalog and jump directly to
     // any page via `--layout "Page N"`.
-    for page_idx in 1..total_pages {
-        let layout_name = format!("Page {}", page_idx + 1);
-        if let Err(err) = doc.add_layout(&layout_name) {
-            crate::cad_trace!("pdf_ingest.add_layout_failed", "layout" => &layout_name, "error" => format!("{err}"));
-        }
+    for (page_idx, page) in pages.iter().enumerate().skip(1) {
+        add_pdf_layout(&mut doc, page, page_idx + 1)?;
     }
 
     let mut has_dashed = false;
     let mut known_layers: HashSet<String> = HashSet::new();
     known_layers.insert("0".to_string());
+    let mut layer_names = PdfLayerNames::default();
 
     let fold = match scope {
         PdfLoadScope::SinglePage(target_idx) => decode_single_pdf_page_fold(
@@ -2936,6 +3185,7 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
             &mut SinglePageFoldOut {
                 doc: &mut doc,
                 known_layers: &mut known_layers,
+                layer_names: &mut layer_names,
                 has_dashed: &mut has_dashed,
             },
         )?,
@@ -2946,6 +3196,7 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
             &settings,
             &mut doc,
             &mut known_layers,
+            &mut layer_names,
             &mut has_dashed,
         )?,
     };
@@ -3007,6 +3258,7 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
         has_raster_underlay,
         is_raster_only,
         stroked_text_suspected,
+        layout_scales: fold.layout_scales.into(),
         scale_ratio: primary_scale.ratio,
         scale_source: primary_scale.source,
         is_nts: primary_scale.is_nts,
@@ -3094,6 +3346,21 @@ fn register_origins(doc: &mut CadDocument, page: &DecodedPdfPage) -> Result<(), 
     Ok(())
 }
 
+/// Width and height of a page as it is shown, with its rotation applied.
+fn page_size_mm(page: &Page<'_>) -> [f64; 2] {
+    let pt_to_mm = PT_TO_MM * read_page_user_unit(page);
+    let (w_pt, h_pt) = page.render_dimensions();
+    [f64::from(w_pt) * pt_to_mm, f64::from(h_pt) * pt_to_mm]
+}
+
+/// [`page_size_mm`] of one page of a file, without reading what is drawn on it.
+pub(crate) fn read_page_size_mm(path: &Path, page_1based: usize) -> Result<[f64; 2], CadError> {
+    let (pdf, _, _, _reading) = crate::pdf_guard::open_pdf_bounded_budgeted(path)?;
+    let pages = pdf.pages();
+    let index = checked_page_index(path, page_1based, pages.len())?;
+    Ok(page_size_mm(&pages[index]))
+}
+
 fn checked_page_index(path: &Path, page_1based: usize, total_pages: usize) -> Result<usize, CadError> {
     if total_pages == 0 {
         return Err(CadError::empty_drawing(path.display().to_string()));
@@ -3117,28 +3384,30 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     curve_mode: PdfCurveMode,
     materialization: PdfMaterialization,
 ) -> Result<PdfExportOutcome, CadError> {
-    let (pdf, _ver, _len) = crate::pdf_guard::open_pdf_bounded(path)?;
+    let (pdf, _ver, _len, _reading) = crate::pdf_guard::open_pdf_bounded_budgeted(path)?;
     let pages = pdf.pages();
     let total_pages = pages.len();
     let page_idx = checked_page_index(path, page_1based, total_pages)?;
+    let page_size = page_size_mm(&pages[page_idx]);
     let entity_budget = pdf_entity_budget_from_repo();
     let settings = InterpreterSettings::default();
     crate::cache_version::check_cancelled_typed()?;
     let separate_dimensions = materialization.separate_dimensions;
     let use_source_identity = materialization.use_source_identity;
     let recover_placements = use_source_identity && materialization.recover_placements;
-    let mut decoded = decode_single_pdf_page(
-        &pdf,
-        &pages[page_idx],
-        &PdfDecodeOpts {
-            page_idx,
-            page_entity_budget: entity_budget,
-            shared_budget: None,
-            settings: &settings,
-            curve_mode,
-            materialization,
-        },
-    )?;
+    let area_data = if use_source_identity && scale_mode == PdfScaleMode::Auto {
+        crate::pdf_origin::read_area_data(&pages[page_idx])?
+    } else {
+        None
+    };
+    let options = PdfDecodeOpts {
+        preserve_area_vertices: area_data.is_some(),
+        curve_mode,
+        materialization,
+        ..PdfDecodeOpts::single(page_idx, entity_budget, &settings)
+    };
+    let mut decoded = decode_single_pdf_page(&pdf, &pages[page_idx], &options)?;
+    resolve_layer_names(&mut decoded, &mut PdfLayerNames::default());
 
     let placement_paths = if recover_placements {
         let paths = crate::pdf_origin::read_placements(&pages[page_idx], entity_budget)?;
@@ -3154,16 +3423,12 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     let vector_entities = decoded.paths.len();
     let text_entities = decoded.texts.len();
     let raster_images = decoded.raster_images;
-    let dimension_layer = if separate_dimensions {
-        isolate_dimension_layer(&mut decoded)?
-    } else {
-        None
-    };
+    let dimension_layer = separate_dimensions.then(|| isolate_dimension_layer(&mut decoded)).transpose()?.flatten();
     let images = std::mem::take(&mut decoded.images);
     let skipped_raster_images = decoded.skipped_raster_images;
-    let short_strokes = decoded.short_strokes;
     let unsupported_shadings = decoded.unsupported_shadings;
     let unsupported_patterns = decoded.unsupported_patterns;
+    let skipped_unmapped_glyphs = decoded.skipped_unmapped_glyphs;
     let approximate_clips = decoded.approximate_clips;
     let truncated_entities = decoded.truncated_entities;
     let is_nts = decoded.scale.is_nts;
@@ -3178,7 +3443,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     let is_raster_only = page_content.is_raster_only();
     let has_raster_underlay = raster_coverage_ratio >= HYBRID_RASTER_COVERAGE_THRESHOLD;
     let stroked_text_suspected =
-        is_stroked_text_suspected(is_raster_only, text_entities, short_strokes);
+        is_stroked_text_suspected(is_raster_only, text_entities, decoded.short_strokes);
 
     let mut doc = CadDocument::new();
     doc.version = acadrust::DxfVersion::AC1027;
@@ -3211,16 +3476,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     if scale_mode == PdfScaleMode::Auto && scale_ratio.is_none() && !is_nts && !is_raster_only
         && allows_dimension_scale(scale_source)
     {
-        let probe = crate::cad_recover::dimensions::probe_dimension_consensus_scale(&doc);
-        if let Some(r) = probe.ratio {
-            rescale_model_entities_in_place(&mut doc, r);
-            scale_ratio = Some(r);
-            scale_source = probe.source;
-            coord_scale = r;
-            insunits = 4_i16;
-        } else if probe.source == "multi_scale_pdf_uncalibrated" {
-            scale_source = probe.source;
-        }
+        apply_dimension_consensus_scale(&mut doc, &mut scale_ratio, &mut scale_source, &mut coord_scale, &mut insunits);
     }
     if has_dashed && !doc.line_types.contains("DASHED") {
         if let Err(err) = doc.line_types.add(LineType::dashed()) {
@@ -3233,10 +3489,12 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     }
 
     Ok(PdfExportOutcome {
+        area_data,
         doc,
         placement_paths,
         page_1based,
         page_count: total_pages,
+        page_size_mm: page_size,
         vector_entities,
         text_entities,
         raster_images,
@@ -3246,6 +3504,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
         stroked_text_suspected,
         unsupported_shadings,
         unsupported_patterns,
+        skipped_unmapped_glyphs,
         approximate_clips,
         scale_ratio,
         scale_source,
@@ -3258,6 +3517,25 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
         entity_stream_order,
         source_entities,
     })
+}
+
+fn apply_dimension_consensus_scale(
+    doc: &mut CadDocument,
+    scale_ratio: &mut Option<f64>,
+    scale_source: &mut &'static str,
+    coord_scale: &mut f64,
+    insunits: &mut i16,
+) {
+    let probe = crate::cad_recover::dimensions::probe_dimension_consensus_scale(doc);
+    if let Some(r) = probe.ratio {
+        rescale_model_entities_in_place(doc, r);
+        *scale_ratio = Some(r);
+        *scale_source = probe.source;
+        *coord_scale = r;
+        *insunits = 4_i16;
+    } else if probe.source == "multi_scale_pdf_uncalibrated" {
+        *scale_source = probe.source;
+    }
 }
 
 pub(crate) fn write_pdf_scale_provenance_xrecord(doc: &mut CadDocument, ratio: f64, source: &str) {
@@ -3375,6 +3653,9 @@ pub(crate) fn rescale_model_entities_in_place(doc: &mut CadDocument, factor: f64
 pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, CadError> {
     load_pdf_as_cad_document_scoped(path, PdfLoadScope::AllPages)
 }
+
+#[cfg(test)]
+mod page_units_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -3637,6 +3918,61 @@ pub(crate) mod tests {
         ).unwrap();
         assert_eq!(split.vector_entities, 2);
         assert_eq!(split.dimension_layer.as_deref(), Some("PDF-DIM-1"));
+    }
+
+    #[test]
+    fn native_import_cuts_a_long_bezier_stroke_into_splines_libredwg_can_read_1285() {
+        // One stroked subpath of 3848 cubic segments, as on the WSDOT j75.50/j75.55 drawings.
+        let n = 3848usize;
+        let step = 340.0 / n as f64;
+        let mut stream = String::from("1 w 10 90 m\n");
+        for i in 0..n {
+            let x0 = 10.0 + i as f64 * step;
+            let amp = if i % 2 == 0 { 20.0 } else { -20.0 };
+            stream.push_str(&format!(
+                "{:.4} {:.4} {:.4} {:.4} {:.4} {:.4} c\n",
+                x0 + 0.3 * step, 90.0 + amp, x0 + 0.7 * step, 90.0 - amp, x0 + step, 90.0
+            ));
+        }
+        stream.push_str("S\n");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long_curve.pdf");
+        std::fs::write(&path, build_minimal_pdf(360.0, 180.0, 0, &stream, None, false)).unwrap();
+
+        let nat = load_single_pdf_page_for_export(&path, 1, PdfScaleMode::Paper, PdfCurveMode::Native)
+            .expect("export native long curve");
+        let splines: Vec<_> = nat.doc.entities().filter_map(|e| match e {
+            EntityType::Spline(sp) => Some(sp),
+            _ => None,
+        }).collect();
+        assert_eq!(splines.len(), 2, "3848 segments need two splines under the knot limit");
+        let mut segs = 0usize;
+        for sp in &splines {
+            assert!(sp.knots.len() <= crate::pdf_curves::MAX_SPLINE_KNOTS, "{} knots", sp.knots.len());
+            assert_eq!(sp.knots.len(), sp.control_points.len() + 4);
+            assert!(!sp.flags.closed);
+            segs += (sp.control_points.len() - 1) / 3;
+        }
+        assert_eq!(segs, n, "no segment is lost or flattened");
+        let (a, b) = (&splines[0], &splines[1]);
+        let same = |p: &Vector3, q: &Vector3| p.x == q.x && p.y == q.y && p.z == q.z;
+        assert!(
+            same(a.control_points.last().unwrap(), &b.control_points[0])
+                || same(b.control_points.last().unwrap(), &a.control_points[0]),
+            "pieces meet at a shared control point"
+        );
+        assert!(!nat.doc.entities().any(|e| matches!(e, EntityType::LwPolyline(_) | EntityType::Line(_))));
+
+        // A short curve on the same page still comes back as one spline.
+        let short = "1 w 10 90 m 40 120 70 60 100 90 c S";
+        std::fs::write(&path, build_minimal_pdf(360.0, 180.0, 0, short, None, false)).unwrap();
+        let one = load_single_pdf_page_for_export(&path, 1, PdfScaleMode::Paper, PdfCurveMode::Native)
+            .expect("export native short curve");
+        let counts: Vec<_> = one.doc.entities().filter_map(|e| match e {
+            EntityType::Spline(sp) => Some(sp.knots.len()),
+            _ => None,
+        }).collect();
+        assert_eq!(counts, vec![8]);
     }
 
     #[test]
@@ -4769,6 +5105,361 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         assert_eq!(line_tr, vec![acadrust::types::Transparency::Explicit(204)], "alpha=0 line dropped, /CA 0.2 kept");
     }
 
+    fn mapped_text_pdf(stream: &str) -> Vec<u8> {
+        // Helvetica has no embedded Unicode cmap. Printable input bytes must
+        // not be mistaken for ASCII when a ToUnicode entry is corrupt.
+        let bytes = build_minimal_pdf(300., 200., 0, stream, None, false);
+        let mut pdf = lopdf::Document::load_mem(&bytes).unwrap();
+        let cmap = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap
+            /CMapName /Test def /CMapType 2 def
+            1 begincodespacerange <00> <FF> endcodespacerange
+            6 beginbfchar
+            <41> <FFFD>
+            <42> <E123>
+            <43> <00660069>
+            <44> <4E91>
+            <45> <005A>
+            <46> <0041FFFD>
+            endbfchar
+            endcmap CMapName currentdict /CMap defineresource pop end end";
+        let map = pdf.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), cmap.to_vec()));
+        pdf.get_dictionary_mut((4, 0))
+            .unwrap()
+            .set("ToUnicode", map);
+        let mut out = Vec::new();
+        pdf.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn pdf_unicode_preserves_ligatures_and_skips_unrecoverable_mappings() {
+        let pdf = mapped_text_pdf("BT /F1 14 Tf 20 60 Td (ABCDEF) Tj ET");
+        let page = export_page(pdf, 1);
+        let text: String = page
+            .doc
+            .entities()
+            .filter_map(|entity| match entity {
+                EntityType::Text(t) => Some(t.value.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "fi云Z");
+        assert_eq!(page.skipped_unmapped_glyphs, 3);
+    }
+
+    #[test]
+    fn pdf_unicode_skipped_glyphs_are_unmaterialized_unless_clipped_out() {
+        let stream = "BT /F1 14 Tf 20 60 Td (AB) Tj ET";
+        let page = export_page(mapped_text_pdf(stream), 1);
+        assert_eq!(page.page_content, PdfPageContent::Unmaterialized);
+        assert_eq!(page.skipped_unmapped_glyphs, 2);
+        let clipped = export_page(mapped_text_pdf(&format!("0 0 1 1 re W n {stream}")), 1);
+        assert_eq!(clipped.page_content, PdfPageContent::Blank);
+        assert_eq!(clipped.skipped_unmapped_glyphs, 0);
+    }
+
+    #[cfg(feature = "agent-compiler")]
+    #[test]
+    fn pdf_unicode_reports_unmapped_text_instead_of_writing_a_blank_drawing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("unmapped.pdf");
+        std::fs::write(&pdf, mapped_text_pdf("BT /F1 14 Tf 20 60 Td (AB) Tj ET")).unwrap();
+        let err = import_err(
+            &pdf,
+            &dir.path().join("unmapped.dxf"),
+            Some(serde_json::json!({"allowEmptyPage": true})),
+        );
+        assert_eq!(err["code"], "PDF_CONTENT_UNMATERIALIZED");
+        assert_eq!(err["detail"]["skipped_unmapped_glyphs"], 2);
+    }
+
+    #[test]
+    fn pdf_unicode_decodes_pdfdocencoding_layers_and_marked_unicode_strings() {
+        let page = export_page(
+            build_minimal_pdf(
+                300.,
+                200.,
+                0,
+                "/OC /L1 BDC 20 20 m 40 40 l S EMC",
+                Some(r"Caf\351-\240"),
+                false,
+            ),
+            1,
+        );
+        assert!(page.doc.entities().any(|e| e.common().layer == "Café-€"));
+        assert_eq!(
+            decode_pdf_text_bytes(b"\xFE\xFF\x4E\x91").as_deref(),
+            Some("云")
+        );
+        assert_eq!(
+            decode_pdf_text_bytes(b"\xEF\xBB\xBF\xE4\xBA\x91").as_deref(),
+            Some("云")
+        );
+    }
+
+    #[test]
+    fn pdf_unicode_recovers_bomless_utf8_layer_names() {
+        let page = export_page(
+            build_minimal_pdf(
+                300.,
+                200.,
+                0,
+                "/OC /L1 BDC 20 20 m 40 40 l S EMC",
+                Some(r"\344\272\221"),
+                false,
+            ),
+            1,
+        );
+        assert!(page.doc.entities().any(|e| e.common().layer == "云"));
+        assert_eq!(decode_pdf_text_bytes(b"mm").as_deref(), Some("mm"));
+        assert_eq!(decode_pdf_text_bytes(b"Caf\xE9").as_deref(), Some("Café"));
+    }
+
+    #[test]
+    fn pdf_ocg_layer_names_pass_spec_audit_symbol_rules_1566() {
+        let audit_symbol_findings = |doc: &CadDocument| -> Vec<String> {
+            crate::writeback::spec_audit::audit_dxf_spec(doc)
+                .findings
+                .into_iter()
+                .filter(|f| f.code.starts_with("symbol_name"))
+                .map(|f| f.message)
+                .collect()
+        };
+        let stream = "/OC /L1 BDC 20 20 m 40 40 l S 60 60 m 80 20 l S EMC";
+        // The comma is replaced, the apostrophe is a legal extended-name
+        // character and stays, and a name made only of illegal characters
+        // gets its own `PDF-OCG` layer instead of joining unlayered layer 0.
+        let cases = [
+            ("A,B", "A_B"),
+            ("Owner's", "Owner's"),
+            ("Owner's,plan", "Owner's_plan"),
+            ("A-WALL 2", "A-WALL 2"),
+            (",=", "PDF-OCG"),
+            ("0", "0_2"),
+        ];
+        for (ocg, want) in cases {
+            let page = export_page(build_minimal_pdf(300., 200., 0, stream, Some(ocg), false), 1);
+            let layers: Vec<_> =
+                page.doc.entities().map(|e| e.common().layer.clone()).collect();
+            assert!(!layers.is_empty(), "ocg={ocg:?}");
+            assert!(layers.iter().all(|l| l == want), "ocg={ocg:?} layers={layers:?}");
+            assert!(page.doc.layers.iter().any(|l| l.name == want), "ocg={ocg:?}");
+            assert_eq!(audit_symbol_findings(&page.doc), Vec::<String>::new(), "ocg={ocg:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_layer_name_matches_spec_audit_charset_and_utf16_limit_1566() {
+        use crate::writeback::spec_audit::{ILLEGAL_SYMBOL_CHARS, SYMBOL_LEN_EXTNAMES};
+        for c in ILLEGAL_SYMBOL_CHARS.chars().chain(['\t', '\u{7f}']) {
+            let got = sanitize_layer_name(&format!("A{c}B"));
+            assert_eq!(got.as_deref(), Some("A_B"), "char {c:?}");
+            assert!(crate::drawing::valid_name(got.as_deref().unwrap()), "char {c:?}");
+        }
+        // Legal extended-name characters stay intact, the apostrophe included.
+        let keep = ["Owner's", "'", "云 墙-1", "A-WALL 2", "$PLAN_01", "Café-€", "#1 (B)", "a.b+c~d"];
+        for keep in keep {
+            assert_eq!(sanitize_layer_name(keep).as_deref(), Some(keep));
+        }
+        // Spaces exposed by stripping replaced characters are trimmed too, so
+        // the layer never starts with whitespace.
+        assert_eq!(sanitize_layer_name("; A ;").as_deref(), Some("A"));
+        assert_eq!(sanitize_layer_name("_\t_B C_").as_deref(), Some("B C"));
+        for gone in ["", "   ", ",=", "\u{1}\u{7f}", "_,_", "; ;"] {
+            assert_eq!(sanitize_layer_name(gone), None, "{gone:?}");
+        }
+        let ascii = sanitize_layer_name(&"a".repeat(SYMBOL_LEN_EXTNAMES + 45)).unwrap();
+        assert_eq!(ascii.encode_utf16().count(), SYMBOL_LEN_EXTNAMES);
+        let exact = "云".repeat(SYMBOL_LEN_EXTNAMES);
+        assert_eq!(sanitize_layer_name(&exact).as_deref(), Some(exact.as_str()));
+        // Astral characters count as two code units and are never split.
+        let astral = sanitize_layer_name(&"\u{1F600}".repeat(200)).unwrap();
+        assert_eq!(astral.encode_utf16().count(), SYMBOL_LEN_EXTNAMES - 1);
+        assert!(crate::drawing::valid_name(&astral));
+        // The old cap was 128 chars; names between 128 and 255 units survive whole.
+        let mid = "b".repeat(200);
+        assert_eq!(sanitize_layer_name(&mid).as_deref(), Some(mid.as_str()));
+        // Truncation never leaves trailing whitespace the audit would reject.
+        let spaced = format!("{} x", "a".repeat(SYMBOL_LEN_EXTNAMES - 1));
+        let got = sanitize_layer_name(&spaced).unwrap();
+        assert_eq!(got, "a".repeat(SYMBOL_LEN_EXTNAMES - 1));
+        assert!(crate::drawing::valid_name(&got));
+    }
+
+    #[test]
+    fn pdf_layer_names_keep_distinct_ocgs_apart_after_sanitizing_1581() {
+        use crate::writeback::spec_audit::SYMBOL_LEN_EXTNAMES;
+        let mut names = PdfLayerNames::default();
+        let mut resolve = |name: &str| names.resolve(&format!("{OCG_KEY_PREFIX}{name}"));
+        // Sanitizing folds these onto one name; each OCG keeps its own layer,
+        // and a key seen again maps to the layer it got first.
+        for (name, want) in [
+            ("A,B", "A_B"),
+            ("A;B", "A_B_2"),
+            ("A_B", "A_B_3"),
+            ("A,B", "A_B"),
+            ("A_B", "A_B_3"),
+            // The layer table ignores case the way acadrust compares names.
+            ("Wall", "Wall"),
+            ("WALL", "WALL_2"),
+            ("wall", "wall_3"),
+            ("ölçü", "ölçü"),
+            ("ÖLÇÜ", "ÖLÇÜ_2"),
+            // Dotless i is not I, so these are two layers without a suffix.
+            ("YAZI", "YAZI"),
+            ("Yazı", "Yazı"),
+            // A suffixed name never collides with a later literal one.
+            ("A_B_2", "A_B_2_2"),
+            // Layer 0 belongs to unlayered content alone: an OCG named 0 and
+            // every OCG whose name has nothing legal in it get layers of their
+            // own, deterministic in the order they are met.
+            ("0", "0_2"),
+            (",=", "PDF-OCG"),
+            (";;", "PDF-OCG_2"),
+            ("", "PDF-OCG_3"),
+            ("\u{0}", "PDF-OCG_4"),
+            ("\u{1}", "PDF-OCG_5"),
+            ("0", "0_2"),
+            (",=", "PDF-OCG"),
+            // A literal name still never collides with an earlier suffixed one.
+            ("PDF-OCG", "PDF-OCG_6"),
+            ("pdf-ocg_2", "pdf-ocg_2_2"),
+            // A NUL inside a name is not the dimension marker.
+            ("A\u{0}", "A"),
+            ("A\u{1}", "A_2"),
+        ] {
+            assert_eq!(resolve(name), want, "name={name:?}");
+            assert!(crate::drawing::valid_name(want), "{want:?}");
+        }
+        // A suffix on a full-length name still fits the UTF-16 limit.
+        let long = "a".repeat(SYMBOL_LEN_EXTNAMES);
+        assert_eq!(resolve(long.as_str()), long);
+        let twin = resolve(format!("{long},").as_str());
+        assert_eq!(twin, format!("{}_2", "a".repeat(SYMBOL_LEN_EXTNAMES - 2)));
+        assert_eq!(twin.encode_utf16().count(), SYMBOL_LEN_EXTNAMES);
+        assert!(crate::drawing::valid_name(&twin));
+        let astral = "\u{1F600}".repeat(127);
+        assert_eq!(resolve(astral.as_str()), astral);
+        let astral_twin = resolve(format!("{astral},").as_str());
+        assert_eq!(astral_twin, format!("{}_2", "\u{1F600}".repeat(126)));
+        assert!(astral_twin.encode_utf16().count() <= SYMBOL_LEN_EXTNAMES);
+        // Unlayered content, the one key without the OCG prefix, keeps layer 0.
+        drop(resolve);
+        assert_eq!(names.resolve("0"), "0");
+    }
+
+    #[test]
+    fn pdf_ocgs_with_colliding_sanitized_names_import_as_separate_layers_1581() {
+        let audit_symbol_findings = |doc: &CadDocument| -> Vec<String> {
+            crate::writeback::spec_audit::audit_dxf_spec(doc)
+                .findings
+                .into_iter()
+                .filter(|f| f.code.starts_with("symbol_name"))
+                .map(|f| f.message)
+                .collect()
+        };
+        // Entities per layer, leaving out the overall viewport (ID 1) that
+        // `add_layout` puts on layer 0 of every `Page N` layout; the second
+        // value counts those viewports so a stray one still fails the test.
+        let layer_counts = |doc: &CadDocument| {
+            let mut counts = std::collections::BTreeMap::<String, usize>::new();
+            let mut overall_viewports = 0usize;
+            for e in doc.entities() {
+                if matches!(e, EntityType::Viewport(vp) if vp.id == 1 && vp.common.layer == "0") {
+                    overall_viewports += 1;
+                    continue;
+                }
+                *counts.entry(e.common().layer.clone()).or_default() += 1;
+            }
+            (counts, overall_viewports)
+        };
+        let want = |pairs: &[(&str, usize)]| {
+            pairs.iter().map(|(n, c)| ((*n).to_owned(), *c)).collect::<std::collections::BTreeMap<_, _>>()
+        };
+
+        // One page through the cad.importPdf path.
+        let page = export_page(build_ocg_book_pdf(&[&["A,B", "A_B", "Wall", "WALL"]]), 1);
+        assert_eq!(
+            layer_counts(&page.doc),
+            (want(&[("A_B", 1), ("A_B_2", 1), ("WALL_2", 1), ("Wall", 1)]), 0)
+        );
+        for name in ["A_B", "A_B_2", "Wall", "WALL_2"] {
+            assert!(page.doc.layers.iter().any(|l| l.name == name), "{name}");
+        }
+        assert_eq!(audit_symbol_findings(&page.doc), Vec::<String>::new());
+
+        // Every page of a book shares one naming: an OCG name keeps its layer
+        // on each page, and surrounding spaces are not part of the name.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ocg_book.pdf");
+        std::fs::write(
+            &path,
+            build_ocg_book_pdf(&[&["A,B", "A_B", "Wall"], &["WALL", "A_B", "A;B", " Wall "]]),
+        )
+        .unwrap();
+        let all = load_pdf_as_cad_document_scoped(&path, PdfLoadScope::AllPages).unwrap();
+        assert_eq!(
+            layer_counts(&all.doc),
+            // Page 2 is a paper layout with its own overall viewport.
+            (want(&[("A_B", 1), ("A_B_2", 2), ("A_B_3", 1), ("WALL_2", 1), ("Wall", 2)]), 1)
+        );
+        for name in ["A_B", "A_B_2", "A_B_3", "Wall", "WALL_2"] {
+            assert!(all.doc.layers.iter().any(|l| l.name == name), "{name}");
+        }
+        assert_eq!(audit_symbol_findings(&all.doc), Vec::<String>::new());
+    }
+
+    #[test]
+    fn pdf_ocgs_named_0_or_unsanitizable_stay_apart_from_unlayered_content_1581() {
+        // One unlayered stroke, then one stroke per OCG: `0`, two distinct
+        // names with nothing legal in them, and a literal `PDF-OCG`.
+        let ocgs = ["0", ",=", ";;", "PDF-OCG"];
+        let mut objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            String::new(),
+        ];
+        let (mut props, mut stream) = (String::new(), "20 10 m 120 10 l S\n".to_string());
+        for (i, name) in ocgs.iter().enumerate() {
+            objs.push(format!("<< /Type /OCG /Name ({name}) >>"));
+            props.push_str(&format!(" /L{i} {} 0 R", objs.len()));
+            let y = 30 + 10 * i;
+            stream.push_str(&format!("/OC /L{i} BDC 20 {y} m 120 {y} l S EMC\n"));
+        }
+        objs[2] = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Properties <<{props} >> >> /Contents {} 0 R >>",
+            objs.len() + 1
+        );
+        objs.push(format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()));
+        let page = export_page(pdf_from_objects(&objs), 1);
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        for e in page.doc.entities() {
+            *counts.entry(e.common().layer.clone()).or_default() += 1;
+        }
+        let want: std::collections::BTreeMap<String, usize> =
+            [("0", 1), ("0_2", 1), ("PDF-OCG", 1), ("PDF-OCG_2", 1), ("PDF-OCG_3", 1)]
+                .into_iter()
+                .map(|(n, c)| (n.to_owned(), c))
+                .collect();
+        assert_eq!(counts, want);
+        for name in ["0_2", "PDF-OCG", "PDF-OCG_2", "PDF-OCG_3"] {
+            assert!(page.doc.layers.iter().any(|l| l.name == name), "{name}");
+        }
+        let findings: Vec<_> = crate::writeback::spec_audit::audit_dxf_spec(&page.doc)
+            .findings
+            .into_iter()
+            .filter(|f| f.code.starts_with("symbol_name"))
+            .map(|f| f.message)
+            .collect();
+        assert_eq!(findings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn pdf_unicode_preserves_text_around_isolated_utf16_surrogates() {
+        let name = b"\xFE\xFF\x00A\xD8\x00\x00B\xDC\x00\x00C";
+        assert_eq!(decode_pdf_text_bytes(name).as_deref(), Some("A\u{FFFD}B\u{FFFD}C"));
+    }
+
     #[test]
     fn build_gid_to_unicode_map_handles_valid_symbol_and_invalid_fonts() {
         // Minimal sfnt with a single Windows Unicode BMP cmap format-4 table mapping:
@@ -4813,6 +5504,13 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
             sfnt
         };
         let unicode_map = build_gid_to_unicode_map(&build_sfnt(1));
+        for ch in ['\u{FFFD}', '\u{E000}', '\u{F8FF}', '\u{F0000}', '\u{10FFFD}'] {
+            let recovered = glyph_text(Some(BfString::Char(ch)), 0x28, || {
+                unicode_map.get(&0x28).copied()
+            });
+            assert_eq!(recovered.as_deref(), Some("E"));
+        }
+        assert_eq!(glyph_text(None, 0x28, || None).as_deref(), Some("("));
         assert_eq!(unicode_map.get(&0x0028), Some(&'E'));
         assert_eq!(unicode_map.get(&0x0033), Some(&'P'));
         assert_eq!(unicode_map.get(&0x04C1), Some(&'云'));
@@ -4923,6 +5621,34 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
     }
 
     #[test]
+    fn curved_fill_and_clip_keep_thin_areas_after_rotation() {
+        // Four cubic quadrants, then an implicitly closed arch with x(t) = t,
+        // y(t) = 3t(1-t). The arch encloses half the unit square.
+        let ellipse = "1 0 m 1 0.55228475 0.55228475 1 0 1 c \
+            -0.55228475 1 -1 0.55228475 -1 0 c \
+            -1 -0.55228475 -0.55228475 -1 0 -1 c \
+            0.55228475 -1 1 -0.55228475 1 0 c h";
+        let arch = "0 0 m 0.33333333 1 0.66666667 1 1 0 c";
+        for (path, matrix, expected) in [
+            (ellipse, "120 0 0 0.12", PI * 120. * 0.12),
+            (ellipse, "96 72 -0.072 0.096", PI * 120. * 0.12),
+            (ellipse, "30 0 0 30", PI * 900.),
+            (arch, "120 0 0 1", 60.),
+        ] {
+            for paint in ["f", "W n -2 -2 4 4 re f"] {
+                let stream = format!("q {matrix} 180 90 cm {path} {paint} Q");
+                let out = import_clipped_page(&stream, 0);
+                let rings = solid_hatch_rings(&out);
+                assert_eq!(rings.len(), 1, "{stream}");
+                assert_eq!(rings[0].len(), 1, "{stream}");
+                let area = cad_kernel::geom2d::contour_signed_area(&rings[0][0]).abs()
+                    / PT_TO_MM.powi(2);
+                assert!((area - expected).abs() <= expected * 0.001, "{stream}: {area} vs {expected}");
+            }
+        }
+    }
+
+    #[test]
     fn fill_rule_and_subpath_direction_decide_hatch_region_issue_897() {
         const OUTER: &str = "36 36 216 108 re";
         const SAME: &str = "108 54 72 72 re";
@@ -5020,6 +5746,34 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
             objs.push(format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()));
         }
         objs[1] = format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), pages.len());
+        pdf_from_objects(&objs)
+    }
+
+    /// Pages whose strokes each sit on their own OCG, named as given.
+    fn build_ocg_book_pdf(pages: &[&[&str]]) -> Vec<u8> {
+        let mut objs = vec!["<< /Type /Catalog /Pages 2 0 R >>".to_string(), String::new()];
+        let mut kids = Vec::new();
+        for ocgs in pages {
+            let (mut props, mut stream) = (String::new(), String::new());
+            for (i, name) in ocgs.iter().enumerate() {
+                objs.push(format!("<< /Type /OCG /Name ({name}) >>"));
+                props.push_str(&format!(" /L{i} {} 0 R", objs.len()));
+                let y = 20 + 10 * i;
+                stream.push_str(&format!("/OC /L{i} BDC 20 {y} m 120 {y} l S EMC\n"));
+            }
+            let page_id = objs.len() + 1;
+            kids.push(format!("{page_id} 0 R"));
+            objs.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Properties <<{props} >> >> /Contents {} 0 R >>",
+                page_id + 1
+            ));
+            objs.push(format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()));
+        }
+        objs[1] = format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), pages.len());
+        pdf_from_objects(&objs)
+    }
+
+    fn pdf_from_objects(objs: &[String]) -> Vec<u8> {
         let mut buf: Vec<u8> = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
         let mut offsets = Vec::new();
         for (idx, body) in objs.iter().enumerate() {

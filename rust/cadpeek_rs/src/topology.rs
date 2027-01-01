@@ -12,7 +12,7 @@ use crate::render::{render_file_ex, render_file_with_revclouds};
 use crate::scene_ir::{OwnLineweight, OwnProperties};
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, dxftype_name,
-    entity_bbox_rotated, entity_is_visible, resolve_active_layout, rot_xy,
+    entity_bbox_rotated, entity_bbox_rotated_indexed_with_layers, entity_is_visible, resolve_active_layout, rot_xy,
 };
 use acadrust::{CadDocument, EntityType};
 use rstar::primitives::{GeomWithData, Rectangle};
@@ -270,6 +270,8 @@ pub struct AuditOutcome {
     pub total_gross_area_cad_lower_bound: Option<f64>,
     #[serde(default)]
     pub loops_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_block_names: Vec<String>,
     #[serde(flatten)]
     pub degradation: cad_kernel::DegradationMeta,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -825,29 +827,8 @@ pub(crate) fn audit_doc_filtered_with_source(
         }
     }
 
-    // Multi-scale dimension clustering (detects dual-scale sheets like 9-8: 1:100 main + 1:20 detail)
-    let std_scales = [
-        0.001, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0,
-        1000.0,
-    ];
-    let snap_scale = |v: f64| -> f64 {
-        for &s in &std_scales {
-            if (v - s).abs() / s.max(1e-6) <= 0.025 {
-                return s;
-            }
-        }
-        (v * 100.0).round() / 100.0
-    };
-    let mut clusters: Vec<(f64, usize)> = Vec::new();
-    for &r in &dim_ratios {
-        let sn = snap_scale(r);
-        if let Some(c) = clusters.iter_mut().find(|(s, _)| (sn - *s).abs() / s.max(1e-6) <= 0.03) {
-            c.1 += 1;
-        } else {
-            clusters.push((sn, 1));
-        }
-    }
-    clusters.sort_by(|a, b| b.1.cmp(&a.1));
+    // Multi-scale dimension clustering (shared deterministic consensus, fixes #1626 & precision).
+    let clusters = crate::scale_consensus::cluster_scale_ratios(&dim_ratios);
     let inferred_scale = clusters.first().map(|c| c.0);
     let inferred_scale_unavailable_reason = if inferred_scale.is_some() {
         None
@@ -1071,7 +1052,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     // Reuse unified scene_ir loop + NonZero i_overlay engine (guarantees C: measure == loops == audit).
     // On explicit PaperSpace layouts, isolate native paper geometry from viewport model geometry via
     // `compute_paperspace_measure_breakdown` so paper units and model units are NEVER summed together.
-    let is_paper_layout = !raw_layout.eq_ignore_ascii_case("Model");
+    let is_paper_layout = !scene.is_model_space;
     let (paper_space_breakdown, loop_summary) = if is_paper_layout {
         let (bd, native) = crate::scene_ir::paperspace_measure_with_visibility(
             doc, &raw_layout, &scene, layers, bbox_filter, false, false, None, None, gap_tol_opt,
@@ -1144,12 +1125,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     );
     let header_to_m = unit_to_m2.map(|u| u.sqrt());
     let local_dim_samples = scene.dim_samples_view(bbox_filter);
-    let scene_evidence = crate::scale_consensus::SceneScaleEvidence::extract(
-        &scene.entities,
-        bbox_filter,
-        false,
-        false,
-    );
+    let scene_evidence = scene.host_scale_evidence(bbox_filter, false);
     let (resolved_to_m, _cal_scale, _scale_source, m2_reason, emit_unit_warn) =
         crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             None,
@@ -1408,6 +1384,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         total_net_area_cad_lower_bound,
         total_gross_area_cad_lower_bound,
         loops_incomplete,
+        unresolved_block_names: scene.unresolved_blocks.names.clone(),
         degradation,
         partial_reasons: loop_summary.partial_reasons.clone(),
         loop_work_used: loop_summary.loop_work_used,
@@ -1448,11 +1425,47 @@ pub(crate) fn audit_doc_filtered_with_source(
     })
 }
 
+mod hidden_frame;
+use hidden_frame::{note_frame_change, HiddenFrame};
+mod space_polyline;
+use space_polyline::{diff_space_polyline, space_digest, space_points, space_within_tol};
+
 // ===========================================================================
 // 3. PURE-RUST 3-TIER REVISION DIFF (`diff` + Redline PDF/JPG)
 // ===========================================================================
 /// Maximum items listed in DiffOutcome::changes and representation_only_changes; counts stay exact.
 pub const DIFF_CHANGES_LIMIT: usize = 500;
+
+/// Tier 3 pairs straight segments per layer. A skipped layer falls back to
+/// added/removed entities, so distinguish it from a capped list of proven matches.
+#[derive(Default)]
+struct DiffSegmentBudget {
+    skipped_layers: usize,
+    max_segments: usize,
+}
+
+impl DiffSegmentBudget {
+    const LIMIT: usize = 20_000;
+
+    fn allows_layer(&mut self, a: usize, b: usize) -> bool {
+        let segments = a.max(b);
+        if segments <= Self::LIMIT {
+            return true;
+        }
+        self.skipped_layers += 1;
+        self.max_segments = self.max_segments.max(segments);
+        false
+    }
+
+    fn report(&self, degradation: &mut cad_kernel::DegradationMeta) {
+        if self.skipped_layers > 0 {
+            degradation.push(format!(
+                "resource_limit_exceeded(diff_representation_segment_limit={},layers={},max_segments={})",
+                Self::LIMIT, self.skipped_layers, self.max_segments
+            ));
+        }
+    }
+}
 
 #[derive(Serialize, Clone)]
 pub struct DiffItem {
@@ -1497,6 +1510,14 @@ pub struct DiffOutcome {
     pub file_a: String,
     pub file_b: String,
     pub layout: String,
+    /// How `layout` was chosen, in the vocabulary of `measure` / `audit` (Scheme A, #1351).
+    pub layout_selection_reason: String,
+    /// Drawing B's layout under its `$TILEMODE`, reported beside the Scheme A choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_layout_per_tilemode: Option<String>,
+    /// Drawing B's compared layout. The redline and `--with-axes` are drawn on B.
+    #[serde(skip)]
+    pub target_layout: String,
     pub total_a: usize,
     pub total_b: usize,
     pub unresolved_a: usize,
@@ -1518,9 +1539,14 @@ pub struct DiffOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document_changes: Option<DocumentChanges>,
     /// Entities whose geometric segment multiset is identical across revisions despite
-    /// representation differences (e.g. exploded LINEs vs closed LWPOLYLINE).
+    /// representation differences (e.g. exploded LINEs vs closed LWPOLYLINE, or a hidden
+    /// spline control frame).
     #[serde(default)]
     pub representation_only_changes: Vec<DiffItem>,
+    /// Distinct B-side entities proved equivalent before applying the listing cap.
+    pub representation_only_total: usize,
+    /// Some proven matches are omitted from the list. Independent of changes_truncated.
+    pub representation_only_truncated: bool,
     /// Document-wide derivations, independent of layout and geometric tolerance.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lineage: Option<crate::drawing::lineage::LineageDiff>,
@@ -1543,6 +1569,11 @@ enum DiffGeom {
         closed: bool,
     },
     Polygon(Vec<[f64; 2]>),
+    /// The visible points of a 3D polyline.
+    SpacePolyline {
+        pts: Vec<[f64; 3]>,
+        closed: bool,
+    },
     MultiLeader {
         content_type: &'static str,
         content_at: Option<[f64; 2]>,
@@ -1637,20 +1668,28 @@ fn block_turn_and_scale_within_tol(
     turn_deg.to_radians() * reach <= tol && scales.into_iter().all(|s| moved(s) <= tol)
 }
 
+/// Scale-adaptive straightness / bulge-equivalence test for one polyline edge `p0 -> p1`.
+///
+/// Bulge is dimensionless (`tan(theta / 4)`); the arc's sagitta is exactly
+/// `0.5 * chord * |bulge|`, so a bulge (or bulge delta) is negligible only when that sagitta is
+/// within `tol` (floored by the edge's own float-noise `segment_zero_eps`). A fixed absolute
+/// bulge cutoff instead hides 5 mm arcs on 100 m chords (#1143). Non-finite input is never within
+/// tolerance (NaN comparisons are `false`).
+fn bulge_sagitta_within_tol(p0: [f64; 2], p1: [f64; 2], bulge_delta: f64, tol: f64) -> bool {
+    let chord = (p0[0] - p1[0]).hypot(p0[1] - p1[1]);
+    0.5 * chord * bulge_delta.abs() <= tol.max(cad_kernel::ScaleContext::segment_zero_eps(p0, p1))
+}
+
 /// Continuous geometric equivalence within tolerance `tol`.
-fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
+fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64, check_attributes: bool) -> bool {
     if ea.etype != eb.etype || ea.layer != eb.layer || ea.text_val != eb.text_val
-        || ea.attribute_change(eb, tol).is_some()
+        || (check_attributes && ea.attribute_change(eb, tol).is_some())
     {
         return false;
     }
     let pt_d = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
     match (&ea.geom, &eb.geom) {
-        (DiffGeom::Line(a0, a1), DiffGeom::Line(b0, b1)) => {
-            let fwd = pt_d(*a0, *b0).max(pt_d(*a1, *b1));
-            let rev = pt_d(*a0, *b1).max(pt_d(*a1, *b0));
-            fwd.min(rev) <= tol
-        }
+        (DiffGeom::Line(a0, a1), DiffGeom::Line(b0, b1)) => same_segment(*a0, *a1, *b0, *b1, tol),
         (DiffGeom::Conic(a), DiffGeom::Conic(b)) => conic_within_tol(a, b, tol),
         (
             DiffGeom::Polyline {
@@ -1673,9 +1712,7 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
             // Scale-adaptive sagitta tolerance: `delta_sagitta = 0.5 * chord_len * |b1 - b2| <= tol`
             // (replaces hardcoded `1e-2` which ignored 500 mm arc bulge errors on 100 m chords).
             let bulge_within_tol = |p0: [f64; 2], p1: [f64; 2], b1: f64, b2: f64| -> bool {
-                let db = (b1 - b2).abs();
-                let chord = pt_d(p0, p1);
-                0.5 * chord * db <= tol.max(cad_kernel::ScaleContext::segment_zero_eps(p0, p1))
+                bulge_sagitta_within_tol(p0, p1, b1 - b2, tol)
             };
             let widths_match = |i: usize, j: usize, rev: bool| {
                 let [a, b] = wa[i];
@@ -1742,6 +1779,9 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
                 }
             }
             false
+        }
+        (DiffGeom::SpacePolyline { pts: a, closed: ca }, DiffGeom::SpacePolyline { pts: b, closed: cb }) => {
+            ca == cb && space_within_tol(a, b, *ca, tol)
         }
         (DiffGeom::Polygon(pa), DiffGeom::Polygon(pb)) => {
             if pa.len() != pb.len() || pa.is_empty() {
@@ -1876,6 +1916,7 @@ struct DiffEnt {
     thickness: f64,
     elevation: f64,
     geom: DiffGeom,
+    hidden_frame: HiddenFrame,
 }
 
 impl DiffEnt {
@@ -1916,6 +1957,59 @@ impl DiffEnt {
     }
 }
 
+/// Reserve coincident pairs before admitting neighbors. Distance within a
+/// tolerance is not transitive: even a self-diff can otherwise consume the
+/// middle member of a chain and leave its two extremes as a false edit.
+/// An unrounded box only narrows the search. Verify geometry and attributes
+/// inside each bucket, consuming one occurrence at a time. Of several that look alike, the one
+/// that also hides the same spline frame goes first. Returns the `(a, b)` pairs.
+fn match_diff_signatures(
+    a: &[DiffEnt],
+    b: &[DiffEnt],
+    [matched_a, matched_b]: [&mut [bool]; 2],
+    tolerance: Option<f64>,
+    frame_tol: f64,
+) -> Vec<(usize, usize)> {
+    let key = |e: &DiffEnt| {
+        tolerance.is_none().then(|| {
+            let (x0, y0, x1, y1) = e.bbox;
+            [x0, y0, x1, y1].map(|v| if v == 0.0 { 0 } else { v.to_bits() })
+        })
+    };
+    let tol = tolerance.unwrap_or_default();
+    let mut buckets = HashMap::new();
+    for (i, e) in a.iter().enumerate() {
+        if !matched_a[i] {
+            buckets.entry((e.exact_sig.as_str(), key(e))).or_insert_with(Vec::new).push(i);
+        }
+    }
+    let mut pairs = Vec::new();
+    // Every pair with the same frame first, so that the order of the objects decides nothing.
+    for same_frame_only in [true, false] {
+        for (bi, eb) in b.iter().enumerate() {
+            if matched_b[bi] {
+                continue;
+            }
+            let Some(list) = buckets.get_mut(&(eb.exact_sig.as_str(), key(eb))) else {
+                continue;
+            };
+            // The frame goes first: it is the cheaper test to fail.
+            let Some(pos) = list.iter().rposition(|&ai| {
+                (!same_frame_only || a[ai].hidden_frame.same(&eb.hidden_frame, frame_tol))
+                    && ((matches!(eb.geom, DiffGeom::Other) && a[ai].attribute_change(eb, tol).is_none())
+                        || diff_geom_within_tol(&a[ai], eb, tol, true))
+            }) else {
+                continue;
+            };
+            let ai = list.swap_remove(pos);
+            matched_a[ai] = true;
+            matched_b[bi] = true;
+            pairs.push((ai, bi));
+        }
+    }
+    pairs
+}
+
 /// 2D orientation-preserving similarity transform:
 /// `x' = a * x - b * y + tx`, `y' = b * x + a * y + ty`
 /// where `scale = hypot(a, b)` and `rot_rad = atan2(b, a)`.
@@ -1951,10 +2045,14 @@ impl Similarity2D {
 
     #[inline]
     fn apply_pt(&self, x: f64, y: f64) -> (f64, f64) {
-        (
-            self.a * x - self.b * y + self.tx,
-            self.b * x + self.a * y + self.ty,
-        )
+        let (vx, vy) = self.apply_vec(x, y);
+        (vx + self.tx, vy + self.ty)
+    }
+
+    /// Linear part only: maps a displacement, so offsets stay free of the translation.
+    #[inline]
+    fn apply_vec(&self, x: f64, y: f64) -> (f64, f64) {
+        (self.a * x - self.b * y, self.b * x + self.a * y)
     }
 
     #[inline]
@@ -2129,6 +2227,187 @@ fn entities_overall_bbox(ents: &[DiffEnt]) -> Option<(f64, f64, f64, f64)> {
     } else {
         None
     }
+}
+
+/// Each entity can supply evidence for at most one counterpart, including duplicate geometry.
+/// Coincident pairs are reserved before tolerance neighbors (`match_diff_signatures`), so the
+/// auto-align evidence count and the final diff share one non-transitive-safe pairing.
+/// Returns `(matched_a, matched_b, pairs, coincident)`: the coincident pairs come first.
+fn match_exact_diff_entities(
+    ents_a: &[DiffEnt],
+    ents_b: &[DiffEnt],
+    eff_unchanged_tol: f64,
+) -> (Vec<bool>, Vec<bool>, Vec<(usize, usize)>, usize) {
+    let mut matched_a = vec![false; ents_a.len()];
+    let mut matched_b = vec![false; ents_b.len()];
+    let mut pair = |tolerance| {
+        let matched = [matched_a.as_mut_slice(), matched_b.as_mut_slice()];
+        match_diff_signatures(ents_a, ents_b, matched, tolerance, eff_unchanged_tol)
+    };
+    let mut pairs = pair(None);
+    let coincident = pairs.len();
+    if coincident < ents_a.len().min(ents_b.len()) {
+        pairs.extend(pair(Some(eff_unchanged_tol)));
+    }
+    (matched_a, matched_b, pairs, coincident)
+}
+
+fn unmatched_diff_index(
+    ents_a: &[DiffEnt],
+    matched_a: &[bool],
+) -> RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> {
+    let mut rem_a_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
+    for (ai, ea) in ents_a.iter().enumerate() {
+        if !matched_a[ai] {
+            rem_a_items.push(GeomWithData::new(
+                Rectangle::from_corners([ea.bbox.0, ea.bbox.1], [ea.bbox.2, ea.bbox.3]),
+                ai,
+            ));
+        }
+    }
+    RTree::bulk_load(rem_a_items)
+}
+
+/// Each complete straight polyline contributes at most one independent
+/// correspondence. Reserve its lines only if every drawn edge has a distinct mate.
+///
+/// The edges are exactly the ones `diff` itself draws: a closed polyline's closing edge
+/// included, an open polyline's trailing bulge (which belongs to no edge) ignored. An edge is
+/// straight by the sagitta criterion of `bulge_sagitta_within_tol`, and a zero-length edge (a
+/// repeated vertex, e.g. a closed outline whose last vertex repeats its first) draws nothing,
+/// so it is skipped as in Tier 3 rather than voiding the whole outline.
+fn exploded_support(
+    polys: &[DiffEnt], used_poly: &[bool], lines: &[DiffEnt], used_line: &mut [bool], tol: f64,
+) -> usize {
+    let mut candidates = polys.iter().zip(used_poly).filter_map(|(poly, &used)| {
+        let DiffGeom::Polyline { pts, bulges, widths, closed } = &poly.geom else { return None };
+        if used || pts.len() < 2 || pts.len() > DiffSegmentBudget::LIMIT
+            || widths.iter().flatten().any(|w| w.abs() > tol)
+        {
+            return None;
+        }
+        let n = pts.len();
+        let drawn = if *closed { n } else { n - 1 };
+        let mut edges = Vec::with_capacity(drawn);
+        for i in 0..drawn {
+            let (p, q) = (pts[i], pts[(i + 1) % n]);
+            if !bulge_sagitta_within_tol(p, q, bulges.get(i).copied().unwrap_or(0.), tol) {
+                return None;
+            }
+            // A closed two-vertex polyline's straight closing edge retraces its only edge.
+            let retrace = *closed && n < 3 && i + 1 == drawn;
+            if !retrace
+                && (p[0] - q[0]).hypot(p[1] - q[1])
+                    > cad_kernel::ScaleContext::segment_zero_eps(p, q)
+            {
+                edges.push((p, q));
+            }
+        }
+        (!edges.is_empty()).then_some((&poly.layer, edges))
+    }).peekable();
+    if candidates.peek().is_none() || !lines.iter().zip(&*used_line)
+        .any(|(e, &used)| !used && matches!(e.geom, DiffGeom::Line(..)))
+    {
+        return 0;
+    }
+    let tree = unmatched_diff_index(lines, used_line);
+    let mut count = 0;
+    let mut reserved = Vec::new();
+    for (layer, edges) in candidates {
+        reserved.clear();
+        for &(p, q) in &edges {
+            let bounds = AABB::from_corners(
+                [p[0].min(q[0]) - tol, p[1].min(q[1]) - tol],
+                [p[0].max(q[0]) + tol, p[1].max(q[1]) + tol],
+            );
+            let found = tree.locate_in_envelope_intersecting(bounds).find_map(|item| {
+                let j = item.data;
+                let DiffGeom::Line(a, b) = lines[j].geom else { return None };
+                (!used_line[j] && &lines[j].layer == layer && same_segment(p, q, a, b, tol))
+                    .then_some(j)
+            });
+            let Some(j) = found else { break };
+            used_line[j] = true;
+            reserved.push(j);
+        }
+        if reserved.len() == edges.len() {
+            count += 1;
+        } else {
+            for &j in &reserved {
+                used_line[j] = false;
+            }
+        }
+    }
+    count
+}
+
+fn same_segment(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) -> bool {
+    let dist = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+    dist(a, c).max(dist(b, d)).min(dist(a, d).max(dist(b, c))) <= tol
+}
+
+/// Compare geometry across bins. A color or linetype change can be
+/// reported after alignment without invalidating its spatial evidence.
+/// Stream hits instead of allocating a second pair list.
+fn alignment_support(a: &[DiffEnt], b: &[DiffEnt], tol: f64) -> usize {
+    let (mut used, mut matched_b, pairs, _) = match_exact_diff_entities(a, b, tol);
+    let mut count = pairs.len();
+    if count == a.len().min(b.len()) {
+        return count;
+    }
+    let tree = unmatched_diff_index(a, &used);
+    for (bi, e) in b.iter().enumerate() {
+        if matched_b[bi] {
+            continue;
+        }
+        let bounds = AABB::from_corners(
+            [e.bbox.0 - tol, e.bbox.1 - tol],
+            [e.bbox.2 + tol, e.bbox.3 + tol],
+        );
+        for item in tree.locate_in_envelope_intersecting(bounds) {
+            let ai = item.data;
+            if !used[ai] && diff_geom_within_tol(&a[ai], e, tol, false) {
+                used[ai] = true;
+                matched_b[bi] = true;
+                count += 1;
+                break;
+            }
+        }
+    }
+    drop(tree);
+    if count < a.len().min(b.len()) {
+        count += exploded_support(a, &used, b, &mut matched_b, tol);
+        count += exploded_support(b, &matched_b, a, &mut used, tol);
+    }
+    count
+}
+
+fn improves_alignment(
+    original: &[DiffEnt],
+    aligned: &[DiffEnt],
+    target: &[DiffEnt],
+    tol: f64,
+    info: &mut DiffAlignmentInfo,
+) -> bool {
+    let baseline = alignment_support(original, target, tol);
+    let support = alignment_support(aligned, target, tol);
+    // A two-point similarity interpolates its defining pair exactly. Those
+    // two correspondences alone cannot confirm a drawing-wide transformation.
+    if support > baseline && (info.inliers != 2 || support > 2) {
+        return true;
+    }
+    *info = DiffAlignmentInfo {
+        requested: true,
+        applied: false,
+        method: if baseline > 0 { "already_aligned" } else { "insufficient_landmarks" }.to_string(),
+        scale: 1.0,
+        rotation_deg: 0.0,
+        translation: [0.0, 0.0],
+        inliers: 0,
+        total_landmarks: info.total_landmarks,
+        rms_error: 0.0,
+    };
+    false
 }
 
 fn estimate_diff_alignment_ransac(
@@ -2390,22 +2669,29 @@ fn table_content_summary_and_hash(
     (parts.join("|"), h.digest())
 }
 
+/// Digest of an INSERT's visible attributes. Each anchor is hashed as its WCS offset from the
+/// INSERT's own WCS placement point, mapped by `q_offset` into the caller's comparison frame
+/// (rotation/scale only, never translation) and quantised there. The digest therefore follows the
+/// attribute's position relative to its block reference: a drawing moved as a whole keeps it,
+/// while an attribute dragged away from its INSERT still changes it.
 fn hash_insert_attributes(
     doc: &CadDocument,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     ins: &acadrust::entities::Insert,
     ins_eff_layer: &str,
     layer_states: &HashMap<String, crate::LayerState>,
-    q: impl Fn(f64) -> i64,
+    q_offset: impl Fn(f64, f64) -> (i64, i64),
 ) -> (String, u64) {
+    // Cheap exit before computing the placement; same result as the visible-rows check below.
     if ins.attributes.is_empty() {
         return (String::new(), 0);
     }
+    let (ins_x, ins_y, _, _) = insert_ocs_wcs_placement(ins);
     let mut rows: Vec<(String, String, String, i64, i64)> = ins
         .attributes
         .iter()
         .filter_map(|a| {
-            if a.flags.invisible || a.common.invisible {
+            if !cad_kernel::attrib_display_visible(a, doc.header.attribute_visibility) {
                 return None;
             }
             let raw_ly = cad_kernel::effective_child_layer(&a.common.layer, ins_eff_layer, 1);
@@ -2419,10 +2705,15 @@ fn hash_insert_attributes(
             }
             let tag = decode_ctx.decode_text(&a.tag, "").trim().to_string();
             let val = decode_ctx.extract_attrib_text(doc, a, "").trim().to_string();
-            let [ox, oy] = crate::wcs_view::attrib_anchor_wcs_2d(a);
-            Some((tag, val, eff_ly.to_string(), q(ox), q(oy)))
+            let [ax, ay] = crate::wcs_view::attrib_anchor_wcs_2d(a);
+            let (qx, qy) = q_offset(ax - ins_x, ay - ins_y);
+            Some((tag, val, eff_ly.to_string(), qx, qy))
         })
         .collect();
+    // No attributes and no visible attributes describe the same placement.
+    if rows.is_empty() {
+        return (String::new(), 0);
+    }
     rows.sort();
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     let mut parts: Vec<String> = Vec::new();
@@ -2502,7 +2793,7 @@ fn diff_widths(e: &EntityType, scale: f64) -> Vec<[f64; 2]> {
             };
             w.map(|value| value * scale)
         }).collect(),
-        EntityType::Polyline2D(p) => p.vertices.iter().map(|v| {
+        EntityType::Polyline2D(p) => cad_kernel::entity_geom::polyline::polyline2d_curve(p).iter().map(|v| {
             let width = |w: f64, default| (if w == 0. { default } else { w }) * scale;
             [width(v.start_width, p.start_width), width(v.end_width, p.end_width)]
         }).collect(),
@@ -2602,12 +2893,62 @@ fn hash_polygon_canonical_dn(pts: &[[f64; 2]], q: &impl Fn(f64) -> i64) -> (usiz
     hash_polyline_canonical_dn(&qpts, true)
 }
 
+/// Each vertex owns the bulge and widths of its outgoing edge. Keep the last
+/// vertex of a run of duplicates, before projection or fingerprint rounding:
+/// even a real arc can have coincident projected endpoints on a tilted plane.
+///
+/// `widths` is read from the entity ([`diff_widths`]) apart from `spec`, so it is
+/// aligned to the vertices here, before both are compacted in lockstep: an absent
+/// entry is a zero width, the default [`hash_directed_polyline`] already reads.
+/// The result always holds exactly one width per kept vertex, the invariant the
+/// [`DiffGeom::Polyline`] comparisons index by.
+fn compact_diff_polyline(
+    spec: &mut cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
+    widths: &mut Vec<[f64; 2]>,
+) {
+    let vertices = &mut spec.raw_vertices;
+    let n = vertices.len();
+    debug_assert!(
+        widths.is_empty() || widths.len() == n,
+        "per-vertex widths ({}) out of step with polyline vertices ({n})",
+        widths.len(),
+    );
+    widths.resize(n, [0.; 2]);
+    if n == 0 {
+        return;
+    }
+    let first = vertices[0].0;
+    let mut kept = 0;
+    for i in 0..n {
+        if i + 1 < n || spec.closed {
+            let ((x, y), _) = vertices[i];
+            let (u, v) = if i + 1 < n { vertices[i + 1].0 } else { first };
+            if (x - u).hypot(y - v) <= cad_kernel::ScaleContext::segment_zero_eps([x, y], [u, v]) {
+                continue;
+            }
+        }
+        vertices[kept] = vertices[i];
+        widths[kept] = widths[i];
+        kept += 1;
+    }
+    // Preserve the position of a collapsed closed path. Neither that point
+    // nor the end of an open path has a drawn outgoing edge.
+    if kept == 0 || !spec.closed {
+        kept = kept.max(1);
+        vertices[kept - 1].1 = 0.;
+        widths[kept - 1] = [0.; 2];
+    }
+    vertices.truncate(kept);
+    widths.truncate(kept);
+}
+
 fn extract_diff_planar_polyline(
-    spec: cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
-    widths: Vec<[f64; 2]>,
+    mut spec: cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
+    mut widths: Vec<[f64; 2]>,
     q: &impl Fn(f64) -> i64,
     tag: &'static str,
 ) -> (DiffGeom, String) {
+    compact_diff_polyline(&mut spec, &mut widths);
     let [a, b, c, d, _, _] = spec.plane.to_affine2d();
     let mirrored = (a * d - b * c) < 0.0;
     let mut cpts = Vec::with_capacity(spec.raw_vertices.len());
@@ -2760,7 +3101,10 @@ fn hash_curve_samples_canonical(
 #[derive(Clone, Copy)]
 struct CachedBlockDigest {
     digest: u64,
+    has_content: bool,
     subtree_inserts: usize,
+    /// The hidden spline frames in the block, apart from what it shows; 0 for none.
+    frames: u64,
 }
 
 struct BlockDigests {
@@ -2781,9 +3125,45 @@ impl Default for BlockDigests {
 
 impl BlockDigests {
     #[inline]
+    // A layer-zero child inherits this particular instance's effective layer.
     fn key(block_name: &str, parent_layer: &str) -> (String, String) {
         let p = if parent_layer.is_empty() { "0" } else { parent_layer };
         (block_name.to_ascii_lowercase(), p.to_ascii_lowercase())
+    }
+
+    // Only complete traversals enter the cache. An OFF placement with no
+    // visible contents must not become a change just because it moved.
+    // Attributes follow the same $ATTMODE rule as the layout (#1482).
+    fn empty_off_insert(
+        &self,
+        doc: &CadDocument,
+        ins: &acadrust::entities::Insert,
+        layer: &str,
+        states: &HashMap<String, crate::LayerState>,
+    ) -> bool {
+        self.hashes.get(&Self::key(&ins.block_name, layer)).is_some_and(|c| !c.has_content)
+            && !ins.attributes.iter().any(|a| {
+                let raw = cad_kernel::effective_child_layer(&a.common.layer, layer, 1);
+                let effective = if raw.is_empty() { "0" } else { raw };
+                cad_kernel::attrib_display_visible(a, doc.header.attribute_visibility)
+                    && !states.get(&effective.to_ascii_lowercase())
+                        .is_some_and(cad_kernel::expander::layer_hides_leaf)
+            })
+    }
+
+    // A hidden top-level INSERT still shows its children on ON layers unless it is
+    // frozen, suppressed, or OFF with nothing visible left.
+    fn hides_top_level(
+        &self,
+        doc: &CadDocument,
+        e: &EntityType,
+        states: &HashMap<String, crate::LayerState>,
+    ) -> bool {
+        !entity_is_visible(e, states)
+            && cad_kernel::as_insert(e).is_none_or(|ins| {
+                crate::doc_loader::entity_blocks_container(e, states)
+                    || self.empty_off_insert(doc, ins, &ins.common.layer, states)
+            })
     }
 }
 
@@ -2822,7 +3202,7 @@ fn hash_entity_local_content(
     max_sub_inserts: &mut usize,
     incomplete: &mut bool,
 ) -> u64 {
-    let q = |v: f64| (v * q_step).round() as i64;
+    let q = |v: f64| quantize(v, q_step);
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     hash_str(&mut h, dxftype_name(e));
     hash_str(&mut h, eff_layer);
@@ -2838,10 +3218,6 @@ fn hash_entity_local_content(
     if let Some(key) = crate::presentation::digest(doc, e, 1., q_step) {
         hash_bytes(&mut h, &key.to_le_bytes());
     }
-    let poly_hash = |pts: &[(i64, i64, i64)], closed| {
-        let widths: Vec<_> = diff_widths(e, 1.).into_iter().map(|w| w.map(q)).collect();
-        hash_directed_polyline(pts, closed, &widths).1
-    };
     match e {
         EntityType::Line(ln) => {
             if let Some(ex) =
@@ -2898,11 +3274,18 @@ fn hash_entity_local_content(
                 ),
                 _ => None,
             };
-            if let Some(spec) = spec {
+            if let Some(mut spec) = spec {
+                let mut widths = diff_widths(e, 1.);
+                compact_diff_polyline(&mut spec, &mut widths);
                 let qpts = hash_planar_polyline_spec(&spec, &q);
-                let ph = poly_hash(&qpts, spec.closed);
+                let widths: Vec<_> = widths.into_iter().map(|w| w.map(q)).collect();
+                let ph = hash_directed_polyline(&qpts, spec.closed, &widths).1;
                 hash_bytes(&mut h, &ph.to_le_bytes());
             }
+        }
+        EntityType::Polyline3D(p) => {
+            let pts = space_points(p, |v| [v.x, v.y, v.z]);
+            hash_bytes(&mut h, &space_digest(&pts, p.flags.closed, &q).to_le_bytes());
         }
         EntityType::Spline(sp) => {
             if let Ok(controls) = crate::curves::spline_controls(sp, std::convert::identity) {
@@ -2955,8 +3338,9 @@ fn hash_entity_local_content(
             hash_i64(&mut h, q(m.insertion_point.x));
             hash_i64(&mut h, q(m.insertion_point.y));
             hash_i64(&mut h, q(m.height));
-            hash_i64(&mut h, (m.rotation.sin() * 1e9).round() as i64);
-            hash_i64(&mut h, (m.rotation.cos() * 1e9).round() as i64);
+            let rotation = cad_scene_ir::mtext_layout::mtext_rotation(m);
+            hash_i64(&mut h, (rotation.sin() * 1e9).round() as i64);
+            hash_i64(&mut h, (rotation.cos() * 1e9).round() as i64);
             hash_str(&mut h, &decode_ctx.strip_mtext(&m.value, ""));
         }
         EntityType::Dimension(d) => {
@@ -2984,8 +3368,9 @@ fn hash_entity_local_content(
                 );
                 *max_sub_inserts = (*max_sub_inserts).max(1 + sub_depth);
                 *incomplete |= sub_inc;
+                let q_att = att_offset_quantizer(None, None, q_step);
                 let (_att_sum, att_h) =
-                    hash_insert_attributes(doc, decode_ctx, ins, eff_layer, layer_states, q);
+                    hash_insert_attributes(doc, decode_ctx, ins, eff_layer, layer_states, q_att);
                 let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
                 let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
                 hash_str(&mut h, &decode_ctx.decode_text(&eff_block, ""));
@@ -3080,6 +3465,7 @@ fn compute_block_hash_rec(
     stack.push(block_name.to_string());
     let child_depth = stack.len();
     let mut item_hashes: Vec<u64> = Vec::with_capacity(br.entity_handles.len());
+    let mut frames = Vec::new();
     let mut max_sub_inserts = 0usize;
     let mut incomplete = false;
     for &bh in &br.entity_handles {
@@ -3090,12 +3476,15 @@ fn compute_block_hash_rec(
             let raw_ly =
                 cad_kernel::effective_child_layer(&be.common().layer, eff_parent, child_depth);
             let eff_ly = if raw_ly.is_empty() { "0" } else { raw_ly };
-            let vis = layer_states
-                .get(&eff_ly.to_ascii_lowercase())
-                .map(|ls| ls.visible)
-                .unwrap_or(true);
-            if vis {
-                item_hashes.push(hash_entity_local_content(
+            let state = layer_states.get(&eff_ly.to_ascii_lowercase());
+            let insert = cad_kernel::as_insert(be);
+            let blocked = if insert.is_some() {
+                state.is_some_and(cad_kernel::expander::layer_blocks_container)
+            } else {
+                state.is_some_and(cad_kernel::expander::layer_hides_leaf)
+            };
+            if !blocked {
+                let digest = hash_entity_local_content(
                     doc,
                     decode_ctx,
                     be,
@@ -3106,7 +3495,14 @@ fn compute_block_hash_rec(
                     q_step,
                     &mut max_sub_inserts,
                     &mut incomplete,
-                ));
+                );
+                if state.is_some_and(|ls| ls.off)
+                    && insert.is_some_and(|ins| cache.empty_off_insert(doc, ins, eff_ly, layer_states))
+                {
+                    continue;
+                }
+                item_hashes.push(digest);
+                frames.extend(hidden_frame::block_child_frame(be, eff_ly, cache, q_step));
             }
         }
     }
@@ -3114,10 +3510,11 @@ fn compute_block_hash_rec(
     item_hashes.sort_unstable();
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     let bp = cad_kernel::block_base_point(doc, block_name);
-    let q = |v: f64| (v * q_step).round() as i64;
+    let q = |v: f64| quantize(v, q_step);
     hash_i64(&mut h, q(bp.x));
     hash_i64(&mut h, q(bp.y));
     hash_i64(&mut h, item_hashes.len() as i64);
+    let has_content = !item_hashes.is_empty();
     for ih in item_hashes {
         hash_bytes(&mut h, &ih.to_le_bytes());
     }
@@ -3127,7 +3524,9 @@ fn compute_block_hash_rec(
             cache_key,
             CachedBlockDigest {
                 digest,
+                has_content,
                 subtree_inserts: max_sub_inserts,
+                frames: hidden_frame::combine_frames(frames),
             },
         );
     }
@@ -3145,7 +3544,7 @@ fn compute_block_content_hashes_for_ents(
     let mut stack = Vec::new();
     for &e in ents {
         if let Some(ins) = cad_kernel::as_insert(e) {
-            if entity_is_visible(e, layer_states) {
+            if !crate::doc_loader::entity_blocks_container(e, layer_states) {
                 let raw_ly = cad_kernel::effective_child_layer(&ins.common.layer, "", 0);
                 let eff_ly = if raw_ly.is_empty() { "0" } else { raw_ly };
                 compute_block_hash_rec(
@@ -3164,6 +3563,57 @@ fn compute_block_content_hashes_for_ents(
     cache
 }
 
+/// The layouts one `diff` request compares, one per revision.
+#[derive(Debug)]
+struct DiffLayouts {
+    a: String,
+    b: String,
+    reason: String,
+    active_layout_per_tilemode: Option<String>,
+}
+
+/// `diff` chooses its layout with the measure/audit rule (`resolve_measure_layout_with_reason`,
+/// Scheme A): `auto` compares Model whenever Model holds visible entities, so an edit to model
+/// geometry of a drawing saved on a sheet tab is compared instead of the sheet's top-level
+/// VIEWPORT / title block (#1351). Both revisions compare the same space: when only one has a
+/// non-empty Model, the other compares its (empty) Model too, so erasing or first drawing every
+/// model entity is reported rather than one revision's Model being compared with the other's sheet.
+/// An explicit `--layout` resolves to that layout in each revision. `measure_*` are the
+/// `(layout, reason, active_layout_per_tilemode)` that rule gives for each revision.
+fn pick_diff_layouts(
+    doc_a: &CadDocument,
+    doc_b: &CadDocument,
+    measure_a: (String, String, Option<String>),
+    measure_b: (String, String, Option<String>),
+) -> DiffLayouts {
+    const MODEL: &str = "measure_defaults_to_model_space";
+    let ((raw_a, reason_a, _), (raw_b, reason_b, active_b)) = (measure_a, measure_b);
+    if reason_a != MODEL && reason_b != MODEL {
+        return DiffLayouts {
+            a: raw_a,
+            b: raw_b,
+            reason: reason_b,
+            active_layout_per_tilemode: active_b,
+        };
+    }
+    let model_of = |doc: &CadDocument, resolved: String, reason: &str| {
+        if reason == MODEL {
+            return resolved;
+        }
+        crate::collect_layouts(doc)
+            .into_iter()
+            .map(|(name, _)| name)
+            .find(|name| crate::is_model_layout(doc, name))
+            .unwrap_or(resolved)
+    };
+    DiffLayouts {
+        a: model_of(doc_a, raw_a, &reason_a),
+        b: model_of(doc_b, raw_b, &reason_b),
+        reason: MODEL.to_string(),
+        active_layout_per_tilemode: active_b,
+    }
+}
+
 fn probe_diff_scale_ctx(
     doc: &CadDocument,
     layout_arg: &str,
@@ -3177,6 +3627,30 @@ fn probe_diff_scale_ctx(
         &layer_states,
         &blk_bboxes,
     ))
+}
+
+/// The one quantisation step every diff digest uses, so coordinates and offsets bin alike.
+#[inline]
+fn quantize(v: f64, q_step: f64) -> i64 {
+    (v * q_step).round() as i64
+}
+
+/// Quantised ATTRIB offsets in the diff comparison frame: the linear part of the UCS de-rotation
+/// followed by the alignment similarity (the same frame `apply_r` maps points into), without
+/// their translation, so an offset is unaffected by where the drawing sits.
+fn att_offset_quantizer(
+    ucs: Option<(f64, f64)>,
+    align: Option<Similarity2D>,
+    q_step: f64,
+) -> impl Fn(f64, f64) -> (i64, i64) + Copy {
+    move |dx, dy| {
+        let (rx, ry) = match ucs {
+            Some((cos_a, sin_a)) => rot_xy(dx, dy, cos_a, sin_a),
+            None => (dx, dy),
+        };
+        let (x, y) = align.map_or((rx, ry), |sim| sim.apply_vec(rx, ry));
+        (quantize(x, q_step), quantize(y, q_step))
+    }
 }
 
 fn extract_diff_entities_aligned(
@@ -3229,12 +3703,13 @@ fn extract_diff_entities_aligned(
         }
     };
 
-    let q = |v: f64| (v * q_step).round() as i64;
+    let q = |v: f64| quantize(v, q_step);
+    let q_att = att_offset_quantizer(do_rot.then_some((cos_a, sin_a)), align, q_step);
     for &e in &ents {
-        if !entity_is_visible(e, &layer_states) {
+        if blk_hashes.hides_top_level(doc, e, &layer_states) {
             continue;
         }
-        let Some(raw_bb) = entity_bbox_rotated(doc, e, &blk_bboxes, cos_a, sin_a, do_rot) else {
+        let Some(raw_bb) = entity_bbox_rotated_indexed_with_layers(doc, e, &blk_bboxes, Some(&layer_states), None, cos_a, sin_a, do_rot) else {
             if matches!(e, EntityType::Spline(_) | EntityType::Arc(_) | EntityType::Circle(_) | EntityType::Ellipse(_)) {
                 unresolved += 1;
             }
@@ -3262,7 +3737,7 @@ fn extract_diff_entities_aligned(
                 if let Some(ins) = cad_kernel::as_insert(other) {
                     let bname = decode_ctx.decode_text(&ins.block_name, "");
                     let (att_s, _) =
-                        hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, &q);
+                        hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, q_att);
                     if att_s.is_empty() {
                         bname
                     } else {
@@ -3387,6 +3862,14 @@ fn extract_diff_entities_aligned(
                     format!("B:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3))
                 }
             }
+            EntityType::Polyline3D(p) => {
+                let (geom, fp) = diff_space_polyline(p, |v| {
+                    let (x, y) = apply_r(v.x, v.y);
+                    [x, y, v.z * align_scale]
+                }, &q);
+                cont_geom = geom;
+                fp
+            }
             EntityType::Spline(sp) => {
                 let controls = crate::curves::spline_controls(sp, |p| {
                     let (x, y) = apply_r(p.x, p.y);
@@ -3415,11 +3898,7 @@ fn extract_diff_entities_aligned(
                 format!("TX:{},{}", q(anchor_xy.0), q(anchor_xy.1))
             }
             EntityType::MText(t) => {
-                let rotation = crate::scene_ir::effective_text_rotation_wcs_rad(
-                    &crate::scene_ir::SceneMat2D::identity(),
-                    t.normal,
-                    t.rotation,
-                );
+                let rotation = cad_scene_ir::mtext_layout::mtext_rotation(t);
                 cont_geom = DiffGeom::Text {
                     height: t.height * align_scale, rotation, aligned_rotation: rotation + align_rot,
                 };
@@ -3450,7 +3929,7 @@ fn extract_diff_entities_aligned(
                         .map(|c| c.digest)
                         .unwrap_or(0);
                     let (_att_s, att_h) =
-                        hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, q);
+                        hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, q_att);
                     let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
                     let eff_name = decode_ctx.decode_text(&eff_block, "");
                     let rot_deg = (eff_rot + align_rot).to_degrees().rem_euclid(360.0);
@@ -3535,6 +4014,7 @@ fn extract_diff_entities_aligned(
         };
         let sig = format!("{}|{}|{}|{}", dt, ly, geom_fp, txt);
         let own = OwnProperties::of(doc, e.common());
+        let hidden_frame = HiddenFrame::of(e, &ly, &world_mat, &blk_hashes);
         out.push(DiffEnt {
             presentation,
             handle: h_hex,
@@ -3550,6 +4030,7 @@ fn extract_diff_entities_aligned(
             thickness: crate::geometry_core::extrusion_thickness(e) * align_scale,
             elevation: diff_elevation(e) * align_scale,
             geom: cont_geom,
+            hidden_frame,
         });
     }
     Ok((decode_ctx.decode_text(&raw_layout, ""), out, scale_ctx, unresolved))
@@ -3728,8 +4209,13 @@ pub fn diff_impl_opts_with_theme(
     let xref_b = crate::fidelity_ext::collect_xref_status_rs(&doc_b, pb_path);
     crate::append_doc_degraded_reasons(&mut diff_degraded_reasons, &probe_a, &xref_a);
     crate::append_doc_degraded_reasons(&mut diff_degraded_reasons, &probe_b, &xref_b);
+    let measure_b =
+        crate::resolve_measure_layout_with_reason(&doc_b, layout_arg, &build_layer_states(&doc_b))?;
+    let measure_a =
+        crate::resolve_measure_layout_with_reason(&doc_a, layout_arg, &build_layer_states(&doc_a))?;
+    let layouts = pick_diff_layouts(&doc_a, &doc_b, measure_a, measure_b);
     // Lightweight scale probe on doc_b (avoids extracting & hashing doc_b twice!)
-    let scale_b_probe = probe_diff_scale_ctx(&doc_b, layout_arg)?;
+    let scale_b_probe = probe_diff_scale_ctx(&doc_b, &layouts.b)?;
     let q_bin = (scale_b_probe.sheet_diag * 1e-6).max(scale_b_probe.coincident_tol());
     let q_step = {
         let inv = 1.0 / q_bin;
@@ -3740,9 +4226,9 @@ pub fn diff_impl_opts_with_theme(
         }
     };
     let (layout_name, mut ents_a, _scale_a, mut unresolved_a) =
-        extract_diff_entities_aligned(&doc_a, Some(pa_path), layout_arg, auto_rotate, None, q_step)?;
+        extract_diff_entities_aligned(&doc_a, Some(pa_path), &layouts.a, auto_rotate, None, q_step)?;
     let (_layout_b, ents_b, scale_b, unresolved_b) =
-        extract_diff_entities_aligned(&doc_b, Some(pb_path), layout_arg, auto_rotate, None, q_step)?;
+        extract_diff_entities_aligned(&doc_b, Some(pb_path), &layouts.b, auto_rotate, None, q_step)?;
     let tol = tol_opt
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or_else(|| scale_b.default_diff_tol());
@@ -3750,76 +4236,59 @@ pub fn diff_impl_opts_with_theme(
     let base_unchanged_tol = tol_opt
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or_else(|| (1.0 / q_step).max(scale_b.geom_eps()));
+    let explicit_tol = tol_opt
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .map(|t| t * (1.0 - 1e-9));
+    let mut eff_unchanged_tol = explicit_tol.unwrap_or(base_unchanged_tol);
     let alignment = if auto_align {
-        let (sim_opt, info) =
+        let (sim_opt, mut info) =
             estimate_diff_alignment_ransac(&ents_a, &ents_b, tol, base_unchanged_tol);
         if let Some(sim) = sim_opt {
             let (_la, aligned_a, _, unresolved) = extract_diff_entities_aligned(
                 &doc_a,
                 Some(pa_path),
-                layout_arg,
+                &layouts.a,
                 auto_rotate,
                 Some(sim),
                 q_step,
             )?;
-            ents_a = aligned_a;
-            unresolved_a = unresolved;
+            let residual_tol = info.rms_error * 2.5;
+            let candidate_tol = explicit_tol.unwrap_or_else(|| {
+                residual_tol.max(tol * 0.15).min(tol.max(scale_b.collinear_tol()))
+            });
+            // Compare at equal precision, allowing measured fit noise up to the
+            // final match tolerance. The post-fit tolerance floor alone can
+            // conceal a real small translation when scoring the identity.
+            let evidence_tol = explicit_tol.unwrap_or_else(|| {
+                base_unchanged_tol.max(residual_tol.min(candidate_tol))
+            });
+            if improves_alignment(&ents_a, &aligned_a, &ents_b, evidence_tol, &mut info) {
+                eff_unchanged_tol = candidate_tol;
+                ents_a = aligned_a;
+                unresolved_a = unresolved;
+            }
         }
         Some(info)
     } else {
         None
     };
-    let align_match_eps = alignment
-        .as_ref()
-        .filter(|a| a.applied)
-        .map(|a| {
-            (a.rms_error * 2.5)
-                .max(tol * 0.15)
-                .min(tol.max(scale_b.collinear_tol()))
-        });
-
     let total_a = ents_a.len();
     let total_b = ents_b.len();
 
     // Signatures only narrow candidates. Verify geometry below quantization resolution.
-    let eff_unchanged_tol = tol_opt.filter(|v| v.is_finite() && *v > 0.0)
-        .map(|t| t * (1.0 - 1e-9))
-        .or(align_match_eps)
-        .unwrap_or_else(|| (1.0 / q_step).max(scale_b.geom_eps()));
-    let mut sig_map_a: HashMap<&str, Vec<usize>> = HashMap::with_capacity(total_a);
-    for (i, e) in ents_a.iter().enumerate() {
-        sig_map_a.entry(e.exact_sig.as_str()).or_default().push(i);
+    let (mut matched_a, mut matched_b, pairs, coincident) =
+        match_exact_diff_entities(&ents_a, &ents_b, eff_unchanged_tol);
+    let nearby = pairs.len() - coincident;
+    crate::cad_trace!("diff.signature_pairs", "coincident" => coincident, "nearby" => nearby);
+    let mut unchanged = pairs.len();
+    // Pairs that show the same but are stored differently.
+    let mut representation_only_changes: Vec<DiffItem> = Vec::new();
+    let mut representation_only_total = 0;
+    for (ai, bi) in pairs {
+        let (ea, eb) = (&ents_a[ai], &ents_b[bi]);
+        representation_only_total += note_frame_change(&mut representation_only_changes, ea, eb, eff_unchanged_tol);
     }
-    let mut matched_a = vec![false; total_a];
-    let mut matched_b = vec![false; total_b];
-    let mut unchanged = 0usize;
-
-    for (bi, eb) in ents_b.iter().enumerate() {
-        if let Some(list) = sig_map_a.get_mut(eb.exact_sig.as_str()) {
-            if let Some(pos) = list.iter().rposition(|&ai| {
-                (matches!(eb.geom, DiffGeom::Other)
-                    && ents_a[ai].attribute_change(eb, eff_unchanged_tol).is_none())
-                    || diff_geom_within_tol(&ents_a[ai], eb, eff_unchanged_tol)
-            }) {
-                let ai = list.swap_remove(pos);
-                matched_a[ai] = true;
-                matched_b[bi] = true;
-                unchanged += 1;
-            }
-        }
-    }
-
-    // Build R*-tree over remaining unmatched A entities for Tier 2 global min-cost pair matching
-    let mut rem_a_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
-    for (ai, ea) in ents_a.iter().enumerate() {
-        if !matched_a[ai] {
-            rem_a_items.push(GeomWithData::new(
-                Rectangle::from_corners([ea.bbox.0, ea.bbox.1], [ea.bbox.2, ea.bbox.3]),
-                ai,
-            ));
-        }
-    }
-    let tree_a = RTree::bulk_load(rem_a_items);
+    let tree_a = unmatched_diff_index(&ents_a, &matched_a);
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
 
     let mut changes: Vec<DiffItem> = Vec::new();
@@ -3884,8 +4353,9 @@ pub fn diff_impl_opts_with_theme(
         // Continuous translation-invariant R*-tree metric check (`V6-13`):
         // entities within effective Euclidean / D_n vertex tolerance are identical
         // regardless of grid-quantization rounding boundaries. Under `--auto-align`, widen the
-        // true geometric tolerance to `align_match_eps`, NEVER override geometry mismatches via AABB corners alone!
-        if diff_geom_within_tol(ea, eb, eff_unchanged_tol) {
+        // true geometric tolerance to the fitted tolerance, NEVER override geometry mismatches via AABB corners alone!
+        if diff_geom_within_tol(ea, eb, eff_unchanged_tol, true) {
+            representation_only_total += note_frame_change(&mut representation_only_changes, ea, eb, eff_unchanged_tol);
             unchanged += 1;
             continue;
         }
@@ -3917,7 +4387,7 @@ pub fn diff_impl_opts_with_theme(
     // Entities on the same layer whose COMPLETE set of straight edges matches 1:1 with the opposite
     // side within `eff_unchanged_tol` are classified as `representation_only_changes` (zero real
     // geometric edits reported in `changes`).
-    let mut representation_only_changes: Vec<DiffItem> = Vec::new();
+    let mut segment_budget = DiffSegmentBudget::default();
     {
         let extract_straight_segs = |g: &DiffGeom| -> Option<Vec<([f64; 2], [f64; 2])>> {
             match g {
@@ -3936,13 +4406,29 @@ pub fn diff_impl_opts_with_theme(
                     widths,
                     closed,
                 } => {
-                    if pts.len() < 2 || !bulges.iter().all(|b| b.abs() <= 1e-4)
+                    if pts.len() < 2
                         || widths.iter().flatten().any(|w| w.abs() > eff_unchanged_tol)
                     {
                         return None;
                     }
-                    let mut segs = Vec::with_capacity(pts.len());
                     let n = pts.len();
+                    // An edge is straight only when its arc sagitta `0.5 * chord * |bulge|`
+                    // is within `eff_unchanged_tol` (the same scale-adaptive criterion as
+                    // Tier 2), never by a fixed dimensionless bulge cutoff (#1143). Every drawn
+                    // edge is checked, a closed polyline's closing edge included; the trailing
+                    // bulge of an open polyline belongs to no edge.
+                    let drawn_edges = if *closed { n } else { n - 1 };
+                    if !(0..drawn_edges).all(|i| {
+                        bulge_sagitta_within_tol(
+                            pts[i],
+                            pts[(i + 1) % n],
+                            bulges.get(i).copied().unwrap_or(0.0),
+                            eff_unchanged_tol,
+                        )
+                    }) {
+                        return None;
+                    }
+                    let mut segs = Vec::with_capacity(pts.len());
                     let edge_cnt = if *closed && n >= 3 { n } else { n - 1 };
                     for i in 0..edge_cnt {
                         let p0 = pts[i];
@@ -3974,13 +4460,6 @@ pub fn diff_impl_opts_with_theme(
                 }
             }
         }
-        let seg_match = |a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2], t: f64| -> bool {
-            let d = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
-            let fwd = d(a0, b0).max(d(a1, b1));
-            let rev = d(a0, b1).max(d(a1, b0));
-            fwd.min(rev) <= t
-        };
-
         let mut sorted_layers: Vec<&str> = a_by_layer.keys().copied().collect();
         sorted_layers.sort_unstable();
         for ly in sorted_layers {
@@ -4013,7 +4492,7 @@ pub fn diff_impl_opts_with_theme(
                     }
                 }
             }
-            if b_segs.is_empty() || a_segs.len() > 20_000 || b_segs.len() > 20_000 {
+            if b_segs.is_empty() || !segment_budget.allows_layer(a_segs.len(), b_segs.len()) {
                 continue;
             }
 
@@ -4049,7 +4528,7 @@ pub fn diff_impl_opts_with_theme(
                     }
                     let (bi, q0, q1) = b_segs[sbi];
                     if ents_a[ai].attribute_change(&ents_b[bi], eff_unchanged_tol).is_none()
-                        && seg_match(p0, p1, q0, q1, tol_seg)
+                        && same_segment(p0, p1, q0, q1, tol_seg)
                     {
                         chosen = Some(sbi);
                         break;
@@ -4090,6 +4569,7 @@ pub fn diff_impl_opts_with_theme(
                 for ai in &rep_a {
                     matched_a[*ai] = true;
                 }
+                representation_only_total += rep_b.len();
                 let mut sorted_rep_b: Vec<usize> = rep_b.iter().copied().collect();
                 sorted_rep_b.sort_unstable();
                 for bi in sorted_rep_b {
@@ -4168,7 +4648,7 @@ pub fn diff_impl_opts_with_theme(
         export_diff_redline_pdf(
             path_b,
             pdf_p,
-            layout_arg,
+            &layouts.b,
             auto_rotate,
             theme,
             &revclouds,
@@ -4182,7 +4662,7 @@ pub fn diff_impl_opts_with_theme(
         render_file_with_revclouds(
             path_b,
             jpg_p,
-            layout_arg,
+            &layouts.b,
             auto_rotate,
             theme,
             None,
@@ -4197,6 +4677,7 @@ pub fn diff_impl_opts_with_theme(
     }
 
     let mut degradation = cad_kernel::DegradationMeta::from_reasons(diff_degraded_reasons);
+    segment_budget.report(&mut degradation);
     if unresolved_a + unresolved_b > 0 {
         degradation.push("curve_geometry_unresolved");
     }
@@ -4221,6 +4702,9 @@ pub fn diff_impl_opts_with_theme(
         file_a: path_a.to_string(),
         file_b: path_b.to_string(),
         layout: layout_name,
+        layout_selection_reason: layouts.reason,
+        active_layout_per_tilemode: layouts.active_layout_per_tilemode,
+        target_layout: layouts.b,
         total_a: total_a + unresolved_a,
         total_b: total_b + unresolved_b,
         unresolved_a,
@@ -4235,6 +4719,8 @@ pub fn diff_impl_opts_with_theme(
         changes_truncated,
         revclouds_truncated,
         total_changes,
+        representation_only_total,
+        representation_only_truncated: representation_only_total > representation_only_changes.len(),
         representation_only_changes,
         lineage,
         alignment,
@@ -4245,6 +4731,44 @@ pub fn diff_impl_opts_with_theme(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod redundant_vertices;
+
+    #[test]
+    fn att_offset_quantizer_maps_offsets_like_apply_r_without_translation() {
+        let q_step = 1000.0;
+        let rad = (-30f64).to_radians();
+        let (cos_a, sin_a) = (rad.cos(), rad.sin());
+        // Turns 90° and doubles, with a translation that must never reach an offset.
+        let sim = Similarity2D::from_ab_t(0.0, 2.0, 8500.0, -1234.5).unwrap();
+        // The point map `extract_diff_entities_aligned` builds as `apply_r`: UCS, then alignment.
+        let apply_r = |x: f64, y: f64| {
+            let (rx, ry) = rot_xy(x, y, cos_a, sin_a);
+            sim.apply_pt(rx, ry)
+        };
+        let q_att = att_offset_quantizer(Some((cos_a, sin_a)), Some(sim), q_step);
+        let (dx, dy) = (10.0, 20.0);
+        for (ox, oy) in [(100.0, 100.0), (12_345_678.9, -987_654.3)] {
+            let (px, py) = (ox + dx, oy + dy);
+            let (ax, ay) = sim.apply_pt(px, py);
+            let (bx, by) = sim.apply_pt(ox, oy);
+            let (vx, vy) = sim.apply_vec(dx, dy);
+            let near = (ax - bx - vx).abs() < 1e-6 && (ay - by - vy).abs() < 1e-6;
+            assert!(near, "apply_pt(p) - apply_pt(o) != apply_vec(p - o) at {ox},{oy}");
+            let (fp, fo) = (apply_r(px, py), apply_r(ox, oy));
+            assert_eq!(
+                q_att(dx, dy),
+                (quantize(fp.0 - fo.0, q_step), quantize(fp.1 - fo.1, q_step)),
+                "offset from {ox},{oy}"
+            );
+        }
+        assert_eq!(q_att(dx, dy), (-24_641, 37_321));
+        // The translation stays out: mapping the offset as a point would move it by (tx, ty).
+        let (tx, ty) = apply_r(dx, dy);
+        assert_ne!(q_att(dx, dy), (quantize(tx, q_step), quantize(ty, q_step)));
+        // Without UCS or alignment the offset is only quantised.
+        assert_eq!(att_offset_quantizer(None, None, q_step)(dx, dy), (10_000, 20_000));
+    }
 
     #[test]
     fn canonical_order_matches_exhaustive_rotations() {
@@ -5557,5 +6081,95 @@ mod tests {
         // Real measurable dimensions alongside parenthesized detail/grid callouts
         assert!(!is_descriptive_or_range_dim("3600 (B/2)"));
         assert!(!is_descriptive_or_range_dim("2400 (A/3)"));
+    }
+
+    /// A drawing saved on its sheet tab (`$TILEMODE=0`): a sheet border on Layout1 plus,
+    /// when given, one model LINE on `model_layer`, and the border on `border_layer`.
+    fn tilemode0_sheet_doc(model_layer: Option<&str>, border_layer: &str) -> acadrust::CadDocument {
+        use acadrust::entities::{Line, LwPolyline};
+        use acadrust::types::Vector2;
+        let mut doc = acadrust::CadDocument::new();
+        doc.header.show_model_space = false;
+        if let Some(layer) = model_layer {
+            let mut line = Line::from_coords(0.0, 0.0, 0.0, 40.0, 0.0, 0.0);
+            line.common.layer = layer.to_string();
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        }
+        let mut border = LwPolyline::from_points(vec![
+            Vector2::new(0.0, 0.0),
+            Vector2::new(841.0, 0.0),
+            Vector2::new(841.0, 594.0),
+            Vector2::new(0.0, 594.0),
+        ]);
+        border.close();
+        border.common.layer = border_layer.to_string();
+        doc.add_entity_to_layout(EntityType::LwPolyline(border), "Layout1").unwrap();
+        doc
+    }
+
+    fn diff_tilemode0_pair(
+        a: &acadrust::CadDocument,
+        b: &acadrust::CadDocument,
+        layout: &str,
+    ) -> DiffOutcome {
+        let dir = tempfile::tempdir().unwrap();
+        let (pa, pb) = (dir.path().join("a.dxf"), dir.path().join("b.dxf"));
+        acadrust::DxfWriter::new(a).write_to_file(&pa).unwrap();
+        acadrust::DxfWriter::new(b).write_to_file(&pb).unwrap();
+        diff_impl_opts(pa.to_str().unwrap(), pb.to_str().unwrap(), layout, false, None, None, None, false)
+            .unwrap()
+    }
+
+    #[test]
+    fn diff_auto_compares_model_space_of_a_drawing_saved_on_its_sheet() {
+        let a = tilemode0_sheet_doc(Some("Deck"), "FRAME");
+        let b = tilemode0_sheet_doc(Some("Stairs"), "FRAME");
+        let out = diff_tilemode0_pair(&a, &b, "auto");
+        assert_eq!(out.layout_selection_reason, "measure_defaults_to_model_space");
+        assert!(crate::is_model_layout(&b, &out.target_layout), "{}", out.target_layout);
+        assert_eq!(out.active_layout_per_tilemode.as_deref(), Some("Layout1"));
+        assert_eq!((out.modified, out.total_changes), (1, 1), "{:?}", out.changes.iter().map(|c| &c.detail).collect::<Vec<_>>());
+        assert_eq!(out.changes[0].detail, "layer: 'Deck' -> 'Stairs'");
+
+        // An explicit sheet is still honoured: its only entity, the border, did not change.
+        let sheet = diff_tilemode0_pair(&a, &b, "Layout1");
+        assert_eq!(sheet.layout_selection_reason, "explicit_arg");
+        assert_eq!(sheet.target_layout, "Layout1");
+        assert!(sheet.total_a >= 1, "the border is compared");
+        assert_eq!(sheet.total_changes, 0);
+    }
+
+    #[test]
+    fn diff_auto_keeps_both_revisions_in_model_when_one_model_is_empty() {
+        let drawn = tilemode0_sheet_doc(Some("Deck"), "FRAME");
+        let erased = tilemode0_sheet_doc(None, "FRAME");
+        let removed = diff_tilemode0_pair(&drawn, &erased, "auto");
+        assert_eq!(removed.layout_selection_reason, "measure_defaults_to_model_space");
+        assert_eq!((removed.removed, removed.added, removed.total_changes), (1, 0, 1));
+        let added = diff_tilemode0_pair(&erased, &drawn, "auto");
+        assert_eq!((added.removed, added.added, added.total_changes), (0, 1, 1));
+        assert!(crate::is_model_layout(&erased, &added.layout), "{}", added.layout);
+    }
+
+    #[test]
+    fn diff_auto_falls_back_to_the_sheet_when_both_models_are_empty() {
+        let a = tilemode0_sheet_doc(None, "FRAME");
+        let b = tilemode0_sheet_doc(None, "TITLE");
+        let out = diff_tilemode0_pair(&a, &b, "auto");
+        assert_eq!(out.layout_selection_reason, "measure_fallback_empty_model");
+        assert_eq!(out.target_layout, "Layout1");
+        assert_eq!((out.modified, out.total_changes), (1, 1));
+    }
+
+    #[test]
+    fn diff_auto_on_a_model_tab_drawing_is_unchanged_by_scheme_a() {
+        let mut a = tilemode0_sheet_doc(Some("Deck"), "FRAME");
+        let mut b = tilemode0_sheet_doc(Some("Stairs"), "FRAME");
+        a.header.show_model_space = true;
+        b.header.show_model_space = true;
+        let out = diff_tilemode0_pair(&a, &b, "auto");
+        assert_eq!(out.layout_selection_reason, "measure_defaults_to_model_space");
+        assert_eq!(out.active_layout_per_tilemode.as_deref(), Some(out.layout.as_str()));
+        assert_eq!(out.modified, 1);
     }
 }

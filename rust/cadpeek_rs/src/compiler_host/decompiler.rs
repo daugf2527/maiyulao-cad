@@ -164,7 +164,17 @@ fn record_transparency(rec: &mut Value, t: Transparency) {
 struct EmitCtx {
     layer_map: HashMap<String, String>,
     block_map: HashMap<String, String>,
-    block_attdefs: HashMap<String, HashSet<String>>,
+    /// Lower-cased block key -> upper-cased tag -> the ATTDEF as the emitted
+    /// `b.attdef(...)` rebuilds it, which replay derives each ATTRIB from.
+    block_attdefs: HashMap<String, BTreeMap<String, acadrust::entities::AttributeDefinition>>,
+    /// Lower-cased block key -> the base point the emitted `d.block` carries.
+    block_bases: HashMap<String, acadrust::types::Vector3>,
+    /// MIRRTEXT of the document replay creates, which `attach` places the
+    /// ATTRIBs of a mirrored INSERT under.
+    replay_mirror_text: bool,
+    /// The text styles and decoder of the document replay creates: a readable
+    /// reflection moves each ATTRIB by its value's measured advance (#1331).
+    replay_text: crate::drawing::CreatedText,
     bad_attdef_blocks: HashSet<String>,
     emitted_blocks: HashSet<String>,
     skipped_by_type: BTreeMap<String, usize>,
@@ -173,15 +183,19 @@ struct EmitCtx {
     /// Upper-cased linetype name -> its `d.linetype(...)` call, empty when it
     /// cannot be rebuilt (see `layer_linetype_opt`).
     linetype_defs: Vec<(String, String)>,
-    /// Upper-cased text style name -> its `d.textStyle(...)` call, empty when it
-    /// cannot be rebuilt (TrueType, oblique, fixed height, vertical, mirrored, etc.).
-    text_style_defs: Vec<(String, String)>,
+    /// Upper-cased text style name -> how replay rebuilds it (see `TextStyleRebuild`).
+    text_style_defs: Vec<(String, TextStyleRebuild)>,
+    /// How replay rebuilds the Standard dimension style.
+    standard_dim_style: StandardDimStyle,
 }
 
 impl EmitCtx {
-    /// `style` option for TEXT/MTEXT/ATTDEF. Standard needs none. A style that cannot
-    /// be rebuilt losslessly by `cad.Drawing.textStyle` is left out and counted
-    /// in `loss_report`.
+    /// `style` option for TEXT/MTEXT/ATTDEF. An entity on Standard (or with no
+    /// style, which DXF reads as Standard) needs no option, because replayed
+    /// entities default to Standard; the file's own Standard definition is
+    /// rebuilt up front by `emit_text_styles`. A style that cannot be rebuilt
+    /// losslessly by `cad.Drawing.textStyle`, Standard included, is left out
+    /// and counted in `loss_report`.
     fn entity_text_style_opt(&mut self, doc: &CadDocument, e: &EntityType) -> String {
         let raw = match e {
             EntityType::Text(t) => t.style.trim(),
@@ -189,12 +203,11 @@ impl EmitCtx {
             EntityType::AttributeDefinition(ad) => ad.text_style.trim(),
             _ => return String::new(),
         };
-        if raw.is_empty() || raw.eq_ignore_ascii_case("standard") {
-            return String::new();
-        }
-        let key = raw.to_ascii_uppercase();
-        match self.text_style_defs.iter().find(|(k, _)| *k == key) {
-            Some((_, def)) if !def.is_empty() => {
+        let is_standard = is_standard_text_style(raw);
+        let key = if is_standard { STANDARD_TEXT_STYLE_KEY.to_owned() } else { raw.to_ascii_uppercase() };
+        match self.text_style_defs.iter().find(|(k, _)| *k == key).map(|(_, r)| r) {
+            Some(TextStyleRebuild::DrawingDefault | TextStyleRebuild::Emitted(_)) if is_standard => String::new(),
+            Some(TextStyleRebuild::Emitted(_)) => {
                 let stored = doc.text_styles.get(raw).map_or(raw, |ts| ts.name.as_str());
                 format!(", style: {}", js_str(stored))
             }
@@ -286,6 +299,11 @@ impl EmitCtx {
         let EntityType::Text(t) = e else {
             return String::new();
         };
+        // The flags as the plan view reads them: a -Z extrusion toggles
+        // `upside_down` (see `text_plan_pose`). `emit_text_js` only asks for
+        // these options once the text has a plan-view pose, so a tilted text
+        // never gets here and is counted once, as `Text(tilted_ocs)`.
+        let flags = text_plan_pose(t).map_or(t.generation_flags, |p| p.generation_flags);
         let mut opt = String::new();
         let mut lost = false;
         match finite_parameter(t.width_factor) {
@@ -298,10 +316,10 @@ impl EmitCtx {
             Some(deg) if deg.abs() <= 85.0 => opt += &format!(", oblique_deg: {}", fmt_num(deg)),
             _ => lost = true,
         }
-        if t.generation_flags & 2 != 0 {
+        if flags & 2 != 0 {
             opt += ", backward: true";
         }
-        if t.generation_flags & 4 != 0 {
+        if flags & 4 != 0 {
             opt += ", upside_down: true";
         }
         if lost {
@@ -326,7 +344,9 @@ impl EmitCtx {
         }
         match finite_parameter(m.line_spacing_factor) {
             Some(f) if f == 1.0 => {}
-            Some(f) if (0.25..=4.0).contains(&f) => opt += &format!(", line_spacing: {}", fmt_num(f)),
+            Some(f) if cad_kernel::is_valid_mtext_line_spacing_factor(f) => {
+                opt += &format!(", line_spacing: {}", fmt_num(f))
+            }
             _ => self.skip("MTEXT_LAYOUT"),
         }
         opt
@@ -335,6 +355,18 @@ impl EmitCtx {
     fn skip(&mut self, reason: &str) {
         *self.skipped_by_type.entry(reason.to_owned()).or_insert(0) += 1;
         self.skipped_count += 1;
+    }
+
+    fn record_extended_losses(&mut self, losses: super::decompiler_ext::ExtLosses) {
+        for (reason, count) in [
+            ("Table(formula_as_value)", losses.formula_cells),
+            ("Table(numeric_as_text)", losses.numeric_cells),
+        ] {
+            if count > 0 {
+                *self.skipped_by_type.entry(reason.to_owned()).or_default() += count;
+                self.skipped_count += count;
+            }
+        }
     }
 
     fn safe_layer(&self, raw: &str) -> String {
@@ -367,15 +399,11 @@ pub(super) fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
 }
 
-fn is_forbidden_cad_char(c: char) -> bool {
-    c.is_control() || r#"<>/\":;?*|,=`"#.contains(c)
-}
-
 pub(super) fn sanitize_cad_name(raw: &str, used_lower: &mut HashSet<String>, fallback_prefix: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
-        .map(|c| if is_forbidden_cad_char(c) { '_' } else { c })
+        .map(|c| if crate::writeback::spec_audit::is_illegal_symbol_char(c) { '_' } else { c })
         .collect();
     let mut base = if cleaned.is_empty() {
         fallback_prefix.to_owned()
@@ -504,6 +532,80 @@ pub(super) fn ocs_mirrored(normal: acadrust::types::Vector3) -> Option<bool> {
     }
 }
 
+/// Angles the -Z mirror (`180 - a`, `-a`) produced fold into `[0, 360)` through the
+/// kernel's shared helper, the same one block defs and MTEXT report through.
+pub(super) use cad_kernel::wrap_deg;
+
+/// OCS baseline angle of a TEXT in degrees; a non-finite angle reads as 0.
+fn text_ocs_deg(t: &acadrust::entities::Text) -> f64 {
+    if t.rotation.is_finite() {
+        t.rotation.to_degrees()
+    } else {
+        0.0
+    }
+}
+
+/// A TEXT as it reads in plan view, the frame `d.text` writes in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct TextPlanPose {
+    /// WCS anchor, the point `text_anchor_ocs` gives.
+    pub x: f64,
+    pub y: f64,
+    /// WCS baseline angle in degrees.
+    pub rotation_deg: f64,
+    /// DXF 71 generation flags (2 backward, 4 upside down) in that frame.
+    pub generation_flags: i16,
+}
+
+/// Plan-view pose of a TEXT stored in its OCS. On a -Z extrusion OCS x is WCS
+/// -x, so the OCS baseline angle θ runs at WCS 180° - θ and the glyphs are
+/// reflected across that baseline: that is the upright text at 180° - θ with
+/// `upside_down` toggled, the same angle the scene reports
+/// (`effective_text_rotation_wcs_rad`). Width factor, oblique angle and
+/// justification carry over unchanged because the baseline keeps its
+/// direction. A tilted plane has no plan-view TEXT and is refused as
+/// `Text(tilted_ocs)`, like the curves `ocs_mirrored` serves.
+pub(super) fn text_plan_pose(t: &acadrust::entities::Text) -> Result<TextPlanPose, &'static str> {
+    let mirrored = ocs_mirrored(t.normal).ok_or("Text(tilted_ocs)")?;
+    let (x, y) = crate::text_anchor_ocs(t);
+    let ocs_deg = text_ocs_deg(t);
+    let (rotation_deg, generation_flags) = if mirrored {
+        (wrap_deg(180.0 - ocs_deg), t.generation_flags ^ 4)
+    } else {
+        (ocs_deg, t.generation_flags)
+    };
+    Ok(TextPlanPose { x, y, rotation_deg, generation_flags })
+}
+
+/// Entity record for a TEXT in the plan-view frame of `text_plan_pose`, with
+/// `backward` / `upside_down` when that frame sets them. A tilted text keeps its
+/// OCS angle and flags and carries its `normal`, like `curve_to_json`.
+pub(super) fn text_to_json(t: &acadrust::entities::Text, handle: &str, layer: &str) -> Value {
+    let (pose, normal) = match text_plan_pose(t) {
+        Ok(pose) => (pose, None),
+        Err(_) => {
+            let (x, y) = crate::text_anchor_ocs(t);
+            let pose = TextPlanPose { x, y, rotation_deg: text_ocs_deg(t), generation_flags: t.generation_flags };
+            (pose, Some([t.normal.x, t.normal.y, t.normal.z]))
+        }
+    };
+    let mut rec = json!({
+        "handle": handle, "type": "text", "layer": layer,
+        "at": [pose.x, pose.y], "value": t.value, "height": t.height,
+        "rotation_deg": pose.rotation_deg,
+    });
+    if pose.generation_flags & 2 != 0 {
+        rec["backward"] = json!(true);
+    }
+    if pose.generation_flags & 4 != 0 {
+        rec["upside_down"] = json!(true);
+    }
+    if let Some(n) = normal {
+        rec["normal"] = json!(n);
+    }
+    rec
+}
+
 fn emit_planar_polyline_js(
     pts: &[[f64; 2]],
     bulges: &[f64],
@@ -610,7 +712,7 @@ pub(super) fn emit_curve_js(
             }
             // Mirroring x maps an OCS angle a to 180 - a and reverses the sweep.
             let (start, end) = if mirrored {
-                ((180.0 - ar.end_angle.to_degrees()).rem_euclid(360.0), (180.0 - ar.start_angle.to_degrees()).rem_euclid(360.0))
+                (wrap_deg(180.0 - ar.end_angle.to_degrees()), wrap_deg(180.0 - ar.start_angle.to_degrees()))
             } else {
                 (ar.start_angle.to_degrees(), ar.end_angle.to_degrees())
             };
@@ -665,23 +767,10 @@ fn polyline2d_pts_bulges(
     p2: &acadrust::entities::Polyline2D,
     sign: f64,
 ) -> (Vec<[f64; 2]>, Vec<f64>) {
-    let ctrl_bit = acadrust::entities::VertexFlags::SPLINE_CONTROL.bits();
-    let mut pts = Vec::with_capacity(p2.vertices.len());
-    let mut bulges = Vec::with_capacity(p2.vertices.len());
-    for v in &p2.vertices {
-        if v.flags.bits() & ctrl_bit != 0 {
-            continue;
-        }
-        pts.push([sign * v.location.x, v.location.y]);
-        bulges.push(sign * v.bulge);
-    }
-    if pts.is_empty() {
-        for v in &p2.vertices {
-            pts.push([sign * v.location.x, v.location.y]);
-            bulges.push(sign * v.bulge);
-        }
-    }
-    (pts, bulges)
+    cad_kernel::entity_geom::polyline::polyline2d_curve(p2)
+        .iter()
+        .map(|v| ([sign * v.location.x, v.location.y], sign * v.bulge))
+        .unzip()
 }
 
 fn bulge_polyline_json(
@@ -741,7 +830,7 @@ pub(super) fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option
             let (sx, normal) = plane(ar.normal);
             let (start, end) = (ar.start_angle.to_degrees(), ar.end_angle.to_degrees());
             // Mirroring x maps an angle a to 180 - a and reverses the sweep.
-            let (start, end) = if sx < 0.0 { ((180.0 - end).rem_euclid(360.0), (180.0 - start).rem_euclid(360.0)) } else { (start, end) };
+            let (start, end) = if sx < 0.0 { (wrap_deg(180.0 - end), wrap_deg(180.0 - start)) } else { (start, end) };
             (
                 json!({
                     "handle": handle,
@@ -796,19 +885,31 @@ pub(super) fn text_justify_opt(t: &acadrust::entities::Text) -> &'static str {
     }
 }
 
-fn emit_text_js(e: &EntityType, target: &str, layer: &str, extra_opt: &str, code: &mut String) -> Result<bool, &'static str> {
-    let color_opt = Appearance::new(e.common(), None).js() + fmt_lineweight_opt(e.common().line_weight).as_str() + extra_opt;
+/// Write a TEXT or MTEXT as `{target}.text(...)` / `{target}.mtext(...)`.
+/// `extra_opt` builds the style, linetype and format options, and counts in
+/// `loss_report` what of those it cannot write; it is only called once the
+/// entity itself is going to be written, so a refused entity is counted once,
+/// under its refusal reason, and never also as `TEXT_FORMAT` / `TEXT_STYLE` /
+/// `MTEXT_LAYOUT` / `LINETYPE_SCALE` for options nobody will replay.
+fn emit_text_js(
+    e: &EntityType,
+    target: &str,
+    layer: &str,
+    extra_opt: impl FnOnce() -> String,
+    code: &mut String,
+) -> Result<bool, &'static str> {
+    let options = move || Appearance::new(e.common(), None).js() + fmt_lineweight_opt(e.common().line_weight).as_str() + extra_opt().as_str();
     match e {
         EntityType::Text(t) => {
-            let (x, y) = crate::text_anchor_ocs(t);
+            let TextPlanPose { x, y, rotation_deg: rot, .. } = text_plan_pose(t)?;
             if !x.is_finite() || !y.is_finite() || !t.height.is_finite() || t.height <= 0.0 {
                 return Err("Text(invalid)");
             }
             let Some(clean) = sanitize_single_line_text(&t.value) else {
                 return Err("Text(invalid_value)");
             };
-            let rot = if t.rotation.is_finite() { t.rotation.to_degrees() } else { 0.0 };
             let justify = text_justify_opt(t);
+            let color_opt = options();
             let _ = writeln!(
                 code,
                 "{target}.text({}, {}, {}, {{ layer: {}, height: {}, rotation: {}{justify}{color_opt} }});",
@@ -822,6 +923,12 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, extra_opt: &str, code
             Ok(true)
         }
         EntityType::MText(m) => {
+            // MTEXT keeps its insertion point and direction in WCS, so a +Z or
+            // -Z plane is written as stored. A tilted plane has no plan-view
+            // MTEXT: refused like TEXT and the curves instead of flattened.
+            if ocs_mirrored(m.normal).is_none() {
+                return Err("MText(tilted_ocs)");
+            }
             let (x, y) = (m.insertion_point.x, m.insertion_point.y);
             if !x.is_finite() || !y.is_finite() || !m.height.is_finite() || m.height <= 0.0 {
                 return Err("MText(invalid)");
@@ -834,10 +941,12 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, extra_opt: &str, code
             } else {
                 0.0
             };
-            let rot_opt = match finite_parameter(m.rotation.to_degrees().rem_euclid(360.0)) {
-                Some(deg) if deg != 0.0 && deg < 360.0 => format!(", rotation: {}", fmt_num(deg)),
+            // A DWG MTEXT keeps its direction only in the X axis, so read the loaded baseline.
+            let rot_opt = match finite_parameter(cad_kernel::mtext_rotation_deg(m)) {
+                Some(deg) if deg != 0.0 => format!(", rotation: {}", fmt_num(deg)),
                 _ => String::new(),
             };
+            let color_opt = options();
             let _ = writeln!(
                 code,
                 "{target}.mtext({}, {}, {}, {{ layer: {}, height: {}, width: {}{rot_opt}{color_opt} }});",
@@ -858,15 +967,23 @@ struct DimEmitCtx<'a> {
     handle: &'a str,
     layer: &'a str,
     appearance: Appearance,
-    /// `lineweight` / `linetype` options the dimension sets itself.
+    /// The text options of `DimText`, then the `lineweight` / `linetype`
+    /// options the dimension sets itself.
     stroke: &'a str,
+    /// The dimension's plane faces -Z (`ocs_mirrored`): its OCS angles read
+    /// mirrored in plan view.
+    mirrored: bool,
     entities_json: &'a mut Vec<Value>,
     code: &'a mut String,
 }
 
 fn emit_linear_dim(dl: &acadrust::entities::DimensionLinear, ctx: &mut DimEmitCtx<'_>) -> bool {
     let color_opt = ctx.appearance.js() + ctx.stroke;
-    let rot_deg = dl.rotation.to_degrees().rem_euclid(360.0);
+    // DXF keeps the defining points (10/13/14) in WCS but the rotation (50) in
+    // the dimension's OCS (210). On a -Z plane OCS x is WCS -x, so the OCS angle
+    // θ measures along WCS 180° - θ, the convention of `text_plan_pose`.
+    let ocs_deg = dl.rotation.to_degrees();
+    let rot_deg = if ctx.mirrored { wrap_deg(180.0 - ocs_deg) } else { ocs_deg.rem_euclid(360.0) };
     let theta = if rot_deg > 0.0 && rot_deg < 360.0 {
         rot_deg.to_radians()
     } else {
@@ -988,6 +1105,99 @@ fn emit_radial_dim(
     true
 }
 
+/// What a DIMENSION shows as its text and where (#1260): the text override
+/// (DXF 1), the text middle point (DXF 11, OCS, placed by hand when 70 has
+/// bit 128) and the dimension style (DXF 3), as `d.raw` options and record
+/// fields, plus the reasons for `loss_report` of what replay cannot rebuild.
+#[derive(Default)]
+struct DimText {
+    js: String,
+    record: serde_json::Map<String, Value>,
+    lost: Vec<&'static str>,
+}
+
+fn dimension_text(d: &acadrust::entities::Dimension) -> DimText {
+    fn lose(out: &mut DimText, reason: &'static str) {
+        if !out.lost.contains(&reason) {
+            out.lost.push(reason);
+        }
+    }
+    let base = d.base();
+    let mut out = DimText::default();
+    // "" and "<>" both show the measurement, which replay writes by default.
+    if let Some(text) = base.text_override().filter(|s| !s.is_empty() && *s != "<>") {
+        out.record.insert("text_override".into(), json!(text));
+        // The same check `cad.Drawing` applies, so the emitted code never fails.
+        if crate::drawing::check_text(text).is_ok() {
+            let _ = write!(out.js, ", text_override: {}", js_str(text));
+        } else {
+            lose(&mut out, "DIMENSION_TEXT");
+        }
+    }
+    // An unset point (the origin, not placed by hand) means the default place,
+    // which replay computes itself; any other stored point is where the text is.
+    let p = base.text_middle_point;
+    if base.text_user_positioned || p.x != 0.0 || p.y != 0.0 {
+        match crate::dimension_text_middle_wcs(d) {
+            Some((x, y)) => {
+                out.record.insert("text_middle_point".into(), json!([x, y]));
+                let _ = write!(out.js, ", text_middle_point: [{}, {}]", fmt_num(x), fmt_num(y));
+            }
+            None => lose(&mut out, "DIMENSION_TEXT"),
+        }
+    }
+    // Replay defines no dimension style but Standard, so another style (and
+    // the text height, arrows and gaps it sets) is not rebuilt.
+    let style = base.style_name.trim();
+    if !style.is_empty() && !style.eq_ignore_ascii_case("Standard") {
+        out.record.insert("style".into(), json!(style));
+        lose(&mut out, "DIMENSION_STYLE");
+    }
+    out
+}
+
+/// How replay gets the Standard dimension style back. `cad.Drawing` sets its
+/// Standard from `dimension_height` alone (`settings::set_dimension_height`),
+/// so a file Standard with the sizes `dimension_height: DIMTXT` gives is
+/// rebuilt by writing that option; a dimension on Standard whose style in
+/// effect (DSTYLE overrides included) differs from it is counted as
+/// `DIMENSION_STYLE`, as a redefined text Standard is (`standard_text_style_rebuild`).
+struct StandardDimStyle {
+    /// The file Standard's DIMTXT and the Standard replay creates from it, when
+    /// the two draw at the same sizes.
+    replay: Option<(f64, acadrust::tables::DimStyle)>,
+    /// A dimension relying on `replay` was emitted.
+    used: bool,
+}
+
+impl StandardDimStyle {
+    fn of(doc: &CadDocument) -> Self {
+        use crate::drawing::settings::{created_standard_dim_style, same_dimension_sizes};
+        let replay = doc.dim_styles.get("Standard").and_then(|s| {
+            let created = created_standard_dim_style(s.dimtxt).ok()?;
+            same_dimension_sizes(s, &created).then_some((s.dimtxt, created))
+        });
+        Self { replay, used: false }
+    }
+
+    /// Whether replay draws `d`, a dimension on Standard, at its own sizes.
+    fn rebuilds(&mut self, doc: &CadDocument, d: &acadrust::entities::Dimension) -> bool {
+        let (Some((_, created)), Some(standard)) = (&self.replay, doc.dim_styles.get("Standard")) else {
+            return false;
+        };
+        let in_effect = doc.dim_style_in_effect(standard, &d.base().common.extended_data);
+        let ok = crate::drawing::settings::same_dimension_sizes(&in_effect, created);
+        self.used |= ok;
+        ok
+    }
+
+    /// The `cad.Drawing` option that rebuilds Standard, once a dimension uses it.
+    fn drawing_opt(&self) -> Option<String> {
+        let (h, _) = self.replay.as_ref().filter(|_| self.used)?;
+        Some(format!(", dimension_height: {}", fmt_num(*h)))
+    }
+}
+
 pub(super) fn decompile_dimension_entity(
     d: &acadrust::entities::Dimension,
     handle: &str,
@@ -995,23 +1205,54 @@ pub(super) fn decompile_dimension_entity(
     style: &super::decompiler_ext::ExtStyle<'_>,
     entities_json: &mut Vec<Value>,
     code: &mut String,
-) -> bool {
+) -> Result<(), &'static str> {
+    let normal = d.base().normal;
+    let mirrored = ocs_mirrored(normal);
+    let start = entities_json.len();
+    let text = dimension_text(d);
+    let opts = format!("{}{}", text.js, style.stroke);
+    // A tilted dimension is only recorded: its code goes to a scratch buffer.
+    let mut scratch = String::new();
     let mut ctx = DimEmitCtx {
         handle,
         layer,
         appearance: Appearance::new(&d.base().common, style.color),
-        stroke: style.stroke,
-        entities_json,
-        code,
+        stroke: &opts,
+        mirrored: mirrored == Some(true),
+        entities_json: &mut *entities_json,
+        code: if mirrored.is_some() { &mut *code } else { &mut scratch },
     };
+    let ok = dispatch_dimension(d, &mut ctx);
+    for rec in &mut entities_json[start..] {
+        if let Some(obj) = rec.as_object_mut() {
+            obj.extend(text.record.clone());
+        }
+    }
+    if mirrored.is_none() {
+        // `cad.Drawing` writes dimensions in plan view only, and flattening a
+        // tilted one changes what it measures. Its record keeps the stored
+        // values and carries its `normal`, like `curve_to_json`.
+        for rec in &mut entities_json[start..] {
+            rec["normal"] = json!([normal.x, normal.y, normal.z]);
+        }
+        return Err("Dimension(tilted_ocs)");
+    }
+    if ok {
+        Ok(())
+    } else {
+        Err("Dimension(unsupported)")
+    }
+}
+
+fn dispatch_dimension(d: &acadrust::entities::Dimension, ctx: &mut DimEmitCtx<'_>) -> bool {
     match d {
-        acadrust::entities::Dimension::Linear(dl) => emit_linear_dim(dl, &mut ctx),
-        acadrust::entities::Dimension::Aligned(da) => emit_aligned_dim(da, &mut ctx),
+        acadrust::entities::Dimension::Linear(dl) => emit_linear_dim(dl, ctx),
+        acadrust::entities::Dimension::Aligned(da) => emit_aligned_dim(da, ctx),
         acadrust::entities::Dimension::Radius(dr) => {
-            emit_radial_dim("radius", (dr.angle_vertex, dr.definition_point), dr.leader_length, &mut ctx)
+            emit_radial_dim("radius", (dr.angle_vertex, dr.definition_point), dr.leader_length, ctx)
         }
         acadrust::entities::Dimension::Diameter(dd) => {
-            emit_radial_dim("diameter", (dd.center(), dd.angle_vertex), dd.leader_length, &mut ctx)
+            emit_radial_dim("diameter", (dd.center(), dd.angle_vertex), dd.leader_length, ctx)
         }
         acadrust::entities::Dimension::Angular3Pt(da) => {
             super::decompiler_ext::decompile_angular_3pt_dim(
@@ -1019,8 +1260,8 @@ pub(super) fn decompile_dimension_entity(
                 ctx.handle,
                 ctx.layer,
                 (ctx.appearance, ctx.stroke),
-                ctx.entities_json,
-                ctx.code,
+                &mut *ctx.entities_json,
+                &mut *ctx.code,
             )
         }
         _ => false,
@@ -1063,11 +1304,7 @@ pub(super) fn collect_layout_entities<'a>(doc: &'a CadDocument, layout_name: &st
 /// rejects, or a pattern outside 1..12 plain lengths).
 fn linetype_def_js(doc: &CadDocument, name: &str) -> Option<String> {
     let lt = doc.line_types.get(name)?;
-    let name_ok = !lt.name.is_empty()
-        && lt.name.trim() == lt.name
-        && lt.name.encode_utf16().count() <= 255
-        && !lt.name.contains(is_forbidden_cad_char);
-    if !name_ok
+    if !crate::drawing::valid_name(&lt.name)
         || !(1..=12).contains(&lt.elements.len())
         || lt.elements.iter().any(|e| e.complex.is_some())
         || lt.description.chars().any(char::is_control)
@@ -1306,6 +1543,71 @@ fn entity_linetype_names<'a>(
 /// vertical, mirrored, shape, annotative, xref-dependent, or invalid styles.
 fn text_style_def_js(doc: &CadDocument, name: &str) -> Option<String> {
     let ts = doc.text_styles.get(name)?;
+    text_style_def_from(ts, ts.font_file.trim(), ts.big_font_file.trim(), false)
+}
+
+/// How replay gets a text style used by an emitted TEXT/MTEXT/ATTDEF back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TextStyleRebuild {
+    /// Standard as `new cad.Drawing(...)` already defines it; nothing to emit.
+    DrawingDefault,
+    /// Rebuilt by this `d.textStyle(...)` call, emitted before any entity.
+    Emitted(String),
+    /// Cannot be rebuilt losslessly; each entity on it is counted in loss_report.
+    Lost,
+}
+
+const STANDARD_TEXT_STYLE_KEY: &str = "STANDARD";
+
+/// DXF reads a missing or empty text style name as Standard.
+fn is_standard_text_style(name: &str) -> bool {
+    let name = name.trim();
+    name.is_empty() || name.eq_ignore_ascii_case(STANDARD_TEXT_STYLE_KEY)
+}
+
+/// The file's Standard compared with the one `cad.Drawing` creates
+/// (`drawing::settings::apply_default_standard_text_style`). A redefined
+/// Standard (another font or bigfont, a width factor other than 1) is emitted
+/// as `d.textStyle("Standard", ...)`, which updates the Drawing's Standard in
+/// place; one `d.textStyle` cannot express (TrueType, oblique, fixed height,
+/// ...) is `Lost`. A Standard with neither SHX nor TrueType font gets the same
+/// fallback the loaders give it (`restore_default_standard_text_style_if_empty`).
+fn standard_text_style_rebuild(doc: &CadDocument) -> TextStyleRebuild {
+    use crate::drawing::settings::{DEFAULT_STANDARD_BIGFONT_FILE, DEFAULT_STANDARD_FONT_FILE};
+    let Some(ts) = doc.text_styles.get("Standard") else {
+        return TextStyleRebuild::DrawingDefault;
+    };
+    let (font, bigfont) = {
+        let font = ts.font_file.trim();
+        let bigfont = ts.big_font_file.trim();
+        if font.is_empty() && ts.true_type_font.trim().is_empty() {
+            let bigfont = if bigfont.is_empty() { DEFAULT_STANDARD_BIGFONT_FILE } else { bigfont };
+            (DEFAULT_STANDARD_FONT_FILE, bigfont)
+        } else {
+            (font, bigfont)
+        }
+    };
+    let Some(def) = text_style_def_from(ts, font, bigfont, true) else {
+        return TextStyleRebuild::Lost;
+    };
+    let is_default = font.eq_ignore_ascii_case(DEFAULT_STANDARD_FONT_FILE)
+        && bigfont.eq_ignore_ascii_case(DEFAULT_STANDARD_BIGFONT_FILE)
+        && finite_parameter(ts.width_factor) == Some(1.0);
+    if is_default {
+        TextStyleRebuild::DrawingDefault
+    } else {
+        TextStyleRebuild::Emitted(def)
+    }
+}
+
+/// `explicit_bigfont` writes `bigfont_file` even when empty, so updating an
+/// existing style (Standard) clears a bigfont the replay Drawing set by default.
+fn text_style_def_from(
+    ts: &acadrust::tables::TextStyle,
+    font_file: &str,
+    bigfont: &str,
+    explicit_bigfont: bool,
+) -> Option<String> {
     if !crate::drawing::valid_name(&ts.name)
         || ts.is_shape_file
         || ts.xref_dependent
@@ -1321,7 +1623,6 @@ fn text_style_def_js(doc: &CadDocument, name: &str) -> Option<String> {
     {
         return None;
     }
-    let font_file = ts.font_file.trim();
     if font_file.is_empty() {
         return None;
     }
@@ -1330,8 +1631,7 @@ fn text_style_def_js(doc: &CadDocument, name: &str) -> Option<String> {
         return None;
     }
     let mut fields = vec![format!("font_file: {}", js_str(font_file))];
-    let bigfont = ts.big_font_file.trim();
-    if !bigfont.is_empty() {
+    if explicit_bigfont || !bigfont.is_empty() {
         fields.push(format!("bigfont_file: {}", js_str(bigfont)));
     }
     if (wf - 1.0).abs() > 0.0 {
@@ -1357,7 +1657,7 @@ fn entity_text_style_names<'a>(
             EntityType::AttributeDefinition(ad) => Some(ad.text_style.trim()),
             _ => None,
         }
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("standard"))
+        .map(|s| if is_standard_text_style(s) { "Standard" } else { s })
     };
     let mut names: Vec<&str> = entities.iter().filter_map(|e| style_of(e)).collect();
     let referenced: HashSet<String> =
@@ -1377,7 +1677,8 @@ fn entity_text_style_names<'a>(
                 .filter_map(style_of),
         );
     }
-    names.sort_unstable();
+    // Standard first, so the style cap never drops it.
+    names.sort_unstable_by_key(|s| (!is_standard_text_style(s), *s));
     names.dedup();
     names
 }
@@ -1387,26 +1688,31 @@ fn emit_text_styles(
     names: &[&str],
     code: &mut String,
     include_code: bool,
-) -> Vec<(String, String)> {
-    let mut defs: Vec<(String, String)> = Vec::new();
+) -> Vec<(String, TextStyleRebuild)> {
+    let mut defs: Vec<(String, TextStyleRebuild)> = Vec::new();
     let mut emitted = 0usize;
     for &name in names {
         let key = name.to_ascii_uppercase();
         if defs.iter().any(|(k, _)| *k == key) {
             continue;
         }
-        let def = if emitted < MAX_EMITTED_TEXT_STYLES {
-            text_style_def_js(doc, name).unwrap_or_default()
+        let rebuild = if is_standard_text_style(name) {
+            standard_text_style_rebuild(doc)
         } else {
-            String::new()
+            text_style_def_js(doc, name).map_or(TextStyleRebuild::Lost, TextStyleRebuild::Emitted)
         };
-        if !def.is_empty() {
-            emitted += 1;
-            if include_code {
-                let _ = writeln!(code, "{def}");
+        let rebuild = match rebuild {
+            TextStyleRebuild::Emitted(def) if emitted < MAX_EMITTED_TEXT_STYLES => {
+                emitted += 1;
+                if include_code {
+                    let _ = writeln!(code, "{def}");
+                }
+                TextStyleRebuild::Emitted(def)
             }
-        }
-        defs.push((key, def));
+            TextStyleRebuild::Emitted(_) => TextStyleRebuild::Lost,
+            other => other,
+        };
+        defs.push((key, rebuild));
     }
     defs
 }
@@ -1438,7 +1744,7 @@ fn emit_attdef_in_block(
     if ctx
         .block_attdefs
         .get(block_key)
-        .is_some_and(|set| set.contains(&tag_upper))
+        .is_some_and(|defs| defs.contains_key(&tag_upper))
     {
         ctx.bad_attdef_blocks.insert(block_key.to_owned());
         return false;
@@ -1482,10 +1788,16 @@ fn emit_attdef_in_block(
         js_str(&prompt_clean),
         fmt_num(rot),
     );
+    // Mirror what `b.attdef` builds from exactly the options written above.
+    let mut replayed = acadrust::entities::AttributeDefinition::new(ad.tag.clone(), String::new(), String::new())
+        .with_position(acadrust::types::Vector3::new(x, y, 0.0))
+        .with_height(h)
+        .with_rotation_degrees(rot.rem_euclid(360.0));
+    replayed.alignment_point = acadrust::types::Vector3::ZERO;
     ctx.block_attdefs
         .entry(block_key.to_owned())
         .or_default()
-        .insert(tag_upper);
+        .insert(tag_upper, replayed);
     true
 }
 
@@ -1508,8 +1820,8 @@ fn emit_block_member(
             false
         }
     } || {
-        let extra = format!("{}{}{}{}", ctx.entity_text_style_opt(doc, ent), lt, ctx.text_format_opt(ent), ctx.mtext_layout_opt(ent));
-        match emit_text_js(ent, "b", &layer, &extra, body) {
+        let extra = || format!("{}{}{}{}", ctx.entity_text_style_opt(doc, ent), lt, ctx.text_format_opt(ent), ctx.mtext_layout_opt(ent));
+        match emit_text_js(ent, "b", &layer, extra, body) {
             Ok(done) => done,
             Err(reason) => {
                 refused = Some(reason);
@@ -1526,14 +1838,18 @@ fn emit_block_member(
         let handle = format!("{:X}", ec.handle.value());
         emitted = match super::decompiler_ext::try_emit_extended(
             ent,
-            &handle,
-            &ec.layer,
-            &layer,
+            super::decompiler_ext::ExtSource {
+                doc, handle: &handle, raw_layer: &ec.layer, safe_layer: &layer,
+            },
             &style,
             &mut None,
             body,
         ) {
-            Ok(done) => done,
+            Ok(Some(losses)) => {
+                ctx.record_extended_losses(losses);
+                true
+            }
+            Ok(None) => false,
             Err(reason) => {
                 refused = Some(reason);
                 false
@@ -1625,10 +1941,11 @@ fn emit_referenced_blocks(
             continue;
         }
         let safe = sanitize_cad_name(&br.name, &mut used_lower, "BLK");
+        let bp = cad_kernel::block_base_point(doc, &br.name);
+        ctx.block_bases.insert(key.clone(), acadrust::types::Vector3::new(bp.x, bp.y, 0.0));
         ctx.block_map.insert(key, safe.clone());
         ctx.emitted_blocks.insert(safe.clone());
         if let Some(code_out) = out.code.as_deref_mut() {
-            let bp = cad_kernel::block_base_point(doc, &br.name);
             let (bx, by) = (fmt_num(bp.x), fmt_num(bp.y));
             let base_opt = if bx == "0" && by == "0" { String::new() } else { format!(", {{ base_point: [{bx}, {by}] }}") };
             let _ = writeln!(code_out, "d.block({}, (b) => {{\n{body}}}{base_opt});", js_str(&safe));
@@ -1676,12 +1993,7 @@ fn emit_single_entity(
     match e {
         EntityType::Text(t) => {
             if let Some(list) = entities_json.as_mut() {
-                let (x, y) = crate::text_anchor_ocs(t);
-                let mut rec = json!({
-                    "handle": handle, "type": "text", "layer": raw_layer,
-                    "at": [x, y], "value": t.value, "height": t.height,
-                    "rotation_deg": t.rotation.to_degrees(),
-                });
+                let mut rec = text_to_json(t, &handle, raw_layer);
                 let st = t.style.trim();
                 if !st.is_empty() && !st.eq_ignore_ascii_case("standard") {
                     rec["style"] = json!(doc.text_styles.get(st).map_or(st, |ts| ts.name.as_str()));
@@ -1689,9 +2001,10 @@ fn emit_single_entity(
                 appearance.record(&mut rec);
                 list.push(rec);
             }
-            let extra = format!("{}{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c), ctx.text_format_opt(e));
-            match emit_text_js(e, "d", &safe_layer, &extra, code) {
+            let extra = || format!("{}{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c), ctx.text_format_opt(e));
+            match emit_text_js(e, "d", &safe_layer, extra, code) {
                 Ok(true) => ctx.emitted_count += 1,
+                Err(reason @ "Text(tilted_ocs)") => ctx.skip(reason),
                 _ => ctx.skip("Text(invalid)"),
             }
         }
@@ -1701,8 +2014,13 @@ fn emit_single_entity(
                     "handle": handle, "type": "mtext", "layer": raw_layer,
                     "at": [m.insertion_point.x, m.insertion_point.y],
                     "value": m.value, "height": m.height, "width": m.rectangle_width,
-                    "rotation_deg": m.rotation.to_degrees(),
+                    "rotation_deg": cad_kernel::mtext_rotation_deg(m),
                 });
+                // A tilted MTEXT is refused by `emit_text_js`; its record keeps
+                // the stored values and carries its `normal`, like `curve_to_json`.
+                if ocs_mirrored(m.normal).is_none() {
+                    rec["normal"] = json!([m.normal.x, m.normal.y, m.normal.z]);
+                }
                 let st = m.style.trim();
                 if !st.is_empty() && !st.eq_ignore_ascii_case("standard") {
                     rec["style"] = json!(doc.text_styles.get(st).map_or(st, |ts| ts.name.as_str()));
@@ -1710,9 +2028,10 @@ fn emit_single_entity(
                 appearance.record(&mut rec);
                 list.push(rec);
             }
-            let extra = format!("{}{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c), ctx.mtext_layout_opt(e));
-            match emit_text_js(e, "d", &safe_layer, &extra, code) {
+            let extra = || format!("{}{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c), ctx.mtext_layout_opt(e));
+            match emit_text_js(e, "d", &safe_layer, extra, code) {
                 Ok(true) => ctx.emitted_count += 1,
+                Err(reason @ "MText(tilted_ocs)") => ctx.skip(reason),
                 _ => ctx.skip("MText(invalid)"),
             }
         }
@@ -1730,26 +2049,37 @@ fn emit_single_entity(
             if let Some(list) = entities_json.as_mut() {
                 list.extend(tmp);
             }
-            if ok {
-                ctx.emitted_count += 1;
-            } else {
-                ctx.skip("Dimension(unsupported)");
+            match ok {
+                Ok(()) => {
+                    ctx.emitted_count += 1;
+                    let mut lost = dimension_text(d.as_ref()).lost;
+                    // `dimension_text` already counts a style other than
+                    // Standard; one on Standard is checked against replay's.
+                    if !lost.contains(&"DIMENSION_STYLE") && !ctx.standard_dim_style.rebuilds(doc, d.as_ref()) {
+                        lost.push("DIMENSION_STYLE");
+                    }
+                    for reason in lost {
+                        ctx.skip(reason);
+                    }
+                }
+                Err(reason) => ctx.skip(reason),
             }
         }
         other => {
             let stroke = ctx.extended_stroke_opt(doc, other);
             match super::decompiler_ext::try_emit_extended(
             other,
-            &handle,
-            raw_layer,
-            &safe_layer,
+            super::decompiler_ext::ExtSource { doc, handle: &handle, raw_layer, safe_layer: &safe_layer },
             &super::decompiler_ext::ExtStyle { target: "d", color, stroke: &stroke },
             entities_json,
             code,
         ) {
-            Ok(true) => ctx.emitted_count += 1,
+            Ok(Some(losses)) => {
+                ctx.record_extended_losses(losses);
+                ctx.emitted_count += 1;
+            }
             Err(reason) => ctx.skip(reason),
-            Ok(false) => {
+            Ok(None) => {
                 ctx.emitted_count += emit_insert_or_skip(
                     other,
                     &EntityMeta {
@@ -1767,6 +2097,160 @@ fn emit_single_entity(
         }
         }
     }
+}
+
+/// Relative rounding budget between a source ATTRIB and its replayed
+/// derivation (IEEE-754 epsilon × 1024 ≈ 2.27e-13): far above deg/rad and
+/// affine transform round-trip noise (~1e-15), tight enough at geodetic
+/// coordinates (1e7 → ~2.3e-6) to catch small grip edits (#1013).
+const ATTRIB_LAYOUT_REL_TOL: f64 = 1024.0 * f64::EPSILON;
+
+/// What replaying `d.insert(..., { attrs })` does with the ATTRIBs of `ins`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttribReplay {
+    /// Every ATTRIB comes back where the source has it.
+    InPlace,
+    /// The values replay, but some ATTRIB comes back at its derived placement.
+    Misplaced,
+    /// `attach` refuses the transformed text frame, so emitting `attrs` would
+    /// fail the whole replay.
+    Refused,
+}
+
+/// Replays `attach` for `ins` as the emitted call writes it. `attrs` carries
+/// values only, so replay re-derives every ATTRIB from each emitted ATTDEF,
+/// the INSERT transform and the emitted value (`drawing::derived_attribute`);
+/// an instance moved by grips, mirrored under another MIRRTEXT or restyled
+/// apart from its definition comes back reset (#1013). The value is part of
+/// the derivation: a reflection that keeps text readable shifts the start
+/// point by the text's own advance width. `attach` derives one ATTRIB per
+/// ATTDEF, so a frame any ATTDEF cannot take refuses the whole INSERT.
+fn attributes_replay(
+    ins: &acadrust::entities::Insert,
+    attrs: &BTreeMap<String, String>,
+    block_key: &str,
+    at: [f64; 2],
+    rot_deg: f64,
+    scale: [f64; 2],
+    ctx: &EmitCtx,
+) -> AttribReplay {
+    let (Some(defs), Some(&base)) = (ctx.block_attdefs.get(block_key), ctx.block_bases.get(block_key)) else {
+        return AttribReplay::Misplaced;
+    };
+    let replayed = acadrust::entities::Insert::new(
+        ins.block_name.clone(),
+        acadrust::types::Vector3::new(at[0], at[1], 0.0),
+    )
+    .with_scale(scale[0], scale[1], 1.0)
+    .with_rotation(rot_deg.rem_euclid(360.0).to_radians());
+    // `attach` takes each ATTDEF's value from `attrs` by tag, case-blind, and
+    // falls back to the definition's default for a tag `attrs` leaves out.
+    let values: HashMap<String, &str> =
+        attrs.iter().map(|(tag, value)| (tag.to_ascii_uppercase(), value.as_str())).collect();
+    let mut derived = BTreeMap::new();
+    for (tag, d) in defs {
+        let value = values.get(tag.as_str()).map(|v| (*v).to_owned());
+        let mirror = ctx.replay_mirror_text;
+        match crate::drawing::derived_attribute(d, value, base, &replayed, mirror, ctx.replay_text.source()) {
+            Ok(attr) => {
+                derived.insert(tag.as_str(), attr);
+            }
+            Err(_) => return AttribReplay::Refused,
+        }
+    }
+    let in_place = ins.attributes.iter().all(|a| {
+        derived
+            .get(a.tag.to_ascii_uppercase().as_str())
+            .is_some_and(|want| same_attribute_layout(a, want))
+    });
+    if in_place {
+        AttribReplay::InPlace
+    } else {
+        AttribReplay::Misplaced
+    }
+}
+
+/// Compares what a reader sees of an ATTRIB's placement: position, alignment,
+/// rotation, height, width, obliquing, mirror flags and extrusion. The length
+/// tolerance scales with the coordinates and text height involved.
+fn same_attribute_layout(
+    src: &acadrust::entities::AttributeEntity,
+    want: &acadrust::entities::AttributeEntity,
+) -> bool {
+    use std::f64::consts::TAU;
+    let (p, q) = (src.insertion_point, want.insertion_point);
+    // Use each point's own coordinate magnitude (never height) for IEEE-754
+    // rotation round-trip slack on x and y separately from alignment_point.
+    let pt_near = |a: acadrust::types::Vector3, b: acadrust::types::Vector3| {
+        let mag = [a.x, a.y, b.x, b.y]
+            .iter()
+            .fold(1.0_f64, |m, v| m.max(v.abs()));
+        let tol = ATTRIB_LAYOUT_REL_TOL * mag;
+        (a.x - b.x).abs() <= tol && (a.y - b.y).abs() <= tol
+    };
+    let ratio = |a: f64, b: f64| (a - b).abs() <= ATTRIB_LAYOUT_REL_TOL * a.abs().max(b.abs());
+    let angle = |a: f64, b: f64| {
+        let d = (a - b).rem_euclid(TAU);
+        d.min(TAU - d) <= ATTRIB_LAYOUT_REL_TOL
+    };
+    let aligned = |e: &acadrust::entities::AttributeEntity| {
+        e.horizontal_alignment.to_value() != 0 || e.vertical_alignment.to_value() != 0
+    };
+    let (sa, wa) = (src.alignment_point, want.alignment_point);
+    let (sn, wn) = (src.normal, want.normal);
+    pt_near(p, q)
+        && src.horizontal_alignment.to_value() == want.horizontal_alignment.to_value()
+        && src.vertical_alignment.to_value() == want.vertical_alignment.to_value()
+        && (!(aligned(src) || aligned(want)) || pt_near(sa, wa))
+        && angle(src.rotation, want.rotation)
+        && ratio(src.height, want.height)
+        && ratio(src.width_factor, want.width_factor)
+        && angle(src.oblique_angle, want.oblique_angle)
+        && src.text_generation_flags & 6 == want.text_generation_flags & 6
+        && [(sn.x, wn.x), (sn.y, wn.y), (sn.z, wn.z)]
+            .iter()
+            .all(|(a, b)| (a - b).abs() <= ATTRIB_LAYOUT_REL_TOL)
+}
+
+/// The `attrs` option `emit_insert_or_skip` writes for `ins`, the loss replay
+/// of it reports, if any, and whether replay also adds default ATTRIBs. The
+/// losses are counted only once the INSERT is actually emitted.
+fn insert_attrs_option(
+    ins: &acadrust::entities::Insert,
+    attrs: &BTreeMap<String, String>,
+    attr_upper: &HashSet<String>,
+    attrs_valid: bool,
+    block_key: &str,
+    (at, rot_deg, scale): ([f64; 2], f64, [f64; 2]),
+    ctx: &EmitCtx,
+) -> (String, Option<&'static str>, bool) {
+    let attdefs = ctx.block_attdefs.get(block_key);
+    let (attrs_opt, attr_loss) = if attrs.is_empty() {
+        (String::new(), None)
+    } else if attrs_valid
+        && !ctx.bad_attdef_blocks.contains(block_key)
+        && attdefs.is_some_and(|defs| attr_upper.iter().all(|t| defs.contains_key(t)))
+    {
+        // `attrs` carries values only; replay re-derives each ATTRIB from its
+        // ATTDEF, so one the source placed elsewhere comes back moved (#1013).
+        match attributes_replay(ins, attrs, block_key, at, rot_deg, scale, ctx) {
+            AttribReplay::InPlace => (format!(", attrs: {}", json!(attrs)), None),
+            AttribReplay::Misplaced => (
+                format!(", attrs: {}", json!(attrs)),
+                Some("Insert(attribute_placement)"),
+            ),
+            AttribReplay::Refused => (String::new(), Some("Insert(attributes)")),
+        }
+    } else {
+        (String::new(), Some("Insert(attributes)"))
+    };
+    // Replay attaches one ATTRIB per emitted non-constant ATTDEF, even
+    // without an attrs option. Accepted tags are a unique subset, so a
+    // shorter set means replay adds defaults. Dropped attrs are already a
+    // loss; misplaced ones still replay, so added defaults are a second one.
+    let set_loss = attr_loss != Some("Insert(attributes)")
+        && attdefs.is_some_and(|defs| defs.len() > attr_upper.len());
+    (attrs_opt, attr_loss, set_loss)
 }
 
 fn emit_insert_or_skip(
@@ -1788,7 +2272,7 @@ fn emit_insert_or_skip(
     let x = sign * ins.insert_point.x;
     let y = ins.insert_point.y;
     let angle = ins.rotation.to_degrees();
-    let rot_deg = if sign < 0.0 { (-angle).rem_euclid(360.0) } else { angle };
+    let rot_deg = if sign < 0.0 { wrap_deg(-angle) } else { angle };
     let (sx, sy) = (sign * ins.x_scale(), ins.y_scale());
     let mut attrs: BTreeMap<String, String> = BTreeMap::new();
     let mut attr_upper: HashSet<String> = HashSet::new();
@@ -1806,7 +2290,9 @@ fn emit_insert_or_skip(
         {
             attrs_valid = false;
         }
-        attrs.insert(a.tag.clone(), a.value.clone());
+        // Same first-wins rule as `cad_kernel::fold_insert_attribs`; a repeated tag already
+        // cleared `attrs_valid`, so replay refuses it and reports the loss.
+        attrs.entry(a.tag.clone()).or_insert_with(|| a.value.clone());
     }
     if *is_top_level {
         if let Some(list) = target.entities_json.as_mut() {
@@ -1860,22 +2346,15 @@ fn emit_insert_or_skip(
         ctx.skip("entity_cap_exceeded");
         return 0;
     }
-    let attrs_opt = if attrs.is_empty() {
-        String::new()
-    } else {
-        let can_attach = attrs_valid
-            && !ctx.bad_attdef_blocks.contains(&block_key)
-            && ctx
-                .block_attdefs
-                .get(&block_key)
-                .is_some_and(|tags| attr_upper.iter().all(|t| tags.contains(t)));
-        if can_attach {
-            format!(", attrs: {}", json!(attrs))
-        } else {
-            ctx.skip("Insert(attributes)");
-            String::new()
-        }
-    };
+    let (attrs_opt, attr_loss, set_loss) = insert_attrs_option(
+        ins,
+        &attrs,
+        &attr_upper,
+        attrs_valid,
+        &block_key,
+        ([x, y], rot_deg, [sx, sy]),
+        ctx,
+    );
     let block = js_str(&safe_blk);
     let opts = format!(
         "{{ layer: {}, rotation_deg: {}, scale_x: {}, scale_y: {}{attrs_opt}{color_opt} }}",
@@ -1906,6 +2385,14 @@ fn emit_insert_or_skip(
         }
         let _ = writeln!(code, "].forEach(p => {receiver}.insert({block}, p[0], p[1], {opts}));");
         ctx.skip("Insert(array_flattened)");
+    }
+    // Attribute loss exists only for an INSERT that replay actually creates;
+    // a grid dropped above keeps its single invalid_transform reason.
+    if let Some(reason) = attr_loss {
+        ctx.skip(reason);
+    }
+    if set_loss {
+        ctx.skip("Insert(attribute_set)");
     }
     count
 }
@@ -2139,8 +2626,13 @@ pub(super) fn decompile_document_with_opts(
     let units = scene.units.name.clone();
     let code_units = super::construction_ir::normalize_ir_units(&units);
     let mut code = String::new();
+    // Where `new cad.Drawing` takes an option known only once every entity is
+    // emitted (`dimension_height`).
+    let mut drawing_opts_at = None;
     if opts.include_code {
-        let _ = writeln!(code, "const d = new cad.Drawing({{ units: {} }});", js_str(&code_units));
+        let _ = write!(code, "const d = new cad.Drawing({{ units: {}", js_str(&code_units));
+        drawing_opts_at = Some(code.len());
+        let _ = writeln!(code, " }});");
     }
     let visible_entities: Vec<&EntityType> = collect_layout_entities(doc, &scene.active_layout)
         .into_iter()
@@ -2159,6 +2651,9 @@ pub(super) fn decompile_document_with_opts(
         layer_map,
         block_map: HashMap::new(),
         block_attdefs: HashMap::new(),
+        block_bases: HashMap::new(),
+        replay_mirror_text: crate::drawing::created_mirror_text(),
+        replay_text: crate::drawing::created_text(),
         bad_attdef_blocks: HashSet::new(),
         emitted_blocks: HashSet::new(),
         skipped_by_type: BTreeMap::new(),
@@ -2166,6 +2661,7 @@ pub(super) fn decompile_document_with_opts(
         emitted_count: 0,
         linetype_defs: layers.linetype_defs,
         text_style_defs,
+        standard_dim_style: StandardDimStyle::of(doc),
     };
     for _ in 0..layers.lost_transparency {
         ctx.skip("LAYER_TRANSPARENCY");
@@ -2195,10 +2691,19 @@ pub(super) fn decompile_document_with_opts(
             entities_json: &mut entities_json,
             code: dst_code,
         };
+        let before = target.entities_json.as_ref().map_or(0, Vec::len);
         emit_single_entity(doc, e, scene, &mut ctx, &mut target);
+        if let Some(list) = target.entities_json.as_mut() {
+            for rec in &mut list[before..] {
+                super::decompiler_ext::record_stroke(e, rec);
+            }
+        }
         if !opts.include_code {
             scratch_code.clear();
         }
+    }
+    if let (Some(at), Some(opt)) = (drawing_opts_at, ctx.standard_dim_style.drawing_opt()) {
+        code.insert_str(at, &opt);
     }
     let structure = struct_acc.finish();
     let lossy = ctx.skipped_count > 0;
@@ -2222,4 +2727,30 @@ pub(super) fn decompile_document_with_opts(
             "skipped_by_type": ctx.skipped_by_type,
         },
     })
+}
+
+#[cfg(test)]
+mod name_sanitize_tests {
+    use super::sanitize_cad_name;
+    use std::collections::HashSet;
+
+    #[test]
+    fn sanitized_names_pass_the_drawing_symbol_name_rule_1300() {
+        let mut used = HashSet::from(["0".to_owned()]);
+        let quotes = "'".repeat(300);
+        let raw = ["Owner's", "A,B", "A_B", "x`y", "云 墙-1", "$P#1", "''", "  ", "a\tb", quotes.as_str()];
+        let got: Vec<String> = raw.iter().map(|r| sanitize_cad_name(r, &mut used, "LAYER")).collect();
+        // The apostrophe is a legal extended-name character and stays as is.
+        assert_eq!(&got[..7], ["Owner's", "A_B", "A_B_2", "x_y", "云 墙-1", "$P#1", "''"]);
+        assert_eq!(got[7], "LAYER");
+        // Symbol-table names compare case-insensitively, so "a_b" collides with
+        // the earlier "A_B" and "A_B_2" and takes the next free suffix.
+        assert_eq!(got[8], "a_b_3");
+        assert_eq!(got[9], "'".repeat(240));
+        let mut seen = HashSet::new();
+        for name in &got {
+            assert!(crate::drawing::valid_name(name), "{name:?}");
+            assert!(seen.insert(name.to_ascii_lowercase()), "duplicate {name:?}");
+        }
+    }
 }

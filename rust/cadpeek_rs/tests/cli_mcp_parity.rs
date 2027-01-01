@@ -38,6 +38,50 @@ fn parse_json(tag: &str, text: &str) -> Value {
 }
 
 #[test]
+fn area_scale_preserves_unit_conflicts_in_summary_and_loops() {
+    use acadrust::entities::{LwPolyline, Text};
+    use acadrust::{CadDocument, DxfWriter, EntityType, Vector2, Vector3};
+
+    let tmp = hermetic_tempdir();
+    let path = tmp.path().join("area_units.dxf");
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 5; // centimetres
+    let mut square = LwPolyline::new();
+    for (x, y) in [(0., 0.), (1000., 0.), (1000., 1000.), (0., 1000.)] {
+        square.add_point(Vector2::new(x, y));
+    }
+    square.close();
+    doc.add_entity(EntityType::LwPolyline(square)).unwrap();
+    let note = Text::with_value("ALL DIMENSIONS ARE IN MM", Vector3::new(0., 1200., 0.));
+    doc.add_entity(EntityType::Text(note.with_height(10.))).unwrap();
+    DxfWriter::new(&doc).write_to_file(&path).unwrap();
+
+    for mode in [&[][..], &["--loops"][..]] {
+        let run = |flags: &[&str]| {
+            let base = ["measure", path_str(&path), "--layout", "Model", "--json"];
+            let args = [&base[..], mode, flags].concat();
+            parse_json("area", &cli_stdout(&args, tmp.path()))
+        };
+        let plain = run(&[]);
+        assert_eq!(plain["area_m2_confidence"], "unavailable");
+        for factor in ["1", "2"] {
+            let scaled = run(&["--scale", factor]);
+            assert_eq!(scaled["scale_source"], plain["scale_source"]);
+            assert_eq!(scaled["area_m2_confidence"], "unavailable");
+            assert!(scaled["total_net_area_m2"].is_null());
+            assert!(scaled["header_insunits_area_m2"].is_null());
+            if !mode.is_empty() {
+                assert_eq!(scaled["loops"].as_array().unwrap().len(), 1);
+                assert!(scaled["loops"][0]["area_m2"].is_null());
+            }
+        }
+        let explicit = run(&["--scale", "2", "--unit", "mm"]);
+        assert_eq!(explicit["scale_source"], "explicit_override");
+        assert_eq!(explicit["total_net_area_m2"].as_f64(), Some(4.));
+    }
+}
+
+#[test]
 fn cli_measure_lengths_report_unit_conflict() {
     let tmp = hermetic_tempdir();
     let head = DXF_HEAD
@@ -99,6 +143,86 @@ fn cli_measure_lengths_report_unit_conflict() {
 }
 
 #[test]
+fn lengths_only_shares_the_manual_scale_rule_with_full_measure() {
+    use acadrust::entities::{Dimension, DimensionLinear, Line};
+    use acadrust::tables::DimStyle;
+    use acadrust::types::Vector3;
+    use acadrust::{CadDocument, DxfWriter, EntityType};
+
+    let tmp = hermetic_tempdir();
+    let write = |name: &str, dimlfac: Option<f64>| {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 6;
+        let line = Line::from_coords(0., 0., 0., 10., 0., 0.);
+        doc.add_entity(EntityType::Line(line)).unwrap();
+        if let Some(factor) = dimlfac {
+            let mut style = DimStyle::new("Local");
+            style.dimlfac = factor;
+            doc.dim_styles.add(style).unwrap();
+            for (x, y) in [(10., -2.), (8., -4.), (6., -6.)] {
+                let mut dim = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(x, 0., 0.));
+                dim.definition_point = Vector3::new(x, y, 0.);
+                dim.base.text_middle_point = Vector3::new(x / 2., y, 0.);
+                dim.base.style_name = "Local".into();
+                doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim)))).unwrap();
+            }
+        }
+        let path = tmp.path().join(name);
+        DxfWriter::new(&doc).write_to_file(&path).unwrap();
+        path
+    };
+    let run = |path: &Path, flags: &[&str]| {
+        let args = [&["measure", path_str(path), "--layout", "Model", "--json"][..], flags].concat();
+        parse_json("measure", &cli_stdout(&args, tmp.path()))
+    };
+    let lengths = |path: &Path, flags: &[&str]| run(path, &[&["--only", "lengths"][..], flags].concat());
+
+    // DIMLFAC=50 calibrates the unit. An identity factor scales nothing, so it keeps
+    // the calibrated unit and its source instead of demanding `--unit`.
+    let dim = write("dim.dxf", Some(50.));
+    let calibrated = lengths(&dim, &[]);
+    assert_eq!(calibrated["meters_per_scaled_unit"], 50.0, "{calibrated}");
+    for flags in [&["--scale", "1"][..], &["--scale", "1.0"]] {
+        let (narrow, full) = (lengths(&dim, flags), run(&dim, flags));
+        assert_eq!(narrow["total_linear_length"], 10.0);
+        assert_eq!(narrow["measure_scale"], 1.0);
+        assert_eq!(narrow["meters_per_scaled_unit"], 50.0, "{flags:?} {narrow}");
+        assert_eq!(narrow["scale_source"], calibrated["scale_source"]);
+        assert!(narrow.get("length_unit_unavailable_reason").is_none(), "{narrow}");
+        assert_eq!(narrow["meters_per_scaled_unit"], full["meters_per_scaled_unit"]);
+        assert_eq!(narrow["scale_source"], full["scale_source"]);
+    }
+    // A real factor would stack on DIMLFAC, so both outputs still refuse it.
+    for factor in ["2", "0.5"] {
+        let (narrow, full) = (lengths(&dim, &["--scale", factor]), run(&dim, &["--scale", factor]));
+        assert!(narrow["meters_per_scaled_unit"].is_null(), "{narrow}");
+        assert!(full["meters_per_scaled_unit"].is_null(), "{full}");
+        assert_eq!(narrow["length_unit_unavailable_reason"], "manual_scale_requires_explicit_unit");
+    }
+    let explicit = lengths(&dim, &["--scale", "2", "--unit", "m"]);
+    assert_eq!(explicit["total_linear_length"], 20.0);
+    assert_eq!(explicit["meters_per_scaled_unit"], 1.0);
+    assert_eq!(explicit["scale_source"], "explicit_override");
+
+    // Without dimensions an unscaled lengths report stays uncalibrated, but a manual
+    // factor multiplies the declared metre header exactly as full measure does.
+    let plain = write("plain.dxf", None);
+    let unscaled = lengths(&plain, &[]);
+    assert!(unscaled["meters_per_scaled_unit"].is_null());
+    assert_eq!(unscaled["length_unit_unavailable_reason"], "no_calibrating_dimensions");
+    for (factor, length) in [("1", 10.0), ("2", 20.0)] {
+        let (narrow, full) = (lengths(&plain, &["--scale", factor]), run(&plain, &["--scale", factor]));
+        assert_eq!(narrow["total_linear_length"], length);
+        assert_eq!(narrow["meters_per_scaled_unit"], 1.0, "{narrow}");
+        assert_eq!(narrow["scale_source"], "explicit_override");
+        assert!(narrow.get("length_unit_unavailable_reason").is_none(), "{narrow}");
+        assert_eq!(narrow["degraded"], json!(false));
+        assert_eq!(narrow["meters_per_scaled_unit"], full["meters_per_scaled_unit"]);
+        assert_eq!(narrow["scale_source"], full["scale_source"]);
+    }
+}
+
+#[test]
 fn measure_lengths_distinguishes_display_units_from_physical_units() {
     use acadrust::entities::{Dimension, DimensionLinear, Line, Text};
     use acadrust::tables::DimStyle;
@@ -140,6 +264,92 @@ fn measure_lengths_distinguishes_display_units_from_physical_units() {
             assert!(report.get("length_unit_unavailable_reason").is_none());
         }
     }
+}
+
+#[test]
+fn xref_dimensions_remain_queryable_without_calibrating_the_host() {
+    use acadrust::{
+        entities::{Dimension, DimensionLinear, Insert, LwPolyline},
+        tables::{BlockRecord, DimStyle},
+        CadDocument, DxfWriter, EntityType, Vector2, Vector3,
+    };
+
+    fn add_dimensions(doc: &mut CadDocument, factor: f64) {
+        let mut style = DimStyle::new("LocalScale");
+        style.dimlfac = factor;
+        doc.dim_styles.add(style).unwrap();
+        for (x, y) in [(10., -2.), (8., -4.), (6., -6.)] {
+            let mut dim = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(x, 0., 0.));
+            dim.definition_point = Vector3::new(x, y, 0.);
+            dim.base.text_middle_point = Vector3::new(x / 2., y, 0.);
+            dim.base.style_name = "LocalScale".into();
+            doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim))))
+                .unwrap();
+        }
+    }
+
+    let dir = hermetic_tempdir();
+    let mut child = CadDocument::new();
+    child.header.insertion_units = 6;
+    add_dimensions(&mut child, 50.);
+    let child_path = dir.path().join("child.dxf");
+    DxfWriter::new(&child).write_to_file(&child_path).unwrap();
+    let run = |verb: &str, path: &Path, flags: &[&str]| {
+        let args = [&[verb, path_str(path), "--json"][..], flags].concat();
+        parse_json(verb, &cli_stdout(&args, dir.path()))
+    };
+    let mut host = CadDocument::new();
+    host.header.insertion_units = 6;
+    let mut square = LwPolyline::new();
+    for (x, y) in [(0., 0.), (10., 0.), (10., 10.), (0., 10.)] {
+        square.add_point(Vector2::new(x, y));
+    }
+    square.close();
+    host.add_entity(EntityType::LwPolyline(square)).unwrap();
+    let mut block = BlockRecord::new("CHILD");
+    block.flags.is_xref = true;
+    block.xref_path = "child.dxf".into();
+    host.block_records.add(block).unwrap();
+    let insert = Insert::new("CHILD", Vector3::new(20., 20., 0.));
+    host.add_entity(EntityType::Insert(insert)).unwrap();
+
+    for calibrated in [false, true] {
+        if calibrated {
+            add_dimensions(&mut host, 1.);
+        }
+        let path = dir.path().join(format!("host-{calibrated}.dxf"));
+        DxfWriter::new(&host).write_to_file(&path).unwrap();
+        let dims = run("query", &path, &["--type", "DIMENSION"]);
+        assert_eq!(
+            dims["entities"].as_array().unwrap().len(),
+            if calibrated { 6 } else { 3 }
+        );
+        for flags in [&[][..], &["--loops"], &["--only", "lengths"]] {
+            let r = run("measure", &path, flags);
+            assert_eq!(
+                r["meters_per_scaled_unit"],
+                json!(calibrated.then_some(1.0)),
+                "{flags:?}"
+            );
+            if !flags.contains(&"lengths") {
+                if calibrated {
+                    assert_eq!(r["total_net_area_m2"], 100.);
+                } else {
+                    assert!(r["total_net_area_m2"].is_null());
+                    assert_eq!(r["header_insunits_area_m2"], 100.);
+                    assert_eq!(r["area_m2_confidence"], "header_declared_unverified");
+                }
+            }
+        }
+        assert_eq!(
+            run("measure", &path, &["--unit", "m"])["total_net_area_m2"],
+            100.
+        );
+    }
+    assert_eq!(
+        run("measure", &child_path, &["--only", "lengths"])["meters_per_scaled_unit"],
+        50.
+    );
 }
 
 #[test]
@@ -206,4 +416,71 @@ fn a_masked_unit_note_cannot_rescale_model_or_viewport_areas() {
     let manual = run("measure", &masked, &["--include-occluded", "--unit", "m"]);
     assert_eq!(manual["scale_source"], "explicit_override");
     assert_eq!(manual["total_net_area_m2"], 100.0);
+}
+
+#[test]
+fn an_attached_unit_note_cannot_rescale_host_geometry() {
+    use acadrust::{
+        entities::{Insert, Text},
+        tables::BlockRecord,
+        CadDocument, DxfReader, DxfWriter, EntityType, Vector3,
+    };
+
+    let tmp = hermetic_tempdir();
+    let path = tmp.path().join("plain.dxf");
+    let spec = json!({
+        "units": "m",
+        "entities": [
+            {"type":"rect", "from":[0,0], "to":[10,10]},
+            {"type":"dimension", "axis":"x", "from":[0,0], "to":[10,0], "offset":-2},
+            {"type":"dimension", "axis":"x", "from":[0,0], "to":[8,0], "offset":-4},
+            {"type":"dimension", "axis":"x", "from":[0,0], "to":[6,0], "offset":-6}
+        ]
+    });
+    _rust_core::drawing::create(&spec, path_str(&path)).unwrap();
+    let mut host = DxfReader::from_file(&path).unwrap().read().unwrap();
+    let mut child = CadDocument::new();
+    child.header.insertion_units = 4;
+    let note = "ALL DIMENSIONS ARE IN MM";
+    let text = Text::with_value(note.to_owned(), Vector3::ZERO).with_height(1.);
+    child.add_entity(EntityType::Text(text)).unwrap();
+    DxfWriter::new(&child)
+        .write_to_file(tmp.path().join("child.dxf"))
+        .unwrap();
+    let mut block = BlockRecord::new("NOTE");
+    block.flags.is_xref = true;
+    block.xref_path = "child.dxf".into();
+    host.block_records.add(block).unwrap();
+    let insert = Insert::new("NOTE", Vector3::new(20., 20., 0.));
+    host.add_entity(EntityType::Insert(insert)).unwrap();
+    let attached = tmp.path().join("attached.dxf");
+    DxfWriter::new(&host).write_to_file(&attached).unwrap();
+    let run = |verb: &str, flags: &[&str]| {
+        let args = [&[verb, path_str(&attached), "--json"][..], flags].concat();
+        parse_json(verb, &cli_stdout(&args, tmp.path()))
+    };
+    // Prove the child was actually loaded. It remains available for queries.
+    let texts = run("query", &["--type", "TEXT"]);
+    assert!(texts["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["text"] == note));
+    for flags in [
+        &[][..],
+        &["--loops"],
+        &["--include-occluded"],
+        &["--only", "lengths"],
+    ] {
+        let report = run("measure", flags);
+        assert_eq!(report["meters_per_scaled_unit"], 1.0, "{flags:?}");
+        assert_eq!(report["scale_source"], "insunits");
+        if !flags.contains(&"lengths") {
+            assert_eq!(report["total_net_area_m2"], 100.0);
+        }
+    }
+    assert_eq!(
+        run("audit", &["--layout", "Model"])["top_loops"][0]["area_m2"],
+        100.0
+    );
 }

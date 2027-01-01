@@ -10,13 +10,13 @@ pub fn instance_mode(
     types: &[String],
     explicit: bool,
     group: Option<&str>,
-) -> Result<bool, String> {
+) -> Result<bool, crate::CadError> {
     let insert = |s: &String| s.eq_ignore_ascii_case("INSERT");
     let instances = explicit || types.iter().any(insert) || group == Some("block_name");
     if instances && !types.iter().all(insert) {
-        return Err(
-            "InvalidArgs: query INSERT instances separately from expanded entity types".into(),
-        );
+        return Err(crate::CadError::invalid_args(
+            "query INSERT instances separately from expanded entity types",
+        ));
     }
     Ok(instances)
 }
@@ -91,7 +91,7 @@ pub(super) fn plan(
     ctx: &BuildCtx<'_>,
     ordered: &[&EntityType],
     req: Request,
-) -> Result<Option<(Selection, usize)>, String> {
+) -> Result<Option<(Selection, usize)>, crate::CadError> {
     let Some(grids) = ordered
         .iter()
         .map(|e| grid(ctx, e))
@@ -107,7 +107,7 @@ pub(super) fn plan(
         }
         total = total
             .checked_add(g.count)
-            .ok_or("ResourceLimitExceeded: grid count")?;
+            .ok_or_else(|| crate::CadError::resource_limit("grid count"))?;
     }
     let start = req.offset.min(total);
     let end = start.saturating_add(req.limit).min(total);
@@ -121,7 +121,8 @@ pub(super) fn plan(
             let from = start.saturating_sub(at).min(g.count);
             let to = end.saturating_sub(at).min(g.count);
             if to > from {
-                let cells = grid_cells(g.ins, g.base).ok_or("Invalid grid")?;
+                let cells = grid_cells(g.ins, g.base)
+                    .ok_or_else(|| crate::CadError::runtime("Invalid grid"))?;
                 selected
                     .entry(g.ins.common.handle)
                     .or_default()
@@ -132,14 +133,15 @@ pub(super) fn plan(
     } else if start < end {
         // Spatial order crosses INSERT boundaries. Select just the requested
         // rank interval; the ordinary query sorter orders the surviving rows.
-        let _lease = crate::memory_budget::reserve(
+        let _lease = crate::memory_budget::reserve_typed(
             "array query anchors",
             total.saturating_mul(std::mem::size_of::<Rank>()),
         )?;
         let mut ranks = Vec::with_capacity(total);
         for (grid, g) in grids.iter().enumerate() {
-            crate::cache_version::check_cancelled()?;
-            let cells = grid_cells(g.ins, g.base).ok_or("Invalid grid")?;
+            crate::cache_version::check_cancelled_typed()?;
+            let cells = grid_cells(g.ins, g.base)
+                .ok_or_else(|| crate::CadError::runtime("Invalid grid"))?;
             ranks.extend(cells.map(|cell| {
                 let world = Mat4::IDENTITY.mul(&cell.mat4);
                 let p = g.anchor;
@@ -262,7 +264,29 @@ impl<'a> QueryPage<'a> {
         filter: &SceneQueryFilter<'a>,
         cursor: PageCursor,
         instances: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, crate::CadError> {
+        Self::load_with_selector(file, crate::LayoutSelector::Selector(layout), rotate, filter, cursor, instances)
+    }
+
+    pub fn load_exact_with_opts(
+        file: &str,
+        raw_layout: &str,
+        rotate: bool,
+        filter: &SceneQueryFilter<'a>,
+        cursor: PageCursor,
+        instances: bool,
+    ) -> Result<Self, crate::CadError> {
+        Self::load_with_selector(file, crate::LayoutSelector::ExactRaw(raw_layout), rotate, filter, cursor, instances)
+    }
+
+    fn load_with_selector(
+        file: &str,
+        selector: crate::LayoutSelector<'_>,
+        rotate: bool,
+        filter: &SceneQueryFilter<'a>,
+        cursor: PageCursor,
+        instances: bool,
+    ) -> Result<Self, crate::CadError> {
         let request = Request {
             instances,
             offset: cursor.offset,
@@ -290,11 +314,10 @@ impl<'a> QueryPage<'a> {
             total: Default::default(),
             pruned: Default::default(),
         };
-        let scene = cache::load_snapshot_with_hidden(
+        let scene = cache::load_snapshot_with_selector(
             file,
-            layout,
+            selector,
             rotate,
-            None,
             (can_page || window.bounds.is_some()).then_some(&window),
             include_hidden_layers,
         )?;
@@ -326,10 +349,13 @@ impl<'a> QueryPage<'a> {
         file: &str,
         layout: &str,
         include: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, crate::CadError> {
         if include {
             let (doc, ..) = crate::doc_loader::load_versioned_doc_for_layout(file, layout, None)?;
-            crate::cache_version::verify_request_snapshot_version(Path::new(file), self.scene.doc_id())?;
+            crate::cache_version::verify_request_snapshot_version_typed(
+                Path::new(file),
+                self.scene.doc_id(),
+            )?;
             self.properties = Some(doc);
         }
         Ok(self)
@@ -358,7 +384,7 @@ impl<'a> QueryPage<'a> {
         instances: bool,
         offset: usize,
         limit: usize,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, crate::CadError> {
         Self::load_with_opts(
             file,
             layout,
@@ -385,10 +411,16 @@ impl<'a> QueryPage<'a> {
         }
     }
 
-    fn cursor(&self, total: usize, returned: usize) -> Result<(usize, Option<usize>), String> {
+    fn cursor(
+        &self,
+        total: usize,
+        returned: usize,
+    ) -> Result<(usize, Option<usize>), crate::CadError> {
         let start = self.request.offset.min(total);
         if returned != (total - start).min(self.request.limit) {
-            return Err("IncompleteQuery: array page did not match planned cardinality".into());
+            return Err(crate::CadError::runtime(
+                "IncompleteQuery: array page did not match planned cardinality",
+            ));
         }
         let end = start + returned;
         Ok((start, (end < total).then_some(end)))
@@ -398,7 +430,7 @@ impl<'a> QueryPage<'a> {
         &self,
         points: bool,
         occluded: bool,
-    ) -> Result<QueryResult<QueryEntity<'_>>, String> {
+    ) -> Result<QueryResult<QueryEntity<'_>>, crate::CadError> {
         self.entity_rows(occluded, |index, entity| {
             let (layer_hidden, layer_frozen) = self.scene.row_hidden_flags(&entity.layer);
             QueryEntity {
@@ -545,7 +577,7 @@ impl<'a> QueryPage<'a> {
         instances: bool,
         occluded: bool,
         group: Option<&str>,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<serde_json::Value, crate::CadError> {
         let typed = QueryPage::counts_typed(
             file,
             layout,
@@ -564,16 +596,16 @@ impl<'a> QueryPage<'a> {
                 group_by: group,
             },
         )?;
-        serde_json::to_value(typed).map_err(|e| e.to_string())
+        serde_json::to_value(typed).map_err(|e| crate::CadError::runtime(e.to_string()))
     }
 
     pub(super) fn entity_rows<'b, R>(
         &'b self,
         occluded: bool,
         project: impl Fn(usize, &'b SceneEntity) -> R,
-    ) -> Result<QueryResult<R>, String> {
+    ) -> Result<QueryResult<R>, crate::CadError> {
         if self.request.instances {
-            return Err("InvalidArgs: expected entity query".into());
+            return Err(crate::CadError::invalid_args("expected entity query"));
         }
         let filter = SceneQueryFilter {
             bbox: self.bbox,
@@ -600,7 +632,7 @@ impl<'a> QueryPage<'a> {
         Ok(page)
     }
 
-    pub fn instances(&self) -> Result<BlockInstancesResult<InstanceRow<'_>>, String> {
+    pub fn instances(&self) -> Result<BlockInstancesResult<InstanceRow<'_>>, crate::CadError> {
         self.instance_rows(|row| InstanceRow {
             row,
             own: self.own(row.source_document_id, row.handle, &row.insert_handle_path),
@@ -610,9 +642,9 @@ impl<'a> QueryPage<'a> {
     pub(super) fn instance_rows<'b, R>(
         &'b self,
         project: impl Fn(&'b BlockInstanceRow) -> R,
-    ) -> Result<BlockInstancesResult<R>, String> {
+    ) -> Result<BlockInstancesResult<R>, crate::CadError> {
         if !self.request.instances {
-            return Err("InvalidArgs: expected instance query".into());
+            return Err(crate::CadError::invalid_args("expected instance query"));
         }
         let mut page = block_instance_page(
             &self.scene,
@@ -630,5 +662,99 @@ impl<'a> QueryPage<'a> {
         }
         page.drawing_properties = self.drawing_properties();
         Ok(page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CadErrorCode;
+
+    fn page(instances: bool, limit: usize) -> QueryPage<'static> {
+        let scene = build_normalized_scene_with_hidden_layers(
+            &CadDocument::new(),
+            None,
+            "auto",
+            false,
+            &[],
+            false,
+        )
+        .unwrap();
+        QueryPage {
+            scene: Arc::new(scene),
+            request: Request {
+                instances,
+                offset: 2,
+                limit,
+            },
+            total: None,
+            bbox: None,
+            layers: &[],
+            types: &[],
+            block: None,
+            text: None,
+            properties: None,
+            include_raw_text: false,
+        }
+    }
+
+    fn assert_error(error: crate::CadError, code: CadErrorCode, text: &str) {
+        assert_eq!((error.code(), error.to_string().as_str()), (code, text));
+    }
+
+    #[test]
+    fn instances_cannot_be_mixed_with_entity_types() {
+        let types = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        for (names, explicit, group, want) in [
+            (&["LINE"][..], false, None, false),
+            (&[], false, Some("layer"), false),
+            (&["insert", "INSERT"], false, None, true),
+            (&[], true, None, true),
+            (&[], false, Some("block_name"), true),
+        ] {
+            assert_eq!(
+                instance_mode(&types(names), explicit, group),
+                Ok(want),
+                "{names:?}"
+            );
+        }
+        for (names, explicit, group) in [
+            (&["LINE"][..], true, None),
+            (&["INSERT", "LINE"], false, None),
+            (&["LINE"], false, Some("block_name")),
+        ] {
+            assert_error(
+                instance_mode(&types(names), explicit, group).unwrap_err(),
+                CadErrorCode::InvalidArgs,
+                "InvalidArgs: query INSERT instances separately from expanded entity types",
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_refuses_the_rows_of_the_other_query_kind() {
+        assert_error(
+            page(true, 0).entities(false, false).err().unwrap(),
+            CadErrorCode::InvalidArgs,
+            "InvalidArgs: expected entity query",
+        );
+        assert_error(
+            page(false, 0).instances().err().unwrap(),
+            CadErrorCode::InvalidArgs,
+            "InvalidArgs: expected instance query",
+        );
+    }
+
+    #[test]
+    fn a_page_with_the_wrong_row_count_is_an_error() {
+        assert_eq!(page(true, 3).cursor(10, 3), Ok((2, Some(5))));
+        assert_eq!(page(true, 3).cursor(4, 2), Ok((2, None)));
+        for returned in [0, 2, 4] {
+            assert_error(
+                page(true, 3).cursor(10, returned).unwrap_err(),
+                CadErrorCode::RuntimeError,
+                "IncompleteQuery: array page did not match planned cardinality",
+            );
+        }
     }
 }

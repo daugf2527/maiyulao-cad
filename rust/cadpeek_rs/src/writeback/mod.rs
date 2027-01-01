@@ -15,6 +15,8 @@ pub(crate) mod r12;
 mod r12_handles;
 pub(crate) mod references;
 pub mod spec_audit;
+mod table_fields;
+mod table_roundtrip;
 
 pub(crate) use conservation::{
     close, near, normalize_table_roundtrip_common, same_attributes, same_block_identity,
@@ -261,6 +263,7 @@ impl<'a> WritebackTransaction<'a> {
             encode_budget: None,
             expected: None,
             storage: None,
+            native: None,
         };
         self.stage_with_policy(write, policy, verify)
     }
@@ -316,12 +319,30 @@ impl<'a> WritebackTransaction<'a> {
             _ => None,
         };
         let encoded = storage.as_ref().map_or(doc, |s| &s.doc);
+        // An R2010+ DWG holds a table's content in its record, not in the DXF
+        // roundtrip carriers the pinned acadrust would still write (#853).
+        let native = if is_dwg {
+            table_roundtrip::prepare(encoded)?
+        } else {
+            None
+        };
+        let encoded = native.as_ref().map_or(encoded, |n| &n.doc);
+        // A DXF links the FIELD of a table cell from a DWG before R2010 in
+        // group 344, which the pinned acadrust writes from the cell content
+        // only, never from the cell's value handle (#1323).
+        let linked = if is_dwg {
+            None
+        } else {
+            table_fields::prepare(encoded)?
+        };
+        let encoded = linked.as_ref().map_or(encoded, |l| &l.doc);
         let policy = StagePolicy {
             is_dwg,
             allowed_invalid,
             encode_budget,
             expected: Some(doc),
             storage: storage.as_ref(),
+            native: native.as_ref(),
         };
         self.stage_with_policy(
             |writer| {
@@ -329,7 +350,7 @@ impl<'a> WritebackTransaction<'a> {
                     DwgWriter::write_to_writer(writer, encoded)
                         .map_err(|e| crate::CadError::runtime(format!("DWG writer: {e}")))
                 } else {
-                    DxfWriter::new(doc)
+                    DxfWriter::new(encoded)
                         .write_to_writer(writer)
                         .map_err(|e| crate::CadError::runtime(format!("DXF writer: {e}")))
                 }
@@ -339,6 +360,9 @@ impl<'a> WritebackTransaction<'a> {
                 crate::drawing::lineage::verify(doc, read)?;
                 if is_dwg && doc.dwg_source_version == Some(doc.version) {
                     dwg::verify(doc, read)?;
+                }
+                if !is_dwg {
+                    table_fields::verify(doc, read)?;
                 }
                 verify(read)
             },
@@ -513,6 +537,8 @@ struct StagePolicy<'a> {
     /// Document being written, used to verify the DWG code page and restore synthesized R12 handles.
     expected: Option<&'a CadDocument>,
     storage: Option<&'a annotation_storage::Storage>,
+    /// Table roundtrip carriers the encoder left out of an R2010+ DWG.
+    native: Option<&'a table_roundtrip::Native>,
 }
 
 /// Only the immutable cad.open handle may publish an unchanged source snapshot.
@@ -596,6 +622,12 @@ fn stage_drawing_inner(
         if let (true, Some(expected)) = (policy.is_dwg, policy.expected) {
             fidelity::verify_code_page(expected, &reread)?;
             r12_handles::restore_synthesized_handles(expected, &mut reread);
+            // Undo the encoder's forms in reverse order of `stage`: the table
+            // carriers were left out last (from the annotation storage form),
+            // so they come back first.
+            if let Some(native) = policy.native {
+                native.align(expected, &mut reread)?;
+            }
             if let Some(storage) = policy.storage {
                 storage.align(expected, &mut reread)?;
             }
@@ -650,6 +682,7 @@ mod tests {
                 allowed_invalid: None,
                 encode_budget: None,
                 storage: None,
+                native: None,
                 expected: Some(&expected),
             };
             let err = stage_drawing_inner(
@@ -684,6 +717,7 @@ mod tests {
             encode_budget: Some(encode_budget),
             expected: None,
             storage: None,
+            native: None,
         };
         let _staged = stage_drawing_inner(
             &target,

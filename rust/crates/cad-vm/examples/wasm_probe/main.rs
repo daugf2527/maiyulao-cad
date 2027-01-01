@@ -14,7 +14,10 @@ struct ProbeHost;
 
 impl CadVmHost for ProbeHost {
     fn modules(&self) -> BTreeMap<String, Vec<String>> {
-        BTreeMap::from([("__cad_native".into(), vec!["sourceLine".into()])])
+        BTreeMap::from([(
+            "__cad_native".into(),
+            vec!["sourceLine".into()],
+        )])
     }
 
     fn call_module(

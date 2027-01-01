@@ -1,5 +1,6 @@
 //! Dependency-inversion backend trait, pure DTOs, and HTTP error mapping.
 
+use crate::http::codec::SharedBytes;
 use cad_runtime::error_classify::{CadError, CadErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,7 +18,7 @@ pub struct WebDrawingSvg {
     pub elements: usize,
     pub can_order: bool,
     pub unseen: bool,
-    pub svg_bytes: Vec<u8>,
+    pub svg_bytes: SharedBytes,
 }
 
 /// Supported export formats (`web/shared/types.ts::EXPORT_KINDS`).
@@ -131,12 +132,27 @@ pub trait WebCadBackend: Send + Sync + 'static {
         self.properties(doc_path, layout)
     }
     fn measure(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
+    fn measure_with_opts(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        fast: bool,
+    ) -> Result<Value, CadError> {
+        let _ = fast;
+        self.measure(doc_path, layout)
+    }
     fn rooms(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
     fn rooms_binary(&self, doc_path: &Path, layout: &str) -> Result<Option<Vec<u8>>, CadError> {
         let _ = (doc_path, layout);
         Ok(None)
     }
     fn audit(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
+    fn audit_with_spec(&self, doc_path: &Path, layout: &str, spec: bool) -> Result<Value, CadError> {
+        if spec {
+            return Err(CadError::invalid_args("This backend does not support spec audit"));
+        }
+        self.audit(doc_path, layout)
+    }
     fn instances(&self, doc_path: &Path, layout: &str, block: &str) -> Result<Value, CadError>;
     fn instances_binary(
         &self,
@@ -164,12 +180,12 @@ pub trait WebCadBackend: Send + Sync + 'static {
         layout: &str,
         handles: &[String],
     ) -> Result<Value, CadError>;
-    fn pick_binary(&self, doc_path: &Path, layout: &str) -> Result<Option<Vec<u8>>, CadError> {
+    fn pick_binary(&self, doc_path: &Path, layout: &str) -> Result<Option<SharedBytes>, CadError> {
         let _ = (doc_path, layout);
         Ok(None)
     }
     fn snap_json(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
-    fn snap_binary(&self, doc_path: &Path, layout: &str) -> Result<Vec<u8>, CadError>;
+    fn snap_binary(&self, doc_path: &Path, layout: &str) -> Result<SharedBytes, CadError>;
     fn render_svg(
         &self,
         doc_path: &Path,
@@ -202,6 +218,10 @@ pub trait WebCadBackend: Send + Sync + 'static {
         out_path: &Path,
     ) -> Result<Value, CadError>;
     fn fingerprint(&self, doc_path: &Path) -> Result<String, CadError>;
+    /// Notification fired after a document is removed from `DocStore` so backends can drop caches.
+    fn on_doc_removed(&self, _doc_path: &Path) {}
+    /// Notification fired after `DocStore::clean_up` clears all documents.
+    fn on_clear_docs(&self) {}
 }
 
 /// Structured HTTP error matching `web/server/app.ts` and `cli/run.ts` wire payloads.
@@ -330,6 +350,14 @@ pub fn map_cad_error(err: CadError) -> WebError {
             hint: Some(err.hint().to_string()),
         };
     }
+    if code == CadErrorCode::ResourceLimit {
+        return WebError {
+            status: 503,
+            code: code.as_str().to_string(),
+            message: err.message().to_string(),
+            hint: Some(err.hint().to_string()),
+        };
+    }
     WebError {
         status: 422,
         code: code.as_str().to_string(),
@@ -369,5 +397,9 @@ mod tests {
         let bad = map_cad_error(CadError::invalid_args("bad option"));
         assert_eq!(bad.status, 422);
         assert_eq!(bad.code, "INVALID_ARGS");
+
+        let limit = map_cad_error(CadError::resource_limit("working set exhausted"));
+        assert_eq!(limit.status, 503);
+        assert_eq!(limit.code, "RESOURCE_LIMIT");
     }
 }

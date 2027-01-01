@@ -4,7 +4,7 @@ import { MAX_QUESTION, type PersonQuestion, type Reply, type Request } from '../
 import { useI18n } from '../../i18n/useI18n'
 import { IconButton } from '../../ui/Buttons'
 import { joinRefs } from '../../ui/joinRefs'
-import { takeKeyboard } from './keyboard'
+import { isComposing, takeKeyboard } from './keyboard'
 
 /** Someone may still be writing, or click twice. That must not answer a question that they have not seen yet. */
 const CALM_MS = 600
@@ -193,7 +193,7 @@ function Card({ ref, icon, title, question, step = 0, onKey, onStop, children }:
   }, [step])
 
   const onKeyDown = (event: KeyboardEvent) => {
-    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey) return
+    if (isComposing(event) || event.metaKey || event.ctrlKey || event.altKey) return
     // Letters would start a command on the drawing.
     event.stopPropagation()
     if (event.key === 'Escape') {

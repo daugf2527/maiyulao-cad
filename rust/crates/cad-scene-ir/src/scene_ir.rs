@@ -61,11 +61,12 @@ mod wipeout;
 mod query_engine;
 mod planar_cycles;
 mod overlay_ops;
+pub mod placement;
 mod arc_metric;
 mod contour_identity;
 pub mod shallow;
 use arc_metric::ArcMetric;
-use leaf_visit::LeafVisitCtx;
+use leaf_visit::{LeafVisitCtx, NativeSpace};
 pub use cad_kernel::SortOrderIndex;
 pub use xclip::*;
 pub use layer_table::*;
@@ -186,7 +187,7 @@ impl<'a> PreparedSceneXref<'a> {
 
 struct BuildCtx<'a> {
     window: Option<&'a QueryWindow>,
-    native_space: &'a str,
+    native_space: NativeSpace<'a>,
     doc: &'a CadDocument,
     placements: spatial::Placements,
     definitions: &'a mut spatial::Definitions,
@@ -218,13 +219,16 @@ struct BuildCtx<'a> {
     truncated: bool,
     depth_truncated_count: usize,
     cycle_refs_count: usize,
+    unresolved_blocks: cad_kernel::expander::UnresolvedBlocks,
     invalid_entities_skipped: usize,
+    invalid_coords_skipped: usize,
     hidden_layer_entity_count: usize,
     hidden_by_layer: BTreeMap<String, usize>,
     missing_xrefs_count: usize,
     missing_xref_blocks: Vec<String>,
     spline_errors: std::collections::BTreeSet<&'static str>,
     projection_errors: BTreeMap<&'static str, usize>,
+    layout_status: Result<(), crate::CadError>,
     dim_samples: Vec<crate::DimScaleSample>,
     hatch_overlay: Option<FloatOverlay<[f64; 2], i64>>,
 }
@@ -242,6 +246,13 @@ pub fn attdef_value(
     } else {
         Ok(&def.tag)
     }
+}
+
+/// Text an ATTDEF draws as a member of a block or XREF instance (non-empty SceneIR
+/// `block_path`): only a visible, non-blank constant default. Variable and hidden
+/// definitions are ATTRIB templates there, so their TAG never reaches any bound.
+pub fn attdef_instance_value(def: &acadrust::entities::AttributeDefinition) -> Option<&str> {
+    attdef_value(def, true).ok().filter(|v| !v.trim().is_empty())
 }
 
 impl<'a> BuildCtx<'a> {
@@ -629,10 +640,13 @@ impl<'a> BuildCtx<'a> {
     ) -> Option<[f64; 4]> {
         let base = d.base();
         let mat = &leaf.mat;
-        let eff = crate::effective_dim(self.doc, d, mat.scale_est());
+        let scale = crate::dimension_insert_scale(d, mat);
+        let eff = crate::effective_dim(self.doc, d, scale);
         let txt = eff.shown_text;
         let meas = eff.measured_cad;
-        let raw_pts = crate::dimension_bbox_points_2d(self.doc, dim_ent, d);
+        let layers = Some(self.layer_states);
+        let points = crate::dimension_bbox_points_2d_with_layers(self.doc, layers, dim_ent, d);
+        let raw_pts = self.require_layout(points)?;
         let pts: Vec<[f64; 2]> = raw_pts
             .into_iter()
             .map(|(px, py)| {
@@ -641,8 +655,8 @@ impl<'a> BuildCtx<'a> {
             })
             .collect();
         let bbox = bbox_from_points(&pts)?;
-        if leaf.clips.is_empty() || self.passes_clips(leaf.clips, bbox) {
-            if let Some(sample) = crate::extract_dim_scale_sample(self.doc, d, bbox, mat.scale_est()) {
+        if self.source_document_id == 0 && (leaf.clips.is_empty() || self.passes_clips(leaf.clips, bbox)) {
+            if let Some(sample) = crate::extract_dim_scale_sample(self.doc, d, bbox, scale) {
                 self.dim_samples.push(sample);
             }
         }
@@ -860,7 +874,7 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
         let mut probe_issues = Vec::new();
         let probe_ctx = BuildCtx {
             window: effective_window,
-            native_space: "",
+            native_space: leaf_visit::NO_NATIVE_SPACE,
             doc,
             placements: Default::default(),
             definitions: &mut probe_defs,
@@ -893,13 +907,16 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
             truncated: false,
             depth_truncated_count: 0,
             cycle_refs_count: 0,
+            unresolved_blocks: Default::default(),
             invalid_entities_skipped: 0,
+            invalid_coords_skipped: 0,
             hidden_layer_entity_count: 0,
             hidden_by_layer: BTreeMap::new(),
             missing_xrefs_count: 0,
             missing_xref_blocks: Vec::new(),
             spline_errors: Default::default(),
             projection_errors: Default::default(),
+            layout_status: Ok(()),
             dim_samples: Vec::new(),
             hatch_overlay: None,
         };
@@ -1275,7 +1292,7 @@ pub fn build_normalized_scene_tracked(
             doc, host, crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH, policy, Some(deps), Some(&mut failures),
         )
     };
-    build_scene_with_diagnostics(doc, Some(host), layout_arg, auto_rotate, shx_dirs, &xrefs, Some(&failures), None, false)
+    build_scene_with_diagnostics(doc, Some(host), crate::LayoutSelector::Selector(layout_arg), auto_rotate, shx_dirs, &xrefs, Some(&failures), None, false)
 }
 
 pub fn build_scene_with_references(
@@ -1286,7 +1303,7 @@ pub fn build_scene_with_references(
     shx_dirs: &[PathBuf],
     resolved_xrefs: &[crate::fidelity_ext::ResolvedXref],
 ) -> Result<NormalizedScene, String> {
-    build_scene_with_diagnostics(doc, parent_path, layout_arg, auto_rotate, shx_dirs, resolved_xrefs, None, None, false)
+    build_scene_with_diagnostics(doc, parent_path, crate::LayoutSelector::Selector(layout_arg), auto_rotate, shx_dirs, resolved_xrefs, None, None, false)
 }
 
 /// Stable ordering shared by SceneIR query rows and the PDF instance index.
@@ -1311,7 +1328,7 @@ pub fn ordered_xref_documents(
 fn build_scene_with_diagnostics(
     doc: &CadDocument,
     parent_path: Option<&Path>,
-    layout_arg: &str,
+    selector: crate::LayoutSelector<'_>,
     auto_rotate: bool,
     shx_dirs: &[PathBuf],
     resolved_xrefs: &[crate::fidelity_ext::ResolvedXref],
@@ -1325,26 +1342,20 @@ fn build_scene_with_diagnostics(
     let canonical_layer_states = crate::build_layer_states(doc);
     let mut layers = LayerTable::from_layer_states(&canonical_layer_states);
     let xclip = build_xclip_index(doc);
-    let missing_shx_fonts = if shx_dirs.is_empty() {
-        crate::shx_font::find_missing_shx_fonts_with_registry(doc, &decode_ctx.shx_registry)
-    } else {
-        let mut all_dirs: Vec<PathBuf> = shx_dirs.to_vec();
-        if let Some(ref d) = decode_ctx.doc_dir {
-            all_dirs.push(d.clone());
-        }
-        collect_missing_shx_fonts(doc, &all_dirs)
-    };
+    let missing_shx_fonts = crate::shx_font::find_missing_render_shx_fonts_with_dirs(
+        doc, &decode_ctx.shx_registry, shx_dirs,
+    );
     let style_fonts = build_style_font_map(doc);
-    // Delegate layout auto-resolution to the single canonical `crate::resolve_active_layout`
+    // Delegate layout auto-resolution to the single canonical `crate::resolve_layout_with_selector`
     // so inspect / search / crop / query / loops / stats / annotate always pick the exact same layout.
-    let (raw_layout, br_h, ents, _summaries) =
-        crate::resolve_active_layout(doc, layout_arg, &canonical_layer_states)?;
+    let (raw_layout, br_h, ents, _summaries, _reason) =
+        crate::resolve_layout_with_selector(doc, selector, &canonical_layer_states)
+            .map_err(String::from)?;
     let doc_meta = DocDiagnosticMeta::from_doc(doc, &ents);
     let sort_index = cad_kernel::SortOrderIndex::build(doc);
 
     let units = resolve_space_units(doc, &raw_layout);
-
-    let is_model = raw_layout.eq_ignore_ascii_case("Model");
+    let is_model = Some(br_h) == crate::model_block_handle(doc);
     let ucs_deg = if auto_rotate && is_model {
         crate::detect_ucs_deg(doc, &raw_layout, &ents, &canonical_layer_states)
     } else {
@@ -1389,7 +1400,7 @@ fn build_scene_with_diagnostics(
     let root_anno_scale = crate::host_active_annotation_scale_name(doc);
     let mut ctx = BuildCtx {
         window,
-        native_space: &raw_layout,
+        native_space: NativeSpace { name: &raw_layout, is_model },
         doc,
         model_clips: &mut model_clips,
         placements: Default::default(),
@@ -1420,13 +1431,16 @@ fn build_scene_with_diagnostics(
         truncated: false,
         depth_truncated_count: 0,
         cycle_refs_count: 0,
+        unresolved_blocks: Default::default(),
         invalid_entities_skipped: 0,
+            invalid_coords_skipped: 0,
         hidden_layer_entity_count: 0,
         hidden_by_layer: BTreeMap::new(),
         missing_xrefs_count: 0,
         missing_xref_blocks: Vec::new(),
         spline_errors: Default::default(),
         projection_errors: Default::default(),
+        layout_status: Ok(()),
         dim_samples: Vec::new(),
         hatch_overlay: None,
     };
@@ -1500,9 +1514,7 @@ fn build_scene_with_diagnostics(
             &mut hooks,
             &mut sink,
         );
-        if outcome.cancelled {
-            crate::cache_version::check_cancelled()?;
-        }
+        model_vp_cache::finish_walk(&mut ctx, outcome)?;
     } else {
         // Pre-plan all renderable PaperSpace viewports to enable Layer 1 conservative ModelSpace
         // spatial pruning and Layer 2 same-signature multi-viewport snapshot sharing (B9).
@@ -1654,6 +1666,7 @@ fn build_scene_with_diagnostics(
                                     model_bbox_index: model_bbox_index.as_ref(),
                                     cull_boxes: group_cull.as_ref(),
                                 };
+                                let saved_diag = model_vp_cache::WalkDiagnostics::begin(&mut ctx);
                                 let mut sink = model_vp_cache::SceneIrWalkSink::new(
                                     &mut ctx,
                                     &xref_by_id,
@@ -1675,9 +1688,8 @@ fn build_scene_with_diagnostics(
                                     &mut hooks,
                                     &mut sink,
                                 );
-                                if outcome.cancelled {
-                                    crate::cache_version::check_cancelled()?;
-                                }
+                                let walk_diagnostics =
+                                    model_vp_cache::WalkDiagnostics::detach(saved_diag, &mut ctx, outcome)?;
                                 let snap_entities = ctx.entities.split_off(before_len);
                                 let snap_blocks = ctx.block_instances.split_off(before_blk_len);
                                 let snap_dims = ctx.dim_samples.split_off(before_dim_len);
@@ -1699,6 +1711,7 @@ fn build_scene_with_diagnostics(
                                         ole_frames: snap_ole_frames,
                                         can_translate_exact: !has_spline,
                                         can_uniform_scale_exact: !has_spline && !has_dim_or_exploded,
+                                        walk_diagnostics,
                                     },
                                 );
                             }
@@ -1759,14 +1772,13 @@ fn build_scene_with_diagnostics(
                                 &mut hooks,
                                 &mut sink,
                             );
-                            if outcome.cancelled {
-                                crate::cache_version::check_cancelled()?;
-                            }
+                            model_vp_cache::finish_walk(&mut ctx, outcome)?;
                         }
                         model_vp_cache::finalize_viewport_suffix(
                             &mut ctx,
                             &mut viewport_rows,
                             model_vp_cache::ViewportFinalizeSpec {
+                                model_to_paper: pvp.vp_mat.0,
                                 vp,
                                 vp_scale,
                                 vp_box,
@@ -1827,13 +1839,12 @@ fn build_scene_with_diagnostics(
                 &mut hooks,
                 &mut sink,
             );
-            if outcome.cancelled {
-                crate::cache_version::check_cancelled()?;
-            }
+            model_vp_cache::finish_walk(&mut ctx, outcome)?;
         }
     }
 
     crate::cache_version::check_cancelled()?;
+    ctx.layout_status.map_err(|error| error.to_string())?;
     let mut entities = ctx.entities;
     stitch_collinear_scene_text_tokens(&mut entities);
     let occluded_entities_count = apply_wipeout_occlusion(&mut entities);
@@ -1842,7 +1853,9 @@ fn build_scene_with_diagnostics(
     let truncated = ctx.truncated;
     let depth_truncated_count = ctx.depth_truncated_count;
     let cycle_refs_count = ctx.cycle_refs_count;
+    let unresolved_blocks = ctx.unresolved_blocks;
     let invalid_entities_skipped = ctx.invalid_entities_skipped;
+    let invalid_coords_skipped = ctx.invalid_coords_skipped;
     let missing_xrefs_count = ctx.missing_xrefs_count;
     let hidden_layer_entity_count = ctx.hidden_layer_entity_count;
     let hidden_by_layer = ctx.hidden_by_layer;
@@ -1886,6 +1899,7 @@ fn build_scene_with_diagnostics(
         doc_id: None,
         doc_reasons: Vec::new(),
         active_layout: decode_ctx.decode_text(&raw_layout, ""),
+        is_model_space: is_model,
         ucs_deg,
         units,
         layers,
@@ -1904,8 +1918,10 @@ fn build_scene_with_diagnostics(
         depth_truncated_count,
         cycle_refs_count,
         invalid_entities_skipped,
+        invalid_coords_skipped,
         missing_xrefs_count,
         missing_xref_blocks,
+        unresolved_blocks,
         xref_issues,
         spline_errors,
         omitted_regions,
@@ -1926,29 +1942,6 @@ fn build_scene_with_diagnostics(
         loops_init_lock: Mutex::new(()),
         canonical_init_lock: Mutex::new(()),
         _mem_lease: crate::memory_budget::Lease::zero(),
-    })
-}
-
-/// Read authoritative PDF scale provenance (`MAIYULAO_SCALE_PROVENANCE`) persisted in the root
-/// named-objects dictionary when a vector PDF page was calibrated into metric millimetres.
-fn read_pdf_scale_provenance_xrecord(doc: &CadDocument) -> Option<crate::CalibratedScale> {
-    if doc.header.insertion_units == 0 {
-        return None;
-    }
-    let root = doc.named_objects_dictionary()?;
-    let xr_handle = root.get("MAIYULAO_SCALE_PROVENANCE")?;
-    let acadrust::objects::ObjectType::XRecord(xr) = doc.objects.get(&xr_handle)? else {
-        return None;
-    };
-    let has_valid_ratio = xr.entries.iter().any(|e| {
-        e.code == 40
-            && matches!(e.value, acadrust::objects::XRecordValue::Double(v) if v.is_finite() && v > 0.0)
-    });
-    has_valid_ratio.then_some(crate::CalibratedScale {
-        value: 1.0,
-        confidence: "high",
-        n_dims: 1,
-        spread: 0.0,
     })
 }
 
