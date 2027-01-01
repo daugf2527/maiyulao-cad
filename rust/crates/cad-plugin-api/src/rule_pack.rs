@@ -47,6 +47,14 @@ pub fn normalize_unit_name(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// `true` for a unit spelling that names no unit and hands the choice back to the
+/// drawing: empty or `"auto"` (any case, surrounding whitespace ignored), the same
+/// spellings `--unit` treats as "no override".
+pub fn unit_defers_to_drawing(raw: &str) -> bool {
+    let unit = raw.trim();
+    unit.is_empty() || unit.eq_ignore_ascii_case("auto")
+}
+
 /// Compute exact SI conversion factors for a canonical unit string with the given confidence tag.
 pub fn unit_conversion_for(unit_str: &str, confidence: &str) -> Option<UnitConversion> {
     let canonical = normalize_unit_name(unit_str)?;
@@ -303,6 +311,10 @@ impl ProjectContext {
         if let Some(raw_unit) = self.base_unit.take() {
             if let Some(norm) = normalize_unit_name(&raw_unit) {
                 self.base_unit = Some(norm.to_string());
+            } else if raw_unit.trim().eq_ignore_ascii_case("auto") {
+                // Keep a saved `auto` so it still overrides an older saved unit on merge,
+                // but in one spelling; readers go through `specified_base_unit`.
+                self.base_unit = Some("auto".to_string());
             } else if !raw_unit.trim().is_empty() {
                 self.base_unit = Some(raw_unit.trim().to_string());
             }
@@ -418,10 +430,19 @@ impl ProjectContext {
         self.normalize_flat_keys();
     }
 
+    /// The saved `base_unit` when it names a unit. A saved `auto` (or blank) hands the
+    /// unit back to the drawing, so it is `None` here, exactly as if nothing were saved:
+    /// every reader that asks "did the project fix a unit?" must go through this.
+    pub fn specified_base_unit(&self) -> Option<&str> {
+        self.base_unit
+            .as_deref()
+            .filter(|unit| !unit_defers_to_drawing(unit))
+    }
+
     /// Resolve exact SI unit conversion factors with `confidence = "context_verified"`
     /// whenever `base_unit` is configured on this context.
     pub fn unit_conversion(&self) -> Option<UnitConversion> {
-        let raw = self.base_unit.as_deref()?;
+        let raw = self.specified_base_unit()?;
         unit_conversion_for(raw, CONFIDENCE_CONTEXT_VERIFIED)
     }
 
@@ -432,11 +453,11 @@ impl ProjectContext {
             .or_else(|| unit_conversion_from_insunits(insunits))
     }
 
-    /// Returns `true` if no context priors are set.
+    /// Returns `true` if no context priors are set. A saved `auto` unit is no prior.
     pub fn is_empty(&self) -> bool {
         self.domain.is_none()
             && self.projection.is_none()
-            && self.base_unit.is_none()
+            && self.specified_base_unit().is_none()
             && self.scale.is_none()
             && self.closure_policy.is_none()
             && self.general_standard.is_none()
@@ -931,7 +952,9 @@ impl RulePack {
         if let Some(table) = raw_val.as_table() {
             if !table.contains_key("context") {
                 if let Ok(flat_ctx) = raw_val.clone().try_into::<ProjectContext>() {
-                    if !flat_ctx.is_empty() {
+                    // Merge any saved key, including a bare `base_unit = "auto"` that
+                    // `is_empty` counts as no prior but must still override on merge.
+                    if flat_ctx != ProjectContext::default() {
                         pack.context.merge_from(&flat_ctx);
                     }
                 }

@@ -705,12 +705,12 @@ pub fn collect_scene_ambiguities_into(
     // -----------------------------------------------------------------------
     // Scenario 2: Unitless Drawing (`base_unit`)
     // Triggered ONLY on Measure / Audit (NEVER Render!) when $INSUNITS == 0,
-    // uncalibrated, and context.base_unit.is_none().
+    // uncalibrated, and the context names no unit (a saved `auto` names none).
     // -----------------------------------------------------------------------
     if matches!(verb, VerbKind::Measure | VerbKind::Audit)
         && scene.insunits == 0
         && scene.calibrating_dim_stats.calibrated_unit_hint.is_none()
-        && context.base_unit.is_none()
+        && context.specified_base_unit().is_none()
     {
         let report = infer_unit_posteriors(scene.sheet_bbox, scene.median_text_height);
         let enum_vals: Vec<String> = report.ranked.iter().map(|r| r.unit.clone()).collect();

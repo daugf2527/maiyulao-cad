@@ -1,7 +1,7 @@
 use cad_plugin_api::{
     diagnose_scene_ambiguities, diagnose_scene_ambiguities_with_pack,
     discover_context_for_drawing_bounded, infer_unit_posteriors, normalize_unit_name,
-    save_or_merge_context_toml, unit_conversion_for, validate_mcp_flat_schema,
+    save_or_merge_context_toml, unit_conversion_for, unit_defers_to_drawing, validate_mcp_flat_schema,
     AnalyzerRegistry, AnonymousBlockStat, CalibratedDimStats, CanonicalPrimitiveDto,
     ComplianceRule, CustomDomainReport, CustomEntityRawView, CustomObjectEnabler,
     DomainAnalysisReport, DomainAnalyzer, ElicitationCollector,
@@ -909,6 +909,13 @@ fn test_b2_round_trip_flat_elicitation_replies_silence_all_8_scenarios() {
     assert_eq!(env2.questions[0].id, "base_unit");
     let pack2 = RulePack::from_json_str(r#"{"base_unit":"mm"}"#).unwrap();
     assert!(diagnose_scene_ambiguities_with_pack(VerbKind::Measure, &s2_scene, &pack2).is_none());
+    // A saved `auto` hands the unit back to the drawing, which has none: still ask.
+    for raw in ["auto", " AuTo ", ""] {
+        let auto = RulePack::from_json_str(&format!(r#"{{"base_unit":"{raw}"}}"#)).unwrap();
+        let env = diagnose_scene_ambiguities_with_pack(VerbKind::Measure, &s2_scene, &auto)
+            .unwrap_or_else(|| panic!("{raw:?}: scenario 2 must still fire"));
+        assert!(env.questions.iter().any(|q| q.id == "base_unit"), "{raw:?}");
+    }
 
     // Scenario 3: Layer-0 style clusters (cluster_0, cluster_1)
     let mut layers_3 = BTreeMap::new();
@@ -1170,5 +1177,31 @@ fn canonical_length_units_are_the_single_source_for_normalize_and_convert() {
     for unknown in ["", "km", "yd", "mil", "unitless"] {
         assert_eq!(normalize_unit_name(unknown), None, "{unknown:?}");
         assert!(unit_conversion_for(unknown, "").is_none(), "{unknown:?}");
+    }
+}
+
+/// A saved `auto` is stored in one spelling, still replaces an older saved unit, and
+/// reads as "no project unit" everywhere (conversion, emptiness, specified unit).
+#[test]
+fn saved_auto_base_unit_reads_as_no_project_unit() {
+    let mut ctx = ProjectContext { base_unit: Some("mm".into()), ..ProjectContext::default() };
+    assert_eq!(ctx.specified_base_unit(), Some("mm"));
+    assert!(!ctx.is_empty());
+    ctx.merge_from(&ProjectContext { base_unit: Some(" AuTo ".into()), ..ProjectContext::default() });
+    assert_eq!(ctx.base_unit.as_deref(), Some("auto"));
+    assert_eq!(ctx.specified_base_unit(), None);
+    assert!(ctx.unit_conversion().is_none());
+    assert!(ctx.resolve_unit_with_insunits(0).is_none());
+    assert_eq!(ctx.resolve_unit_with_insunits(4).map(|c| c.unit), Some("mm".to_string()));
+    assert!(ctx.is_empty());
+    // A flat TOML `auto` is still loaded (so it overrides on merge), not dropped as empty.
+    let flat = RulePack::from_toml_str("base_unit = \" AuTo \"\n").unwrap();
+    assert_eq!(flat.context.base_unit.as_deref(), Some("auto"));
+    assert!(flat.context.is_empty());
+    for raw in ["auto", "AUTO", "", "  "] {
+        assert!(unit_defers_to_drawing(raw), "{raw:?}");
+    }
+    for raw in ["mm", "autocad", "dm"] {
+        assert!(!unit_defers_to_drawing(raw), "{raw:?}");
     }
 }

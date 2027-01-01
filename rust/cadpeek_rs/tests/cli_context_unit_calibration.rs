@@ -154,6 +154,60 @@ fn saved_auto_does_not_claim_the_drawings_own_calibration() {
     assert!(!has_conflict(&forced));
 }
 
+fn uncalibrated(dir: &Path) -> std::path::PathBuf {
+    let path = dir.join("uncalibrated.dxf");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/takeoff_bench/06_nts_uncalibrated_trap.dxf"),
+        &path,
+    )
+    .unwrap();
+    path
+}
+
+fn asks_base_unit(out: &Value) -> bool {
+    out["elicitation"]["questions"]
+        .as_array()
+        .is_some_and(|qs| qs.iter().any(|q| q["id"] == "base_unit"))
+}
+
+fn effective_fields(out: &Value) -> Vec<&str> {
+    out["context_applied"]["effective_fields"]
+        .as_array()
+        .map(|f| f.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// A saved `auto` hands the unit back to a drawing that has none ($INSUNITS=0, no
+/// calibration), so `measure` and `audit` still ask for `base_unit`, and
+/// `context_applied` never lists it as an effective prior.
+#[test]
+fn saved_auto_on_an_uncalibrated_unitless_drawing_still_asks_for_base_unit() {
+    for context in ["base_unit = \" AuTo \"", "base_unit = \"auto\"\ndomain = \"aec_arch\""] {
+        let tmp = project_with(context);
+        let path = uncalibrated(tmp.path());
+        let modes: [&[&str]; 3] = [&[], &["--loops"], &["--rooms"]];
+        for mode in modes {
+            let out = measure(&path, mode);
+            assert!(asks_base_unit(&out), "{context:?} {mode:?}: {out}");
+            assert_ne!(out["units_source"], "context_verified", "{context:?} {mode:?}");
+            assert!(!effective_fields(&out).contains(&"base_unit"), "{context:?} {mode:?}: {out}");
+        }
+        let audit = run_verb("audit", &path, &["--json"]);
+        assert!(audit.status.success(), "audit {}", String::from_utf8_lossy(&audit.stderr));
+        let audit: Value = serde_json::from_slice(&audit.stdout).unwrap();
+        assert!(asks_base_unit(&audit), "{context:?}: {audit}");
+        assert!(!effective_fields(&audit).contains(&"base_unit"), "{context:?}: {audit}");
+    }
+    // An auto-only context applies nothing; a real saved unit still answers the question.
+    let auto_only = project_with("base_unit = \"auto\"");
+    assert!(measure(&uncalibrated(auto_only.path()), &[]).get("context_applied").is_none());
+    let saved = project_with("base_unit = \"mm\"");
+    let out = measure(&uncalibrated(saved.path()), &[]);
+    assert!(!asks_base_unit(&out), "{out}");
+    assert_eq!(effective_fields(&out), ["base_unit"], "{out}");
+}
+
 #[test]
 fn saved_inches_do_not_replace_corroborated_centimeters() {
     let tmp = project();

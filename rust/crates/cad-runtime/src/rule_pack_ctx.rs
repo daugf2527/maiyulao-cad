@@ -7,7 +7,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cad_plugin_api::{discover_context_for_drawing, save_or_merge_context_toml, ProjectContext, RulePack};
+use cad_plugin_api::{
+    discover_context_for_drawing, save_or_merge_context_toml, unit_defers_to_drawing,
+    ProjectContext, RulePack,
+};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
@@ -294,7 +297,7 @@ pub fn build_context_applied(
     if c.domain.is_some() {
         effective_fields.push("domain");
     }
-    if c.base_unit.is_some() {
+    if c.specified_base_unit().is_some() {
         effective_fields.push("base_unit");
     }
     if c.scale.is_some() {
@@ -357,14 +360,10 @@ pub fn resolve_measure_priors<'a>(
 ) -> (Option<&'a str>, Option<f64>, bool) {
     // Empty and "auto" defer to the drawing even when saved in a project.
     // Keep other spellings for the unit parser to validate as usual.
-    let specifies_unit = |raw: &str| {
-        let unit = raw.trim();
-        !unit.is_empty() && !unit.eq_ignore_ascii_case("auto")
-    };
-
-    let (eff_unit, unit_from_context) = if explicit_unit.is_some_and(specifies_unit) {
+    let explicit_names_unit = explicit_unit.is_some_and(|u| !unit_defers_to_drawing(u));
+    let (eff_unit, unit_from_context) = if explicit_names_unit {
         (explicit_unit, false)
-    } else if let Some(unit) = pack.context.base_unit.as_deref().filter(|u| specifies_unit(u)) {
+    } else if let Some(unit) = pack.context.specified_base_unit() {
         (Some(unit), true)
     } else {
         (explicit_unit, false)
@@ -499,6 +498,25 @@ mod tests {
 
         assert_eq!(resolve_audit_domain("core", &pack), "aec");
         assert_eq!(resolve_audit_domain("mcad", &pack), "mcad");
+    }
+
+    /// A saved `auto` unit hands the unit back to the drawing, so `context_applied`
+    /// never lists it as an effective prior and an auto-only context applies nothing.
+    #[test]
+    fn saved_auto_unit_is_not_an_effective_context_field() {
+        for raw in ["auto", " AuTo ", ""] {
+            let mut pack = RulePack::default();
+            pack.context.base_unit = Some(raw.into());
+            assert!(pack.context.is_empty(), "{raw:?}");
+            assert!(build_context_applied(None, &pack).is_none(), "{raw:?}");
+            pack.context.domain = Some("aec_arch".into());
+            let applied = build_context_applied(None, &pack).expect("domain applies");
+            assert_eq!(applied.effective_fields, vec!["domain"], "{raw:?}");
+            assert!(!applied.saved_only_fields.contains(&"base_unit"), "{raw:?}");
+        }
+        let unit = RulePack::from_json_str(r#"{"base_unit":"mm"}"#).expect("parse pack");
+        let applied = build_context_applied(None, &unit).expect("unit applies");
+        assert_eq!(applied.effective_fields, vec!["base_unit"]);
     }
 
     #[test]
