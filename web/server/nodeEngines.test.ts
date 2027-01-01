@@ -39,9 +39,25 @@ function lanes(range: string): Lane[] {
   })
 }
 
+/**
+ * The lanes of `range` as disjoint, non-touching spans: overlapping lanes and lanes where one ends at the
+ * next one's floor (`^26 || >=27` is one open span from 26.0.0) are joined, so a dependency that writes
+ * one span in pieces is read the same as one that writes it whole.
+ */
+function spans(range: string): Lane[] {
+  const merged: Lane[] = []
+  for (const lane of [...lanes(range)].sort((a, b) => compare(a.low, b.low))) {
+    const last = merged.at(-1)
+    if (last && (last.high === null || compare(lane.low, last.high) <= 0)) {
+      if (last.high !== null && (lane.high === null || compare(lane.high, last.high) > 0)) last.high = lane.high
+    } else merged.push({ low: lane.low, high: lane.high })
+  }
+  return merged
+}
+
 /** True when every Node.js version `inner` allows is also allowed by `outer`. */
 function within(inner: string, outer: string) {
-  const allowed = lanes(outer)
+  const allowed = spans(outer)
   return lanes(inner).every((lane) =>
     allowed.some(
       (wide) =>
@@ -134,6 +150,16 @@ test('the range check rejects matrices a dependency does not cover', () => {
   assert.ok(within(supported, '^20.19.0 || >=22.12.0'))
   assert.ok(within(supported, '>= 20'))
   assert.ok(within(supported, '20 || >=22'))
+  // A dependency may write one span in pieces; touching or overlapping lanes count as one span.
+  assert.ok(within(supported, '^22.22.2 || ^24.15.0 || ^26 || >=27'))
+  assert.ok(within(supported, '^22 || ^24.15.0 || ^26.0.0 || >=27.0.0'))
+  assert.ok(within(supported, '>=24.15.0 || ^22.0.0'))
+  assert.ok(within(supported, '^22.22.2 || ^24.15.0 || >=26.0.0 || ^26.3.0'))
+  assert.ok(within('>=26.0.0', '^26 || ^27 || >=28'))
+  // A hole between the pieces still fails: 27.0.0 is allowed by the matrix but not by the dependency.
+  assert.ok(!within(supported, '^22.22.2 || ^24.15.0 || ^26 || >=27.0.1'))
+  assert.ok(!within(supported, '^22.22.2 || ^24.15.0 || ^26 || ^28'))
+  assert.ok(!within(supported, '^22.22.2 || ^24 || ^26'))
   // The old README floor (22.12) would let jsdom 31 install on a Node.js it does not support.
   assert.ok(!within('>=22.12.0', '^22.22.2 || ^24.15.0 || >=26.0.0'))
   assert.ok(!within('^22.22.1 || ^24.15.0 || >=26.0.0', supported))
