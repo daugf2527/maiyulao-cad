@@ -309,7 +309,7 @@ fn inspect_and_detect_frames(
 ) -> Result<(InspectOutput, Option<batch_frames::FramesOutput>), String> {
     let selected = parse_fields_set(opts.fields);
     let wants = |key: &str| selected.as_ref().is_none_or(|set| set.contains(key));
-    let frames = wants("frames");
+    let frames = wants("frames") || wants("sub_views");
     let rows = opts.include_entities && wants("entity_rows");
     let discover_paper =
         opts.single_layout && (wants("paper_layouts_summary") || wants("other_layouts"));
@@ -319,8 +319,8 @@ fn inspect_and_detect_frames(
         || need_callouts
         || wants("calibrated_scale")
         || need_degraded;
-    let need_title_block = wants("title_block") || need_notes;
-    let need_ole = wants("ole_tables") || need_notes || need_degraded;
+    let need_title_block = wants("title_block") || need_notes || frames;
+    let need_ole = wants("ole_tables") || need_notes || need_degraded || frames;
     let need_grid_tables = wants("grid_tables")
         || wants("grid_tables_total")
         || wants("grid_tables_truncated")
@@ -328,7 +328,8 @@ fn inspect_and_detect_frames(
         || wants("diagonal_headers")
         || wants("stitched_tables")
         || need_title_block
-        || need_degraded;
+        || need_degraded
+        || frames;
     // `dims[].bound_targets` is reported by `dims` and carried into the frame sections.
     let need_dim_binding = wants("dims") || frames;
     // Consumers of the deduplicated/stitched text view: the semantic analyzers, the dimension
