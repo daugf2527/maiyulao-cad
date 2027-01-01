@@ -1017,8 +1017,17 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
         && local_circs.iter().any(|c| c.r != local_circs[0].r);
     let mut seeded = HashSet::new();
     let mut seen_grid: HashMap<_, (usize, bool)> = HashMap::new();
+    // Complete ring fits already proposed, by exact transform. Two different fits can share a
+    // grid cell: 10.2/5.1 and 10/5 around one center fall in one scale bin. Seed order says
+    // nothing about which one is the symbol, so every distinct fit is scored and NMS keeps the
+    // best; only a repeat of the same fit (e.g. from another noisy probe) is skipped.
+    let mut ring_fits: HashSet<(u64, [u64; 2])> = HashSet::new();
     let mut propose = |sim: Sim2D, complete_ring: bool| -> bool {
         if !sim.scale.is_finite() || sim.scale < scale_min || sim.scale > scale_max {
+            return true;
+        }
+        let fit = (sim.scale.to_bits(), center_key([sim.tx, sim.ty]));
+        if complete_ring && !ring_fits.insert(fit) {
             return true;
         }
         let scale_bin = (sim.scale * 20.0).round() as i16;
@@ -1047,11 +1056,20 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
                 hypotheses.push(sim);
             }
             Entry::Occupied(mut cell) => {
-                // A lone nearby circle may have proposed this cell first.
                 let (slot, complete) = cell.get_mut();
-                if complete_ring && !*complete {
+                if !complete_ring {
+                    // Lone-circle proposals in one cell are interchangeable and never
+                    // displace a complete ring fit.
+                } else if !*complete {
+                    // A lone nearby circle proposed this cell first.
                     hypotheses[*slot] = sim;
                     *complete = true;
+                } else {
+                    // Another distinct complete fit: keep both for scoring.
+                    if hypotheses.len() == MAX_CANDIDATE_HYPOTHESES {
+                        return false;
+                    }
+                    hypotheses.push(sim);
                 }
             }
         }
@@ -1837,6 +1855,41 @@ mod tests {
                     assert_eq!(m.bbox, [x - r, -r, x + r, r], "{ctx}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn same_bin_complete_ring_fits_are_all_scored() {
+        // Template 10/5. At 200 the drawing has 10/5/3.5 and, 0.001 off, 10.2/5.1. Both are
+        // complete seeds (scale 1.00 and 1.02) in one scale bin, center cell and rotation, and
+        // the larger outer ring seeds first. Keeping only the first fit per cell lost 10/5 under
+        // the default 0.94..1.06 band; every distinct fit must reach scoring.
+        for reversed in [false, true] {
+            let mut rings = vec![
+                (0., 10.), (0., 5.),
+                (200., 10.), (200., 5.), (200., 3.5),
+                (200.001, 10.2), (200.001, 5.1),
+            ];
+            if reversed {
+                rings.reverse();
+            }
+            let mut doc = CadDocument::new();
+            for (cx, radius) in rings {
+                let ring = Circle::from_coords(cx, 0., 0., radius);
+                doc.add_entity(EntityType::Circle(ring)).unwrap();
+            }
+            let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+                .unwrap();
+            let result = match_symbol_in_ir(
+                &ir, [-11., -11., 11., 11.], 0.99, false, false, &[], 0,
+            ).unwrap();
+            let ctx = format!("reversed={reversed}, matches={:?}", result.matches);
+            assert_eq!(result.total_matches, 2, "{ctx}");
+            assert!(!result.truncated, "{ctx}");
+            let copy = &result.matches[1];
+            assert_eq!(copy.center, [200., 0.], "{ctx}");
+            assert_eq!(copy.scale, 1., "{ctx}");
+            assert_eq!(copy.score, 1., "{ctx}");
         }
     }
 
