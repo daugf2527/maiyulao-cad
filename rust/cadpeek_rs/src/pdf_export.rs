@@ -2387,8 +2387,11 @@ fn render_all_layouts_into_pdf(
             continue;
         }
         let unused = shows_only_viewports(&ents, &layer_states);
+        let block = crate::rich_ir::normalize::LayoutBlock {
+            raw_layout: raw_name, block_record_handle: br_h, ents,
+        };
         let prepared = PreparedLayout::prepare_render_block(
-            ctx.doc, ctx.path, (raw_name, br_h, ents), layer_states.clone(),
+            ctx.doc, ctx.path, block, layer_states.clone(),
             crate::rich_ir::normalize::RenderFrame {
                 auto_rotate: ctx.auto_rotate, need_bbox: true, shx_dir: ctx.shx_dir,
             },
@@ -2800,10 +2803,11 @@ pub(crate) fn export_pdf_frame_crops(
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
     let layer_states = build_layer_states(&doc);
-    let (raw_layout, br_h, ents, _summaries) =
+    let (raw_layout, block_record_handle, ents, _summaries) =
         resolve_active_layout(&doc, opts.layout_arg, &layer_states)?;
+    let block = crate::rich_ir::normalize::LayoutBlock { raw_layout, block_record_handle, ents };
     let prepared = PreparedLayout::prepare_render_block(
-        &doc, path, (raw_layout, br_h, ents), layer_states,
+        &doc, path, block, layer_states,
         crate::rich_ir::normalize::RenderFrame {
             auto_rotate: opts.auto_rotate, need_bbox: false, shx_dir: opts.shx_dir,
         },

@@ -4502,14 +4502,10 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
     let path = Path::new(opts.path);
     let (doc, mut probe, doc_hit) = load_cached_doc(path)?;
     let need_bbox = opts.bbox_override.is_none();
-    // The prepared artifact cache is keyed by document and layout, not external fonts.
-    let prepared = if let Some(dir) = opts.shx_dir.filter(|s| !s.trim().is_empty()) {
-        PreparedLayout::prepare_render(&doc, path, opts.layout, crate::rich_ir::normalize::RenderFrame {
-            auto_rotate: opts.auto_rotate, need_bbox, shx_dir: Some(dir),
-        })?
-    } else {
-        PreparedLayout::prepare_cached(&doc, path, opts.layout, opts.auto_rotate, need_bbox)?
-    };
+    // The prepared artifact cache keys on the SHX directory too, so a zoom or crop reuses it.
+    let prepared = PreparedLayout::prepare_render_cached(&doc, path, opts.layout, crate::rich_ir::normalize::RenderFrame {
+        auto_rotate: opts.auto_rotate, need_bbox, shx_dir: opts.shx_dir,
+    })?;
     // Project onto the sheet actually rendered, so an all-pages cache entry reports its scale.
     probe.project_layout(&prepared.raw_layout);
     let (scene_bbox, target_bbox) =

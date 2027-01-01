@@ -112,6 +112,8 @@ struct CachedPreparedArtifact {
     path_key: String,
     layout_lower: String,
     auto_rotate: bool,
+    /// Block bounds, the smart bbox and the decoded layout name all measure SHX text with it.
+    shx_dir: Option<PathBuf>,
     smart_bbox_computed: bool,
     raw_layout: String,
     decoded_layout: String,
@@ -134,10 +136,25 @@ static PREPARED_ARTIFACT_CACHE: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 /// The same per-request search path is used for fitting and painting MTEXT.
+#[derive(Clone, Copy)]
 pub(crate) struct RenderFrame<'s> {
     pub auto_rotate: bool,
     pub need_bbox: bool,
     pub shx_dir: Option<&'s str>,
+}
+
+impl<'s> RenderFrame<'s> {
+    /// The SHX search directory the text context actually uses: a blank one means none.
+    fn shx_path(&self) -> Option<&'s Path> {
+        self.shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new)
+    }
+}
+
+/// One layout block, as `resolve_active_layout` or a multi-layout export picks it.
+pub(crate) struct LayoutBlock<'a> {
+    pub raw_layout: String,
+    pub block_record_handle: Handle,
+    pub ents: Vec<&'a EntityType>,
 }
 
 fn sheet_bounds(
@@ -186,15 +203,28 @@ impl<'a> PreparedLayout<'a> {
         auto_rotate: bool,
         need_bbox: bool,
     ) -> Result<Self, crate::CadError> {
+        Self::prepare_render_cached(doc, path, layout_arg, RenderFrame { auto_rotate, need_bbox, shx_dir: None })
+    }
+
+    /// [`Self::prepare_cached`] for a render that fits SHX text from `frame.shx_dir`: the cache
+    /// key holds that directory, so a cached frame is never measured with another one's fonts.
+    pub(crate) fn prepare_render_cached(
+        doc: &'a Arc<CadDocument>,
+        path: &Path,
+        layout_arg: &str,
+        frame: RenderFrame<'_>,
+    ) -> Result<Self, crate::CadError> {
+        let RenderFrame { auto_rotate, need_bbox, .. } = frame;
         let key_path = path.to_string_lossy();
         let req_pending = crate::doc_loader::request_host_version(&key_path).is_some()
             && crate::doc_loader::request_identity(&key_path).is_none();
         if req_pending {
-            return Self::prepare(doc.as_ref(), path, layout_arg, auto_rotate, need_bbox)
-                .map_err(crate::CadError::from);
+            return Self::prepare_render(doc.as_ref(), path, layout_arg, frame);
         }
         let path_key = key_path.into_owned();
         let layout_lower = layout_arg.trim().to_ascii_lowercase();
+        // `Path` equality compares components, so `fonts/` and `fonts` share an entry.
+        let shx_dir = frame.shx_path();
         let cache = PREPARED_ARTIFACT_CACHE
             .get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(PREPARED_CACHE_CAPACITY)));
         let hit = {
@@ -207,6 +237,7 @@ impl<'a> PreparedLayout<'a> {
                     && e.path_key == path_key
                     && e.layout_lower == layout_lower
                     && e.auto_rotate == auto_rotate
+                    && e.shx_dir.as_deref() == shx_dir
                     && (!need_bbox || e.smart_bbox_computed)
             });
             pos.map(|i| {
@@ -248,8 +279,7 @@ impl<'a> PreparedLayout<'a> {
                 });
             }
         }
-        let prep = Self::prepare(doc.as_ref(), path, layout_arg, auto_rotate, need_bbox)
-            .map_err(crate::CadError::from)?;
+        let prep = Self::prepare_render(doc.as_ref(), path, layout_arg, frame)?;
         if !prep.underlay_pages.is_empty() {
             // Attached files change without the drawing, or turn up later.
             return Ok(prep);
@@ -259,6 +289,7 @@ impl<'a> PreparedLayout<'a> {
             path_key,
             layout_lower,
             auto_rotate,
+            shx_dir: shx_dir.map(Path::to_path_buf),
             smart_bbox_computed: need_bbox,
             raw_layout: prep.raw_layout.clone(),
             decoded_layout: prep.decoded_layout.clone(),
@@ -303,9 +334,10 @@ impl<'a> PreparedLayout<'a> {
     ) -> Result<Self, crate::CadError> {
         crate::ensure_domain_hooks_registered();
         let layer_states = build_layer_states(doc);
-        let (raw_layout, br_h, ents, _layouts) =
+        let (raw_layout, block_record_handle, ents, _layouts) =
             resolve_active_layout(doc, layout_arg, &layer_states)?;
-        Self::prepare_render_block(doc, path, (raw_layout, br_h, ents), layer_states, frame)
+        let block = LayoutBlock { raw_layout, block_record_handle, ents };
+        Self::prepare_render_block(doc, path, block, layer_states, frame)
     }
 
     /// Prepare an explicitly chosen layout block (used by multi-layout `pdf --layout all`).
@@ -326,7 +358,7 @@ impl<'a> PreparedLayout<'a> {
         need_bbox: bool,
     ) -> Result<Self, String> {
         Self::prepare_render_block(
-            doc, path, (raw_layout, block_record_handle, ents), layer_states,
+            doc, path, LayoutBlock { raw_layout, block_record_handle, ents }, layer_states,
             RenderFrame { auto_rotate, need_bbox, shx_dir: None },
         ).map_err(String::from)
     }
@@ -334,10 +366,12 @@ impl<'a> PreparedLayout<'a> {
     pub(crate) fn prepare_render_block(
         doc: &'a CadDocument,
         path: &Path,
-        (raw_layout, block_record_handle, ents): (String, Handle, Vec<&'a EntityType>),
+        block: LayoutBlock<'a>,
         layer_states: HashMap<String, LayerState>,
-        RenderFrame { auto_rotate, need_bbox, shx_dir }: RenderFrame<'_>,
+        frame: RenderFrame<'_>,
     ) -> Result<Self, crate::CadError> {
+        let LayoutBlock { raw_layout, block_record_handle, ents } = block;
+        let RenderFrame { auto_rotate, need_bbox, .. } = frame;
         let sort_index = SortOrderIndex::build(doc);
         let ucs_deg = if auto_rotate {
             detect_ucs_deg(doc, &raw_layout, &ents, &layer_states)
@@ -348,14 +382,13 @@ impl<'a> PreparedLayout<'a> {
         let do_rot = ucs_deg.abs() > 1.0;
         let rad = -ucs_deg.to_radians();
         let (cos_a, sin_a) = (rad.cos(), rad.sin());
+        let rot = Rotation2D { do_rot, cos_a, sin_a };
         let xclip_index = crate::scene_ir::build_xclip_index(doc);
         let resolved_xrefs = layout_xrefs(doc, path)?;
         let underlay_pages = underlay::load_pages(doc, path, &layer_states, &resolved_xrefs);
         let local = underlay::LocalBounds::new(&underlay_pages, doc, path);
         let shown = |e: &EntityType| local.of(e);
-        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc_with_shx_dir(
-            doc, Some(path), shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
-        );
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc_with_shx_dir(doc, Some(path), frame.shx_path());
         let blk_bboxes = crate::geometry_core::compute_block_bboxes_with_decode(
             doc, &layer_states, Some(&xclip_index), Some(&shown), &decode_ctx,
         );
@@ -379,6 +412,17 @@ impl<'a> PreparedLayout<'a> {
         let anno_scale = cad_enablers::document_annotation_scale(doc).name;
         let off = OffInsertFrame::new(doc, &layer_states, Some(&xclip_index), (cos_a, sin_a, do_rot))
             .with_decode(&decode_ctx);
+        let scan = VisibleBoxScan {
+            doc,
+            path,
+            layer_states: &layer_states,
+            xclip_index: &xclip_index,
+            blk_bboxes: &blk_bboxes,
+            decode: &decode_ctx,
+            underlay_pages: &underlay_pages,
+            xref_boxes: &prepared_xref_boxes,
+            rot,
+        };
         for &e in &ordered_ents {
             if !entity_is_visible(e, &layer_states) {
                 // Kernel rule: an OFF (unfrozen) INSERT still draws its visible-layer members.
@@ -398,57 +442,7 @@ impl<'a> PreparedLayout<'a> {
                 _ => {}
             }
             if need_bbox {
-                if let Some(ins) = cad_kernel::as_insert(e) {
-                    if prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
-                        let rot = Rotation2D { do_rot, cos_a, sin_a };
-                        if let Some(att_bb) = xref_insert_attrib_only_bbox(
-                            doc,
-                            ins,
-                            &layer_states,
-                            &xclip_index,
-                            &anno,
-                            rot,
-                            &decode_ctx,
-                        ) {
-                            boxes.push(att_bb);
-                            box_is_text.push(false);
-                        }
-                        let mut xboxes = Vec::new();
-                        collect_prepared_xref_insert_boxes(
-                            &XrefBoxWalk {
-                                parent_doc: doc,
-                                parent_xclip_index: Some(&xclip_index),
-                                xref_map: &prepared_xref_boxes,
-                                rot,
-                            },
-                            ins,
-                            anno.embedded(),
-                            &[],
-                            0,
-                            &mut xboxes,
-                        );
-                        if !xboxes.is_empty() {
-                            box_is_text.resize(box_is_text.len() + xboxes.len(), false);
-                            boxes.extend(xboxes);
-                        }
-                        continue;
-                    }
-                }
-                let page_box = underlay::shown_bounds(&underlay_pages, doc, e, path, |x, y| {
-                    let (x, y) = anno.apply(x, y);
-                    if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
-                });
-                let view = crate::geometry_core::BboxViewCtx { doc, blk_bboxes: &blk_bboxes, layer_states: &layer_states, xclip_index: &xclip_index };
-                let eb_opt = match page_box {
-                    Some(b) => Some(b),
-                    None => crate::geometry_core::annotated_entity_bbox_with_decode(
-                        &view, e, &anno, (cos_a, sin_a, do_rot), Some(&decode_ctx),
-                    )?,
-                };
-                if let Some(eb) = eb_opt {
-                    boxes.push(eb);
-                    box_is_text.push(is_text_like_entity(e));
-                }
+                scan.push_visible(e, &anno, &mut boxes, &mut box_is_text)?;
             }
         }
 
@@ -463,7 +457,7 @@ impl<'a> PreparedLayout<'a> {
                         xclip_index: &xclip_index,
                         blk_bboxes: &blk_bboxes,
                         xref_names_lower: &xref_names_lower,
-                        rot: Rotation2D { do_rot, cos_a, sin_a },
+                        rot,
                         shown: Some(&shown),
                         decode: &decode_ctx,
                     },
@@ -681,6 +675,79 @@ struct XrefBoxWalk<'a, 'b> {
     parent_xclip_index: Option<&'a crate::scene_ir::XClipIndex>,
     xref_map: &'a HashMap<String, PreparedXrefBboxNode<'b>>,
     rot: Rotation2D,
+}
+
+/// What a prepared layout measures each visible top-level entity with when it frames the sheet.
+#[derive(Clone, Copy)]
+struct VisibleBoxScan<'a, 'b> {
+    doc: &'a CadDocument,
+    path: &'a Path,
+    layer_states: &'a HashMap<String, LayerState>,
+    xclip_index: &'a crate::scene_ir::XClipIndex,
+    blk_bboxes: &'a HashMap<String, (f64, f64, f64, f64)>,
+    /// The render's own text context, so framing and painting measure SHX text alike.
+    decode: &'a crate::decode_ctx::DocDecodeCtx,
+    underlay_pages: &'a UnderlayPages,
+    xref_boxes: &'a HashMap<String, PreparedXrefBboxNode<'b>>,
+    rot: Rotation2D,
+}
+
+impl VisibleBoxScan<'_, '_> {
+    /// Push the framing boxes of one visible entity placed by its annotation context `anno`.
+    fn push_visible(
+        &self,
+        e: &EntityType,
+        anno: &SceneMat2D,
+        boxes: &mut Vec<(f64, f64, f64, f64)>,
+        box_is_text: &mut Vec<bool>,
+    ) -> Result<(), crate::CadError> {
+        let Rotation2D { do_rot, cos_a, sin_a } = self.rot;
+        if let Some(ins) = cad_kernel::as_insert(e) {
+            if self.xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
+                let attribs = xref_insert_attrib_only_bbox(
+                    self.doc, ins, self.layer_states, self.xclip_index, anno, self.rot, self.decode,
+                );
+                if let Some(att_bb) = attribs {
+                    boxes.push(att_bb);
+                    box_is_text.push(false);
+                }
+                let walk = XrefBoxWalk {
+                    parent_doc: self.doc,
+                    parent_xclip_index: Some(self.xclip_index),
+                    xref_map: self.xref_boxes,
+                    rot: self.rot,
+                };
+                let mut xboxes = Vec::new();
+                collect_prepared_xref_insert_boxes(&walk, ins, anno.embedded(), &[], 0, &mut xboxes);
+                box_is_text.resize(box_is_text.len() + xboxes.len(), false);
+                boxes.extend(xboxes);
+                return Ok(());
+            }
+        }
+        let page_box = underlay::shown_bounds(self.underlay_pages, self.doc, e, self.path, |x, y| {
+            let (x, y) = anno.apply(x, y);
+            if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
+        });
+        let eb_opt = match page_box {
+            Some(b) => Some(b),
+            None => {
+                let view = crate::geometry_core::BboxViewCtx {
+                    doc: self.doc,
+                    blk_bboxes: self.blk_bboxes,
+                    layer_states: self.layer_states,
+                    xclip_index: self.xclip_index,
+                };
+                crate::geometry_core::annotated_entity_bbox_with_decode(
+                    &view, e, anno, (cos_a, sin_a, do_rot), Some(self.decode),
+                )?
+            }
+        };
+        if let Some(eb) = eb_opt {
+            boxes.push(eb);
+            box_is_text.push(is_text_like_entity(e));
+        }
+        Ok(())
+    }
 }
 
 fn expand_sparse_inserts_into_boxes(
@@ -8957,6 +9024,34 @@ mod tests {
             ))),
             "block containing a nested POINT must not be marked subpixel_safe"
         );
+    }
+
+    #[test]
+    fn prepared_cache_keys_on_the_render_shx_dir() {
+        let mut doc = CadDocument::new();
+        let line = acadrust::entities::Line::from_coords(0.0, 0.0, 0.0, 10.0, 5.0, 0.0);
+        doc.add_entity(EntityType::Line(line)).unwrap();
+        let doc = Arc::new(doc);
+        let path = Path::new("prepared_cache_shx_key.dxf");
+        let prepare = |shx_dir: Option<&str>| {
+            let frame = RenderFrame { auto_rotate: false, need_bbox: true, shx_dir };
+            PreparedLayout::prepare_render_cached(&doc, path, "Model", frame).expect("prepare")
+        };
+        let fonts = prepare(Some("shx_key_fonts"));
+        // A zoom or crop with the same directory reuses the entry, however the path is spelled.
+        assert!(Arc::ptr_eq(&fonts.spatial_cache, &prepare(Some("shx_key_fonts")).spatial_cache));
+        assert!(Arc::ptr_eq(&fonts.spatial_cache, &prepare(Some("shx_key_fonts/")).spatial_cache));
+        // Another directory, or none, measures text with other fonts and gets its own entry.
+        let other = prepare(Some("shx_key_other"));
+        assert!(!Arc::ptr_eq(&fonts.spatial_cache, &other.spatial_cache));
+        let plain = prepare(None);
+        assert!(!Arc::ptr_eq(&fonts.spatial_cache, &plain.spatial_cache));
+        // A blank directory is no directory, as in the text context it builds.
+        assert!(Arc::ptr_eq(&plain.spatial_cache, &prepare(Some("  ")).spatial_cache));
+        assert!(Arc::ptr_eq(
+            &plain.spatial_cache,
+            &PreparedLayout::prepare_cached(&doc, path, "Model", false, true).unwrap().spatial_cache,
+        ));
     }
 
     #[test]
