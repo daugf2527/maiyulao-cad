@@ -919,6 +919,7 @@ struct InspectOverlayCtx<'a> {
     prepared_xref_boxes: &'a HashMap<String, PreparedXrefBboxNode<'a>>,
     anno_scale: &'a str,
     rot: Rotation2D,
+    decode: &'a crate::decode_ctx::DocDecodeCtx,
 }
 
 fn adjust_inspect_xref_and_underlay_boxes<'a>(
@@ -956,7 +957,7 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
         };
         if ctx.prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
             let view = crate::geometry_core::BboxViewCtx { doc: ctx.doc, blk_bboxes: ctx.eff_blk_bboxes, layer_states: ctx.layer_states, xclip_index: ctx.xclip_index };
-            if let Ok(Some(eb)) = crate::geometry_core::annotated_entity_bbox(&view, e, &anno, (ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot)) {
+            if let Ok(Some(eb)) = crate::geometry_core::annotated_entity_bbox_with_decode(&view, e, &anno, (ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot), Some(ctx.decode)) {
                 if let Some(pos) = boxes.iter().position(|&b| {
                     (b.0 - eb.0).abs() < 1e-9
                         && (b.1 - eb.1).abs() < 1e-9
@@ -997,8 +998,8 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
             let old_view = crate::geometry_core::BboxViewCtx { doc: ctx.doc, blk_bboxes: ctx.blk_bboxes, layer_states: ctx.layer_states, xclip_index: ctx.xclip_index };
             let new_view = crate::geometry_core::BboxViewCtx { doc: ctx.doc, blk_bboxes: ctx.eff_blk_bboxes, layer_states: ctx.layer_states, xclip_index: ctx.xclip_index };
             if let (Ok(Some(old_eb)), Ok(Some(new_eb))) = (
-                crate::geometry_core::annotated_entity_bbox(&old_view, e, &anno, (ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot)),
-                crate::geometry_core::annotated_entity_bbox(&new_view, e, &anno, (ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot)),
+                crate::geometry_core::annotated_entity_bbox_with_decode(&old_view, e, &anno, (ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot), Some(ctx.decode)),
+                crate::geometry_core::annotated_entity_bbox_with_decode(&new_view, e, &anno, (ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot), Some(ctx.decode)),
             ) {
                 if old_eb != new_eb {
                     boxes.push(new_eb);
@@ -1012,10 +1013,14 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
 
 /// Fast smart-bbox finalizer for `inspect_doc_rs` reusing already-collected entity `boxes`
 /// without allocating `SortOrderIndex` or duplicating `ordered_ents`.
+///
+/// `decode` is the inspect's own text context, so text inside recomputed blocks is measured with
+/// the same fonts that [`PreparedLayout::prepare`] frames the render with.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     doc: &'a CadDocument,
     path: &Path,
+    decode: &crate::decode_ctx::DocDecodeCtx,
     raw_layout: &str,
     ents: &[&'a EntityType],
     layer_states: &HashMap<String, LayerState>,
@@ -1034,11 +1039,12 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     let shown = |e: &EntityType| local.of(e);
     let owned_blk_bboxes;
     let eff_blk_bboxes = if !underlay_pages.is_empty() {
-        owned_blk_bboxes = compute_block_bboxes_with_shown(
+        owned_blk_bboxes = crate::geometry_core::compute_block_bboxes_with_decode(
             doc,
             layer_states,
             Some(xclip_index),
             Some(&shown),
+            decode,
         );
         &owned_blk_bboxes
     } else {
@@ -1070,6 +1076,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
                 prepared_xref_boxes: &prepared_xref_boxes,
                 anno_scale: &anno_scale,
                 rot,
+                decode,
             },
             ents,
             is_ps,
@@ -1089,7 +1096,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
                 blk_bboxes: eff_blk_bboxes,
                 xref_names_lower: &xref_names_lower,
                 rot,
-                decode: &crate::decode_ctx::DocDecodeCtx::from_doc(doc, None),
+                decode,
                 shown: (!underlay_pages.is_empty()).then_some(&shown),
             },
             ents,

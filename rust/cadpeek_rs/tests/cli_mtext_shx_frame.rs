@@ -55,6 +55,10 @@ fn drawing(path: &Path, value: &str, width: f64, in_block: bool) {
 }
 
 fn frame(path: &Path, fonts: Option<&Path>, format: &str) -> [f64; 4] {
+    window(path, fonts, format, None)
+}
+
+fn window(path: &Path, fonts: Option<&Path>, format: &str, norm: Option<&str>) -> [f64; 4] {
     let output = path.with_extension(format);
     let mut cmd = hermetic_cmd();
     cmd.arg("render")
@@ -64,6 +68,9 @@ fn frame(path: &Path, fonts: Option<&Path>, format: &str) -> [f64; 4] {
         .arg(&output);
     if let Some(dir) = fonts {
         cmd.arg("--shx-dir").arg(support::path_str(dir));
+    }
+    if let Some(norm) = norm {
+        cmd.args(["--norm", norm]);
     }
     let result = cmd.output().unwrap();
     assert!(result.status.success(), "{result:?}");
@@ -151,4 +158,68 @@ fn block_text_uses_drawing_and_explicit_font_directories_consistently() {
         (explicit[0] - 100.).abs() < 1e-6 && (explicit[2] - 142.12).abs() < 1e-6,
         "{explicit:?}"
     );
+}
+
+fn inspected(path: &Path) -> [f64; 4] {
+    let result = hermetic_cmd()
+        .arg("inspect")
+        .arg(path)
+        .args(["--layout", "Model", "--json"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let bbox = &report["inspect"]["bbox"];
+    ["xmin", "ymin", "xmax", "ymax"].map(|k| bbox[k].as_f64().unwrap_or_else(|| panic!("{report}")))
+}
+
+// inspect.bbox and render.bbox are the same sheet (cli_bbox_conservation.rs), also when the
+// drawing brings its own SHX: top-level MTEXT, and a sparse sheet whose INSERT is expanded.
+#[test]
+fn inspect_measures_bundled_shx_like_render() {
+    for in_block in [false, true] {
+        let dir = hermetic_tempdir();
+        let path = dir.path().join("bundled.dxf");
+        drawing(&path, "AAAAAA", 0., in_block);
+        std::fs::write(dir.path().join("sheet1327.shx"), wide_font()).unwrap();
+        let rendered = frame(&path, None, "svg");
+        assert!(
+            (rendered[2] - rendered[0] - 42.12).abs() < 1e-6,
+            "in_block={in_block}: {rendered:?}"
+        );
+        let measured = inspected(&path);
+        for (a, b) in measured.into_iter().zip(rendered) {
+            assert!(
+                (a - b).abs() < 1e-6,
+                "in_block={in_block}: inspect {measured:?} vs render {rendered:?}"
+            );
+        }
+    }
+}
+
+// `--norm` is a fraction of the sheet that is painted, so it is framed with `--shx-dir` too.
+#[test]
+fn norm_window_is_taken_from_the_sheet_framed_with_explicit_shx() {
+    let dir = hermetic_tempdir();
+    let fonts = hermetic_tempdir();
+    let path = dir.path().join("norm.dxf");
+    drawing(&path, "AAAAAA", 0., false);
+    std::fs::write(fonts.path().join("sheet1327.shx"), wide_font()).unwrap();
+    for format in ["png", "svg", "pdf"] {
+        let sheet = frame(&path, Some(fonts.path()), format);
+        assert!((sheet[2] - sheet[0] - 42.12).abs() < 1e-6, "{format}: {sheet:?}");
+        let whole = window(&path, Some(fonts.path()), format, Some("0,0,1,1"));
+        let center = |b: [f64; 4]| ((b[0] + b[2]) / 2., (b[1] + b[3]) / 2.);
+        let (cx, cy) = center(whole);
+        let (sx, sy) = center(sheet);
+        // Bounds are reported to two decimals.
+        assert!((cx - sx).abs() < 0.01 && (cy - sy).abs() < 0.01, "{format}: {whole:?} vs {sheet:?}");
+        assert!(
+            whole[0] <= sheet[0] && whole[2] >= sheet[2],
+            "{format}: {whole:?} must cover {sheet:?}"
+        );
+        // The left half ends at the middle of the painted sheet.
+        let left = window(&path, Some(fonts.path()), format, Some("0,0,0.5,1"));
+        assert!((left[2] - sx).abs() < 0.01, "{format}: {left:?} vs {sheet:?}");
+    }
 }

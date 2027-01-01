@@ -2711,15 +2711,11 @@ pub(crate) fn export_pdf_frame_crops(
     let layer_states = build_layer_states(&doc);
     let (raw_layout, br_h, ents, _summaries) =
         resolve_active_layout(&doc, opts.layout_arg, &layer_states)?;
-    let prepared = PreparedLayout::prepare_for_block(
-        &doc,
-        path,
-        raw_layout,
-        br_h,
-        ents,
-        layer_states,
-        opts.auto_rotate,
-        false,
+    let prepared = PreparedLayout::prepare_render_block(
+        &doc, path, (raw_layout, br_h, ents), layer_states,
+        crate::rich_ir::normalize::RenderFrame {
+            auto_rotate: opts.auto_rotate, need_bbox: false, shx_dir: opts.shx_dir,
+        },
     )?;
     probe.project_layout(&prepared.raw_layout);
     let theme = parse_theme(opts.theme_str);

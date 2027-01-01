@@ -701,6 +701,7 @@ fn inspect_with_rows_inner(
     let bbox_details = rich_ir::normalize::compute_smart_bbox_details_for_inspect(
         doc,
         path,
+        &ctx.decode_ctx,
         &raw_layout,
         &ents,
         &ctx.layer_states,
