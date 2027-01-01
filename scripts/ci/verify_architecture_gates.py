@@ -597,9 +597,16 @@ def _direct_dependencies(
 
 
 def _workspace_root(rel: str, manifests: dict[str, dict]) -> str:
-    """Resolve the manifest `workspace = true` inherits from, the way Cargo does."""
+    """Resolve the manifest `workspace = true` inherits from, the way Cargo does.
+
+    Raises ValueError when an explicit `package.workspace` does not name a workspace root
+    scanned in this repository (absolute, escaping, missing, or not a `[workspace]`), so the
+    caller fails closed instead of reading inherited aliases as literal crate names.
+    """
     package = manifests[rel].get("package")
     explicit = package.get("workspace") if isinstance(package, dict) else None
+    if explicit is not None and not isinstance(explicit, str):
+        raise ValueError("`package.workspace` must be a path string")
     if isinstance(explicit, str):
         directory = posixpath.dirname(rel)
         candidate = posixpath.normpath(posixpath.join(directory, explicit, "Cargo.toml"))
@@ -607,6 +614,14 @@ def _workspace_root(rel: str, manifests: dict[str, dict]) -> str:
         # path, then resolve Windows separators independently of the CI runner.
         if candidate not in manifests and "\\" in explicit:
             candidate = posixpath.normpath(posixpath.join(directory, explicit.replace("\\", "/"), "Cargo.toml"))
+        # Absolute (`/abs`, `C:\...` joined as `member/C:/...`), out-of-repo (`../`) or
+        # non-existent targets never match a scanned key; a manifest without `[workspace]`
+        # is rejected by Cargo. All of them leave the inherited aliases unresolvable.
+        if not isinstance(manifests.get(candidate, {}).get("workspace"), dict):
+            raise ValueError(
+                f"`package.workspace = {explicit!r}` does not resolve to a `[workspace]` manifest "
+                "in this repository; point it at the workspace root with a relative path"
+            )
         return candidate
     directory = posixpath.dirname(rel)
     while True:
@@ -647,7 +662,14 @@ def check_shadow_parser_dependencies(repo_root: Path = REPO) -> list[str]:
     for rel, manifest in manifests.items():
         allowed = _PARSER_CONSUMERS.get(rel, frozenset())
         # A workspace entry is a shared definition, not a dependency until a member opts in.
-        workspace = manifests.get(_workspace_root(rel, manifests), {}).get("workspace", {})
+        try:
+            root = _workspace_root(rel, manifests)
+        except ValueError as exc:
+            # Fail closed: an unresolvable workspace would let a renamed parser through under
+            # its alias. Still scan the manifest's own (non-inherited) declarations below.
+            errors.append(f"{tag} {rel}: {exc}")
+            root = None
+        workspace = manifests.get(root, {}).get("workspace", {}) if root is not None else {}
         workspace_deps = workspace.get("dependencies", {}) if isinstance(workspace, dict) else {}
         if not isinstance(workspace_deps, dict):
             workspace_deps = {}

@@ -226,6 +226,48 @@ hayro.workspace = true
                     self.assertIn("tools/ws/member/Cargo.toml [dependencies.reader]", errors[0])
                     self.assertIn("`lopdf`", errors[0])
 
+    def test_unresolvable_explicit_workspace_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "tools/ws/Cargo.toml", """
+[workspace]
+members = ["member"]
+[workspace.dependencies]
+reader = { package = "lopdf", version = "0.48" }
+""")
+            # A sibling crate that exists but is not a workspace root.
+            _write(root, "tools/ws/plain/Cargo.toml", """
+[package]
+name = "plain"
+version = "0.1.0"
+""")
+            for workspace in (
+                "'/abs/tools/ws'",        # absolute POSIX path
+                "'C:\\repo\\tools\\ws'",  # absolute Windows path
+                "'../missing'",           # path that does not exist
+                "'../../../..'",          # escapes the repository
+                "'../plain'",             # manifest without [workspace]
+                "true",                   # not a path string
+            ):
+                with self.subTest(workspace=workspace):
+                    _write(root, "tools/ws/member/Cargo.toml", f"""
+[package]
+name = "member"
+version = "0.1.0"
+workspace = {workspace}
+[dependencies]
+reader.workspace = true
+hayro-direct = {{ package = "hayro", version = "1" }}
+""")
+                    errors = vag.check_shadow_parser_dependencies(root)
+                    self.assertEqual(len(errors), 2, errors)
+                    self.assertTrue(any(
+                        e.startswith("[P2-SHADOW-PARSER-FULL] tools/ws/member/Cargo.toml:")
+                        and "package.workspace" in e for e in errors), errors)
+                    # Own declarations are still scanned after the workspace error.
+                    self.assertTrue(any("dependencies.hayro-direct" in e and "`hayro`" in e
+                                        for e in errors), errors)
+
     def test_main_manifest_is_scanned_against_its_declared_parsers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
