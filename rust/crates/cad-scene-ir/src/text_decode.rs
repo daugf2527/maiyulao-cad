@@ -357,41 +357,41 @@ pub fn block_name_filter_matches(effective: &str, raw: &str, pat_lower: &str) ->
 }
 
 /// Resolve an `INSERT`'s effective block definition name, recovering the parent
-/// dynamic block name for anonymous `*U...` instances via `AcDbBlockRepBTag` /
-/// `dynamic_definition_for_insert` / `dynamic_block_definition`.
+/// dynamic block name for anonymous `*U...` instances via the single canonical-handle
+/// resolver shared with the dynamic-block enablers (`#1614`): native
+/// `dynamic_definition_for_insert`, the INSERT extension dictionary's
+/// `DynamicBlockData::Representation`, and the INSERT's own `AcDbBlockRepBTag` XData.
 pub fn resolve_effective_block_name_rs(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
 ) -> (String, bool) {
-    let find_name_by_handle = |h: Handle| -> Option<String> {
+    // A recovered parent is a named record: a handle naming an anonymous record (its own
+    // `*U...`/`*B...` variant, or another one) has not recovered a parent.
+    let find_parent_name_by_handle = |h: Handle| -> Option<String> {
         doc.block_records
             .iter()
             .find(|br| br.handle == h)
+            .filter(|br| !br.is_anonymous())
             .map(|br| br.name.clone())
             .filter(|n| !n.trim().is_empty())
     };
-    // acadrust also returns the referenced definition for ordinary static inserts.
-    if let Some(def_h) = doc.dynamic_definition_for_insert(ins.common.handle)
-        .filter(|h| cad_kernel::resolve_insert_block(doc, ins).is_some_and(|br| br.handle != *h))
-    {
-        if let Some(name) = find_name_by_handle(def_h) {
-            return (name, true);
-        }
-    }
-    if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
-        if let Some(def_h) = cad_kernel::expander::resolve_dynamic_block_definition(doc, br.handle)
-        {
-            if let Some(name) = find_name_by_handle(def_h) {
+    let raw_br = cad_kernel::resolve_insert_block(doc, ins);
+    let raw_is_dyn = raw_br.is_some_and(|br| doc.is_dynamic_block(br.handle));
+    // An anonymous `*U...` name marks an unresolved dynamic instance (or one whose parent
+    // was recovered) even when its block record cannot be found by name.
+    let raw_is_anon = cad_kernel::is_anonymous_block_name(&ins.block_name);
+    if let Some(def_h) = cad_kernel::expander::resolve_canonical_definition_handle(doc, ins) {
+        // Compare handles, not names: the block-record name index is case-insensitive, so a
+        // static INSERT spelled `door` resolves to its own `DOOR` record without any parent.
+        let recovered = raw_br.map(|br| br.handle) != Some(def_h);
+        if recovered || raw_is_dyn || doc.is_dynamic_block(def_h) {
+            if let Some(name) = find_parent_name_by_handle(def_h) {
                 return (name, true);
             }
         }
-        if doc.is_dynamic_block(br.handle)
-            || (br.is_anonymous() && ins.block_name.starts_with("*U"))
-        {
-            return (ins.block_name.clone(), true);
-        }
     }
-    let is_anon_dyn = ins.block_name.starts_with("*U");
+    // Unresolved (or statically inserted): keep the raw name and the dynamic flag it had.
+    let is_anon_dyn = raw_is_dyn || raw_is_anon;
     (ins.block_name.clone(), is_anon_dyn)
 }
 

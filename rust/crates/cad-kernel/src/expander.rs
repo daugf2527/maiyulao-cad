@@ -13,8 +13,10 @@
 use crate::mat2d::KernelMat2D;
 use crate::transform::Mat4;
 use acadrust::entities::{EntityType, Insert};
+use acadrust::objects::{DynamicBlockData, DynamicBlockObject, ObjectType};
 use acadrust::tables::BlockRecord;
 use acadrust::types::Vector3;
+use acadrust::xdata::XDataValue;
 use acadrust::CadDocument;
 use std::collections::{HashMap, HashSet};
 
@@ -210,6 +212,16 @@ pub fn resolve_block_record<'a>(doc: &'a CadDocument, block_name: &str) -> Optio
     doc.block_records.get(block_name)
 }
 
+/// Whether `name` is an anonymous dynamic-block instance name (`*U...`). DWG/DXF block names
+/// are case-insensitive, so `*u1` and `*U1` name the same record; this is the single prefix
+/// test shared by scene IR and the dynamic-block enablers (#1614).
+#[inline]
+pub fn is_anonymous_block_name(name: &str) -> bool {
+    name.as_bytes()
+        .get(..2)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"*U"))
+}
+
 /// Canonical block-record lookup for an `INSERT` entity.
 #[inline]
 pub fn resolve_insert_block<'a>(doc: &'a CadDocument, ins: &Insert) -> Option<&'a BlockRecord> {
@@ -241,6 +253,103 @@ pub fn resolve_dynamic_block_definition(
     } else {
         doc.is_dynamic_block(block).then_some(block)
     }
+}
+
+/// Canonical block-definition handle for an `INSERT`: the single authority used by both the
+/// scene IR name resolution and the dynamic-block enablers.
+///
+/// Recovers the parent definition of an anonymous `*U...` instance from every source
+/// `acadrust` recognises: (1) `CadDocument::dynamic_definition_for_insert` (walks
+/// `AcDbBlockRepresentationData`); (2) a `DynamicBlockData::Representation` entry inside the
+/// INSERT's own extension dictionary; (3) the INSERT's `AcDbBlockRepBTag` XData.
+///
+/// Only an INSERT of an anonymous record (or one whose record cannot be found) can have a
+/// parent other than its own record: evaluated variants are written as anonymous records,
+/// usually `*U...` but also other `*`-prefixed spellings such as `*B9` in older drawings, so
+/// the gate is the record's own anonymity ([`BlockRecord::is_anonymous`]: flag or `*` prefix),
+/// not the `*U` prefix. An INSERT of a named record is its own definition, so a representation
+/// or `AcDbBlockRepBTag` left stale on it never renames it or marks it dynamic (#1614).
+pub fn resolve_canonical_definition_handle(
+    doc: &CadDocument,
+    insert: &Insert,
+) -> Option<acadrust::Handle> {
+    if let Some(raw) = resolve_insert_block(doc, insert) {
+        if !raw.is_anonymous() {
+            return Some(raw.handle);
+        }
+    }
+    // 1. Native `CadDocument::dynamic_definition_for_insert` (walks AcDbBlockRepresentationData)
+    let native = doc.dynamic_definition_for_insert(insert.common.handle);
+    if let Some(def_h) = native {
+        if let Some(resolved) = resolve_dynamic_block_definition(doc, def_h) {
+            return Some(resolved);
+        }
+        // Check if insert's own block record differs from def_h (anonymous *U -> parent)
+        let raw_h = resolve_insert_block(doc, insert).map(|r| r.handle);
+        if raw_h != Some(def_h) {
+            return Some(def_h);
+        }
+    }
+
+    // 2. Check `DynamicBlockData::Representation` explicitly inside INSERT extension dictionary
+    if let Some(xdict) = insert
+        .common
+        .xdictionary_handle
+        .or_else(|| doc.extension_dictionary_handle(insert.common.handle))
+    {
+        if let Some(rep_block) = find_representation_block_in_tree(doc, xdict, 0) {
+            return Some(rep_block);
+        }
+    }
+
+    // 3. Native `doc.dynamic_block_definition` (since acadrust #1153, reads BOTH DWG
+    //    `eed_by_handle` and in-memory `object_xdata` `AcDbBlockRepBTag`) + INSERT XData fallback.
+    if let Some(h) = extract_block_rep_btag_handle(&insert.common.extended_data) {
+        if doc.block_records.iter().any(|r| r.handle == h) {
+            return Some(h);
+        }
+    }
+    // If step 1 reached here with a handle, it was the raw block and already missed.
+    if native.is_some() {
+        return native;
+    }
+    let raw = resolve_insert_block(doc, insert)?.handle;
+    Some(resolve_dynamic_block_definition(doc, raw).unwrap_or(raw))
+}
+
+fn find_representation_block_in_tree(
+    doc: &CadDocument,
+    dict_handle: acadrust::Handle,
+    depth: usize,
+) -> Option<acadrust::Handle> {
+    if depth > 8 {
+        return None;
+    }
+    match doc.objects.get(&dict_handle)? {
+        ObjectType::DynamicBlock(DynamicBlockObject {
+            data: DynamicBlockData::Representation(rep),
+            ..
+        }) if !rep.block.is_null() => Some(rep.block),
+        ObjectType::Dictionary(d) => d
+            .entries
+            .iter()
+            .find_map(|(_, h)| find_representation_block_in_tree(doc, *h, depth + 1)),
+        ObjectType::DictionaryWithDefault(d) => d
+            .entries
+            .iter()
+            .find_map(|(_, h)| find_representation_block_in_tree(doc, *h, depth + 1)),
+        _ => None,
+    }
+}
+
+fn extract_block_rep_btag_handle(
+    xdata: &acadrust::xdata::ExtendedData,
+) -> Option<acadrust::Handle> {
+    let record = xdata.get_record("AcDbBlockRepBTag")?;
+    record.values.iter().find_map(|v| match v {
+        XDataValue::Handle(h) if !h.is_null() => Some(*h),
+        _ => None,
+    })
 }
 
 /// Canonical block `base_point` lookup (`Vector3::ZERO` when block is missing).
@@ -2282,6 +2391,84 @@ mod tests {
         doc.objects.insert(dict.handle, ObjectType::Dictionary(dict));
         assert_eq!(doc.dynamic_block_definition(raw), Some(parent));
         assert_eq!(resolve_dynamic_block_definition(&doc, raw), Some(parent));
+    }
+
+    /// #1614: a representation or `AcDbBlockRepBTag` left stale on an INSERT of a named record
+    /// never replaces that record (whatever the INSERT's spelling), while the same tag on an
+    /// INSERT of an anonymous record (`*U...`, or another `*` spelling such as `*B9`) is its
+    /// recovered parent.
+    #[test]
+    fn canonical_definition_ignores_stale_tags_on_named_inserts() {
+        use acadrust::objects::{
+            BlockRepresentationData, Dictionary, DynamicBlockData, DynamicBlockObject, ObjectType,
+        };
+        use acadrust::tables::AppId;
+        use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+
+        let mut doc = CadDocument::new();
+        let other = add_block(&mut doc, "OTHER");
+        let named = add_block(&mut doc, "STATIC_BLK");
+        add_block(&mut doc, "*U1");
+        // Anonymous variant spelled without the `*U` prefix (the real annotation sheet places
+        // `*B8`..`*B11` variants of its dynamic `Drawing Title`): still an anonymous instance.
+        add_block(&mut doc, "*B9");
+        let mut app = AppId::new("AcDbBlockRepBTag");
+        app.handle = doc.allocate_handle();
+        doc.app_ids.add(app).unwrap();
+
+        let add_tagged = |doc: &mut CadDocument, name: &str| {
+            let mut ins = Insert::new(name, Vector3::ZERO);
+            ins.common.extended_data.add_record(ExtendedDataRecord {
+                application_name: "AcDbBlockRepBTag".into(),
+                values: vec![XDataValue::Handle(other)],
+            });
+            doc.add_entity(insert_entity(ins)).unwrap()
+        };
+        let add_represented = |doc: &mut CadDocument, name: &str| {
+            let xdict_h = doc.allocate_handle();
+            let rep_h = doc.allocate_handle();
+            let mut ins = Insert::new(name, Vector3::ZERO);
+            ins.common.xdictionary_handle = Some(xdict_h);
+            let ins_h = doc.add_entity(insert_entity(ins)).unwrap();
+            let mut xdict = Dictionary::new();
+            xdict.handle = xdict_h;
+            xdict.owner = ins_h;
+            xdict.add_entry("AcDbBlockRepresentation", rep_h);
+            doc.objects.insert(xdict_h, ObjectType::Dictionary(xdict));
+            doc.objects.insert(
+                rep_h,
+                ObjectType::DynamicBlock(DynamicBlockObject {
+                    handle: rep_h,
+                    owner: xdict_h,
+                    data: DynamicBlockData::Representation(BlockRepresentationData {
+                        flags: 0,
+                        block: other,
+                    }),
+                    ..Default::default()
+                }),
+            );
+            ins_h
+        };
+        let cases = [
+            ("STATIC_BLK", add_tagged(&mut doc, "STATIC_BLK"), named),
+            ("static_blk", add_tagged(&mut doc, "static_blk"), named),
+            ("STATIC_BLK rep", add_represented(&mut doc, "STATIC_BLK"), named),
+            ("*U1", add_tagged(&mut doc, "*U1"), other),
+            ("*u1", add_tagged(&mut doc, "*u1"), other),
+            ("*U1 rep", add_represented(&mut doc, "*U1"), other),
+            ("*B9", add_tagged(&mut doc, "*B9"), other),
+            ("*B9 rep", add_represented(&mut doc, "*B9"), other),
+        ];
+        for (label, ins_h, expected) in cases {
+            let Some(EntityType::Insert(ins)) = doc.get_entity(ins_h) else {
+                panic!("{label}: insert missing");
+            };
+            assert_eq!(
+                resolve_canonical_definition_handle(&doc, ins),
+                Some(expected),
+                "{label}"
+            );
+        }
     }
 
     #[test]
