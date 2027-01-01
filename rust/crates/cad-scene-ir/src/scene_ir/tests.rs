@@ -4445,13 +4445,96 @@ fn invalid_coords_are_not_double_reported_as_skipped_scene_inputs() {
     );
 }
 
+/// Resolve every instance placed as `raw` to `name`, the way a dynamic block representation
+/// (`*U..`) resolves to its own block name. Everything else on the shared definition is carried
+/// over unchanged, in particular the INSERT's full ATTRIB list (`attrib_entries`, #1360).
+fn resolve_dynamic_block_name(scene: &mut NormalizedScene, raw: &str, name: &str) {
+    for row in &mut scene.block_instances {
+        if row.raw_block_name == raw {
+            let d = std::sync::Arc::clone(&row.definition);
+            row.definition = std::sync::Arc::new(InsertFields {
+                handle: d.handle,
+                handle_hex: d.handle_hex.clone(),
+                block_name: name.into(),
+                canonical_block: Some(name.into()),
+                raw_block_name: d.raw_block_name.clone(),
+                is_dynamic_block: true,
+                layer: d.layer.clone(),
+                space: d.space.clone(),
+                attrib_entries: std::sync::Arc::clone(&d.attrib_entries),
+            });
+        }
+    }
+}
+
+/// #1325 x #1360: a dynamic block matched through its resolved name by entity `--block` keeps
+/// every repeated ATTRIB on its instance row (positive), while a sibling dynamic block with
+/// distinct tags neither matches that name nor grows `attrib_entries` (negative).
+#[test]
+fn dynamic_block_filter_keeps_repeated_attrib_entries_and_rejects_other_blocks() {
+    let repeated = [("TAG", "D-01"), ("TAG", "D-02")];
+    let distinct = [("TAG", "W-01"), ("REV", "A")];
+    let mut doc = CadDocument::new();
+    insert_with_attribs(&mut doc, "*U9", &repeated);
+    insert_with_attribs(&mut doc, "*U8", &distinct);
+    let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert_eq!(scene.block_instances.len(), 2);
+    resolve_dynamic_block_name(&mut scene, "*U9", "Door");
+    resolve_dynamic_block_name(&mut scene, "*U8", "Window");
+
+    let lines = ["LINE".to_string()];
+    let entity_rows = |pattern: &str| {
+        let filter = SceneQueryFilter {
+            etypes: &lines,
+            block_name: Some(pattern),
+            ..SceneQueryFilter::default()
+        };
+        let page = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+        let paths: Vec<Vec<String>> =
+            page.entities.iter().map(|row| row.entity.block_path.to_vec()).collect();
+        (page.total, paths)
+    };
+    // Positive: the resolved name, its case fold, its glob and the raw `*U9` reach only the
+    // LINE inside the `*U9` placement.
+    for pattern in ["Door", "DOOR", "Do?r", "D*", "*U9"] {
+        let (total, paths) = entity_rows(pattern);
+        assert_eq!(total, 1, "{pattern}");
+        assert!(paths.iter().all(|p| p.iter().any(|b| b == "*U9")), "{pattern}: {paths:?}");
+    }
+    // Negative: no substring widening, no cross-match onto the sibling, nothing for empty.
+    for pattern in ["Doo", "oor", "Doors", "*U", "", "*U10"] {
+        assert_eq!(entity_rows(pattern).0, 0, "{pattern}");
+    }
+
+    let door = list_block_instances_in_scene(&scene, Some("Door"), None, None, 0);
+    assert_eq!(door.instances.len(), 1);
+    assert!(door.degraded_reasons.iter().any(|r| r == "duplicate_attrib_tags(1)"), "{:?}", door.degraded_reasons);
+    let wire = serde_json::to_value(&door).unwrap();
+    let inst = &wire["instances"][0];
+    assert_eq!(inst["block_name"], "Door");
+    assert_eq!(inst["is_dynamic_block"], true);
+    let values: Vec<_> = inst["attrib_entries"]
+        .as_array()
+        .expect("resolved dynamic block keeps attrib_entries")
+        .iter()
+        .map(|e| e["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(values, ["D-01", "D-02"]);
+
+    let window = list_block_instances_in_scene(&scene, Some("Window"), None, None, 0);
+    assert_eq!(window.instances.len(), 1);
+    assert!(!window.degraded_reasons.iter().any(|r| r.starts_with("duplicate_attrib_tags")));
+    let wire = serde_json::to_value(&window).unwrap();
+    assert!(wire["instances"][0].get("attrib_entries").is_none());
+    assert_eq!(wire["instances"][0]["attribs"], serde_json::json!({"TAG": "W-01", "REV": "A"}));
+}
+
 /// Issue #1325: entity-mode `--block` resolves dynamic block names via `BlockInstanceRow`
 /// placements (including nested children) with exact Unicode case-insensitive matching by default
 /// (literal anonymous names like `*U7` stay exact when present) and explicit `*`/`?` globbing;
 /// empty patterns match nothing. Instance mode (`--instances`) preserves substring matching.
 #[test]
 fn entity_block_filter_matches_dynamic_names_without_silent_substring_widening() {
-    use std::sync::Arc as Shared;
     let mut doc = CadDocument::new();
     let mut owners = Vec::new();
     for name in ["*U7", "CHAIR", "Window2", "Window_Frame", "tür", "MY_U7"] {
@@ -4495,23 +4578,7 @@ fn entity_block_filter_matches_dynamic_names_without_silent_substring_widening()
     let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
     // 2 `*U7`, 2 nested `CHAIR`, 1 top-level `CHAIR`, `Window2`, `Window_Frame`, `tür`, `MY_U7`.
     assert_eq!(scene.block_instances.len(), 9);
-    // Resolve `*U7` the way a dynamic block representation resolves to its own block name.
-    for row in &mut scene.block_instances {
-        if row.raw_block_name == "*U7" {
-            let d = Shared::clone(&row.definition);
-            row.definition = Shared::new(InsertFields {
-                handle: d.handle,
-                handle_hex: d.handle_hex.clone(),
-                block_name: "Window".into(),
-                canonical_block: Some("Window".into()),
-                raw_block_name: d.raw_block_name.clone(),
-                is_dynamic_block: true,
-                layer: d.layer.clone(),
-                space: d.space.clone(),
-                attrib_entries: Shared::clone(&d.attrib_entries),
-            });
-        }
-    }
+    resolve_dynamic_block_name(&mut scene, "*U7", "Window");
     assert!(scene.entities.iter().all(|e| !e.block_path.iter().any(|p| p == "Window")));
 
     let lines = ["LINE".to_string()];
