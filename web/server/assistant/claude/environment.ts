@@ -75,10 +75,13 @@ export function cleanEnvironment(
   }
   // Our tools are on this computer, so no proxy may see the way to them.
   const direct = [source.NO_PROXY ?? source.no_proxy, '127.0.0.1'].filter(Boolean).join(',')
+  const chosen = chooseService(shell, settings)
   return {
     ...clean,
     ...(Object.keys(clean).some((name) => /^(?:https?|all)_proxy$/i.test(name)) && { NO_PROXY: direct, no_proxy: direct }),
-    ...chooseService(shell, settings),
+    ...chosen,
+    // The steps of a drawing then arrive one by one, and not all at the end. Other services may not know this.
+    ...(!serviceHost({ ...clean, ...chosen }) && { CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING: '1' }),
     // Without this, "@/any/file" in a question puts that file into the chat, also when every tool is off.
     CLAUDE_CODE_DISABLE_ATTACHMENTS: '1',
     // The AI needs no folder, system or account name of the person.

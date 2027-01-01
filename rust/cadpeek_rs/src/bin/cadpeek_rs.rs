@@ -25,9 +25,9 @@ use _rust_core::rule_pack_ctx;
 use _rust_core::batch_frames::{batch_catalog_rs, export_frames_unified_with_cad_rs};
 use _rust_core::command_dispatch::{
     self, AuditLayoutBuildOpts, ContextOpts, InspectPreviewOpts, InspectRequest, InspectTarget,
-    LoopsRequest, MatchSymbolRequest, MeasureFinalizeOpts, MeasureFlagSpec, PdfRenderOutput,
+    MatchSymbolRequest, MeasureFinalizeOpts, MeasureFlagSpec, PdfRenderOutput,
     PdfRenderRequest, QueryFinalizeOpts, QueryFlagSpec, RasterRenderOutput, RasterRenderRequest,
-    RenderRequest, RenderRoute, StatsRequest, SvgRenderRequest, TileRenderRequest,
+    RenderRequest, RenderRoute, SvgRenderRequest, TileRenderRequest,
 };
 use _rust_core::error_classify::CadError;
 use _rust_core::health_annotate::{audit_with_health, ReviewAnnotation};
@@ -35,7 +35,7 @@ use _rust_core::mcp_stdio::{run_mcp_stdio_with_config, validate_workspace_arg, M
 use _rust_core::render::{load_font_bytes, render_file_ex, RenderBackend, RenderOutcome};
 use _rust_core::scene_ir::{
     clear_scene_cache,
-    QueryPage,
+    ClosedLoopsResult, QueryPage,
 };
 use _rust_core::tiles::{parse_gcp_arg, GcpPoint};
 use _rust_core::response_envelope::{
@@ -48,7 +48,7 @@ use _rust_core::{
     build_layer_states, clear_cad_doc_cache, inspect_for_output_with_aliases,
     list_target_layouts_for_all_file, load_cad_doc_cached, load_cad_doc_cached_with_hit,
     maybe_trim_heap, resolve_measure_layout_with_reason,
-    InspectOutput, InspectOutputOpts, BUILD_GIT_HEAD, BUILD_ID,
+    InspectOutput, InspectOutputOpts, StatsOutput, BUILD_GIT_HEAD, BUILD_ID,
     BUILD_SRC_HASH, CORE_VERSION,
 };
 use cad_plugin_api::VerbKind;
@@ -762,8 +762,9 @@ struct QueryArgs {
     /// Inspect incoming and outgoing native links for an entity handle of Model or a sheet
     #[arg(long, conflicts_with = "suggest_links")]
     dependencies: Option<String>,
-    /// Match-by-example template bbox (xmin,ymin,xmax,ymax) to find all similar exploded symbols
-    #[arg(long, allow_hyphen_values = true)]
+    /// Match-by-example template bbox (xmin,ymin,xmax,ymax) to find all similar exploded symbols.
+    /// Supports --layer but cannot be combined with --bbox, --norm, --type or --include-hidden
+    #[arg(long, allow_hyphen_values = true, conflicts_with = "include_hidden")]
     like_bbox: Option<String>,
     /// Minimum geometric similarity score in [0..1] for --like-bbox (default: 0.85)
     #[arg(long, default_value_t = 0.85)]
@@ -1680,10 +1681,18 @@ fn print_instances_page(page: &QueryPage<'_>, json: bool) -> Result<(), String> 
     Ok(())
 }
 
-fn execute_stats_cmd(req: &StatsRequest<'_>, json: bool) -> Result<(), CadError> {
-    let res = command_dispatch::execute_stats(req)?;
+/// Text output has no `degraded_hints`; name provenance reasons that change which
+/// unit the areas use, so a region measurement never hides that the saved unit was set aside.
+fn print_unit_provenance(reasons: &[String]) {
+    for reason in reasons.iter().filter(|r| r.as_str() == _rust_core::scene_ir::UNIT_CONTEXT_CONFLICT) {
+        let code = cad_plugin_api::reason_codes::classify(reason);
+        eprintln!("warning: {}: {}", code.as_str(), code.message());
+    }
+}
+
+fn print_stats_result(res: &StatsOutput, xlsx: Option<&str>, json: bool) -> Result<(), CadError> {
     if json {
-        print_json_pretty(&with_degraded_hints(&res)?)?;
+        print_json_pretty(&with_degraded_hints(res)?)?;
     } else {
         println!(
             "Layout: {} | Visible: {} | Inserts: {} | Length: {:.2} | Closed Area: {:?}",
@@ -1708,17 +1717,17 @@ fn execute_stats_cmd(req: &StatsRequest<'_>, json: bool) -> Result<(), CadError>
                 l.layer, l.entity_count, l.total_length, area_s
             );
         }
-        if let Some(xlsx_path) = req.xlsx {
+        if let Some(xlsx_path) = xlsx {
             println!("Exported XLSX: {xlsx_path}");
         }
+        print_unit_provenance(&res.degraded_reasons);
     }
     Ok(())
 }
 
-fn execute_loops_cmd(req: &LoopsRequest<'_>, json: bool) -> Result<(), CadError> {
-    let res = command_dispatch::execute_loops(req)?;
+fn print_loops_result(res: &ClosedLoopsResult, json: bool) -> Result<(), CadError> {
     if json {
-        print_json_pretty(&with_degraded_hints(&res)?)?;
+        print_json_pretty(&with_degraded_hints(res)?)?;
     } else {
         println!(
             "Layout: {} | Loops: {} (returned={}, truncated={}, incomplete={}) | Net Area: {:?} ({:?} m2)",
@@ -1741,6 +1750,7 @@ fn execute_loops_cmd(req: &LoopsRequest<'_>, json: bool) -> Result<(), CadError>
                 lp.contained_texts
             );
         }
+        print_unit_provenance(&res.degraded_reasons);
     }
     Ok(())
 }
@@ -2145,9 +2155,10 @@ fn run_cli() -> Result<(), CadError> {
         configure_mimalloc_defaults();
         _rust_core::register_heap_collector(purge_mimalloc_heap);
     }
+    // `web` sets up its pool inside its own startup span (see `run_web_cmd`).
     if !matches!(
         cli.command,
-        Commands::Doctor(DoctorArgs { .. }) | Commands::Eval { dts: true, .. }
+        Commands::Doctor(DoctorArgs { .. }) | Commands::Eval { dts: true, .. } | Commands::Web(_)
     ) {
         configure_global_rayon_pool()?;
     }
@@ -2164,9 +2175,10 @@ fn run_cli() -> Result<(), CadError> {
     }
     _rust_core::cad_trace::check_sink()
         .map_err(|e| CadError::runtime(format!("Cannot open trace output: {e}")))?;
-    // One identity.summary per CLI command (MCP emits per tools/call); re-parse only when tracing.
+    // One identity.summary per CLI command (MCP emits per tools/call, Web per startup and request);
+    // re-parse only when tracing.
     let _identity_trace = if _rust_core::cad_trace::is_enabled()
-        && !matches!(cli.command, Commands::Mcp { .. })
+        && !matches!(cli.command, Commands::Mcp { .. } | Commands::Web(_))
     {
         let verb = <Cli as clap::CommandFactory>::command()
             .try_get_matches_from(&raw_args)
@@ -2978,8 +2990,8 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             let (eff_unit, eff_scale, unit_from_context) =
                 rule_pack_ctx::resolve_measure_priors(unit.as_deref(), scale, &pack);
             let finalize = MeasureFinalizeOpts {
-                file: &file, active_layout: Some("all"), unit_name: None, region_bbox: None,
-                skip_block_enrichments: false, insert_handles: None, unit_from_context,
+                file: &file, active_layout: Some("all"), unit_name: None, calibrated_m_per_unit: None, region_bbox: None,
+                skip_block_enrichments: false, unit_from_context,
                 source_file: source_file.as_deref(), pack: &pack, save_context,
             };
             let layers = parse_csv_list(&layer);
@@ -2989,7 +3001,8 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 options: command_dispatch::LayoutMeasureRequest {
                     file: &file, auto_rotate: !no_rotate, layers: &layers, layer_csv: layer_csv.as_deref(),
                     min_area, include_vertices: !no_vertices, limit, unit: eff_unit, scale: eff_scale,
-                    include_nonplot_layers, gap_tol, include_occluded, unit_from_context, skip_closed_loops: false,
+                    include_nonplot_layers, gap_tol, include_occluded, unit_from_context,
+                    scale_from_context: scale.is_none() && eff_scale.is_some(), skip_closed_loops: false,
                 },
             };
             let bounds = |lay: &str| resolve_bbox_or_norm_opts(
@@ -3023,6 +3036,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         "Measure Layout: all ({} layouts) | total_linear_length={:?} | total_net_area={:?}",
                         layouts.len(), agg.resolved_linear_length().0, agg.resolved_net_area().0
                     );
+                    if agg.context_conflict {
+                        print_unit_provenance(&[_rust_core::scene_ir::UNIT_CONTEXT_CONFLICT.to_owned()]);
+                    }
                 }
                 return Ok(());
             }
@@ -3087,11 +3103,11 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 print!("{}", body.human_summary);
             } else {
                 if loops {
-                    execute_loops_cmd(&request.loops(bb), false)?;
+                    print_loops_result(&request.region_loops(&region)?, false)?;
                 } else if instances {
                     print_instances_page(&request.instances(&region)?, false)?;
                 } else {
-                    execute_stats_cmd(&request.stats(bb), false)?;
+                    print_stats_result(&request.region_stats(&region)?, request.xlsx, false)?;
                 }
                 persist()?;
             }
@@ -3863,7 +3879,7 @@ fn print_annotate_human_summary(res: &_rust_core::health_annotate::AnnotateRevie
 fn run_web_cmd(args: WebArgs, allow_external_xrefs: bool) -> Result<(), CadError> {
     #[cfg(feature = "web")]
     {
-        _rust_core::web_host::run_web_cli(_rust_core::web_host::WebCliOptions {
+        let opts = _rust_core::web_host::WebCliOptions {
             file: args.file,
             host: args.host,
             port: args.port,
@@ -3874,7 +3890,8 @@ fn run_web_cmd(args: WebArgs, allow_external_xrefs: bool) -> Result<(), CadError
             dev_proxy: args.dev_proxy,
             json: args.json,
             allow_external_xrefs,
-        })
+        };
+        _rust_core::web_host::run_web_cli(opts, || configure_global_rayon_pool().map_err(CadError::from))
     }
     #[cfg(not(feature = "web"))]
     {
@@ -3965,10 +3982,7 @@ fn run_eval_cmd(args: EvalCmdArgs) -> Result<bool, CadError> {
                 Ok(true)
             }
             Err(err_val) => {
-                let code = err_val
-                    .get("error_code")
-                    .and_then(Value::as_str)
-                    .unwrap_or("EVAL_ERROR");
+                let code = _rust_core::compiler_host::eval_error_code(&err_val);
                 _rust_core::cad_trace::mark_outcome(false, code);
                 _rust_core::cad_trace::record_step("cli.exit", "eval", &format!("ERR:{code}"));
                 print_json_pretty(&err_val)?;

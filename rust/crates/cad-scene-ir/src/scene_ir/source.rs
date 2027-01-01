@@ -51,7 +51,7 @@ pub fn key(version: &str, scene: &NormalizedScene, row: &SceneEntity) -> String 
     format!("{:X}.{hash:032x}", row.handle)
 }
 
-fn viewport(scene: &NormalizedScene, index: usize) -> Option<&super::ViewportRows> {
+pub(super) fn viewport(scene: &NormalizedScene, index: usize) -> Option<&super::ViewportRows> {
     let ranges = &scene.viewport_rows;
     let i = ranges.partition_point(|v| v.rows.end <= index);
     ranges.get(i).filter(|v| v.rows.contains(&index))

@@ -155,6 +155,10 @@ jobs:
               - 'rust/crates/cad-web/**'
               - 'rust/cadpeek_rs/src/web_host.rs'
               - 'rust/cadpeek_rs/src/web_binary_panels.rs'
+              # web/ 下脚本与测试读取的仓库内外部输入（tests/test_ci_path_filters.py 从源码推导并逐项核对）：
+              # server/apiSurface.test.ts 读登记表；server/documents/store.ts、server/cli.smoke.ts 读示例图纸。
+              - 'docs/api_surface.json'
+              - 'tests/fixtures/public_dwgs/**'
               - '.github/workflows/ci.yml'
 
   rust-tests:
@@ -715,7 +719,7 @@ jobs:
       - run: npm test
       - run: npm run build
       - name: Verify embedded web-ui.pack matches web/dist
-        run: python3 ../scripts/ci/pack_web_ui.py --check
+        run: python3 ../scripts/ci/pack_web_ui.py --check --require-dist
 
   web-cli:
     name: Web UI Smoke Test (real CLI, Node ${{ matrix.node }})
