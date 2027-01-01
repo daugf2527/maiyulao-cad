@@ -1,6 +1,7 @@
 use crate::pdf_curves::PdfCurveMode;
 use crate::pdf_ingest::{load_single_pdf_page_for_export, PdfScaleMode};
 use acadrust::entities::{Circle, Line, LwPolyline, Text, Viewport};
+use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, DxfWriter, EntityType, Vector2, Vector3};
 
 fn sheets() -> CadDocument {
@@ -461,6 +462,97 @@ fn whole_sheet_export_without_one_view_scale_drops_the_printed_scale() {
     }
 }
 
+/// Review of #1520: an unitless A1 sheet printing one drawing per plot size. The paper is A3
+/// plot media (a half-size plot), so only the frame in paper millimetres says the sheet is A1.
+fn sheet_bound_label(view_height: f64) -> CadDocument {
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 0;
+    doc.add_entity(EntityType::Line(Line::from_coords(
+        10000., 20000., 0., 30000., 20000., 0.,
+    )))
+    .unwrap();
+    let mut frame = LwPolyline::new();
+    frame.close();
+    for (x, y) in [(0., 0.), (841., 0.), (841., 594.), (0., 594.)] {
+        frame.add_point(Vector2::new(x, y));
+    }
+    doc.add_entity_to_layout(EntityType::LwPolyline(frame), "Layout1")
+        .unwrap();
+    let mut vp = Viewport::with_size(Vector3::new(210., 300., 0.), 380., 400.);
+    vp.id = 2;
+    vp.view_center = Vector3::new(20000., 20000., 0.);
+    vp.view_height = view_height;
+    doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+        .unwrap();
+    let label = "SCALE 1:100 @ A1 / 1:200 @ A3";
+    let text = Text::with_value(label.to_string(), Vector3::new(430., 20., 0.)).with_height(10.);
+    doc.add_entity_to_layout(EntityType::Text(text), "Layout1")
+        .unwrap();
+    let key = doc
+        .objects
+        .iter()
+        .find_map(|(k, o)| match o {
+            ObjectType::Layout(l) if l.name.eq_ignore_ascii_case("Layout1") => Some(*k),
+            _ => None,
+        })
+        .expect("Layout1");
+    let Some(ObjectType::Layout(layout)) = doc.objects.get_mut(&key) else {
+        unreachable!("Layout1 is a layout");
+    };
+    layout.plot_paper_units = 1;
+    layout.paper_width = 420.;
+    layout.paper_height = 297.;
+    doc
+}
+
+#[test]
+fn unitless_sheet_bound_label_picks_the_frames_sheet_like_import() {
+    let tmp = tempfile::tempdir().unwrap();
+    // A 1:100 view agrees with the A1 alternative: the page gets its /Measure, as import
+    // would read 1:100 from the same label on an A1 page.
+    let (pdf, page, info) = export_whole(&tmp, "a1", &sheet_bound_label(40000.), "Layout1");
+    assert!(!info.ambiguous_frame_scale);
+    assert!(info.model_mm_per_paper_mm.is_some());
+    let back =
+        load_single_pdf_page_for_export(&pdf, page, PdfScaleMode::Auto, PdfCurveMode::Native).unwrap();
+    assert_eq!(back.scale_source, "pdf_vp_measure");
+    assert_eq!(back.doc.header.insertion_units, 4);
+    let lines: Vec<_> = back
+        .doc
+        .entities()
+        .filter_map(|e| match e {
+            EntityType::Line(l) => Some((l.end.x - l.start.x).hypot(l.end.y - l.start.y)),
+            _ => None,
+        })
+        .collect();
+    assert!(lines.iter().any(|l| (l - 20000.).abs() < 1.), "{lines:?}");
+
+    // A 1:200 view matches only the A3 alternative, which is not this sheet (nor is the A3
+    // plot paper): no unit witness.
+    let (_, _, info) = export_whole(&tmp, "a3", &sheet_bound_label(80000.), "Layout1");
+    assert!(info.ambiguous_frame_scale);
+    assert_eq!(info.model_mm_per_paper_mm, None);
+
+    // A --bbox crop is no ISO sheet, so the alternatives abstain even with the agreeing view.
+    let src = tmp.path().join("crop.dxf");
+    let crop = tmp.path().join("crop.pdf");
+    DxfWriter::new(&sheet_bound_label(40000.)).write_to_file(&src).unwrap();
+    let outcome = super::super::export_pdf_impl(
+        src.to_str().unwrap(),
+        crop.to_str().unwrap(),
+        "Layout1",
+        false,
+        "color",
+        Some((0., 0., 700., 594.)),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(outcome.pages[0].ambiguous_frame_scale);
+    assert_eq!(outcome.pages[0].model_mm_per_paper_mm, None);
+}
+
 #[test]
 fn whole_sheet_export_without_views_is_left_as_it_was() {
     // Nothing on the sheet shows Model, so there is no view scale to write or to distrust.
@@ -540,3 +632,4 @@ fn model_page_ignores_a_viewport_stored_in_model() {
         assert_eq!(ratios[0], ratios[1], "bbox={bbox:?}");
     }
 }
+

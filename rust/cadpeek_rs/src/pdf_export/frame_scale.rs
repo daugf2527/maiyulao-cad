@@ -1,7 +1,7 @@
 //! A printed 1:N describes the original sheet, before fitting a crop to PDF.
 use super::{PdfViewport, PreparedLayout, RichPrimitive, RichSceneIR};
 use crate::frame_viewports::FrameView;
-use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleText};
+use crate::scale_consensus::{resolve_pdf_paper_scale_on_sheet, PdfScaleText};
 use acadrust::CadDocument;
 
 #[cfg(test)]
@@ -56,7 +56,7 @@ pub(super) fn resolve(
     }
     let mm_per_unit = crate::scene_ir::resolve_drawing_units(doc)
         .to_mm
-        .or_else(|| unitless_witness(doc, layout, page, ir, ratio));
+        .or_else(|| unitless_witness(doc, layout, page, frame, ir, ratio));
     let Some(mm) = mm_per_unit else {
         return FrameScale::Ambiguous;
     };
@@ -96,10 +96,17 @@ fn mixed_measures(doc: &CadDocument, page: PdfViewport, views: Vec<([f64; 4], f6
 
 /// For unitless files require independent, agreeing paper text and viewport scale.
 /// Neither a viewport ratio nor a metric drawing convention establishes millimetres.
+///
+/// Sheet-bound alternatives (`SCALE 1:100 @ A1 / 1:200 @ A3`) pick their ratio by the sheet the
+/// text is measured on, as `pdf_ingest` picks it by the PDF page. Here that sheet is the frame in
+/// paper millimetres: the PDF page is fitted (A3 whatever the sheet) and the layout's paper is the
+/// plot media, which an A1 sheet plotted half-size onto A3 does not share with its paper space.
+/// A `--bbox` crop is no ISO sheet, so its alternatives abstain.
 fn unitless_witness(
     doc: &CadDocument,
     layout: &PreparedLayout<'_>,
     page: PdfViewport,
+    frame: [f64; 4],
     ir: &RichSceneIR,
     ratio: f64,
 ) -> Option<f64> {
@@ -132,8 +139,10 @@ fn unitless_witness(
             })
         })
         .collect();
-    let witness = resolve_pdf_paper_scale(&texts);
+    let sheet_mm = ((frame[2] - frame[0]).abs() * mm, (frame[3] - frame[1]).abs() * mm);
+    let witness = resolve_pdf_paper_scale_on_sheet(&texts, Some(sheet_mm));
     crate::cad_trace!("pdf.frame_scale", "paper_mm" => mm, "viewport_ratio" => ratio,
+        "sheet_w_mm" => sheet_mm.0, "sheet_h_mm" => sheet_mm.1,
         "witness" => witness.source, "printed_ratio" => witness.ratio);
     (witness.source == "printed_scale"
         && crate::pdf_ingest::viewport_scales_agree(witness.ratio?, ratio))

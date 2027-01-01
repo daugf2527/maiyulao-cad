@@ -153,7 +153,10 @@ fn printed_scale_conflicts_block_dimension_calibration_and_sheet_alternatives_fo
         (A4, "SCALE 1:100 @ A1 / 1:200 @ A3", Some(100.0), "dimension_consensus"),
         // Thousands groups read as one denominator, never as 1:1.
         (A4, "SCALE 1:1,000", Some(1000.0), "printed_scale"),
-        (A4, "SCALE 1:1 000", Some(1000.0), "printed_scale"),
+        // An ordinary space leaves `1:1` and `1:1000` both open: the text abstains, never reads
+        // either, and the dimensions decide as on an unlisted sheet.
+        (A4, "SCALE 1:1 000", Some(100.0), "dimension_consensus"),
+        (A4, "SCALE 1:1 250", Some(100.0), "dimension_consensus"),
     ]
     .into_iter()
     .enumerate()

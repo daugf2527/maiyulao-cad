@@ -207,8 +207,10 @@ fn extract_printed_scale_ratios(raw: &str, out: &mut Vec<f64>) {
 /// conflicting statement, so the caller must not calibrate the sheet from the other votes.
 fn printed_ratio_votes(raw: &str, allow_enlargement: bool, out: &mut Vec<RatioVote>) -> bool {
     let mut unresolved = false;
+    // A full-width `１` still marks a scale (`比例 １:１００`); its fragment then cannot vote.
+    let one = |side: &str| side == "1" || side == "\u{ff11}";
     for r in scale_lex::printed_ratios(raw) {
-        if r.left != "1" && r.right != "1" {
+        if !one(r.left) && !one(r.right.as_ref()) {
             continue;
         }
         let preferred = |side: &str| {
@@ -1893,11 +1895,11 @@ mod tests {
         // Thousands groups join into one denominator instead of reading `1:1`.
         for line in [
             "SCALE 1:1,000",
-            "SCALE 1:1 000",
             "SCALE 1:1\u{202f}000",
             "SCALE 1:1\u{a0}000",
+            "SCALE 1:1\u{2009}000",
             "SCALE 1:2.500",
-            "比例 1：1 000",
+            "比例 1：1\u{a0}000",
         ] {
             let want = if line.ends_with("2.500") { 2500.0 } else { 1000.0 };
             assert_eq!(resolve(&[line], None), printed(want), "{line}");
@@ -1908,12 +1910,36 @@ mod tests {
             assert_eq!(resolve(&[line], None), none, "{line}");
             assert_eq!(resolve(&[line, "SCALE 1:1000"], None), multi, "{line} + 1:1000");
         }
+        // An ordinary space also ends a ratio before the next number, so three digits after it
+        // read both ways (`1:1 250` is `1:1` or `1:1250`, `1:50 100` is `1:50` or `50100`).
+        // The ratio cannot vote, and on a tagged line it blocks every other vote.
+        for line in ["SCALE 1:1 000", "SCALE 1:1 250", "SCALE 1:50 100", "比例 1：1 000", "SCALE 1:1 250 @ A1"] {
+            assert_eq!(resolve(&[line], None), none, "{line}");
+            assert_eq!(resolve(&[line, "SCALE 1:1250"], None), multi, "{line} + 1:1250");
+            assert_eq!(resolve(&[line, "1:100"], None), multi, "{line} + untagged 1:100");
+        }
+        // Digits that are no three-digit number of their own leave the ratio alone.
+        for line in ["SCALE 1:100 250mm", "SCALE 1:100 2F PLAN", "SCALE 1:100 2000", "SCALE 1:100 12:30"] {
+            assert_eq!(resolve(&[line], None), printed(100.0), "{line}");
+        }
         // Three digits that open the next ratio are not a group, nor is a comma-separated list.
         assert_eq!(resolve(&["SCALE 1:5 100:1"], None), multi);
         assert_eq!(resolve(&["SCALE 1:50, 1:50"], None), printed(50.0));
         let mut ratios = Vec::new();
-        extract_printed_scale_ratios("1:1,000 1:1 000 1:2.500", &mut ratios);
-        assert_eq!(ratios, vec![1000.0, 1000.0, 2500.0]);
+        extract_printed_scale_ratios("1:1,000 1:1 000 1:2.500 1:1 250", &mut ratios);
+        assert_eq!(ratios, vec![1000.0, 2500.0]);
+
+        // Full-width digits are recognised as a ratio that cannot vote: a tagged `比例 １:１００`
+        // abstains and blocks other votes instead of being skipped silently.
+        for line in ["比例 １:１００", "比例 １：１００", "SCALE 1:１００", "SCALE １:100"] {
+            assert_eq!(resolve(&[line], None), none, "{line}");
+            assert_eq!(resolve(&[line, "1:100"], None), multi, "{line} + untagged 1:100");
+        }
+        // A full-width time is no scale at all.
+        assert_eq!(resolve(&["比例 １２:３０", "1:100"], None), printed(100.0));
+        let mut ratios = Vec::new();
+        extract_printed_scale_ratios("１:１００ 1:50", &mut ratios);
+        assert_eq!(ratios, vec![50.0]);
 
         // A hyphen after a letter joins a label; after a digit or on its own it is a sign.
         let mut ratios = Vec::new();

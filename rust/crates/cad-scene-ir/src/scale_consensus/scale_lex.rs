@@ -118,12 +118,13 @@ const COLONS: [char; 2] = [':', '\u{ff1a}'];
 const SLASHES: [char; 2] = ['/', '\u{ff0f}'];
 
 /// One `a:b` candidate: the integer digit runs on both sides of a colon, with a
-/// thousands-grouped denominator joined (`1:1,000`, `1:1 000`, `1:2.500`). `fragment` marks a
-/// candidate that must not vote on its own: a side longer than five digits, a decimal
+/// thousands-grouped denominator joined (`1:1,000`, `1:2.500`, `1:1\u{202f}000`). `fragment` marks
+/// a candidate that must not vote on its own: a side longer than five digits, a decimal
 /// (`2.5:1`, `1:100.5`, `1:1,5`), a fraction (`1/2:1`, `1:2/3`), a signed number (`-1:50`,
-/// but not the hyphenated label `DETAIL A-1:50`), or one component of a chained ratio
-/// (`20:1:50`). `sheet` is the ISO A size the ratio is printed for (`1:100 @ A1`). Adjacent
-/// labels never share a separator.
+/// but not the hyphenated label `DETAIL A-1:50`), one component of a chained ratio
+/// (`20:1:50`), a side written in full-width digits (`１:１００`), or a denominator an ordinary
+/// space leaves ambiguous (`1:1 250` reads as `1:1` and as `1:1250`). `sheet` is the ISO A size
+/// the ratio is printed for (`1:100 @ A1`). Adjacent labels never share a separator.
 pub(super) struct PrintedRatio<'a> {
     pub left: &'a str,
     pub right: Cow<'a, str>,
@@ -135,14 +136,23 @@ pub(super) fn printed_ratios(s: &str) -> impl Iterator<Item = PrintedRatio<'_>> 
     s.match_indices(COLONS).filter_map(move |(at, colon)| {
         let left = s[..at].trim_end();
         let right = s[at + colon.len()..].trim_start();
-        let before = left.trim_end_matches(|c: char| c.is_ascii_digit());
-        let after = right.trim_start_matches(|c: char| c.is_ascii_digit());
+        // Full-width digits belong to the run, so `比例 １:１００` is a candidate that cannot
+        // vote rather than no candidate at all.
+        let before = left.trim_end_matches(is_digit);
+        let after = right.trim_start_matches(is_digit);
         let numerator = &left[before.len()..];
         let lead = &right[..right.len() - after.len()];
         if numerator.is_empty() || lead.is_empty() {
             return None;
         }
-        let (denominator, after) = match thousands_groups(lead, after) {
+        let wide = !numerator.is_ascii() || !lead.is_ascii();
+        let joined = if wide { None } else { thousands_groups(lead, after) };
+        let spaced = joined.is_none()
+            && !wide
+            && lead.len() <= 3
+            && !lead.starts_with('0')
+            && spaced_group(after);
+        let (denominator, after) = match joined {
             Some((joined, rest)) => (Cow::Owned(joined), rest),
             None => (Cow::Borrowed(lead), after),
         };
@@ -151,7 +161,9 @@ pub(super) fn printed_ratios(s: &str) -> impl Iterator<Item = PrintedRatio<'_>> 
             .strip_suffix(COLONS)
             .is_some_and(|prefix| prefix.trim_end().ends_with(is_digit))
             || after.trim_start().starts_with(COLONS);
-        let fragment = numerator.len() > 5
+        let fragment = wide
+            || spaced
+            || numerator.len() > 5
             || denominator.len() > 5
             || chained
             || before.ends_with('.')
@@ -159,18 +171,19 @@ pub(super) fn printed_ratios(s: &str) -> impl Iterator<Item = PrintedRatio<'_>> 
             || fraction_numerator(before)
             || after.starts_with(SLASHES)
             || after.strip_prefix(['.', ',']).is_some_and(|suffix| suffix.starts_with(is_digit))
-            || before.ends_with(is_digit)
+            // A joined group runs into a full-width digit (`1:1,000０`).
             || after.starts_with(is_digit);
         Some(PrintedRatio { left: numerator, right: denominator, fragment, sheet: iso_sheet(after) })
     })
 }
 
-/// `1,000`, `1.000`, `1 000` (also with a no-break or thin space): a one-to-three-digit lead
-/// and groups of exactly three digits, one separator kind throughout. Returns the joined digits
-/// and the text after the last group. Three digits that start the next ratio (`1:5 100:1`) are
-/// not a group.
+/// `1,000`, `1.000`, `1\u{a0}000`, `1\u{202f}000`, `1\u{2009}000`: a one-to-three-digit lead and
+/// groups of exactly three digits, one separator kind throughout. Returns the joined digits and
+/// the text after the last group. Three digits that start the next ratio (`1:5 100:1`) are not a
+/// group. An ordinary space is no group separator: it also ends a ratio before the next number,
+/// so [`spaced_group`] marks `1:1 250` ambiguous instead of reading it either way.
 fn thousands_groups<'a>(lead: &str, after: &'a str) -> Option<(String, &'a str)> {
-    const SEPARATORS: [char; 6] = [',', '.', ' ', '\u{a0}', '\u{2009}', '\u{202f}'];
+    const SEPARATORS: [char; 5] = [',', '.', '\u{a0}', '\u{2009}', '\u{202f}'];
     if lead.len() > 3 || lead.starts_with('0') {
         return None;
     }
@@ -193,6 +206,23 @@ fn thousands_groups<'a>(lead: &str, after: &'a str) -> Option<(String, &'a str)>
         rest = next;
     }
     sep.map(|_| (joined, rest))
+}
+
+/// `1:1 000`, `1:1 250`, `1:50 100`: after a one-to-three-digit denominator, whitespace and then
+/// exactly three digits that end the number (line end or a non-word character) read both as a
+/// space-grouped denominator and as the ratio followed by another number. Digits that open the
+/// next ratio (`1:5 100:1`), run on into a unit or word (`1:100 250mm`, `1:100 2F`), or have
+/// another digit count are not a group.
+fn spaced_group(after: &str) -> bool {
+    let tail = after.trim_start();
+    if tail.len() == after.len() {
+        return false;
+    }
+    let run: usize = tail.chars().take_while(|&c| is_digit(c)).map(char::len_utf8).sum();
+    let next = &tail[run..];
+    tail[..run].chars().count() == 3
+        && !next.chars().next().is_some_and(is_word)
+        && !next.trim_start().starts_with(COLONS)
 }
 
 /// `-1:50` / `+1:50` is a signed number; in `DETAIL A-1:50` or `SCALE-1:50` the hyphen only
