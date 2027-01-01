@@ -261,6 +261,110 @@ return d.save("seed.dxf").ok;
 }
 
 #[test]
+fn auto_paperspace_recovery_replays_active_sheet_tables_only() {
+    // TILEMODE=0: the auto-selected sheet lists its own table plus the Model table seen
+    // through each of its viewports. Replaying the budget hint must reproduce exactly
+    // that inventory, without the Model originals or another sheet's viewport copy.
+    let tmp = hermetic_tempdir();
+    eval_script(
+        tmp.path(),
+        r#"
+const d = new cad.Drawing({units:"mm"});
+d.table([50,140], [["M0","M1"],["M2","M3"]], {row_height:10,column_width:30});
+d.table([50,350], [["P0","P1"],["P2","P3"]], {row_height:10,column_width:30});
+return d.save("seed.dxf").ok;
+"#,
+    );
+    let mut doc = DxfReader::from_file(tmp.path().join("seed.dxf"))
+        .unwrap()
+        .read()
+        .unwrap();
+    move_second_table_to_layout(&mut doc, "PaperA");
+    doc.add_layout("PaperB").unwrap();
+    doc.header.show_model_space = false;
+    let add_vp = |doc: &mut CadDocument, id, cx: f64, layout: &str| {
+        let mut vp = Viewport::new();
+        vp.id = id;
+        vp.dxf_status = Some(id);
+        vp.center = Vector3::new(cx, 200.0, 0.0);
+        vp.width = 160.0;
+        vp.height = 160.0;
+        vp.view_center = Vector3::new(100.0, 100.0, 0.0);
+        vp.view_height = 160.0;
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), layout)
+            .unwrap();
+    };
+    add_vp(&mut doc, 2, 100.0, "PaperA");
+    add_vp(&mut doc, 3, 300.0, "PaperA");
+    add_vp(&mut doc, 4, 100.0, "PaperB");
+    let file = tmp.path().join("paper auto tables.dxf");
+    DxfWriter::new(&doc).write_to_file(&file).unwrap();
+    let run = |args: &[&str]| {
+        let mut argv = vec![args[0].to_owned(), file.to_str().unwrap().to_owned()];
+        argv.extend(args[1..].iter().map(|v| v.to_string()));
+        argv.push("--json".into());
+        run_json(&argv, tmp.path())
+    };
+    let full = run(&["inspect", "--full"]);
+    assert_eq!(
+        full["inspect"]["active_layout"], "PaperA",
+        "{}", full["inspect"]["layout_selection_reason"]
+    );
+    let reason = full["inspect"]["layout_selection_reason"].as_str().unwrap();
+    assert!(reason.starts_with("tilemode_0_"), "{reason}");
+    let tables = full["inspect"]["native_tables"].as_array().unwrap();
+    let spaces: BTreeSet<String> = tables
+        .iter()
+        .map(|t| t["space"].as_str().unwrap_or("").to_owned())
+        .collect();
+    assert_eq!(
+        spaces,
+        ["", "PaperA:VP2", "PaperA:VP3"]
+            .map(str::to_owned)
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        "paper-local table plus one copy per PaperA viewport"
+    );
+    let mut expected: Vec<_> = tables
+        .iter()
+        .flat_map(|t| t["cells"].as_array().unwrap())
+        .map(|cell| cell["text"].as_str().unwrap())
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(
+        expected,
+        ["M0", "M0", "M1", "M1", "M2", "M2", "M3", "M3", "P0", "P1", "P2", "P3"]
+    );
+
+    let part = run(&[
+        "inspect",
+        "--fields",
+        "native_tables",
+        "--budget-tokens",
+        "256",
+    ]);
+    let hint = part["inspect"]["retrieval_hints"]["native_tables"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing recovery hint: {part}"));
+    assert!(!hint.contains("--layout all"), "{hint}");
+    assert!(!hint.contains("ACAD_TABLE_CELL_DIRECT"), "{hint}");
+    let replay = run_json(&split_hint_argv(hint), tmp.path());
+    assert_eq!(replay["total"], expected.len(), "{hint}");
+    let mut actual: Vec<_> = replay["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["text"].as_str().unwrap())
+        .collect();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+
+    // The widened scope really is larger: Model originals + PaperB's copy join in.
+    let all = run(&["query", "--type", "ACAD_TABLE_CELL", "--layout", "all"]);
+    assert_eq!(all["total"], expected.len() + 8);
+}
+
+#[test]
 fn paperspace_viewport_clips_model_acad_table_cells_in_inspect() {
     let tmp = hermetic_tempdir();
     eval_script(

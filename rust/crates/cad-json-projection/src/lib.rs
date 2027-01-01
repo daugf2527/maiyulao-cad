@@ -388,26 +388,42 @@ fn sync_frame_table_indices(
     }
 }
 
+/// Layout whose own query scope yields a native table row.
+///
+/// The active-layout walk leaves `space` empty for tables it owns directly (Model or the
+/// active PaperSpace layout) and tags Model tables seen through one of its viewports as
+/// `"<layout>:VP<id>"`; hybrid auto Model tags merged paper tables with the layout name.
+/// Only a table owned by another layout requires widening recovery to `--layout all`.
+fn native_table_owner<'a>(space: &'a str, active: &'a str) -> &'a str {
+    if space.is_empty() {
+        return if active.is_empty() { "Model" } else { active };
+    }
+    match space.rsplit_once(":VP") {
+        Some((layout, id))
+            if !layout.is_empty()
+                && !id.is_empty()
+                && id.strip_prefix('-').unwrap_or(id).bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            layout
+        }
+        _ => space,
+    }
+}
+
 fn native_tables_need_all_layouts(obj: &Map<String, Value>, active: &str) -> bool {
     obj.get("native_tables")
         .and_then(Value::as_array)
         .is_some_and(|tables| {
-            let mut spaces = HashSet::new();
-            let mut has_foreign = false;
+            let mut owners = HashSet::new();
             for t in tables {
                 let sp = t.get("space").and_then(Value::as_str).unwrap_or("");
-                if !sp.is_empty() {
-                    spaces.insert(sp);
-                    if !active.is_empty() && !sp.eq_ignore_ascii_case(active) {
-                        has_foreign = true;
-                    }
-                } else if !active.is_empty() && !active.eq_ignore_ascii_case("Model") {
-                    has_foreign = true;
-                } else {
-                    spaces.insert("Model");
+                let owner = native_table_owner(sp, active);
+                if !active.is_empty() && !owner.eq_ignore_ascii_case(active) {
+                    return true;
                 }
+                owners.insert(owner.to_ascii_lowercase());
             }
-            has_foreign || spaces.len() > 1
+            owners.len() > 1
         })
 }
 
@@ -417,7 +433,9 @@ fn prune_bulky_arrays(obj: &mut Map<String, Value>, st: &mut BudgetState<'_>) {
         .raw_layout
         .or_else(|| obj.get("active_layout").and_then(Value::as_str))
         .unwrap_or("");
-    // Explicit layouts retain their own scope, including visible projections.
+    // Explicit layouts retain their own scope, including visible projections. So does an
+    // auto-selected PaperSpace layout: its inventory is its own tables plus its viewport
+    // copies, and `--layout all` would add Model originals and other sheets' copies.
     let native_tables_all = st.layout_arg.is_empty() && native_tables_need_all_layouts(obj, active);
     // Auto Model collects paper tables directly. Replaying every projected copy
     // of its Model cells as well would over-count the original inventory.
@@ -1257,6 +1275,84 @@ mod tests {
         assert!(explicit_hint.contains("--layout \"Model\""), "{explicit_hint}");
         assert!(explicit_hint.contains("--type ACAD_TABLE_CELL "), "{explicit_hint}");
         assert!(!explicit_hint.contains("--layout all"), "{explicit_hint}");
+    }
+
+    #[test]
+    fn auto_paperspace_native_tables_hint_stays_on_active_layout() {
+        // TILEMODE=0 auto selection: paper-local tables carry no `space`, Model tables
+        // seen through viewports are tagged `<layout>:VP<id>`. Both belong to the active
+        // sheet, so replay must not widen to `--layout all` (which would add the Model
+        // originals and other sheets' projections).
+        for reason in ["tilemode_0_active_paperspace", "tilemode_0_fallback_paperspace"] {
+            let tables: Vec<Value> = (0..6)
+                .map(|i| {
+                    let space = match i % 3 {
+                        0 => Value::Null,
+                        1 => json!("PaperA:VP2"),
+                        _ => json!("papera:VP3"),
+                    };
+                    json!({
+                        "source": "acad_table",
+                        "space": space,
+                        "rows": [format!("ROW_{i}_{}", "x".repeat(240))],
+                    })
+                })
+                .collect();
+            let mut val = json!({
+                "active_layout": "PaperA",
+                "layout_selection_reason": reason,
+                "native_tables": tables,
+            });
+            apply_token_budget_with_context(
+                &mut val,
+                300,
+                InspectRecoveryContext {
+                    file_hint: "a.dxf",
+                    raw_layout: Some("PaperA"),
+                    layout_selection_reason: Some(reason),
+                    include_occluded: false,
+                },
+                false,
+            );
+            let hint = val["retrieval_hints"]["native_tables"]
+                .as_str()
+                .expect("paper native_tables hint");
+            assert!(hint.contains("--type ACAD_TABLE_CELL "), "{hint}");
+            assert!(!hint.contains("ACAD_TABLE_CELL_DIRECT"), "{hint}");
+            assert!(!hint.contains("--layout all"), "{hint}");
+        }
+    }
+
+    #[test]
+    fn native_table_owner_maps_viewport_tags_to_their_layout() {
+        assert_eq!(native_table_owner("", "PaperA"), "PaperA");
+        assert_eq!(native_table_owner("", ""), "Model");
+        assert_eq!(native_table_owner("PaperA:VP2", "PaperA"), "PaperA");
+        assert_eq!(native_table_owner("Sheet 1:VP-3", "Model"), "Sheet 1");
+        // Not a viewport tag: keep the raw space so unknown owners stay foreign.
+        assert_eq!(native_table_owner("PaperA:VP", "PaperA"), "PaperA:VP");
+        assert_eq!(native_table_owner("PaperA:VPx", "PaperA"), "PaperA:VPx");
+        assert_eq!(native_table_owner(":VP2", "Model"), ":VP2");
+        assert_eq!(native_table_owner("PaperB", "Model"), "PaperB");
+
+        let mixed = |spaces: &[Value], active: &str| {
+            let obj = json!({ "native_tables": spaces
+                .iter()
+                .map(|s| json!({ "space": s }))
+                .collect::<Vec<_>>() });
+            native_tables_need_all_layouts(obj.as_object().unwrap(), active)
+        };
+        // Paper sheet: own + its viewport copies stay scoped.
+        assert!(!mixed(&[Value::Null, json!("PaperA:VP2")], "PaperA"));
+        // Paper sheet with another sheet's projection (defensive) widens.
+        assert!(mixed(&[Value::Null, json!("PaperB:VP2")], "PaperA"));
+        // Hybrid Model with merged paper tables widens; Model alone does not.
+        assert!(mixed(&[Value::Null, json!("PaperA")], "Model"));
+        assert!(!mixed(&[Value::Null, Value::Null], "Model"));
+        // Unknown active layout: widen only when owners differ.
+        assert!(!mixed(&[Value::Null], ""));
+        assert!(mixed(&[Value::Null, json!("PaperA:VP2")], ""));
+        assert!(!mixed(&[], "PaperA"));
     }
 
     #[test]
