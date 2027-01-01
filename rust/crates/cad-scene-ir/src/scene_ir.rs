@@ -1282,7 +1282,7 @@ pub fn build_normalized_scene_tracked(
             doc, host, crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH, policy, Some(deps), Some(&mut failures),
         )
     };
-    build_scene_with_diagnostics(doc, Some(host), layout_arg, auto_rotate, shx_dirs, &xrefs, Some(&failures), None, false)
+    build_scene_with_diagnostics(doc, Some(host), crate::LayoutSelector::Selector(layout_arg), auto_rotate, shx_dirs, &xrefs, Some(&failures), None, false)
 }
 
 pub fn build_scene_with_references(
@@ -1293,7 +1293,7 @@ pub fn build_scene_with_references(
     shx_dirs: &[PathBuf],
     resolved_xrefs: &[crate::fidelity_ext::ResolvedXref],
 ) -> Result<NormalizedScene, String> {
-    build_scene_with_diagnostics(doc, parent_path, layout_arg, auto_rotate, shx_dirs, resolved_xrefs, None, None, false)
+    build_scene_with_diagnostics(doc, parent_path, crate::LayoutSelector::Selector(layout_arg), auto_rotate, shx_dirs, resolved_xrefs, None, None, false)
 }
 
 /// Stable ordering shared by SceneIR query rows and the PDF instance index.
@@ -1318,7 +1318,7 @@ pub fn ordered_xref_documents(
 fn build_scene_with_diagnostics(
     doc: &CadDocument,
     parent_path: Option<&Path>,
-    layout_arg: &str,
+    selector: crate::LayoutSelector<'_>,
     auto_rotate: bool,
     shx_dirs: &[PathBuf],
     resolved_xrefs: &[crate::fidelity_ext::ResolvedXref],
@@ -1336,10 +1336,11 @@ fn build_scene_with_diagnostics(
         doc, &decode_ctx.shx_registry, shx_dirs,
     );
     let style_fonts = build_style_font_map(doc);
-    // Delegate layout auto-resolution to the single canonical `crate::resolve_active_layout`
+    // Delegate layout auto-resolution to the single canonical `crate::resolve_layout_with_selector`
     // so inspect / search / crop / query / loops / stats / annotate always pick the exact same layout.
-    let (raw_layout, br_h, ents, _summaries) =
-        crate::resolve_active_layout(doc, layout_arg, &canonical_layer_states)?;
+    let (raw_layout, br_h, ents, _summaries, _reason) =
+        crate::resolve_layout_with_selector(doc, selector, &canonical_layer_states)
+            .map_err(String::from)?;
     let doc_meta = DocDiagnosticMeta::from_doc(doc, &ents);
     let sort_index = cad_kernel::SortOrderIndex::build(doc);
 
