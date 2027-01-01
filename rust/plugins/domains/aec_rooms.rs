@@ -5378,6 +5378,48 @@ mod tests {
         }
     }
 
+    /// #1374 with #1433: an in-place copy of a crossed wall is the same wall. A free-standing
+    /// 2000 mm cross drawn two or three times still crosses one wall per stroke, so neither stroke
+    /// becomes an overhanging gridline. A stroke through two distinct walls is still dropped.
+    #[test]
+    fn overhanging_gridline_filter_counts_a_copied_crossed_wall_once() {
+        const SNAP: f64 = 10.0;
+        const OVERHANG: f64 = 300.0;
+        type S = ([f64; 2], [f64; 2]);
+        for (deg, off) in [(0.0, [0.0, 0.0]), (33.3, [-2.5e6, 4.0e6]), (137.0, [1.0e7, -1.0e7])] {
+            let (sn, cs) = f64::to_radians(deg).sin_cos();
+            let m = |p: [f64; 2]| [p[0] * cs - p[1] * sn + off[0], p[0] * sn + p[1] * cs + off[1]];
+            let run = |extra: &[S]| {
+                let hall: [S; 4] = [
+                    ([0.0, 0.0], [10000.0, 0.0]),
+                    ([10000.0, 0.0], [10000.0, 8000.0]),
+                    ([10000.0, 8000.0], [0.0, 8000.0]),
+                    ([0.0, 8000.0], [0.0, 0.0]),
+                ];
+                let segs: Vec<RawSeg> =
+                    hall.iter().chain(extra).map(|&(a, b)| wall_line(m(a), m(b))).collect();
+                let idx: Vec<usize> = (0..segs.len()).collect();
+                (idx.clone(), filter_overhanging_gridlines(&segs, &idx, SNAP, OVERHANG))
+            };
+            let h: S = ([1000.0, 2000.0], [3000.0, 2000.0]);
+            let v: S = ([2000.0, 1000.0], [2000.0, 3000.0]);
+            for copies in 1..=3 {
+                let (all, kept) = run(&[h, v].repeat(copies));
+                assert_eq!(kept, all, "deg={deg} copies={copies}");
+            }
+            // A reversed or slightly longer copy of the crossed stroke is still the same wall.
+            for copy in [(v.1, v.0), ([2000.0, 900.0], [2000.0, 3100.0])] {
+                let (all, kept) = run(&[h, v, copy]);
+                assert_eq!(kept, all, "deg={deg} copy={copy:?}");
+            }
+            // Dropped: `h` crosses two distinct walls (x = 2000 drawn twice, x = 2600) and
+            // overhangs both outermost crossings by >= 300 mm.
+            let v2: S = ([2600.0, 1000.0], [2600.0, 3000.0]);
+            let (_, kept) = run(&[h, v, v2, v]);
+            assert_eq!(kept, vec![0, 1, 2, 3, 5, 6, 7], "deg={deg}");
+        }
+    }
+
     #[test]
     fn nested_room_with_five_doors_keeps_short_wall_piers() {
         // The 200 mm square piers are too short for the primary wall-pair pass.

@@ -607,9 +607,10 @@ fn is_collinear_overlap(s: &RawSeg, os: &RawSeg, tol: f64) -> bool {
 /// Pure geometric structural-gridline overhang filter (works with ZERO layer names / ZERO lexicons):
 ///
 /// A structural axis/gridline drawn across a single-line plan cuts transversely through >= 2
-/// non-parallel wall segments AND protrudes beyond the outermost crossings as free dangling tails
-/// on BOTH ends (length >= `min_overhang`, e.g. 300mm). Genuine interior partition walls terminate
-/// at perimeter walls without overhanging freely on both sides.
+/// distinct non-parallel wall segments (in-place copies of one wall count once) AND protrudes
+/// beyond the outermost crossings as free dangling tails on BOTH ends (length >= `min_overhang`,
+/// e.g. 300mm). Genuine interior partition walls terminate at perimeter walls without overhanging
+/// freely on both sides.
 pub(crate) fn filter_overhanging_gridlines(
     cand_segs: &[RawSeg],
     sl_indices: &[usize],
@@ -664,12 +665,14 @@ pub(crate) fn filter_overhanging_gridlines(
             kept.push(si);
             continue;
         }
-        // Find transverse crossings along `s` in parameter `t ∈ (0, 1)`
+        // Find transverse crossings along `s` in parameter `t ∈ (0, 1)`. An in-place copy of a
+        // crossed wall is the same wall, so it adds no second crossing (#1433, #1374).
         let env = AABB::from_corners(
             [s.a[0].min(s.b[0]) - snap_tol, s.a[1].min(s.b[1]) - snap_tol],
             [s.a[0].max(s.b[0]) + snap_tol, s.a[1].max(s.b[1]) + snap_tol],
         );
         let mut t_hits: Vec<f64> = Vec::new();
+        let mut crossed: Vec<usize> = Vec::new();
         for nb in sl_tree.locate_in_envelope_intersecting(env) {
             let oi = nb.data;
             if oi == si {
@@ -695,7 +698,15 @@ pub(crate) fn filter_overhanging_gridlines(
             let t = (qpx * oy - qpy * ox) / denom;
             let u = (qpx * dy - qpy * dx) / denom;
             if t > 0.01 && t < 0.99 && (-0.01..=1.01).contains(&u) {
-                t_hits.push(t);
+                let seen = crossed.iter().any(|&ci| {
+                    let cs = &cand_segs[ci];
+                    is_collinear_overlap(cs, os, snap_tol)
+                        || is_collinear_overlap(os, cs, snap_tol)
+                });
+                if !seen {
+                    crossed.push(oi);
+                    t_hits.push(t);
+                }
             }
         }
         if t_hits.len() >= 2 {
