@@ -1727,26 +1727,27 @@ pub fn transform_insert_local_box_rotated_with_layers(
 
     if !ins.attributes.is_empty() {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
-        let ins_off = block_child_shown(doc, &ins.common, true, layer_states, parent_off) == Some(true);
-        for att in &ins.attributes {
-            if !attrib_display_visible(att, doc.header.attribute_visibility)
-                || block_child_shown(doc, &att.common, false, layer_states, ins_off).is_none()
-            {
-                continue;
-            }
-            if let Some(pts) = attrib_visual_corners_2d_with_font(
-                att,
-                &decode_ctx,
-                doc_style_primary_font(doc, &att.text_style),
-            ) {
-                for (ax, ay) in pts {
-                    let (rx, ry) = apply_rot(ax, ay);
-                    if rx.is_finite() && ry.is_finite() {
-                        xmin = xmin.min(rx);
-                        ymin = ymin.min(ry);
-                        xmax = xmax.max(rx);
-                        ymax = ymax.max(ry);
-                        any = true;
+        if let Some(ins_off) = block_child_shown(doc, &ins.common, true, layer_states, parent_off) {
+            for att in &ins.attributes {
+                if !attrib_display_visible(att, doc.header.attribute_visibility)
+                    || block_child_shown(doc, &att.common, false, layer_states, ins_off).is_none()
+                {
+                    continue;
+                }
+                if let Some(pts) = attrib_visual_corners_2d_with_font(
+                    att,
+                    &decode_ctx,
+                    doc_style_primary_font(doc, &att.text_style),
+                ) {
+                    for (ax, ay) in pts {
+                        let (rx, ry) = apply_rot(ax, ay);
+                        if rx.is_finite() && ry.is_finite() {
+                            xmin = xmin.min(rx);
+                            ymin = ymin.min(ry);
+                            xmax = xmax.max(rx);
+                            ymax = ymax.max(ry);
+                            any = true;
+                        }
                     }
                 }
             }
@@ -2330,31 +2331,45 @@ pub fn entity_bbox_rotated(
     entity_bbox_rotated_indexed(doc, e, blk_bboxes, None, cos_a, sin_a, do_rot)
 }
 
+/// Required scene visibility context for entity bounding-box queries, ensuring `layer_states`
+/// cannot be silently omitted at call sites.
+pub struct BboxViewCtx<'a> {
+    pub doc: &'a CadDocument,
+    pub blk_bboxes: &'a HashMap<String, (f64, f64, f64, f64)>,
+    pub layer_states: &'a HashMap<String, LayerState>,
+    pub xclip_index: &'a crate::scene_ir::XClipIndex,
+}
+
 /// Apply the annotation context in world coordinates, before UCS normalization.
-#[allow(clippy::too_many_arguments)]
 pub fn annotated_entity_bbox(
-    doc: &CadDocument,
+    view: &BboxViewCtx<'_>,
     e: &EntityType,
-    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
-    xclip_index: &crate::scene_ir::XClipIndex,
     anno: &crate::scene_ir::SceneMat2D,
-    cos_a: f64,
-    sin_a: f64,
-    do_rot: bool,
+    rot: (f64, f64, bool),
 ) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
+    let (cos_a, sin_a, do_rot) = rot;
     let raw = |rotate| {
         let (c, s) = if rotate { (cos_a, sin_a) } else { (1.0, 0.0) };
         if let EntityType::Dimension(d) = e {
-            return dimension_bounds_2d(doc, e, d, |x, y| rot_xy(x, y, c, s));
+            return dimension_bounds_2d(view.doc, e, d, |x, y| rot_xy(x, y, c, s));
         }
-        Ok(entity_bbox_rotated_indexed(doc, e, blk_bboxes, Some(xclip_index), c, s, rotate))
+        Ok(entity_bbox_rotated_indexed_with_layers(
+            view.doc,
+            e,
+            view.blk_bboxes,
+            Some(view.layer_states),
+            Some(view.xclip_index),
+            c,
+            s,
+            rotate,
+        ))
     };
     if anno.is_identity() && !matches!(e, EntityType::MText(_)) {
         return raw(do_rot);
     }
-    let ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let ctx = crate::decode_ctx::DocDecodeCtx::from_doc(view.doc, None);
     if let EntityType::Tolerance(tol) = e {
-        let source = TextSource { doc, decode: &ctx };
+        let source = TextSource { doc: view.doc, decode: &ctx };
         return Ok(tolerance::Layout::new(tol, source).bounds(|x, y| {
             let (wx, wy) = anno.apply(x, y);
             if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) }
@@ -2362,14 +2377,14 @@ pub fn annotated_entity_bbox(
     }
     let corners = match e {
         EntityType::Text(t) => {
-            text_visual_corners_2d_with_font(t, &ctx, doc_style_primary_font(doc, &t.style))
+            text_visual_corners_2d_with_font(t, &ctx, doc_style_primary_font(view.doc, &t.style))
         }
         EntityType::MText(m) => {
-            let source = TextSource { doc, decode: &ctx };
-            let font = if anno.is_identity() { "" } else { doc_style_primary_font(doc, &m.style) };
+            let source = TextSource { doc: view.doc, decode: &ctx };
+            let font = if anno.is_identity() { "" } else { doc_style_primary_font(view.doc, &m.style) };
             mtext_visual_corners_2d_with_font(m, source, font)?
         }
-        _ => match attdef_entity_corners(e, TextSource { doc, decode: &ctx }, false) {
+        _ => match attdef_entity_corners(e, TextSource { doc: view.doc, decode: &ctx }, false) {
             Some(corners) => corners,
             None => raw(false)?.map(|(l, b, r, t)| [(l, b), (r, b), (r, t), (l, t)]),
         },
@@ -2453,7 +2468,10 @@ pub fn entity_bbox_rotated_indexed_with_layers(
             }
             // `blk_bboxes` measures every block as placed on a shown layer. An INSERT on an OFF
             // (unfrozen) layer hands OFF to its layer-"0" children, so measure what it shows.
-            let blk_box_opt = if block_child_shown(doc, &ins.common, true, layer_states, false) == Some(true) {
+            let Some(ins_off) = block_child_shown(doc, &ins.common, true, layer_states, false) else {
+                return None;
+            };
+            let blk_box_opt = if ins_off {
                 off_placed_block_bbox(doc, &decode_ctx, &ins.block_name, layer_states, xclip_index)
             } else {
                 blk_bboxes
@@ -3067,7 +3085,9 @@ pub fn exact_insert_bbox_mat4_with_clips(
     if (cols as usize).saturating_mul(rows as usize) > 16 || br.entity_handles.len() > *leaf_budget {
         return ExactInsertBbox::Fallback;
     }
-    let ins_off = block_child_shown(doc, &ins.common, true, layer_states, parent_off) == Some(true);
+    let Some(ins_off) = block_child_shown(doc, &ins.common, true, layer_states, parent_off) else {
+        return ExactInsertBbox::Computed(None);
+    };
     stack.push(ins.block_name.clone());
 
     let mut xmin = f64::INFINITY;
@@ -3897,6 +3917,42 @@ mod leaf_bbox_tests {
         // Without a layer table the document's own layer flags decide the same way.
         assert_eq!(block_child_shown(&doc, &common("INNER"), true, None, false), Some(true));
         assert_eq!(block_child_shown(&frozen, &common("INNER"), true, None, false), None);
+    }
+
+    #[test]
+    fn annotated_entity_bbox_respects_off_and_frozen_insert_layers() {
+        use acadrust::entities::{Insert, Line};
+        use acadrust::tables::Layer;
+        let mut doc = CadDocument::new();
+        let mut off = Layer::new("INS_OFF");
+        off.flags.off = true;
+        doc.layers.add(off).expect("INS_OFF");
+        let mut frz = Layer::new("INS_FRZ");
+        frz.flags.frozen = true;
+        doc.layers.add(frz).expect("INS_FRZ");
+        doc.layers.add(Layer::new("VIS")).expect("VIS");
+        let mut br = BlockRecord::new("B");
+        let mut l0 = Line::from_coords(0.0, 0.0, 0.0, 500.0, 500.0, 0.0);
+        l0.common.layer = "0".into();
+        br.entity_handles.push(doc.add_entity(EntityType::Line(l0)).expect("l0"));
+        let mut lv = Line::from_coords(10.0, 20.0, 0.0, 40.0, 60.0, 0.0);
+        lv.common.layer = "VIS".into();
+        br.entity_handles.push(doc.add_entity(EntityType::Line(lv)).expect("lv"));
+        doc.block_records.add(br).expect("B");
+        let ls = build_layer_states(&doc);
+        let blk_bboxes = compute_block_bboxes(&doc, &ls);
+        let xclip = crate::scene_ir::XClipIndex::default();
+        let view = BboxViewCtx { doc: &doc, blk_bboxes: &blk_bboxes, layer_states: &ls, xclip_index: &xclip };
+        let anno = crate::scene_ir::SceneMat2D::identity();
+        let mut ins_off = Insert::new("B", Vector3::ZERO);
+        ins_off.common.layer = "INS_OFF".into();
+        let bb = annotated_entity_bbox(&view, &EntityType::Insert(ins_off), &anno, (1.0, 0.0, false))
+            .expect("ok")
+            .expect("visible child");
+        assert!((bb.0 - 10.0).abs() < 1e-6 && (bb.1 - 20.0).abs() < 1e-6 && (bb.2 - 40.0).abs() < 1e-6 && (bb.3 - 60.0).abs() < 1e-6, "{bb:?}");
+        let mut ins_frz = Insert::new("B", Vector3::ZERO);
+        ins_frz.common.layer = "INS_FRZ".into();
+        assert_eq!(annotated_entity_bbox(&view, &EntityType::Insert(ins_frz), &anno, (1.0, 0.0, false)).expect("ok"), None);
     }
 
     /// UCS votes come from the text an insert on an off layer still draws (#1452): its text on a
