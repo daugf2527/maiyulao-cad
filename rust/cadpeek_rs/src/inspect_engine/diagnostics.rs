@@ -97,6 +97,93 @@ pub(crate) fn compute_3d_solid_dominance(
     solid_3d_dominance_from_counts(solid_3d_count, denom_3d, dedup_texts_len)
 }
 
+/// The CLI prefers an exact DXF name over a decoded alias. A display name can
+/// point at a different sheet, including Model, even when it looks unambiguous.
+///
+/// The hint is printed inside double quotes with no escaping, so a name is only
+/// shown literally when it means the same inside `"..."` in a POSIX shell,
+/// PowerShell and cmd.exe. Anything else gets the same placeholder as budget
+/// recovery (`cad_json_projection::inspect_recovery_layout_arg`).
+///
+/// The policies differ on purpose. Budget recovery only repeats an explicit
+/// `--layout` (it emits nothing for auto selection), so the user's own command
+/// already holds a name that reaches the sheet and a conservative allowlist costs
+/// little. This hint
+/// names tabs the user has not typed, and exists to reach a raw tab whose name
+/// differs from its decoded alias. Those raw names carry DXF `%%nnn` / `%%d`
+/// control codes, so `%%` pairs and other characters that are literal inside
+/// `"..."` (`#`, `&`, `+`, CJK, ...) must stay literal: the same raw `Tab%%065` is
+/// a placeholder there and literal here. Sharing one helper means choosing one of
+/// the two policies.
+///
+/// `%%` is literal in POSIX shells and PowerShell, but not always in cmd.exe. An
+/// interactive cmd.exe prompt still expands `%NAME%` when the text between two `%`
+/// signs names a set variable, so a raw `%%OS%%` reaches the CLI as `%Windows_NT%`;
+/// a batch file collapses every `%%` to `%`. The hint targets an interactive prompt
+/// and keeps `%%` pairs anyway: DXF control codes put digits or one letter after
+/// `%%`, which practically never spell a set variable, and hiding every raw name
+/// with `%%` would defeat the hint.
+///
+/// Returns the hint and whether it spells `raw` out. When it does not (a selector
+/// or a placeholder), the caller exposes the exact name as `raw_name`.
+fn other_layout_hint(raw: &str) -> (String, bool) {
+    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("all") {
+        // These are selectors. Only enumeration can reach the literal tab.
+        return ("Re-run with --layout all".to_owned(), false);
+    }
+    let separator = if raw.starts_with('-') { "=" } else { " " };
+    if needs_manual_quoting(raw) {
+        let hint = format!("Re-run with --layout{separator}\"REPLACE WITH EXACT LAYOUT NAME\"");
+        return (hint, false);
+    }
+    (format!("Re-run with --layout{separator}\"{raw}\""), true)
+}
+
+/// Characters that change meaning inside double quotes in at least one shell:
+/// `$` and `` ` `` (POSIX, PowerShell), `!` (bash history, cmd delayed
+/// expansion), `"`, `\` (no escape is correct in every shell, and AutoCAD
+/// forbids it in layout names anyway), PowerShell's typographic quotes, and
+/// control characters. Invisible format characters (Unicode `Cf`, such as
+/// U+200B or U+202E) are literal in every shell, but a printed hint hides or
+/// reorders them, so what the user reads or retypes is not the raw name. A lone
+/// `%` outside a DXF `%%` pair could start a cmd.exe `%VAR%` expansion. `%%`
+/// pairs pass here; their remaining cmd.exe risk is described on
+/// [`other_layout_hint`].
+fn needs_manual_quoting(raw: &str) -> bool {
+    raw.contains(['$', '`', '!', '"', '\\', '\u{201C}', '\u{201D}', '\u{201E}'])
+        || raw.chars().any(|c| c.is_control() || is_format_char(c))
+        || raw.split("%%").any(|part| part.contains('%'))
+}
+
+/// Unicode general category `Cf` (Format), which `char::is_control` (`Cc`) leaves out.
+/// Listed by hand from Unicode 15.1 to avoid a Unicode tables dependency.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
 /// Build `rich_other_layouts` and `other_layouts` hints from layout summaries and discovered
 /// PaperSpace titles.
 pub(crate) fn build_other_layout_hints(
@@ -112,11 +199,13 @@ pub(crate) fn build_other_layout_hints(
         })
         .cloned()
         .collect();
+    // Key by block handle: `hint` targets the exact raw tab, so the title must come from that
+    // same sheet and not from another one whose decoded name happens to match.
     let paper_titles: HashMap<_, _> = paper_layouts_summary
         .iter()
         .filter_map(|p| {
             Some((
-                p.name.as_str(),
+                p.block_handle,
                 p.title_block.as_ref()?.drawing_title.as_ref()?,
             ))
         })
@@ -124,13 +213,19 @@ pub(crate) fn build_other_layout_hints(
     let other_layouts: Vec<OtherLayoutHint> = layouts
         .iter()
         .filter(|l| l.raw_name != raw_layout && l.entities > 0)
-        .map(|l| OtherLayoutHint {
-            name: l.name.clone(),
-            entities: l.entities,
-            texts: l.annotations,
-            direct_native_tables: l.direct_native_tables,
-            drawing_title: paper_titles.get(l.name.as_str()).copied().cloned(),
-            hint: format!("Re-run with --layout \"{}\"", l.name),
+        .map(|l| {
+            let (hint, names_raw) = other_layout_hint(&l.raw_name);
+            OtherLayoutHint {
+                name: l.name.clone(),
+                // `layouts[].raw_name` can be pruned by the budget while `other_layouts`
+                // stays, so carry the exact name whenever neither `name` nor `hint` shows it.
+                raw_name: (!names_raw || l.raw_name != l.name).then(|| l.raw_name.clone()),
+                entities: l.entities,
+                texts: l.direct_texts,
+                direct_native_tables: l.direct_native_tables,
+                drawing_title: paper_titles.get(&l.block_handle).copied().cloned(),
+                hint,
+            }
         })
         .collect();
     (rich_other_layouts, other_layouts)

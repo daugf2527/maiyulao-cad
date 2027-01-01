@@ -115,6 +115,42 @@ pub struct MeasureOnlyOutput {
     pub detail: MeasureOnlyDetail,
 }
 
+/// Metres per CAD unit a measure resolved from *drawing evidence*, given the
+/// `meters_per_scaled_unit` / `scale_source` pair every measure projection reports.
+///
+/// Drawing evidence is the header unit or a `DIMLFAC` corroborated by a unit note, an area
+/// label or a graphic scale bar. A manual `--unit`/`--scale` override (`explicit_override`)
+/// is the caller's guess, and an uncalibrated sheet (or PaperSpace, which reports no scale)
+/// has none, so neither answers the `base_unit` question (#1312/#1320).
+pub fn drawing_calibrated_m_per_unit(
+    meters_per_scaled_unit: Option<f64>,
+    scale_source: &str,
+) -> Option<f64> {
+    meters_per_scaled_unit
+        .filter(|m| m.is_finite() && *m > 0.0)
+        .filter(|_| scale_source != "explicit_override")
+}
+
+impl MeasureOnlyOutput {
+    /// Metres per CAD unit this projection calibrated from drawing evidence, if any. Only
+    /// `--only lengths` resolves a scale; `blocks` / `layer-areas` resolve none.
+    pub fn calibrated_m_per_unit(&self) -> Option<f64> {
+        let MeasureOnlyDetail::Lengths { meters_per_scaled_unit, scale_source, .. } = &self.detail
+        else {
+            return None;
+        };
+        drawing_calibrated_m_per_unit(*meters_per_scaled_unit, scale_source)
+    }
+}
+
+impl StatsOutput {
+    /// Metres per CAD unit the default `measure` calibrated from drawing evidence, if any
+    /// (see [`drawing_calibrated_m_per_unit`]).
+    pub fn calibrated_m_per_unit(&self) -> Option<f64> {
+        drawing_calibrated_m_per_unit(self.meters_per_scaled_unit, &self.scale_source)
+    }
+}
+
 pub fn stats_impl(
     path_str: &str,
     layout_arg: &str,
@@ -416,7 +452,7 @@ fn collect_quantities<'a>(
 }
 
 /// Resolve the physical unit separately from the reported Model-space lengths.
-fn resolve_length_units(
+pub(crate) fn resolve_length_units(
     scene: &scene_ir::NormalizedScene,
     bounds: Option<[f64; 4]>,
     explicit_to_m: Option<f64>,
@@ -428,13 +464,8 @@ fn resolve_length_units(
     }
 
     let vote = detect_declared_unit_vote_from_texts(scene.unit_note_texts(include_occluded), bounds.is_some());
-    let samples = scene.dim_samples_view(bounds);
-    // Only host dimensions contribute samples. Their occlusion is resolved after sampling.
-    let unscoped_samples = !include_occluded && !samples.is_empty()
-        && scene.entities.iter().any(|ent| {
-            ent.representation == scene_ir::spatial::Representation::Dimension
-                && ent.source_document_id == 0 && ent.occluded_by_wipeout
-        });
+    // Shared with PDF `/Measure`, so an export reads the unit from the same dimensions.
+    let (samples, unscoped_samples) = scene.unit_dim_samples(bounds, include_occluded);
     let header = scene.units.to_meters;
     let scene_evidence = scene.host_scale_evidence(bounds, include_occluded);
     let (to_m, cal, source, mut reason, mut conflict) =
@@ -445,7 +476,7 @@ fn resolve_length_units(
             header,
             None,
             &vote,
-            if unscoped_samples { &[] } else { samples.as_ref() },
+            samples.as_ref(),
             scene.pdf_scale_provenance.as_ref(),
             &scene_evidence,
         );
@@ -1103,6 +1134,22 @@ pub use cad_scene_ir::entity_filter::{
     entity_matches_type_filter, entity_matches_type_filter_with_text,
 };
 
+/// `--type` aliases that only the scene-IR `query` path understands. `ACAD_TABLE_CELL_DIRECT`
+/// needs viewport row provenance, which `search` (over `inspect` output) does not carry, so
+/// it would otherwise match nothing and silently return 0 hits.
+const QUERY_ONLY_TYPES: &[&str] = &["acad_table_cell_direct"];
+
+/// Error for a `search --type` value that is only valid for `query`, if any.
+fn query_only_type_error(types: &[String]) -> Option<String> {
+    let bad = types
+        .iter()
+        .map(|t| t.trim())
+        .find(|t| QUERY_ONLY_TYPES.iter().any(|q| t.eq_ignore_ascii_case(q)))?;
+    Some(format!(
+        "--type {bad} is only supported by `query`; use `search --type ACAD_TABLE_CELL` or `query --type {bad}`"
+    ))
+}
+
 /// Filter + cursor bundle for [`search_inspect_output_with_opts`] and [`search_file_rs_with_opts`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SearchFilterOpts<'a> {
@@ -1128,6 +1175,9 @@ pub fn search_inspect_output_with_opts(
         offset,
         limit,
     } = *filter;
+    if let Some(err) = query_only_type_error(types) {
+        return Err(err);
+    }
     let norm_bbox = bbox.map(|b| [b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3])]);
     let layer_set: HashSet<String> = layers
         .iter()
@@ -1563,6 +1613,39 @@ pub fn search_file_rs(
 
 #[cfg(test)]
 mod dynamic_block_tests;
+
+#[cfg(test)]
+mod query_only_type_tests {
+    use super::query_only_type_error;
+
+    fn types(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn search_rejects_query_only_direct_table_cell_alias() {
+        let rejected: [&[&str]; 3] = [
+            &["ACAD_TABLE_CELL_DIRECT"],
+            &["acad_table_cell_direct"],
+            &["TEXT", " Acad_Table_Cell_Direct "],
+        ];
+        for req in rejected {
+            let err = query_only_type_error(&types(req)).expect("query-only alias rejected");
+            assert!(err.contains("only supported by `query`"), "{err}");
+            assert!(err.contains("ACAD_TABLE_CELL"), "{err}");
+        }
+        let accepted: [&[&str]; 5] = [
+            &[],
+            &["ACAD_TABLE_CELL"],
+            &["TEXT", "native_table"],
+            &["ACAD_TABLE_CELL_DIRECTX"],
+            &[""],
+        ];
+        for req in accepted {
+            assert_eq!(query_only_type_error(&types(req)), None, "{req:?}");
+        }
+    }
+}
 
 #[cfg(test)]
 mod layer_rows_tests {

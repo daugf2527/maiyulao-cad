@@ -204,15 +204,15 @@ not editable targets.
 | `trim` | Finite curves in `against` and a `pick` in the interval to remove. First survivor retains the source handle. For a split, `result_handles` and aliases `id.0`, `id.1` follow source direction. |
 | `extend` | Extend a LINE, ARC or end segment of an open LWPOLYLINE to the first hit on finite curve `to`; specify `end` start/end when both are possible. |
 | `break` | Project `at` (alias `from`) and optional `to` onto the curve. One interior point splits an open path; two interior points remove a gap. Closed curves require two points and remove the forward interval. |
-| `fillet` | Two LINE `refs` or `handles`, `radius` in model units. A positive radius inserts a native tangent ARC. Zero trims/extends to a sharp corner, retaining both handles. |
-| `chamfer` | Two LINE `refs` or `handles`, positive setbacks `distance` and optional `distance2` (defaults to the first). Creates a LINE. |
+| `fillet` | `refs` or `handles`, `radius` in model units. Two objects: LINE or ARC with LINE or ARC, or a LINE with the end segment of an open LWPOLYLINE. One LWPOLYLINE: `picks` on two neighbouring segments, or `"all": true`. A positive radius gives a native tangent ARC, or a bulge in a polyline. Zero trims/extends to a sharp corner. |
+| `chamfer` | As `fillet` without ARC, with positive setbacks `distance` for the first object and optional `distance2` for the second (defaults to the first). Creates a LINE, or a straight segment in a polyline. |
 | `mirror` | `refs` or `handles`, `axis` of two XY points. `keep_source` defaults to true. False updates in place, without new handles. LINE, ARC, CIRCLE, LWPOLYLINE, TEXT, MTEXT and static INSERT. Text stays readable unless `MIRRTEXT` is 1 in the drawing. |
 | `array` | One `ref` or `handle_hex`, `rows`, `cols`, signed Model XY `spacing:[dx,dy]`. Row-major, original included as cell zero. Independent copies, not an associative array. Same types as `mirror`. |
 | `join` | `refs` or `handles` in chain order, optional endpoint `tolerance` in drawing units. Compatible LINE, ARC and open LWPOLYLINE inputs become one LWPOLYLINE with signed bulges. With `"result": "line"`, LINEs on one straight line become the first LINE instead. |
 | `draw_order` | `refs` or `handles`, and either `to` (`"back"` or `"front"`) or `below`, a list of objects to place them just behind. See [Draw order](#draw-order). |
 | `bind_parameter` | Bind a named `parameter` on a linear dimension to explicit `targets` (see example below). |
 | `set_parameter` | Address the driver by `handle_hex` and supply `parameter` and positive `value` in Model units. |
-| `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT, MTEXT or MULTILEADER value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. `attributes` of an INSERT need their own `set`. A `set` with only layer, color, lineweight or linetype also accepts objects linked by constraints, hatches, groups or dimensions, any DIMENSION and any block reference: geometry and links stay as they are. A DIMENSION that shares its graphics block with another one cannot change layer. A HATCH also takes new fill and boundary fields, see [Edit a hatch](#edit-a-hatch). |
+| `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT, MTEXT or MULTILEADER value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. `attributes` of an INSERT need their own `set`. A `set` with only layer, color, lineweight or linetype also accepts objects linked by constraints, hatches, groups or dimensions, any DIMENSION and any block reference: geometry and links stay as they are. A DIMENSION that shares its graphics block with another one cannot change layer. A HATCH also takes new fill and boundary fields, see [Edit a hatch](#edit-a-hatch). A polyline also takes shape fields, see [Edit a polyline](#edit-a-polyline). |
 
 To read the values a `set` changes, add `--include-properties` to `query`
 (`cad.query(path, {include_properties: true})` in a script or `include_properties=True` in Python). Each row then has
@@ -228,10 +228,39 @@ lineweights (`$LWDISPLAY`).
 
 For crossing lines use `picks` to select the two **retained** sides in input
 order. Without picks the intersection must be at or beyond both segments'
-endpoints. A connector takes its properties from the first line; both must
-be on the same layer without extrusion. Its `id` names the connector, not
-the two modified inputs (see `source_handles`). For a sharp corner `id.0`
-and `id.1` refer to the two input lines. Mirror and array accept LINE, ARC,
+endpoints. A connector takes its properties from the first object; both must
+be on the same layer without extrusion, or `layer` names the layer of the
+connector. That layer must exist; a corner with an ARC, and a polyline that
+takes a LINE in, also refuse a locked one, while two LINEs accept it as they
+always have. Its `id` names the connector, not the two modified inputs (see
+`source_handles`).
+
+An ARC meets a LINE or another ARC in up to eight corners. As with two lines,
+a pick selects the retained side of the sharp corner, so it can also be on the
+part that the fillet rounds away, but not on the corner point itself. Where
+the two objects do not meet even when extended, the retained part starts at
+the tangent point. Among the corners that keep both picked parts, the one with
+the nearest tangent points is used. A tie is refused, and so is a request
+without picks when more than one corner is possible. An ARC grows along its
+own circle to reach the corner next to the pick, but only at its end nearer to
+the tangent point. The request is refused if that corner needs the other end or
+would leave nothing of an object. A farther corner is never used instead. If
+another corner fits the picks with both objects as they are, the request is
+refused too: use `extend` first, or pick next to that corner. Where the fillet
+is half a circle, both ways round are corners, so picks choose between them.
+
+A LINE and an open LWPOLYLINE become one polyline. It keeps its handle and
+extended data in either input order, and the LINE is removed
+(`removed_handles`). The LINE must have the same properties and no extended
+data; only a different layer can be settled, with `layer` as the layer of the
+result. The pick on the polyline must be on its first or last segment.
+
+LINE, ARC and LWPOLYLINE objects with the extrusion (0,0,-1) get the same
+corner as they show in the drawing and keep their extrusion.
+
+For a sharp corner between two separate objects `id.0` and `id.1` refer to
+these two. Nothing is added, so `layer` names nothing there: two LINEs ignore it as
+they always have, and a corner with an ARC refuses it. Mirror and array accept LINE, ARC,
 CIRCLE, LWPOLYLINE or independent static INSERT. One output uses `id`;
 multiple results use `id.0`, `id.1`, etc. Arrays count against the batch's
 entity and expanded geometry limits.
@@ -297,6 +326,64 @@ and rounding far from the origin is allowed. `tolerance` allows a gap or an over
 of that size between ends, but no bend.
 Without `result` a join gives an LWPOLYLINE. `result` cannot be used with
 `on_association: "preserve"`, which already keeps the first LINE.
+
+### Edit a polyline
+
+`set` edits an existing LWPOLYLINE or 2D POLYLINE in place, like PEDIT. Points
+are `[x, y]` in the coordinates the object stores (for a polyline with normal
+`(0,0,-1)` X is mirrored). Point numbers count from 0 in the order before the
+operation, so an earlier operation in the same request
+changes what they name.
+
+| Field | Meaning |
+| --- | --- |
+| `closed` | Close (`true`) or open (`false`). |
+| `reverse` | `true` reverses the direction. |
+| `constant_width`, `plinegen` | One width for all segments; linetype generation on or off. |
+| `vertex_edits` | A list of `{"index":n}` with `move`, `bulge`, `width` (`[start,end]`), or with `remove:true`, or with `insert:[x,y]` (before vertex `n`; `n` = vertex count appends). `bulge` and `width` belong to the segment that starts at the vertex; in an insert entry, to the new vertex. |
+
+```json
+{"op":"set","handle_hex":"32","closed":true,"vertex_edits":[
+  {"index":1,"move":[120,0],"bulge":0.5},
+  {"index":2,"remove":true},
+  {"index":3,"insert":[60,80]}]}
+```
+
+```js
+const tx = cad.open("plan.dwg").beginEdit();
+tx.set("41", { vertex_edits: [{ index: 1, move: [50, 100] }] });
+tx.commit("edited.dwg");
+```
+
+One operation moves first, then removes and inserts, then sets bulges and widths,
+then closes or opens, then reverses. Moves, widths, bulges and `closed` are
+final values: sending them again changes nothing, unless closing dropped a
+repeated vertex and an entry still names it. `insert`, `remove` and `reverse`
+act each time they are sent.
+
+A removed vertex leaves a straight segment with the outer widths of the two it
+joins. An inserted vertex divides a straight segment and its taper; on an arc
+segment, give the `bulge` of both parts (the insert entry and the vertex before
+it). An end vertex of an open polyline that is removed and replaced by an
+inserted one keeps the widths of the end segment. On a closed polyline, inserts
+at `0` and at the vertex count both divide the closing segment, the appended
+vertices coming first along it.
+
+Closing a polyline whose last point repeats the first drops the repeat
+(`removed_closing_vertex`); a `bulge` or `width` for that vertex is refused. An
+edit that would make a new segment of zero length is refused. Both judge places
+by exactly equal coordinates: points any distance apart stay two points.
+
+A 2D POLYLINE whose vertices have no width of their own is drawn with its default
+widths; after an edit each vertex states its width and the defaults are cleared.
+
+Layer, handle, draw order, elevation, thickness, normal and extended data stay.
+Widths and `plinegen` keep every link. A change of shape or direction moves an
+associative hatch along where possible; a link that cannot follow, such as a
+dimension on a polyline, is detached and reported in `degraded_reasons`, and
+`commit(out, { strict: true })` refuses instead. Objects in blocks or on locked
+layers are refused, as are 3D polylines, meshes, the vertices of curve-fit or
+spline-fit polylines, PEDIT smoothing and any of these shape fields on a SPLINE.
 
 ### Split or rejoin an associated straight support
 

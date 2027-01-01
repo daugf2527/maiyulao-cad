@@ -50,7 +50,7 @@ use crate::pdf_curves::{
     fit_circle_or_arc_exact, fit_ellipse_exact, FittedCurve, PdfCurveMode,
     BIARC_MAX_ERROR_PAPER_MM,
 };
-use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleResolution, PdfScaleText};
+use crate::scale_consensus::{resolve_pdf_paper_scale_on_sheet, PdfScaleResolution, PdfScaleText};
 
 pub(crate) const DIMENSION_TAG: &[u8] = b"MaiyulaoDimensionV1";
 // OCG keys start with `OCG_KEY_PREFIX` (see `extract_ocg_name`), so this
@@ -2422,6 +2422,21 @@ fn vp_measure_unit_to_mm(raw_unit: &str) -> Option<f64> {
     }
 }
 
+fn parse_nf_scale_mm(arr: &Array<'_>) -> Option<f64> {
+    let nf = arr.filter_iter::<Dict<'_>>().next()?;
+    let c = nf.get::<f64>(b"C").filter(|v| v.is_finite() && *v > 0.0)?;
+    let unit_str = nf
+        .get::<PdfString<'_>>(b"U")
+        .and_then(|s| decode_pdf_text_bytes(&s))
+        .or_else(|| {
+            nf.get::<Name<'_>>(b"U")
+                .map(|n| String::from_utf8_lossy(n.as_ref()).into_owned())
+        })?;
+    let unit_to_mm = vp_measure_unit_to_mm(&unit_str)?;
+    let mm_per_pt = c * unit_to_mm;
+    (mm_per_pt.is_finite() && mm_per_pt > 0.0).then_some(mm_per_pt)
+}
+
 fn parse_single_vp_measure(vp_dict: &Dict<'_>) -> Option<Result<(f64, f64), &'static str>> {
     let bbox_arr = vp_dict.get::<Array<'_>>(b"BBox")?;
     let coords: Vec<f64> = bbox_arr.filter_iter::<f64>().take(5).collect();
@@ -2443,20 +2458,19 @@ fn parse_single_vp_measure(vp_dict: &Dict<'_>) -> Option<Result<(f64, f64), &'st
             return Some(Err("anisotropic_vp_uncalibrated"));
         }
     }
-    let x_arr = m_dict
-        .get::<Array<'_>>(b"X")
-        .or_else(|| m_dict.get::<Array<'_>>(b"D"))?;
-    let nf = x_arr.filter_iter::<Dict<'_>>().next()?;
-    let c = nf.get::<f64>(b"C").filter(|v| v.is_finite() && *v > 0.0)?;
-    let unit_str = nf
-        .get::<PdfString<'_>>(b"U")
-        .and_then(|s| decode_pdf_text_bytes(&s))
-        .or_else(|| {
-            nf.get::<Name<'_>>(b"U")
-                .map(|n| String::from_utf8_lossy(n.as_ref()).into_owned())
-        })?;
-    let unit_to_mm = vp_measure_unit_to_mm(&unit_str)?;
-    Some(Ok((vp_area, c * unit_to_mm)))
+    // ISO 32000-1/2 §12.9 Table 262: only /X and /Y convert from default user space.
+    // Never fall back to /D (which is relative to /X[0], typically C = 1).
+    let x_arr = m_dict.get::<Array<'_>>(b"X")?;
+    let x_mm = parse_nf_scale_mm(&x_arr)?;
+    if let Some(y_arr) = m_dict.get::<Array<'_>>(b"Y") {
+        let Some(y_mm) = parse_nf_scale_mm(&y_arr) else {
+            return Some(Err("anisotropic_vp_uncalibrated"));
+        };
+        if !viewport_scales_agree(x_mm, y_mm) {
+            return Some(Err("anisotropic_vp_uncalibrated"));
+        }
+    }
+    Some(Ok((vp_area, x_mm)))
 }
 
 /// Shared /VP consensus, also used to corroborate nominal printed ratios
@@ -2529,7 +2543,11 @@ fn resolve_pdf_page_vp_scale(
 
 /// A viewport conflict cannot be resolved by sampling dimensions from just one detail.
 pub(crate) fn allows_dimension_scale(source: &str) -> bool {
-    !matches!(source, "frame_viewport_uncalibrated" | "multi_viewport_uncalibrated" | "anisotropic_vp_uncalibrated")
+    !matches!(
+        source,
+        "frame_viewport_uncalibrated" | "multi_viewport_uncalibrated"
+            | "anisotropic_vp_uncalibrated" | "multi_scale_pdf_uncalibrated"
+    )
 }
 
 /// Compact, thread-transferable decoded payload for one PDF page.
@@ -2706,7 +2724,8 @@ fn decode_single_pdf_page(
             height_mm: t.height_mm,
         })
         .collect();
-    let text_scale = resolve_pdf_paper_scale(&scale_inputs);
+    // The page size picks among sheet-bound alternatives (`SCALE 1:100 @ A1 / 1:200 @ A3`).
+    let text_scale = resolve_pdf_paper_scale_on_sheet(&scale_inputs, Some((w_mm, h_mm)));
     let scale = resolve_pdf_page_vp_scale(page, user_unit, (w_pt as f64, h_pt as f64), text_scale);
 
     Ok(DecodedPdfPage {
@@ -4169,7 +4188,7 @@ pub(crate) mod tests {
             mm_to_pt(20.0)
         ));
 
-        let pdf_bytes = build_minimal_pdf(mm_to_pt(300.0), mm_to_pt(200.0), 0, &s, None, false);
+        let pdf_bytes = build_minimal_pdf(mm_to_pt(841.0), mm_to_pt(594.0), 0, &s, None, false);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("metric_room.pdf");
         std::fs::write(&path, pdf_bytes).unwrap();
@@ -4179,6 +4198,14 @@ pub(crate) mod tests {
         assert_eq!(out.scale_ratio, Some(100.0));
         assert_eq!(out.scale_source, "printed_scale");
         assert_eq!(out.doc.header.insertion_units, 4);
+
+        // Negative control: the exact same `SCALE 1:100 @ A1` text on a 300x200 mm page abstains.
+        let wrong_sheet = build_minimal_pdf(mm_to_pt(300.0), mm_to_pt(200.0), 0, &s, None, false);
+        let wrong_path = dir.path().join("metric_room_wrong_sheet.pdf");
+        std::fs::write(&wrong_path, wrong_sheet).unwrap();
+        let wrong_out = load_pdf_as_cad_document(&wrong_path).expect("load mismatched-sheet PDF");
+        assert_eq!(wrong_out.scale_ratio, None);
+        assert_eq!(wrong_out.scale_source, "uncalibrated");
 
         #[cfg(feature = "domain-packs")]
         {

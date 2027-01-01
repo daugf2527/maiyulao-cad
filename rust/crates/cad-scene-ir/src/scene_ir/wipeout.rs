@@ -109,20 +109,44 @@ pub fn bbox_intersection_area(a: [f64; 4], b: [f64; 4]) -> f64 {
 /// guard AND achieve >= 85% dense interior/segment coverage (immune to tiny corner stickers
 /// while remaining seam-safe across tiled WIPEOUT boundaries).
 pub fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
-    struct WipeoutMask<'a> {
-        rank: usize,
-        space: &'a str,
-        bbox: [f64; 4],
-        area: f64,
-        is_axis_aligned_rect: bool,
-        is_convex: bool,
-        pts: &'a [[f64; 2]],
-        clip: std::borrow::Cow<'a, [[f64; 2]]>,
+    let masks = wipeout_masks(entities, |_| true);
+    if masks.is_empty() {
+        return 0;
     }
+    let occluded = covered_ranks(entities, &masks, |_, _| true);
+    let mask_count = masks.len();
+    drop(masks);
+    let occluded_cnt = occluded.len();
+    for rank in occluded {
+        entities[rank].occluded_by_wipeout = true;
+    }
+    crate::cad_trace!(
+        "wipeout.occlude",
+        "masks" => mask_count,
+        "occluded_entities" => occluded_cnt
+    );
+    occluded_cnt
+}
+
+struct WipeoutMask<'a> {
+    rank: usize,
+    space: &'a str,
+    bbox: [f64; 4],
+    area: f64,
+    is_axis_aligned_rect: bool,
+    is_convex: bool,
+    pts: &'a [[f64; 2]],
+    clip: std::borrow::Cow<'a, [[f64; 2]]>,
+}
+
+fn wipeout_masks(
+    entities: &[SceneEntity],
+    visible: impl Fn(&SceneEntity) -> bool,
+) -> Vec<WipeoutMask<'_>> {
     let mut masks: Vec<WipeoutMask> = Vec::new();
     let mut ring_buffer = RingBuffer::default();
     for (rank, ent) in entities.iter().enumerate() {
-        if ent.etype == "WIPEOUT" && ent.points.len() >= 3 {
+        if ent.etype == "WIPEOUT" && ent.points.len() >= 3 && visible(ent) {
             let area = contour_signed_area(&ent.points).abs();
             let area_floor = cad_kernel::ScaleContext::area_zero_eps(ent.bbox);
             if area > area_floor {
@@ -144,23 +168,11 @@ pub fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
             }
         }
     }
-    if masks.is_empty() {
-        return 0;
-    }
+    masks
+}
 
-    let rtree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = masks
-        .iter()
-        .enumerate()
-        .map(|(mi, m)| {
-            GeomWithData::new(
-                Rectangle::from_corners([m.bbox[0], m.bbox[1]], [m.bbox[2], m.bbox[3]]),
-                mi,
-            )
-        })
-        .collect();
-    let mask_tree = RTree::bulk_load(rtree_items);
-
-    let eval_entity_coverage = |ent: &SceneEntity, pt_in_mask: &dyn Fn([f64; 2]) -> bool| -> bool {
+impl WipeoutMask<'_> {
+    fn sampled_coverage(ent: &SceneEntity, pt_in_mask: &dyn Fn([f64; 2]) -> bool) -> bool {
         let bb = ent.bbox;
         let bw = (bb[2] - bb[0]).max(0.0);
         let bh = (bb[3] - bb[1]).max(0.0);
@@ -234,9 +246,9 @@ pub fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
             }
         }
         inside >= 22 // >= 88%
-    };
+    }
 
-    let eval_entity_coverage_exact = |ent: &SceneEntity, clips: &[&[[f64; 2]]]| -> Option<bool> {
+    fn exact_coverage(ent: &SceneEntity, clips: &[&[[f64; 2]]]) -> Option<bool> {
         if ent.text.is_some() || clips.is_empty() {
             return None;
         }
@@ -271,12 +283,35 @@ pub fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
             return Some(covered_len >= total_len * 0.85);
         }
         None
-    };
+    }
+}
+
+/// Original ranks preserve draw order and allow binary search without copying geometry.
+fn covered_ranks(
+    entities: &[SceneEntity],
+    masks: &[WipeoutMask<'_>],
+    candidate: impl Fn(usize, &SceneEntity) -> bool,
+) -> Vec<usize> {
+    if masks.is_empty() {
+        return Vec::new();
+    }
+
+    let rtree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = masks
+        .iter()
+        .enumerate()
+        .map(|(mi, m)| {
+            GeomWithData::new(
+                Rectangle::from_corners([m.bbox[0], m.bbox[1]], [m.bbox[2], m.bbox[3]]),
+                mi,
+            )
+        })
+        .collect();
+    let mask_tree = RTree::bulk_load(rtree_items);
 
     let mut occluded = Vec::new();
     let mut higher_cands: Vec<usize> = Vec::new();
     for (rank, ent) in entities.iter().enumerate() {
-        if ent.etype == "WIPEOUT" || ent.etype == "VIEWPORT" {
+        if ent.etype == "WIPEOUT" || ent.etype == "VIEWPORT" || !candidate(rank, ent) {
             continue;
         }
         let bb = ent.bbox;
@@ -323,14 +358,14 @@ pub fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
                 is_occluded = true;
                 break;
             }
-            if let Some(exact) = eval_entity_coverage_exact(ent, &[m.clip.as_ref()]) {
+            if let Some(exact) = WipeoutMask::exact_coverage(ent, &[m.clip.as_ref()]) {
                 if exact {
                     is_occluded = true;
                     break;
                 }
             } else {
                 let pt_in_single = |p: [f64; 2]| -> bool { point_in_or_on_polygon(p, m.pts, eps) };
-                if eval_entity_coverage(ent, &pt_in_single) {
+                if WipeoutMask::sampled_coverage(ent, &pt_in_single) {
                     is_occluded = true;
                     break;
                 }
@@ -357,7 +392,7 @@ pub fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
                     .iter()
                     .map(|&mi| masks[mi].clip.as_ref())
                     .collect();
-                if let Some(exact) = eval_entity_coverage_exact(ent, &mask_slices) {
+                if let Some(exact) = WipeoutMask::exact_coverage(ent, &mask_slices) {
                     is_occluded = exact;
                 } else {
                     let pt_in_union = |p: [f64; 2]| -> bool {
@@ -374,7 +409,7 @@ pub fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
                                 && point_in_or_on_polygon(p, m.pts, eps)
                         })
                     };
-                    if eval_entity_coverage(ent, &pt_in_union) {
+                    if WipeoutMask::sampled_coverage(ent, &pt_in_union) {
                         is_occluded = true;
                     }
                 }
@@ -384,17 +419,27 @@ pub fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
             occluded.push(rank);
         }
     }
-    let mask_count = masks.len();
-    drop(masks);
-    let occluded_cnt = occluded.len();
-    for rank in occluded {
-        entities[rank].occluded_by_wipeout = true;
+    occluded
+}
+
+/// Removing masks cannot hide additional rows. Recheck only rows already covered
+/// in ModelSpace, using the surviving masks together (including tiled masks).
+pub(super) fn viewport_occlusion(
+    scene: &NormalizedScene,
+    candidates: Option<&[usize]>,
+    frozen: impl Fn(&SceneEntity) -> bool,
+) -> Option<Vec<usize>> {
+    if scene.occluded_entities_count == 0
+        || !scene.entities.iter().any(|e| e.etype == "WIPEOUT" && frozen(e))
+    {
+        return None;
     }
-    crate::cad_trace!(
-        "wipeout.occlude",
-        "masks" => mask_count,
-        "occluded_entities" => occluded_cnt
-    );
-    occluded_cnt
+    let masks = wipeout_masks(&scene.entities, |e| !frozen(e));
+    // Spatial hits are normally sorted. An unsorted caller still gets a full check.
+    let hits = candidates.filter(|rows| rows.is_sorted());
+    Some(covered_ranks(&scene.entities, &masks, |rank, e| {
+        e.occluded_by_wipeout && e.area_candidate()
+            && hits.is_none_or(|rows| rows.binary_search(&rank).is_ok())
+    }))
 }
 

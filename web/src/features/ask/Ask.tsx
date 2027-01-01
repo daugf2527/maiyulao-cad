@@ -186,7 +186,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, sign
   const step = last?.parts.at(-1)
   const doing = running ? (step?.type === 'step' && step.state === 'running' ? (step.step.title ?? ask.steps[step.step.tool]) : ask.thinking) : null
 
-  const waiting = request && (request.kind === 'search' ? ask.maySearch : request.questions[progress?.id === request.id ? progress.index : 0]?.question)
+  const waiting = request && (request.kind === 'search' ? ask.maySearch : request.kind === 'more' ? ask.mayDraw : request.questions[progress?.id === request.id ? progress.index : 0]?.question)
   const toAnswer = () => {
     onWide(false)
     onOpen()

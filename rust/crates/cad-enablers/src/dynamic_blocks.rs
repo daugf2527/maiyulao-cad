@@ -708,7 +708,7 @@ fn extract_acad_mlatt_from_xdict(attrib: &AttributeEntity, doc: &CadDocument) ->
     let mlatt_handle = xdict.get("ACAD_MLATT")?;
 
     let mut lines = Vec::new();
-    collect_mlatt_strings(doc, mlatt_handle, &mut lines, 0);
+    collect_mlatt_strings(doc, mlatt_handle, &mut lines);
     if lines.is_empty() {
         None
     } else {
@@ -716,51 +716,55 @@ fn extract_acad_mlatt_from_xdict(attrib: &AttributeEntity, doc: &CadDocument) ->
     }
 }
 
-fn collect_mlatt_strings(doc: &CadDocument, handle: Handle, out: &mut Vec<String>, depth: usize) {
-    if depth > 4 {
-        return;
-    }
-    let Some(obj) = doc.objects.get(&handle) else {
-        return;
-    };
-    match obj {
-        ObjectType::XRecord(xr) => {
-            for entry in &xr.entries {
-                if matches!(entry.code, 1 | 3 | 300 | 301 | 302 | 303 | 304) {
-                    if let XRecordValue::String(s) = &entry.value {
-                        let norm = normalize_mtext_newlines(s);
+fn collect_mlatt_strings(doc: &CadDocument, root: Handle, out: &mut Vec<String>) {
+    let mut stack = vec![root];
+    let mut visited: HashSet<Handle> = HashSet::new();
+    while let Some(handle) = stack.pop() {
+        if !visited.insert(handle) {
+            continue;
+        }
+        let Some(obj) = doc.objects.get(&handle) else {
+            continue;
+        };
+        match obj {
+            ObjectType::XRecord(xr) => {
+                for entry in &xr.entries {
+                    if matches!(entry.code, 1 | 3 | 300 | 301 | 302 | 303 | 304) {
+                        if let XRecordValue::String(s) = &entry.value {
+                            let norm = normalize_mtext_newlines(s);
+                            if !norm.is_empty() {
+                                out.push(norm);
+                            }
+                        }
+                    }
+                }
+            }
+            ObjectType::DictionaryVariable(dv) => {
+                let norm = normalize_mtext_newlines(&dv.value);
+                if !norm.is_empty() {
+                    out.push(norm);
+                }
+            }
+            ObjectType::Dictionary(dict) => {
+                for (_, child_h) in dict.entries.iter().rev() {
+                    stack.push(*child_h);
+                }
+            }
+            ObjectType::Unknown {
+                raw_dxf_codes: Some(codes),
+                ..
+            } => {
+                for (code, val) in codes {
+                    if matches!(*code, 1 | 3 | 300 | 304) {
+                        let norm = normalize_mtext_newlines(val);
                         if !norm.is_empty() {
                             out.push(norm);
                         }
                     }
                 }
             }
+            _ => {}
         }
-        ObjectType::DictionaryVariable(dv) => {
-            let norm = normalize_mtext_newlines(&dv.value);
-            if !norm.is_empty() {
-                out.push(norm);
-            }
-        }
-        ObjectType::Dictionary(dict) => {
-            for (_, child_h) in &dict.entries {
-                collect_mlatt_strings(doc, *child_h, out, depth + 1);
-            }
-        }
-        ObjectType::Unknown {
-            raw_dxf_codes: Some(codes),
-            ..
-        } => {
-            for (code, val) in codes {
-                if matches!(*code, 1 | 3 | 300 | 304) {
-                    let norm = normalize_mtext_newlines(val);
-                    if !norm.is_empty() {
-                        out.push(norm);
-                    }
-                }
-            }
-        }
-        _ => {}
     }
 }
 
@@ -786,9 +790,10 @@ fn detect_purge_preventer(
         return true;
     }
     let check_dict = |root: Handle| -> bool {
-        let mut stack = vec![(root, 0usize)];
-        while let Some((h, depth)) = stack.pop() {
-            if depth > 6 {
+        let mut stack = vec![root];
+        let mut visited: HashSet<Handle> = HashSet::new();
+        while let Some(h) = stack.pop() {
+            if !visited.insert(h) {
                 continue;
             }
             match doc.objects.get(&h) {
@@ -797,7 +802,7 @@ fn detect_purge_preventer(
                         if k.to_ascii_uppercase().contains("PURGEPREVENTER") {
                             return true;
                         }
-                        stack.push((*child, depth + 1));
+                        stack.push(*child);
                     }
                 }
                 Some(ObjectType::DynamicBlock(o)) => {
@@ -1391,5 +1396,65 @@ fn consume_properties_table_value(
             Some(DynamicParamValue::Handle(format!("{:X}", h.value())))
         }
         BlockPropertiesTableValue::Binary(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod dict_traversal_tests {
+    use super::*;
+    use acadrust::objects::{Dictionary, DictionaryVariable};
+
+    fn make_deep_dict_chain(doc: &mut CadDocument, levels: usize, leaf: Handle) -> Handle {
+        let mut cur = leaf;
+        for i in 0..levels {
+            let mut d = Dictionary::new();
+            let h = doc.allocate_handle();
+            d.handle = h;
+            d.entries.push((format!("LEVEL_{i}"), cur));
+            doc.objects.insert(h, ObjectType::Dictionary(d));
+            cur = h;
+        }
+        cur
+    }
+
+    #[test]
+    fn collect_mlatt_strings_follows_deep_dict_and_stops_on_cycle() {
+        let mut doc = CadDocument::new();
+        let leaf_h = doc.allocate_handle();
+        let mut leaf = DictionaryVariable::default();
+        leaf.handle = leaf_h;
+        leaf.value = "LINE1\\PLINE2".to_string();
+        doc.objects.insert(leaf_h, ObjectType::DictionaryVariable(leaf));
+
+        // 10 dictionary hops (> old depth > 4 cap) plus a back-edge creating a cycle.
+        let root = make_deep_dict_chain(&mut doc, 10, leaf_h);
+        if let Some(ObjectType::Dictionary(d)) = doc.objects.get_mut(&root) {
+            d.entries.push(("LOOP".to_string(), root));
+        }
+
+        let mut out = Vec::new();
+        collect_mlatt_strings(&doc, root, &mut out);
+        assert_eq!(out, vec!["LINE1\nLINE2"]);
+    }
+
+    #[test]
+    fn detect_purge_preventer_follows_deep_dict_and_stops_on_cycle() {
+        let mut doc = CadDocument::new();
+        let leaf_h = doc.allocate_handle();
+        let mut leaf = Dictionary::new();
+        leaf.handle = leaf_h;
+        let dummy_h = doc.allocate_handle();
+        leaf.entries.push(("AcDbDynamicBlockPurgePreventer".to_string(), dummy_h));
+        doc.objects.insert(leaf_h, ObjectType::Dictionary(leaf));
+
+        // 10 dictionary hops (> old depth > 6 cap) plus a self-cycle on the root.
+        let root = make_deep_dict_chain(&mut doc, 10, leaf_h);
+        if let Some(ObjectType::Dictionary(d)) = doc.objects.get_mut(&root) {
+            d.entries.push(("CYCLE".to_string(), root));
+        }
+
+        let mut ins = Insert::new("BLOCK", acadrust::types::Vector3::ZERO);
+        ins.common.xdictionary_handle = Some(root);
+        assert!(detect_purge_preventer(&doc, &ins, None, None));
     }
 }

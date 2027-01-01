@@ -440,6 +440,10 @@ pub struct TitleCandidate {
 #[derive(Serialize, Clone, Debug)]
 pub struct OtherLayoutHint {
     pub name: String,
+    /// Exact DXF tab name, present only when `name` (decoded) differs from it or `hint`
+    /// does not spell it out (selector-named tab or manual-quoting placeholder).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_name: Option<String>,
     pub entities: usize,
     pub texts: usize,
     pub direct_native_tables: usize,
@@ -1007,6 +1011,10 @@ pub struct PaperLayoutSummary {
     pub native_table_titles: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub title_block_budget_capped: bool,
+    /// Paper block walked for this summary. Decoded `name`s can collide (`Tab%%065` decodes
+    /// to `TabA`), so joins back to a `LayoutSummary` use this handle, never `name`.
+    #[serde(skip)]
+    pub(crate) block_handle: Handle,
 }
 
 /// Compact R*Tree entity row: `(handle, dxftype, layer, aci, xmin, ymin, xmax, ymax)`.
