@@ -675,8 +675,26 @@ test('the script of draw blocks prototype autoLayoutLabels/save bypasses and fil
     'cad.createHistory("a.dxf")',
     'cad.openHistory("a.dxf")',
     'require("__cad_native")',
+    'globalThis.require("__cad_native")',
   ]) {
     assert.throws(() => run(call), /File-writing CAD APIs cannot be used in draw scripts/, call)
+  }
+  const gt = globalThis as Record<string, unknown>
+  const hadReq = Object.prototype.hasOwnProperty.call(gt, 'require')
+  const prevReq = gt.require
+  const realRequire = () => assert.fail('globalThis.require ran')
+  try {
+    gt.require = realRequire
+    assert.throws(() => run('globalThis.require("__cad_native")'), /File-writing CAD APIs cannot be used in draw scripts/)
+    assert.equal(gt.require, realRequire)
+    assert.deepEqual(run(''), { entities: [], wasSaved: false })
+    assert.equal(gt.require, realRequire)
+    delete gt.require
+    assert.throws(() => run('globalThis.require("__cad_native")'), /File-writing CAD APIs cannot be used in draw scripts/)
+    assert.equal(Object.prototype.hasOwnProperty.call(gt, 'require'), false)
+  } finally {
+    if (hadReq) gt.require = prevReq
+    else delete gt.require
   }
   // Prototypes and host methods are restored cleanly after both throws and normal returns.
   assert.equal(Drawing.prototype.autoLayoutLabels, origProtoLabels)
