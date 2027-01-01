@@ -1036,10 +1036,9 @@ impl OpenDocHandle {
             }
             let text_opt = match e {
                 acadrust::EntityType::Text(t) => Some(decode_ctx.decode_text(&t.value, "")),
-                acadrust::EntityType::MText(m) => Some(crate::strip_mtext_formatting_with_font(
-                    &decode_ctx.decode_text(&m.value, ""),
-                    "",
-                )),
+                // Tokenize the MTEXT first: decoding `\U+` over the raw string would turn the
+                // `U+0041` after an escaped backslash into a format code (#1032).
+                acadrust::EntityType::MText(m) => Some(decode_ctx.strip_mtext(&m.value, "")),
                 acadrust::EntityType::AttributeDefinition(a) => {
                     Some(decode_ctx.decode_text(&a.default_value, ""))
                 }
