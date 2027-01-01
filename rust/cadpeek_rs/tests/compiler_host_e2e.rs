@@ -435,6 +435,75 @@ fn sparse_reference_frames_by_its_leaves_on_off_layers() {
     assert_eq!(strokes.len(), 1, "{strokes:?}");
 }
 
+/// A reference on ON to a block OUTER that holds a short line on ON and, on the layer `nested`,
+/// a reference to INNER, which holds a line on ON and a long layer-0 line that inherits `nested`.
+/// With `flat`, OUTER holds INNER's ON line itself instead. `extra` short lines on ON join it in
+/// Model.
+fn write_nested_reference(path: &Path, nested: &str, extra: usize, flat: bool) {
+    use acadrust::{entities::Insert, tables::BlockRecord, Handle};
+    fn add_block(doc: &mut CadDocument, name: &str) -> Handle {
+        let mut block = BlockRecord::new(name);
+        block.handle = doc.allocate_handle();
+        block.block_entity_handle = doc.allocate_handle();
+        block.block_end_handle = doc.allocate_handle();
+        let handle = block.handle;
+        doc.block_records.add(block).expect("add block");
+        handle
+    }
+    fn add_owned(doc: &mut CadDocument, mut e: EntityType, owner: Handle) {
+        e.common_mut().owner_handle = owner;
+        doc.add_entity(e).expect("add block entity");
+    }
+    let mut doc = CadDocument::new();
+    for name in ["ON", "OFF"] {
+        let mut layer = Layer::new(name);
+        layer.flags.off = name == "OFF";
+        doc.layers.add(layer).expect("add layer");
+    }
+    let outer = add_block(&mut doc, "OUTER");
+    add_owned(&mut doc, origin_line((20., 30.), "ON"), outer);
+    if flat {
+        add_owned(&mut doc, origin_line((300., 50.), "ON"), outer);
+    } else {
+        let inner = add_block(&mut doc, "INNER");
+        add_owned(&mut doc, origin_line((300., 50.), "ON"), inner);
+        add_owned(&mut doc, origin_line((5000., 0.), "0"), inner);
+        let mut ins = Insert::new("INNER", Vector3::new(0., 0., 0.));
+        ins.common.layer = nested.to_owned();
+        add_owned(&mut doc, EntityType::Insert(ins), outer);
+    }
+    let mut top = Insert::new("OUTER", Vector3::new(0., 0., 0.));
+    top.common.layer = "ON".to_owned();
+    doc.add_entity(EntityType::Insert(top)).expect("add insert");
+    for i in 1..=extra {
+        doc.add_entity(origin_line((5. * i as f64, 10.), "ON")).expect("add line");
+    }
+    acadrust::DxfWriter::new(&doc).write_to_file(path).expect("write fixture dxf");
+}
+
+/// Inside a visible reference, a nested reference on an OFF layer still draws its line on ON while
+/// its layer-0 line inherits OFF. inspect counts and frames it as render draws it, the same as the
+/// drawing with that line placed in the outer block, both with at most four entities (framed by
+/// the sparse split) and with more (framed by the box of each block).
+#[test]
+fn nested_off_reference_frames_by_its_visible_leaves_at_any_entity_count() {
+    let ws = temp_ws();
+    for extra in [0usize, 5] {
+        let flat = format!("flat_{extra}.dxf");
+        let nested = format!("nested_off_{extra}.dxf");
+        write_nested_reference(&ws.path().join(&flat), "OFF", extra, true);
+        write_nested_reference(&ws.path().join(&nested), "OFF", extra, false);
+        let (flat_count, flat_frame, flat_strokes) = framed_strokes(ws.path(), &flat);
+        assert_eq!(flat_count, 1 + extra as u64, "{flat}");
+        assert_eq!(flat_frame, [0., 0., 300., 50.], "{flat}");
+        assert_eq!(flat_strokes.len(), 2 + extra, "{flat}: {flat_strokes:?}");
+        let (count, frame, strokes) = framed_strokes(ws.path(), &nested);
+        assert_eq!(count, flat_count, "{nested}");
+        assert_eq!(frame, flat_frame, "{nested}");
+        assert_eq!(strokes, flat_strokes, "{nested}");
+    }
+}
+
 /// A line from the origin to `to` on `layer`.
 fn origin_line(to: (f64, f64), layer: &str) -> EntityType {
     let mut l = acadrust::entities::Line::from_points(Vector3::new(0., 0., 0.), Vector3::new(to.0, to.1, 0.));
