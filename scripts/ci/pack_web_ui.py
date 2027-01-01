@@ -149,9 +149,6 @@ def _check_pack(dist_dir: Path, pack_path: Path, *, require_dist: bool = False) 
         print("ERROR: web-ui.pack missing /index.html", file=sys.stderr)
         return 1
     dist_index = dist_dir / "index.html"
-    if require_dist and not dist_index.is_file():
-        print(f"ERROR: Missing built dist directory ({dist_index}) required by --require-dist", file=sys.stderr)
-        return 1
     if dist_index.is_file():
         expected = _collect_dist_entries(dist_dir)
         actual_cmp = [(p, m, e, gz, raw) for (p, m, e, gz, _pl, raw) in packed]
@@ -162,6 +159,9 @@ def _check_pack(dist_dir: Path, pack_path: Path, *, require_dist: bool = False) 
                 file=sys.stderr,
             )
             return 1
+    elif require_dist:
+        print(f"ERROR: Missing built dist directory ({dist_index}) required by --require-dist", file=sys.stderr)
+        return 1
     print(f"OK: {pack_path} verified ({len(packed)} entries)")
     return 0
 
