@@ -2100,6 +2100,116 @@ fn extract_room_spaces(
     spaces::extract(doc, scene_ref, ctx, budget).map_err(String::from)
 }
 
+/// Block inserts of one partition, sorted by what they mean to room closure.
+#[derive(Default)]
+struct InsertIndex {
+    /// Small or repeated fixture/furniture inserts: never walls.
+    fixture: HashSet<Arc<[String]>>,
+    /// Door, window and generic opening inserts.
+    opening: HashSet<Arc<[String]>>,
+    /// Opening inserts whose name says window (#1342).
+    window: HashSet<Arc<[String]>>,
+    /// Extents of the window inserts.
+    window_spans: Vec<[f64; 4]>,
+}
+
+/// Index block instances from `NormalizedScene`, and push an opening hint for each opening
+/// insert on a selected layer:
+/// 1. Identify opening blocks (Tier 1 RulePack or Tier 4 ablatable lexicon).
+/// 2. Identify small repeated fixture blocks (Tier 3 pure geometry: >= 2 placements,
+///    bbox max side <= 1200mm) so furniture blocks like CHAIR_STD don't pollute single-line
+///    walls even when `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`.
+fn index_block_inserts(
+    scene_ref: &NormalizedScene,
+    ctx: &RoomExtractContext<'_>,
+    part: &spaces::Partition<'_>,
+    mm_to_unit: f64,
+    g_min: f64,
+    g_max: f64,
+    opening_hints: &mut Vec<OpeningHint>,
+) -> InsertIndex {
+    let RoomExtractContext { selected, pack, .. } = *ctx;
+    let mut block_name_counts: HashMap<String, usize> = HashMap::new();
+    for &index in &part.blocks {
+        let bi = &scene_ref.block_instances[index];
+        let key = bi
+            .canonical_block
+            .as_deref()
+            .unwrap_or(&bi.block_name)
+            .to_ascii_lowercase();
+        *block_name_counts.entry(key).or_insert(0) += 1;
+    }
+    let small_fixture_max_side = (1800.0 * mm_to_unit).min(g_max);
+    let repeated_fixture_max_side = (4500.0 * mm_to_unit).max(g_max * 1.5);
+    let mut idx = InsertIndex::default();
+    for &index in &part.blocks {
+        let bi = &scene_ref.block_instances[index];
+        let key = bi
+            .canonical_block
+            .as_deref()
+            .unwrap_or(&bi.block_name)
+            .to_ascii_lowercase();
+        let bw = (bi.bbox[2] - bi.bbox[0]).abs();
+        let bh = (bi.bbox[3] - bi.bbox[1]).abs();
+        let max_side = bw.max(bh);
+        let count = block_name_counts.get(&key).copied().unwrap_or(0);
+        // Tier 3 pure geometry (0 lexicons): non-XREF small fixture/furniture/equipment blocks
+        // (any block <= 1.8m, or repeated block >= 2x with side <= 4.5m) are fixtures, never walls.
+        if bi.referenced_document_id.is_none()
+            && max_side > 0.0
+            && (max_side <= small_fixture_max_side
+                || (count >= 2 && max_side <= repeated_fixture_max_side))
+        {
+            idx.fixture.insert(Arc::clone(&bi.insert_handle_path));
+        }
+        let eff_bname = bi.canonical_block.as_deref().unwrap_or(&bi.block_name);
+        let bi_role = classify_entity_role(
+            pack,
+            &bi.layer,
+            None,
+            None,
+            None,
+            Some(eff_bname),
+            false,
+        );
+        // Each name is read once, and the insert counts at most one opening-name hit beyond
+        // the one its role already counted (#1359 review).
+        let reading = read_insert_opening(
+            bi_role == EntityRole::OpeningHint,
+            &bi.block_name,
+            bi.canonical_block.as_deref(),
+            &bi.layer,
+        );
+        if let Some(rule) = reading.rule {
+            crate::rule_telemetry::record_hit(rule);
+        }
+        if reading.is_opening {
+            idx.opening.insert(Arc::clone(&bi.insert_handle_path));
+            // The block name says door or window; the insert layer decides only a generic name.
+            if reading.kind == Some(OpeningNameKind::Window) {
+                idx.window.insert(Arc::clone(&bi.insert_handle_path));
+                if bi.bbox.iter().all(|v| v.is_finite()) && max_side > 0.0 {
+                    idx.window_spans.push(bi.bbox);
+                }
+            }
+            let on_layer =
+                selected.is_empty() || selected.contains(&bi.layer.to_ascii_lowercase());
+            if on_layer {
+                let p = [bi.x, bi.y];
+                let pad = g_min * 0.5;
+                opening_hints.push(OpeningHint {
+                    bbox: [p[0] - pad, p[1] - pad, p[0] + pad, p[1] + pad],
+                    center: p,
+                    radius: pad,
+                    seg: None,
+                    span: None,
+                });
+            }
+        }
+    }
+    idx
+}
+
 fn extract_rooms_on_layers_with_budget(
     doc: &CadDocument,
     scene_ref: &NormalizedScene,
@@ -2141,92 +2251,12 @@ fn extract_rooms_on_layers_with_budget(
     let mut room_texts: Vec<RoomText> = Vec::new();
     let mut island_polys: Vec<(Vec<[f64; 2]>, RingSources)> = Vec::new();
 
-    // Index block instances from `NormalizedScene`:
-    // 1. Identify opening blocks (Tier 1 RulePack or Tier 4 ablatable lexicon).
-    // 2. Identify small repeated fixture blocks (Tier 3 pure geometry: >= 2 placements,
-    //    bbox max side <= 1200mm) so furniture blocks like CHAIR_STD don't pollute single-line
-    //    walls even when `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`.
-    let mut block_name_counts: HashMap<String, usize> = HashMap::new();
-    for &index in &part.blocks {
-        let bi = &scene_ref.block_instances[index];
-        let key = bi
-            .canonical_block
-            .as_deref()
-            .unwrap_or(&bi.block_name)
-            .to_ascii_lowercase();
-        *block_name_counts.entry(key).or_insert(0) += 1;
-    }
-    let small_fixture_max_side = (1800.0 * mm_to_unit).min(g_max);
-    let repeated_fixture_max_side = (4500.0 * mm_to_unit).max(g_max * 1.5);
-    let mut fixture_insert_paths: HashSet<Arc<[String]>> = HashSet::new();
-    let mut opening_insert_paths: HashSet<Arc<[String]>> = HashSet::new();
-    let mut window_insert_paths: HashSet<Arc<[String]>> = HashSet::new();
-    let mut window_spans: Vec<[f64; 4]> = Vec::new();
-    for &index in &part.blocks {
-        let bi = &scene_ref.block_instances[index];
-        let key = bi
-            .canonical_block
-            .as_deref()
-            .unwrap_or(&bi.block_name)
-            .to_ascii_lowercase();
-        let bw = (bi.bbox[2] - bi.bbox[0]).abs();
-        let bh = (bi.bbox[3] - bi.bbox[1]).abs();
-        let max_side = bw.max(bh);
-        let count = block_name_counts.get(&key).copied().unwrap_or(0);
-        // Tier 3 pure geometry (0 lexicons): non-XREF small fixture/furniture/equipment blocks
-        // (any block <= 1.8m, or repeated block >= 2x with side <= 4.5m) are fixtures, never walls.
-        if bi.referenced_document_id.is_none()
-            && max_side > 0.0
-            && (max_side <= small_fixture_max_side
-                || (count >= 2 && max_side <= repeated_fixture_max_side))
-        {
-            fixture_insert_paths.insert(Arc::clone(&bi.insert_handle_path));
-        }
-        let eff_bname = bi.canonical_block.as_deref().unwrap_or(&bi.block_name);
-        let bi_role = classify_entity_role(
-            pack,
-            &bi.layer,
-            None,
-            None,
-            None,
-            Some(eff_bname),
-            false,
-        );
-        // Each name is read once, and the insert counts at most one opening-name hit beyond
-        // the one its role already counted (#1359 review).
-        let reading = read_insert_opening(
-            bi_role == EntityRole::OpeningHint,
-            &bi.block_name,
-            bi.canonical_block.as_deref(),
-            &bi.layer,
-        );
-        if let Some(rule) = reading.rule {
-            crate::rule_telemetry::record_hit(rule);
-        }
-        if reading.is_opening {
-            opening_insert_paths.insert(Arc::clone(&bi.insert_handle_path));
-            // The block name says door or window; the insert layer decides only a generic name.
-            if reading.kind == Some(OpeningNameKind::Window) {
-                window_insert_paths.insert(Arc::clone(&bi.insert_handle_path));
-                if bi.bbox.iter().all(|v| v.is_finite()) && max_side > 0.0 {
-                    window_spans.push(bi.bbox);
-                }
-            }
-            let on_layer =
-                selected.is_empty() || selected.contains(&bi.layer.to_ascii_lowercase());
-            if on_layer {
-                let p = [bi.x, bi.y];
-                let pad = g_min * 0.5;
-                opening_hints.push(OpeningHint {
-                    bbox: [p[0] - pad, p[1] - pad, p[0] + pad, p[1] + pad],
-                    center: p,
-                    radius: pad,
-                    seg: None,
-                    span: None,
-                });
-            }
-        }
-    }
+    let InsertIndex {
+        fixture: fixture_insert_paths,
+        opening: opening_insert_paths,
+        window: window_insert_paths,
+        mut window_spans,
+    } = index_block_inserts(scene_ref, ctx, part, mm_to_unit, g_min, g_max, &mut opening_hints);
 
     // Precompute non-zero axis layers from geometric `AxisGrid` (Tier 3 pure geometry)
     let axis_grid_layers: HashSet<String> = axis_grid
