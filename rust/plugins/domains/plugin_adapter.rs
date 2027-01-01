@@ -203,7 +203,7 @@ fn page_after_window<T>(items: &mut Vec<T>, limit: usize) -> (usize, bool) {
 }
 
 fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRoomsBody, CadError> {
-    let units = crate::rule_pack_ctx::MeasureUnits::new(args.unit, args.scale)?;
+    let units = crate::rule_pack_ctx::MeasureUnits::with_context(args.unit, args.scale, &args.pack.context)?;
     let cached = crate::load_cad_doc_cached(args.file)?;
     let (active_layout, _, _) =
         crate::resolve_measure_layout_with_reason(&cached.doc, args.layout, cached.layer_states())?;
