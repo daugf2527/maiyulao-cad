@@ -79,7 +79,11 @@ pub(super) fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
             bytes += std::mem::size_of::<InsertFields>() + 2 * std::mem::size_of::<usize>()
                 + b.handle_hex.capacity() + b.block_name.capacity() + b.raw_block_name.capacity()
                 + b.canonical_block.as_ref().map_or(0, String::capacity)
-                + b.layer.capacity() + b.space.capacity();
+                + b.layer.capacity() + b.space.capacity()
+                + std::mem::size_of_val(b.attrib_entries.as_ref())
+                + b.attrib_entries.iter()
+                    .map(|e| e.tag.capacity() + e.value.capacity() + e.handle_hex.capacity())
+                    .sum::<usize>();
         }
         bytes += path_bytes(&b.insert_handle_path)
             + if attributes.insert(Arc::as_ptr(&b.attribs)) {

@@ -64,7 +64,7 @@ pub(super) fn block_child_frame(
     if let Some(ins) = cad_kernel::as_insert(e) {
         return Some(block_frames(blocks, &ins.block_name, eff_layer)).filter(|&f| f != 0);
     }
-    let q = |v: f64| (v * q_step).round() as i64;
+    let q = |v: f64| super::quantize(v, q_step);
     let mut frame: Vec<[i64; 2]> = hidden_spline_frame(e).iter().map(|v| [q(v.x), q(v.y)]).collect();
     // From either end, like the curve beside it.
     if frame.iter().rev().lt(frame.iter()) {

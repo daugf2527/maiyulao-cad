@@ -230,6 +230,8 @@ fn draw_saved_reports_the_source_of_each_entity() {
 }
 
 /// In a script, `line` leads to the call that drew the object, whatever its `index` (#741).
+/// Each link of a member chain is its own call and keeps its own line, as V8
+/// positions a method call at its property name (#1407); links on one line share it.
 #[test]
 fn draw_saved_reports_the_script_line_of_each_entity() {
     let ws = hermetic_tempdir();
@@ -244,6 +246,7 @@ const axis = d.addLine(0, 0, 100, 0);
 d.circle(0, 0, 5)
   .rect(0, 0, 30, 40);
 d.offset(axis, 10, "left");
+d.circle(1, 1, 2).circle(2, 2, 2);
 return d.save("sources.dxf");
 "#;
     let out = hermetic_cmd()
@@ -271,8 +274,10 @@ return d.save("sources.dxf");
         (5, "dimension"),
         (7, "line"),
         (8, "circle"),
-        (8, "polyline"), // a chain is one statement, and starts at line 8
+        (9, "polyline"), // `.rect` is the chain link on line 9, not its head on line 8
         (10, "line"),
+        (11, "circle"), // two links on one line both report that line
+        (11, "circle"),
     ];
     let expected: Vec<(u64, String)> =
         expected.iter().map(|(n, kind)| (*n, format!("{kind:?}"))).collect();
