@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { afterEach, test } from 'node:test'
 import { JSDOM } from 'jsdom'
-import type { ChatEvent } from '../../../shared/chat.ts'
+import type { ChatEvent, Shown } from '../../../shared/chat.ts'
 
 // React looks for these when it loads, so everything with React in it is loaded after them.
 const { window } = new JSDOM('<div id="root"></div>', { url: 'http://localhost/' })
@@ -51,6 +51,8 @@ const others = () => calls.filter(({ url }) => !url.includes('/ask')).map(({ url
 
 const written = (text: string, files: Message['files'] = []) => ({ question: text, text, mentions: [], files })
 const undone: Message[] = []
+const followed: { place: Shown; turn: string }[] = []
+const started: string[] = []
 
 let leave = () => {}
 afterEach(() => {
@@ -58,10 +60,12 @@ afterEach(() => {
   calls.length = 0
   isDown = false
   undone.length = 0
+  followed.length = 0
+  started.length = 0
 })
 function open(first: Partial<Options> = {}) {
   const now: { chat: ReturnType<typeof useChat> } = { chat: undefined! }
-  let options: Options = { about: { docId: 'one', layout: 'Model', selected: [] }, service: 'Anthropic', changing: false, shown: true, onUndone: (message) => undone.push(message), ...first }
+  let options: Options = { about: { docId: 'one', layout: 'Model', selected: [] }, service: 'Anthropic', changing: false, shown: true, onUndone: (message) => undone.push(message), onFollow: (place, turn) => followed.push({ place, turn }), onStart: (turn) => started.push(turn), ...first }
   const root = createRoot(window.document.getElementById('root')!)
   /** Runs once, between a new picture of the page and the effects of it. */
   const next: { gap?: () => void } = {}
@@ -171,6 +175,13 @@ test('again asks about the same objects, but about the newest version', async ()
   await act(async () => now.chat.again(1))
   assert.match(asks()[2]!.url, /docs\/two\/ask/)
   assert.deepEqual(asks()[2]!.body.selected, ['B1'])
+  await fail()
+  await draw({ about: { docId: 'three', layout: 'Model', selected: ['C1'], isPointed: true } })
+  await act(async () => now.chat.again(1))
+  assert.deepEqual(asks()[3]!.body.selected, [], 'what an answer showed is not what it was about')
+  await fail()
+  await act(async () => now.chat.send(written('And these?')))
+  assert.deepEqual(asks()[4]!.body.selected, ['C1'], 'but a new question can be about it')
 })
 
 test('the helper hears when nobody looks, and when the chat ends', async () => {
@@ -335,6 +346,8 @@ test('an edited question is about the drawing as it is now', async () => {
   assert.deepEqual(await edit({ ...about, selected: [] }), ['one', 'Model', ['A1']], 'the objects it was about, when nothing else is selected')
   assert.deepEqual(await edit({ ...about, selected: ['B1'] }), ['one', 'Model', ['B1']])
   assert.deepEqual(await edit({ docId: 'two', layout: 'A1', selected: [] }), ['two', 'A1', []])
+  assert.deepEqual(await edit({ docId: 'two', layout: 'A1', selected: ['C1'], isPointed: true }), ['two', 'A1', []], 'what an answer showed is not the choice of the person')
+  assert.deepEqual(await edit({ ...about, selected: ['C1'], isPointed: true }), ['one', 'Model', []])
 })
 
 test('an answer is copied as Markdown without its steps, and has its time', async () => {
@@ -446,6 +459,39 @@ test('a question of the AI waits for the reply, and comes back when the reply di
   assert.deepEqual(now.chat.request, { ...request, id: 'three' }, 'the AI does not wait for the second one any more')
   await act(async () => now.chat.stop())
   assert.equal(now.chat.request, undefined, 'nobody waits after a stop')
+})
+
+test('a place that the AI shows is followed once, and stays with the answer', async () => {
+  const { now, ready } = open()
+  await ready
+  await act(async () => now.chat.send(written('Where is the door?')))
+  const place: Shown = { docId: 'one', layout: 'Model', box: [0, 0, 5, 5], handles: ['A1'], count: 1 }
+  const step = { id: 1, tool: 'show', title: 'The door' } as const
+  await asks()[0]!.send({ type: 'step', step })
+  assert.deepEqual(followed, [])
+  await asks()[0]!.send({ type: 'step-end', id: 1, failed: false, shown: place })
+  assert.deepEqual(followed, [{ place, turn: asks()[0]!.body.turn }])
+  assert.deepEqual(started, [asks()[0]!.body.turn])
+  assert.deepEqual(now.chat.messages[0]!.parts, [{ type: 'step', step, state: 'done', shown: place }])
+  await act(async () => now.chat.stop())
+  // Try again that does not begin brings the old answer back, with its place.
+  await act(async () => now.chat.again(1))
+  await asks()[1]!.send({ type: 'end', problem: { code: 'AI_LIMIT', message: 'x' } })
+  assert.deepEqual(now.chat.messages[0]!.parts.at(-1), { type: 'step', step, state: 'done', shown: place })
+  assert.equal(followed.length, 1)
+})
+
+test('nothing is followed after a stop, also when it had already arrived', async () => {
+  const places: Shown[] = []
+  const { now, ready } = open({ onFollow: (place) => {
+    places.push(place)
+    now.chat.stop()
+  } })
+  await ready
+  await act(async () => now.chat.send(written('Where are the doors?')))
+  const end: ChatEvent = { type: 'step-end', id: 1, failed: false, shown: { docId: 'one', layout: 'Model', box: [0, 0, 5, 5], handles: ['A1'] } }
+  await asks()[0]!.send(end, end)
+  assert.equal(places.length, 1)
 })
 
 test('an answer that ends just after its last news is not asked for again', async () => {
