@@ -45,6 +45,7 @@ function unwrap(node: AstNode): AstNode {
     cur.type === 'ParenthesizedExpression'
     || cur.type === 'ChainExpression'
     || cur.type === 'TSAsExpression'
+    || cur.type === 'TSTypeAssertion'
     || cur.type === 'TSNonNullExpression'
     || cur.type === 'TSSatisfiesExpression'
   ) {
@@ -125,18 +126,51 @@ function collectPatternNames(node: AstNode, out: Set<string>) {
   }
 }
 
+function collectDeclBindings(stmt: AstNode, out: Set<string>) {
+  if (stmt.declare === true) return
+  if (stmt.type === 'ExportNamedDeclaration' && isAstNode(stmt.declaration)) {
+    collectDeclBindings(stmt.declaration, out)
+  } else if (stmt.type === 'ExportDefaultDeclaration' && isAstNode(stmt.declaration)) {
+    if (stmt.declaration.type === 'FunctionDeclaration' || stmt.declaration.type === 'ClassDeclaration') {
+      collectDeclBindings(stmt.declaration, out)
+    }
+  } else if (stmt.type === 'VariableDeclaration' && Array.isArray(stmt.declarations)) {
+    for (const decl of stmt.declarations) {
+      if (isAstNode(decl) && isAstNode(decl.id)) collectPatternNames(decl.id, out)
+    }
+  } else if ((stmt.type === 'FunctionDeclaration' || stmt.type === 'ClassDeclaration') && isAstNode(stmt.id)) {
+    collectPatternNames(stmt.id, out)
+  } else if (stmt.type === 'ImportDeclaration' && stmt.importKind !== 'type' && Array.isArray(stmt.specifiers)) {
+    for (const spec of stmt.specifiers) {
+      if (isAstNode(spec) && spec.importKind !== 'type' && isAstNode(spec.local)) collectPatternNames(spec.local, out)
+    }
+  }
+}
+
 function collectBlockBindings(stmts: AstNode[], out: Set<string>) {
-  for (const stmt of stmts) {
-    if (stmt.type === 'VariableDeclaration' && Array.isArray(stmt.declarations)) {
-      for (const decl of stmt.declarations) {
-        if (isAstNode(decl) && isAstNode(decl.id)) collectPatternNames(decl.id, out)
-      }
-    } else if ((stmt.type === 'FunctionDeclaration' || stmt.type === 'ClassDeclaration') && isAstNode(stmt.id)) {
-      collectPatternNames(stmt.id, out)
-    } else if (stmt.type === 'ImportDeclaration' && Array.isArray(stmt.specifiers)) {
-      for (const spec of stmt.specifiers) {
-        if (isAstNode(spec) && isAstNode(spec.local)) collectPatternNames(spec.local, out)
-      }
+  for (const stmt of stmts) collectDeclBindings(stmt, out)
+}
+
+function collectHoistedVars(node: AstNode, out: Set<string>) {
+  if (
+    node.type === 'FunctionDeclaration'
+    || node.type === 'FunctionExpression'
+    || node.type === 'ArrowFunctionExpression'
+  ) {
+    return
+  }
+  if (node.type === 'VariableDeclaration' && node.kind === 'var' && node.declare !== true && Array.isArray(node.declarations)) {
+    for (const decl of node.declarations) {
+      if (isAstNode(decl) && isAstNode(decl.id)) collectPatternNames(decl.id, out)
+    }
+    return
+  }
+  for (const [k, v] of Object.entries(node)) {
+    if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'typeAnnotation' || k === 'returnType' || k === 'typeParameters' || k === 'typeArguments') continue
+    if (Array.isArray(v)) {
+      for (const item of v) if (isAstNode(item)) collectHoistedVars(item, out)
+    } else if (isAstNode(v)) {
+      collectHoistedVars(v, out)
     }
   }
 }
@@ -211,7 +245,18 @@ function collectFromAst(root: AstNode, hits: { pos: number; name: string }[], em
 
   const visitChildren = (node: AstNode, shadowed: ReadonlySet<string>) => {
     for (const [k, v] of Object.entries(node)) {
-      if (k === 'type' || k === 'start' || k === 'end' || k === 'loc' || k === 'typeAnnotation' || k === 'returnType' || k === 'typeParameters') continue
+      if (
+        k === 'type'
+        || k === 'start'
+        || k === 'end'
+        || k === 'loc'
+        || k === 'typeAnnotation'
+        || k === 'returnType'
+        || k === 'typeParameters'
+        || k === 'typeArguments'
+        || k === 'superTypeArguments'
+        || k === 'implements'
+      ) continue
       if (Array.isArray(v)) {
         for (const item of v) if (isAstNode(item)) visit(item, shadowed)
       } else if (isAstNode(v)) {
@@ -235,7 +280,13 @@ function collectFromAst(root: AstNode, hits: { pos: number; name: string }[], em
   }
 
   const visit = (node: AstNode, shadowed: ReadonlySet<string>) => {
-    if (node.type === 'JSXText' || node.type.startsWith('TSType') || node.type === 'TSInterfaceDeclaration' || node.type === 'TSTypeAliasDeclaration') {
+    if (
+      node.type === 'JSXText'
+      || node.type === 'TSInterfaceDeclaration'
+      || node.type === 'TSTypeAliasDeclaration'
+      || node.type === 'TSDeclareFunction'
+      || node.declare === true
+    ) {
       return
     }
     if (node.type === 'JSXAttribute' && isAstNode(node.value) && node.value.type === 'Literal') {
@@ -248,6 +299,7 @@ function collectFromAst(root: AstNode, hits: { pos: number; name: string }[], em
     if (node.type === 'Program' && Array.isArray(node.body)) {
       const bindings = new Set<string>()
       collectBlockBindings(node.body as AstNode[], bindings)
+      for (const stmt of node.body as AstNode[]) collectHoistedVars(stmt, bindings)
       visitChildren(node, extendScope(shadowed, bindings))
       return
     }
@@ -263,6 +315,9 @@ function collectFromAst(root: AstNode, hits: { pos: number; name: string }[], em
       if (Array.isArray(node.params)) {
         for (const param of node.params) if (isAstNode(param)) collectPatternNames(param, bindings)
       }
+      if (isAstNode(node.body) && node.body.type === 'BlockStatement' && Array.isArray(node.body.body)) {
+        for (const stmt of node.body.body as AstNode[]) collectHoistedVars(stmt, bindings)
+      }
       const fnScope = extendScope(shadowed, bindings)
       if (Array.isArray(node.params)) {
         for (const param of node.params) if (isAstNode(param)) visit(param, fnScope)
@@ -270,10 +325,30 @@ function collectFromAst(root: AstNode, hits: { pos: number; name: string }[], em
       if (isAstNode(node.body)) visit(node.body, fnScope)
       return
     }
+    if (node.type === 'ForOfStatement' || node.type === 'ForInStatement') {
+      const bindings = new Set<string>()
+      if (isAstNode(node.left)) collectDeclBindings(node.left, bindings)
+      const loopScope = extendScope(shadowed, bindings)
+      if (isAstNode(node.right)) visit(node.right, shadowed)
+      if (isAstNode(node.left)) visit(node.left, loopScope)
+      if (isAstNode(node.body)) visit(node.body, loopScope)
+      return
+    }
+    if (node.type === 'ForStatement') {
+      const bindings = new Set<string>()
+      if (isAstNode(node.init)) collectDeclBindings(node.init, bindings)
+      const loopScope = extendScope(shadowed, bindings)
+      if (isAstNode(node.init)) visit(node.init, loopScope)
+      if (isAstNode(node.test)) visit(node.test, loopScope)
+      if (isAstNode(node.update)) visit(node.update, loopScope)
+      if (isAstNode(node.body)) visit(node.body, loopScope)
+      return
+    }
     if (node.type === 'CatchClause') {
       const bindings = new Set<string>()
       if (isAstNode(node.param)) collectPatternNames(node.param, bindings)
       const catchScope = extendScope(shadowed, bindings)
+      if (isAstNode(node.param)) visit(node.param, catchScope)
       if (isAstNode(node.body)) visit(node.body, catchScope)
       return
     }
@@ -363,6 +438,10 @@ test('a removed name is caught across supported call, member, and destructuring 
     'globalThis.cad.note()',
     'globalThis["cad"].note()',
     'globalThis?.cad?.note()',
+    '(<any>cad).note()',
+    '<void>cad.note()',
+    'declare const cad: { note(): void }; cad.note()',
+    'try {} catch ({ x = cad.note() }) {}',
     '1/cad.note()',
     'a-cad.note()',
     'cad/*c*/.note()',
@@ -412,6 +491,9 @@ test('comments, prose, paths, shadowed bindings, JSX text, and unrelated binding
     'const re = /cad.note()/.test(code)',
     'import x from "./cad.mjs"; cadence.open(); const cad2 = 1; cad',
     'function f(cad: { note(): void }) { cad.note() }',
+    'export const cad = { note() {} }; cad.note()',
+    'for (const cad of [{ note() {} }]) cad.note()',
+    'if (true) { var cad = { note() {} } } cad.note()',
     'export const X = () => <div>cad.note()</div>',
     'export const X = () => <div title="cad.note()" />',
   ]
