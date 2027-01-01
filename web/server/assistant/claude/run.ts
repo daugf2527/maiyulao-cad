@@ -123,6 +123,7 @@ async function answer(turn: Turn) {
       if (message.subtype === 'init' && reader.session) turn.onSession({ id: reader.session, spent: session?.spent })
       for (const said of words) {
         if (typeof said === 'string') turn.onText(said)
+        else if ('piece' in said) turn.onInput?.(said.tool, said.use, said.piece)
         else if ('words' in said) searches.set(said.search, turn.onSearch(said.words))
         else searches.get(said.search)?.(said.failed)
       }

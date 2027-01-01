@@ -43,7 +43,8 @@ def test_mixed_grid_nested_window(tmp_path, monkeypatch, external, nested):
     for option, key in (("--include-points", "entities"), ("--instances", "instances")):
         full = cli("query", path, option, "--limit", "0")[key]
         boxes = [r["bbox"] for r in rows if any(s.endswith("[9,10]") for s in r["insert_handle_path"])]
-        assert len(boxes) == 5
+        # Four LEAF rows, the nested A-2 ATTRIB and the cell's own copy of ROOT (#1371).
+        assert len(boxes) == 6
         trace = tmp_path / f"{key}.jsonl"
         with monkeypatch.context() as env:
             env.setenv("CADPEEK_TRACE_JSONL", str(trace))
@@ -57,7 +58,7 @@ def test_mixed_grid_nested_window(tmp_path, monkeypatch, external, nested):
         if nested and key == "instances":
             assert not counts  # The outer GROUP bbox must include all nested instances.
         else:
-            assert len(counts) == 6 and max(counts) < 50
+            assert len(counts) == len(boxes) + 1 and max(counts) < 50
 
 
 @pytest.mark.parametrize("angle,spacing", [(0, (9, 13)), (37, (-9, 13)), (90, (0, -13))])

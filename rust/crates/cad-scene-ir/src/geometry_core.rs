@@ -1,18 +1,23 @@
 use acadrust::entities::{Entity, TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, EntityType, Handle};
+use cad_kernel::attrib_display_visible;
 use cad_kernel::entity_geom::dimension::MAX_DIMENSION_GRAPHICS_CHILDREN;
+use cad_kernel::entity_geom::polyline::polyline3d_curve;
 use cad_kernel::geom2d::coord_is_valid;
 use cad_kernel::mtext::estimate_cad_text_width;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::doc_loader::{entity_is_visible, load_cad_doc_cached, rot_xy};
-use crate::mtext_layout::{layout_mtext, mtext_rotation, LayoutOpts, MTEXT_DEFAULT_WIDTH};
+use crate::mtext_layout::{layout_mtext, mtext_rotation, LayoutOpts, StyleShx, MTEXT_DEFAULT_WIDTH};
 use crate::text_decode::{entity_text_style_name, iter_objects_deterministic, resolve_wf_h, text_style_wf_h};
 use crate::{
     build_layer_states, check_block_expand, BlockExpandGuard, LayerState, MAX_BLOCK_DEPTH,
 };
+
+pub mod tolerance;
 
 /// Preserve the caller's short-segment policy and the original endpoint bits.
 #[inline]
@@ -126,7 +131,7 @@ pub fn extrusion_thickness(e: &EntityType) -> f64 {
 
 pub use cad_kernel::dxftype_name;
 
-pub(crate) fn model_block_handle(doc: &CadDocument) -> Option<Handle> {
+pub fn model_block_handle(doc: &CadDocument) -> Option<Handle> {
     doc.block_records.get("*Model_Space").map(|br| br.handle)
 }
 
@@ -243,11 +248,81 @@ pub fn resolve_active_layout<'a>(
 ///   when Model is completely empty).
 /// - `$TILEMODE=0` (`doc.header.show_model_space == false`) -> layout owning `*Paper_Space`
 ///   (`"tilemode_0_active_paperspace"`), falling back to richest non-Model layout.
+/// Distinguishes user selector syntax (`""` / `"auto"` auto-selects, then exact raw name,
+/// then unique decoded name) from an exact raw layout name enumerated from the document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutSelector<'a> {
+    Selector(&'a str),
+    ExactRaw(&'a str),
+}
+
+impl<'a> LayoutSelector<'a> {
+    pub fn as_layout_arg(self) -> &'a str {
+        match self {
+            Self::Selector(arg) | Self::ExactRaw(arg) => arg,
+        }
+    }
+
+    pub fn is_exact(self) -> bool {
+        matches!(self, Self::ExactRaw(_))
+    }
+}
+
+fn find_explicit_layout_index(
+    summaries: &[LayoutSummary],
+    layout_arg: &str,
+    model_idx: Option<usize>,
+) -> Result<usize, crate::CadError> {
+    // Exact raw DXF name always wins — even over an earlier layout's decoded display name
+    // or a paper tab literally named `Model`.
+    if let Some(i) = summaries.iter().position(|s| s.raw_name == layout_arg) {
+        return Ok(i);
+    }
+    let decoded_matches: Vec<usize> = summaries
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.name == layout_arg)
+        .map(|(i, _)| i)
+        .collect();
+    match decoded_matches.as_slice() {
+        [i] => return Ok(*i),
+        [] => {}
+        _ => {
+            let names: Vec<&str> = decoded_matches
+                .iter()
+                .map(|&i| summaries[i].raw_name.as_str())
+                .collect();
+            return Err(crate::CadError::invalid_args(format!(
+                "Layout '{layout_arg}' is ambiguous; matching raw layout names: {names:?}"
+            )));
+        }
+    }
+    let wants_model = layout_arg.eq_ignore_ascii_case("Model")
+        || (layout_arg.eq_ignore_ascii_case("Page 1")
+            && summaries.iter().any(|s| s.raw_name.eq_ignore_ascii_case("Page 2")));
+    if let Some(i) = model_idx.filter(|_| wants_model) {
+        return Ok(i);
+    }
+    let avail: Vec<String> = summaries.iter().map(|s| s.name.clone()).collect();
+    Err(crate::CadError::invalid_args(format!(
+        "Layout '{layout_arg}' not found. Available: {avail:?}"
+    )))
+}
+
 pub fn resolve_active_layout_with_reason<'a>(
     doc: &'a CadDocument,
     layout_arg: &str,
     layer_states: &HashMap<String, LayerState>,
 ) -> Result<(String, Handle, Vec<&'a EntityType>, Vec<LayoutSummary>, String), String> {
+    resolve_layout_with_selector(doc, LayoutSelector::Selector(layout_arg), layer_states)
+        .map_err(|err| err.message().to_owned())
+}
+
+pub fn resolve_layout_with_selector<'a>(
+    doc: &'a CadDocument,
+    selector: LayoutSelector<'_>,
+    layer_states: &HashMap<String, LayerState>,
+) -> Result<(String, Handle, Vec<&'a EntityType>, Vec<LayoutSummary>, String), crate::CadError> {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let all_layouts = collect_layouts(doc);
     let mut summaries = Vec::with_capacity(all_layouts.len());
@@ -257,11 +332,13 @@ pub fn resolve_active_layout_with_reason<'a>(
         let ents = layout_entities(doc, br_h);
         let mut vis = 0usize;
         let mut ann = 0usize;
+        let mut direct_texts = 0usize;
         let mut native_tables = 0usize;
         for e in &ents {
             if entity_is_visible(e, layer_states) {
                 vis += 1;
                 native_tables += usize::from(matches!(e, EntityType::Table(_)));
+                direct_texts += usize::from(matches!(e, EntityType::Text(_) | EntityType::MText(_)));
                 if matches!(
                     e,
                     EntityType::Text(_)
@@ -279,6 +356,7 @@ pub fn resolve_active_layout_with_reason<'a>(
             raw_name: raw_name.clone(),
             entities: vis,
             annotations: ann,
+            direct_texts,
             direct_native_tables: native_tables,
             block_handle: br_h,
         });
@@ -287,23 +365,24 @@ pub fn resolve_active_layout_with_reason<'a>(
 
     let model_handle = model_block_handle(doc);
     let model_idx = summaries.iter().position(|s| Some(s.block_handle) == model_handle);
-    if !layout_arg.is_empty() && !layout_arg.eq_ignore_ascii_case("auto") {
-        // Keep exact matches first, even for a paper tab named Model.
-        let index = summaries
-            .iter()
-            .position(|s| s.raw_name == layout_arg || s.name == layout_arg)
-            .or_else(|| {
-                let wants_model = layout_arg.eq_ignore_ascii_case("Model")
-                    || (layout_arg.eq_ignore_ascii_case("Page 1")
-                        && summaries.iter().any(|s| s.raw_name.eq_ignore_ascii_case("Page 2")));
-                model_idx.filter(|_| wants_model)
-            });
-        if let Some(i) = index {
-            let (raw_name, br_h, ents, _, _) = cached_ents.swap_remove(i);
-            return Ok((raw_name, br_h, ents, summaries, "explicit_arg".to_string()));
+    match selector {
+        LayoutSelector::ExactRaw(raw) => {
+            if let Some(i) = summaries.iter().position(|s| s.raw_name == raw) {
+                let (raw_name, br_h, ents, _, _) = cached_ents.swap_remove(i);
+                return Ok((raw_name, br_h, ents, summaries, "explicit_arg".to_string()));
+            }
+            let avail: Vec<String> = summaries.iter().map(|s| s.raw_name.clone()).collect();
+            return Err(crate::CadError::invalid_args(format!(
+                "Layout '{raw}' not found. Available raw names: {avail:?}"
+            )));
         }
-        let avail: Vec<String> = summaries.iter().map(|s| s.name.clone()).collect();
-        return Err(format!("Layout '{layout_arg}' not found. Available: {avail:?}"));
+        LayoutSelector::Selector(layout_arg) => {
+            if !layout_arg.is_empty() && !layout_arg.eq_ignore_ascii_case("auto") {
+                let i = find_explicit_layout_index(&summaries, layout_arg, model_idx)?;
+                let (raw_name, br_h, ents, _, _) = cached_ents.swap_remove(i);
+                return Ok((raw_name, br_h, ents, summaries, "explicit_arg".to_string()));
+            }
+        }
     }
 
     let active_ps_handle = doc.block_records.get("*Paper_Space").map(|br| br.handle);
@@ -387,7 +466,7 @@ pub fn resolve_active_layout_with_reason<'a>(
     if let Some((n, h, ents, _, _)) = cached_ents.into_iter().next() {
         return Ok((n, h, ents, summaries, "first_available_layout".to_string()));
     }
-    Err("No layouts found in CAD document".to_string())
+    Err(crate::CadError::empty_drawing("No layouts found in CAD document"))
 }
 
 /// Measure-specific layout resolution (`v5 §2`, user-approved Scheme A):
@@ -484,10 +563,10 @@ pub fn detect_ucs_deg(
             return;
         }
         let eff_layer = cad_kernel::effective_child_layer(&e.common().layer, parent_layer, depth);
-        if !crate::doc_loader::get_ascii_ci(layer_states, eff_layer)
-            .map(|ls| ls.visible)
-            .unwrap_or(true)
-        {
+        // An insert on a layer that is off still shows its children on visible layers (#1452).
+        if crate::doc_loader::get_ascii_ci(layer_states, eff_layer).is_some_and(|ls| {
+            !ls.visible && (!cad_kernel::is_insert(e) || cad_kernel::expander::layer_blocks_container(ls))
+        }) {
             return;
         }
         match e {
@@ -497,7 +576,7 @@ pub fn detect_ucs_deg(
             EntityType::MText(m) => {
                 push_world_text_rot(&parent_mat, acadrust::Vector3::UNIT_Z, mtext_rotation(m), vis_rots);
             }
-            EntityType::AttributeEntity(a) if !a.flags.invisible => {
+            EntityType::AttributeEntity(a) if attrib_display_visible(a, doc.header.attribute_visibility) => {
                 push_world_text_rot(&parent_mat, a.normal, a.rotation, vis_rots);
             }
             other if cad_kernel::is_insert(other) => {
@@ -505,7 +584,7 @@ pub fn detect_ucs_deg(
                     return;
                 };
                 for att in &ins.attributes {
-                    if !att.flags.invisible && !att.common.invisible {
+                    if attrib_display_visible(att, doc.header.attribute_visibility) {
                         let att_ly = cad_kernel::effective_child_layer(
                             &att.common.layer,
                             eff_layer,
@@ -613,7 +692,7 @@ pub fn aabb_of_4(pts: &[(f64, f64); 4]) -> Option<(f64, f64, f64, f64)> {
     if is_finite_box(b) { Some(b) } else { None }
 }
 
-fn doc_style_primary_font<'a>(doc: &'a CadDocument, style_name: &str) -> &'a str {
+pub(crate) fn doc_style_primary_font<'a>(doc: &'a CadDocument, style_name: &str) -> &'a str {
     let style_name = entity_text_style_name(style_name);
     doc.text_styles
         .iter()
@@ -663,12 +742,9 @@ pub fn text_visual_corners_2d_with_font(
         Some(&decode_ctx.shx_registry),
     )
     .0;
-    let trimmed = txt.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+    let visible = crate::decode_ctx::single_line_visible_text(&txt)?;
     let h = t.height.abs().max(1e-12);
-    let est_w = estimate_cad_text_width(trimmed, h, t.width_factor).max(h * 0.25);
+    let est_w = estimate_cad_text_width(visible, h, t.width_factor).max(h * 0.25);
     let v_align_default = match t.vertical_alignment {
         TextVerticalAlignment::Top => 1.0,
         TextVerticalAlignment::Middle => 0.5,
@@ -763,7 +839,7 @@ pub fn checked_mtext_value_corners_2d(
         Some(decode_ctx.legacy_encoding),
         mappers,
         |piece, eff_font| {
-            crate::decode_ctx::decode_cad_text_with_registry(
+            crate::decode_ctx::decode_mtext_span_with_registry(
                 piece,
                 eff_font,
                 &decode_ctx.code_page_name,
@@ -773,9 +849,15 @@ pub fn checked_mtext_value_corners_2d(
             .0
         },
     );
-    let style = doc.text_styles.get(entity_text_style_name(&m.style)).map(text_style_wf_h);
-    let (base_wf, base_h) = resolve_wf_h(style, None, m.height, MTEXT_DEFAULT_WIDTH);
-    let opts = LayoutOpts { font_advance: None, linked_column_width: None };
+    let style = doc.text_styles.get(entity_text_style_name(&m.style));
+    let (base_wf, base_h) = resolve_wf_h(style.map(text_style_wf_h), None, m.height, MTEXT_DEFAULT_WIDTH);
+    // The fonts the backends stroke this text with, so the box holds what they draw.
+    let shx = style.map(|st| StyleShx {
+        registry: &decode_ctx.shx_registry,
+        primary: &st.font_file,
+        big_font: &st.big_font_file,
+    });
+    let opts = LayoutOpts { font_advance: None, linked_column_width: None, shx };
     let layout = layout_mtext(m, &decoded, base_h, base_wf, opts);
     if layout.incomplete {
         return Err(crate::CadError::resource_limit("MTEXT exceeds the styled text run limit"));
@@ -811,18 +893,39 @@ pub fn attrib_fit_span(
     Some(if unset || !span.is_finite() { 0.0 } else { span })
 }
 
-pub fn attrib_anchor_xy(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
-    let fit = attrib_fit_span(att.horizontal_alignment, att.insertion_point, att.alignment_point);
-    let use_align = fit.is_none()
-        && (att.horizontal_alignment != acadrust::entities::HorizontalAlignment::Left
-            || att.vertical_alignment != acadrust::entities::VerticalAlignment::Baseline)
-        && att.alignment_point.x.is_finite()
-        && att.alignment_point.y.is_finite();
-    let pt = if use_align {
-        att.alignment_point
+/// OCS point an ATTRIB or ATTDEF is anchored at, shared by query, extents, render and the
+/// viewport clip so they can never disagree (#1233).
+///
+/// Any justification other than left/baseline anchors at the alignment point (DXF group 11 is
+/// meaningful whenever group 72 or 74 is nonzero), and an explicit origin is a valid anchor,
+/// as for TEXT (#1206). Aligned/Fit start at the insertion point and span to the alignment
+/// point (#1165). A non-finite alignment point has no defined anchor and keeps the insertion.
+pub fn attribute_anchor_ocs_point(
+    h_align: acadrust::entities::HorizontalAlignment,
+    v_align: acadrust::entities::VerticalAlignment,
+    insertion: acadrust::types::Vector3,
+    alignment: acadrust::types::Vector3,
+) -> acadrust::types::Vector3 {
+    let use_align = attrib_fit_span(h_align, insertion, alignment).is_none()
+        && (h_align != acadrust::entities::HorizontalAlignment::Left
+            || v_align != acadrust::entities::VerticalAlignment::Baseline)
+        && alignment.x.is_finite()
+        && alignment.y.is_finite()
+        && alignment.z.is_finite();
+    if use_align {
+        alignment
     } else {
-        att.insertion_point
-    };
+        insertion
+    }
+}
+
+pub fn attrib_anchor_xy(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
+    let pt = attribute_anchor_ocs_point(
+        att.horizontal_alignment,
+        att.vertical_alignment,
+        att.insertion_point,
+        att.alignment_point,
+    );
     cad_kernel::transform::ocs_to_wcs_2d(att.normal, pt.x, pt.y, pt.z)
 }
 
@@ -833,7 +936,42 @@ pub fn attrib_visual_corners_2d(
     attrib_visual_corners_2d_with_font(att, decode_ctx, "")
 }
 
-/// Visual corners of a visible attribute, its text decoded with the font of its text style.
+/// A standalone ATTDEF can show its tag. An INSERT only shows constant defaults.
+fn attdef_corners(
+    def: &acadrust::entities::AttributeDefinition,
+    source: TextSource<'_>,
+    nested: bool,
+) -> Option<[(f64, f64); 4]> {
+    let value = crate::scene_ir::attdef_value(def, nested).ok()?;
+    let att = acadrust::entities::AttributeEntity::from_definition(def, Some(value.to_owned()));
+    attribute_corners_2d(&att, source)
+}
+
+fn attdef_entity_corners(
+    e: &EntityType,
+    source: TextSource<'_>,
+    nested: bool,
+) -> Option<Option<[(f64, f64); 4]>> {
+    let EntityType::AttributeDefinition(def) = e else {
+        return None;
+    };
+    Some(attdef_corners(def, source, nested))
+}
+
+/// Keep the same finite-pair rule for attached and constant attributes.
+fn placed_attribute_bbox(
+    pts: [(f64, f64); 4],
+    mat: &crate::transform::Mat4,
+) -> Option<(f64, f64, f64, f64)> {
+    let mut valid = pts.into_iter().map(|(x, y)| mat.apply_xy(x, y))
+        .filter(|(x, y)| x.is_finite() && y.is_finite());
+    let (x, y) = valid.next()?;
+    Some(valid.fold((x, y, x, y), |(x0, y0, x1, y1), (u, v)| {
+        (x0.min(u), y0.min(v), x1.max(u), y1.max(v))
+    }))
+}
+
+/// Visual corners of an attribute, its text decoded with the font of its text style.
 pub fn attribute_corners_2d(
     att: &acadrust::entities::AttributeEntity,
     source: TextSource<'_>,
@@ -842,13 +980,14 @@ pub fn attribute_corners_2d(
     attrib_visual_corners_2d_with_font(att, source.decode, font)
 }
 
-/// Non-mutating ATTRIB visual corner estimator using the resolved style font name.
+/// Estimate glyph bounds after the caller has applied display policy. Editing also
+/// measures hidden values, so this calculation must not consult attribute flags.
 pub fn attrib_visual_corners_2d_with_font(
     att: &acadrust::entities::AttributeEntity,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     font_name: &str,
 ) -> Option<[(f64, f64); 4]> {
-    if att.flags.invisible || att.value.is_empty() {
+    if att.value.is_empty() {
         return None;
     }
     let txt = crate::decode_ctx::decode_cad_text_with_registry(
@@ -871,16 +1010,17 @@ pub fn attrib_visual_corners_2d_with_font(
         Some(span) if span > h * 0.05 => span,
         _ => est_w,
     };
-    let align_x = match att.horizontal_alignment {
-        acadrust::entities::HorizontalAlignment::Center
-        | acadrust::entities::HorizontalAlignment::Middle => 0.5,
-        acadrust::entities::HorizontalAlignment::Right => 1.0,
-        _ => 0.0,
-    };
-    let align_y = match att.vertical_alignment {
+    let vertical = match att.vertical_alignment {
         acadrust::entities::VerticalAlignment::Top => 1.0,
         acadrust::entities::VerticalAlignment::Middle => 0.5,
         _ => 0.0,
+    };
+    // Middle (DXF 72 = 4) centers both axes even with the default vertical alignment.
+    let (align_x, align_y) = match att.horizontal_alignment {
+        acadrust::entities::HorizontalAlignment::Middle => (0.5, 0.5),
+        acadrust::entities::HorizontalAlignment::Center => (0.5, vertical),
+        acadrust::entities::HorizontalAlignment::Right => (1.0, vertical),
+        _ => (0.0, vertical),
     };
     let baseline = cad_kernel::ReadableTextBaseline::of_ocs(att.normal, att.rotation);
     Some(baseline.box_corners(attrib_anchor_xy(att), (align_x, align_y), (w, h)))
@@ -894,9 +1034,10 @@ pub fn attrib_visual_corners_2d_with_font(
 ///
 /// Returns `Some(bbox_opt)` when `e` is handled analytically, or `None` when `e` is outside
 /// the exact-insert geometric subset.
-fn exact_insert_leaf_bbox_mat4(
+fn exact_insert_leaf_bbox_mat4<'a>(
     e: &EntityType,
     world: &crate::transform::Mat4,
+    source: impl FnOnce() -> TextSource<'a>,
 ) -> Option<Option<(f64, f64, f64, f64)>> {
     use cad_kernel::entity_geom::conic as conic_rule;
     // Conics read the same defined-geometry rule as the loader probe and the scene/render
@@ -904,6 +1045,10 @@ fn exact_insert_leaf_bbox_mat4(
     // conic (e.g. a NaN/Inf OCS normal that `normalize_ocs_normal` would quietly turn into +Z)
     // contributes no bounds instead of an INSERT extent nothing else draws or measures.
     match e {
+        EntityType::Tolerance(tol) => Some(
+            tolerance::Layout::new(tol, source()).bounds(|x, y| world.apply_xy(x, y)),
+        ),
+        EntityType::Shape(shp) => Some(shape_leaf_bbox_mat4(shp, world)),
         EntityType::Circle(c) => Some(
             conic_rule::circle_is_valid(c)
                 .then(|| world.transform_circle_bbox_xy(c.center, c.radius, c.normal))
@@ -1081,29 +1226,24 @@ pub fn estimated_bounds(bounds: Result<Option<(f64, f64, f64, f64)>, crate::CadE
     }
 }
 
+/// The four vertices of the Scene IR anchor, before any bounding rectangle
+/// is taken. Keep elevation until the parent INSERT has transformed the shape.
+pub(crate) fn shape_placeholder_points(
+    shp: &acadrust::entities::Shape,
+    world: &crate::transform::Mat4,
+) -> [[f64; 2]; 4] {
+    let r = (shp.size.abs() * 0.5).max(1e-12);
+    let p = shp.insertion_point;
+    [[0.0, -r], [r, 0.0], [0.0, r], [-r, 0.0]].map(|[dx, dy]| {
+        world.apply_ocs_xy(shp.normal, p.x + dx, p.y + dy, p.z).into()
+    })
+}
+
 fn shape_leaf_bbox_mat4(
     shp: &acadrust::entities::Shape,
     world: &crate::transform::Mat4,
 ) -> Option<(f64, f64, f64, f64)> {
-    let r = (shp.size.abs() * 0.5).max(1e-4);
-    let mut x0 = f64::INFINITY;
-    let mut y0 = f64::INFINITY;
-    let mut x1 = f64::NEG_INFINITY;
-    let mut y1 = f64::NEG_INFINITY;
-    for (dx, dy) in [(-r, -r), (r, -r), (r, r), (-r, r)] {
-        let (wx, wy) = world.apply_ocs_xy(
-            shp.normal,
-            shp.insertion_point.x + dx,
-            shp.insertion_point.y + dy,
-            shp.insertion_point.z,
-        );
-        x0 = x0.min(wx);
-        y0 = y0.min(wy);
-        x1 = x1.max(wx);
-        y1 = y1.max(wy);
-    }
-    let b = (x0, y0, x1, y1);
-    is_finite_box(b).then_some(b)
+    cad_kernel::geom2d::bbox_from_points(&shape_placeholder_points(shp, world)).map(Into::into)
 }
 
 /// Dimension-scale-aware variant of [`leaf_entity_bbox_mat4`] for custom proxy decoding.
@@ -1115,7 +1255,7 @@ pub fn leaf_entity_bbox_mat4_scaled(
     dim_scale: f64,
 ) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
     let decode_ctx = source.decode;
-    if let Some(bb) = exact_insert_leaf_bbox_mat4(e, world) {
+    if let Some(bb) = exact_insert_leaf_bbox_mat4(e, world, || source) {
         return Ok(bb);
     }
     let box_of_4 = |pts: [(f64, f64); 4]| -> Option<(f64, f64, f64, f64)> {
@@ -1139,8 +1279,8 @@ pub fn leaf_entity_bbox_mat4_scaled(
     Ok(match e {
         EntityType::Ray(_)
         | EntityType::XLine(_)
-        | EntityType::Viewport(_)
-        | EntityType::AttributeDefinition(_) => None,
+        | EntityType::Viewport(_) => None,
+        EntityType::AttributeDefinition(def) => attdef_corners(def, source, false).and_then(box_of_4),
         EntityType::Point(p) => {
             let (wx, wy) = world.apply_xyz_xy(p.location.x, p.location.y, p.location.z);
             let b = (wx, wy, wx, wy);
@@ -1158,6 +1298,9 @@ pub fn leaf_entity_bbox_mat4_scaled(
             mtext_visual_corners_2d(m, source)?.and_then(|pts| box_of_4(pts))
         }
         EntityType::AttributeEntity(att) => {
+            if !attrib_display_visible(att, source.doc.header.attribute_visibility) {
+                return Ok(None);
+            }
             attrib_visual_corners_2d(att, decode_ctx).and_then(|pts| box_of_4(pts))
         }
         other if cad_kernel::is_insert(other) => {
@@ -1171,7 +1314,6 @@ pub fn leaf_entity_bbox_mat4_scaled(
             let b = (x, y, x, y);
             is_finite_box(b).then_some(b)
         }
-        EntityType::Shape(shp) => shape_leaf_bbox_mat4(shp, world),
         EntityType::Wipeout(w) => {
             let verts = w.world_boundary_vertices();
             if verts.len() >= 3 {
@@ -1190,12 +1332,6 @@ pub fn leaf_entity_bbox_mat4_scaled(
                 None
             }
         }
-        EntityType::Tolerance(tol) => transform_raw_box((
-            tol.insertion_point.x,
-            tol.insertion_point.y,
-            tol.insertion_point.x,
-            tol.insertion_point.y,
-        )),
         EntityType::Hatch(h) => {
             // MPolygon hatch variant (standard Hatch is already handled by `exact_insert_leaf_bbox_mat4`).
             let plane = hatch_plane(h, world);
@@ -1206,10 +1342,9 @@ pub fn leaf_entity_bbox_mat4_scaled(
                     .map(|[x, y]| (x, y)),
             )
         }
-        EntityType::Polyline3D(p) if !is_identity_world => point_bounds(
-            p.vertices
-                .iter()
-                .map(|v| world.apply_xyz_xy(v.position.x, v.position.y, v.position.z)),
+        // `bounding_box()` below counts a spline frame, so such a polyline is read here too.
+        EntityType::Polyline3D(p) if !is_identity_world || matches!(polyline3d_curve(p), Cow::Owned(_)) => point_bounds(
+            polyline3d_curve(p).iter().map(|v| world.apply_xyz_xy(v.position.x, v.position.y, v.position.z)),
         ),
         EntityType::Polyline(p) if !is_identity_world => point_bounds(
             p.vertices
@@ -1223,6 +1358,12 @@ pub fn leaf_entity_bbox_mat4_scaled(
         | EntityType::MLine(_) => leaf_exploded_acis_bbox(e).and_then(transform_raw_box),
         EntityType::Unknown(_) | EntityType::Extended(_) => {
             leaf_custom_or_proxy_bbox(e, decode_ctx, dim_scale).and_then(transform_raw_box)
+        }
+        // Block content is drawn wherever the leader is, nested or not, so frame it by its
+        // block here too. The block walk handles leaders nested in that block itself, with
+        // its own cycle stack, so this arm is never re-entered for the same chain.
+        _ if crate::entity_geom::leader::placed_block_leader(source.doc, e).is_some() => {
+            multileader_block_leaf_bbox(e, world, source)?
         }
         // Its own bounds leave out the text. Without text, the text point can be an unused zero.
         EntityType::MultiLeader(ml) if ml.text().is_some_and(|text| !text.is_empty()) => {
@@ -1242,6 +1383,97 @@ pub fn leaf_entity_bbox_mat4_scaled(
             transform_raw_box((bb.min.x, bb.min.y, bb.max.x, bb.max.y))
         }
     })
+}
+
+/// A block MULTILEADER measured on its own, outside a block walk: its content block is
+/// walked from its definition, as an INSERT of that block at the top level would be. With no
+/// caller states the document layer table decides visibility, read in place rather than
+/// rebuilt for every leader. Walks that carry viewport states or XCLIPs measure block leaders
+/// through [`LeaderContentBounds`] instead.
+fn multileader_block_leaf_bbox(
+    e: &EntityType,
+    world: &crate::transform::Mat4,
+    source: TextSource<'_>,
+) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
+    let Some((ml, content)) = crate::entity_geom::leader::placed_block_leader(source.doc, e) else {
+        return Ok(None);
+    };
+    let leaf = BlockLeafBounds { decode: source.decode, shown: None };
+    let mut stack = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
+    LeaderContentBounds::new(source.doc, leaf, None, None).measure(ml, content, world, 0, &mut stack)
+}
+
+/// Frame of a block MULTILEADER from a content block box the caller measured itself, in
+/// definition coordinates of that block, placed by `world`. `layer_states` decides which
+/// instance values are shown; `None` reads the document layer table.
+pub fn block_multileader_bounds(
+    source: TextSource<'_>,
+    ml: &acadrust::entities::MultiLeader,
+    content_box: Option<(f64, f64, f64, f64)>,
+    layer_states: Option<&HashMap<String, LayerState>>,
+    world: &crate::transform::Mat4,
+) -> Option<(f64, f64, f64, f64)> {
+    crate::entity_geom::leader::multileader_bounds(
+        source,
+        ml,
+        |_| content_box,
+        layer_states,
+        world,
+        |x, y| world.apply_xy(x, y),
+    )
+    .map(Into::into)
+}
+
+/// Block MULTILEADERs met by one walk: their content blocks read the walk's own layer states
+/// and XCLIP index, and share one memo and step budget, so every leader of the same block is
+/// walked once.
+pub struct LeaderContentBounds<'a> {
+    doc: &'a CadDocument,
+    leaf: BlockLeafBounds<'a>,
+    layer_states: Option<&'a HashMap<String, LayerState>>,
+    xclip_index: Option<&'a crate::scene_ir::XClipIndex>,
+    memo: HashMap<(String, bool), CachedBlockBbox>,
+    steps: usize,
+}
+
+impl<'a> LeaderContentBounds<'a> {
+    /// `layer_states` `None` reads the document layer table; an XCLIP index `None` looks up
+    /// the boundary of each nested insert on its own.
+    pub fn new(
+        doc: &'a CadDocument,
+        leaf: BlockLeafBounds<'a>,
+        layer_states: Option<&'a HashMap<String, LayerState>>,
+        xclip_index: Option<&'a crate::scene_ir::XClipIndex>,
+    ) -> Self {
+        Self { doc, leaf, layer_states, xclip_index, memo: HashMap::new(), steps: BLOCK_BBOX_STEPS }
+    }
+
+    /// Frame of `ml`, whose content block is `content`, placed by `world`. `stack` is the
+    /// walk's block stack, so a leader inside its own content block stops at the cycle.
+    pub fn measure(
+        &mut self,
+        ml: &acadrust::entities::MultiLeader,
+        content: &str,
+        world: &crate::transform::Mat4,
+        depth: usize,
+        stack: &mut Vec<String>,
+    ) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
+        let (content_box, _, _) = compute_block_bbox_rec(
+            self.doc,
+            &self.leaf,
+            content,
+            self.layer_states,
+            self.xclip_index,
+            depth,
+            // The leader is shown, so layer "0" of its content follows a shown layer.
+            false,
+            stack,
+            &mut self.memo,
+            &mut self.steps,
+        )?;
+        let source = TextSource { doc: self.doc, decode: self.leaf.decode };
+        Ok(block_multileader_bounds(source, ml, content_box, self.layer_states, world))
+    }
 }
 
 #[cfg(any(test, feature = "test-probes"))]
@@ -1270,6 +1502,9 @@ pub fn dimension_bounds_2d(
     Ok(point_bounds(points.into_iter().map(|(x, y)| project(x, y))))
 }
 
+mod dimension_graphics;
+pub use dimension_graphics::{dimension_graphics_budget, DIMENSION_EXPANSION_LIMIT};
+
 /// A prefix cannot certify the extent of the whole dimension.
 fn checked_dimension_children(handles: &[Handle]) -> Result<&[Handle], crate::CadError> {
     if handles.len() > MAX_DIMENSION_GRAPHICS_CHILDREN {
@@ -1282,6 +1517,18 @@ fn checked_dimension_children(handles: &[Handle]) -> Result<&[Handle], crate::Ca
 
 pub fn dimension_bbox_points_2d(
     doc: &CadDocument,
+    dim_ent: &EntityType,
+    d: &acadrust::entities::Dimension,
+) -> Result<Vec<(f64, f64)>, crate::CadError> {
+    dimension_bbox_points_2d_with_layers(doc, None, dim_ent, d)
+}
+
+/// [`dimension_bbox_points_2d`] with the caller's layer states for `doc`, so a caller that
+/// measures many dimensions (or sits inside an xref with effective states) walks INSERT-bearing
+/// graphics with the same layers it renders with instead of rebuilding them per dimension.
+pub fn dimension_bbox_points_2d_with_layers(
+    doc: &CadDocument,
+    layers: Option<&HashMap<String, LayerState>>,
     dim_ent: &EntityType,
     d: &acadrust::entities::Dimension,
 ) -> Result<Vec<(f64, f64)>, crate::CadError> {
@@ -1359,56 +1606,14 @@ pub fn dimension_bbox_points_2d(
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let bname = base.block_name.trim();
     if let Some(dbr) = crate::explode::dimension_graphics_block(doc, bname) {
-        use cad_kernel::transform::Mat4;
-        let placement = cad_kernel::entity_geom::dimension::dimension_block_transform(doc, d);
-        let source = TextSource { doc, decode: &decode_ctx };
-        for &bh in checked_dimension_children(&dbr.entity_handles)? {
-            let Some(be) = doc.get_entity(bh) else {
-                continue;
-            };
-            if be.common().invisible {
-                continue;
-            }
-            let corners = match be {
-                EntityType::Text(t) => {
-                    let font = doc_style_primary_font(doc, &t.style);
-                    text_visual_corners_2d_with_font(t, &decode_ctx, font)
-                }
-                EntityType::MText(m) => {
-                    let font = doc_style_primary_font(doc, &m.style);
-                    mtext_visual_corners_2d_with_font(m, source, font)?
-                }
-                EntityType::Line(line) => {
-                    if let Some([(x0, y0), (x1, y1)]) = projected_line_endpoints(line, &placement) {
-                        push_valid(x0, y0);
-                        push_valid(x1, y1);
-                    }
-                    continue;
-                }
-                EntityType::Point(_) => {
-                    // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools).
-                    continue;
-                }
-                _ => {
-                    if let Some((x0, y0, x1, y1)) = leaf_entity_bbox_mat4_scaled(
-                        be, &placement, placement == Mat4::IDENTITY, source, doc.header.dim_scale,
-                    )? {
-                        // When only a box is available, keep all four corners for rotation.
-                        push_valid(x0, y1);
-                        push_valid(x1, y0);
-                        push_valid(x0, y0);
-                        push_valid(x1, y1);
-                    }
-                    continue;
-                }
-            };
-            if let Some(corners) = corners {
-                for (cx, cy) in corners {
-                    let (x, y) = placement.apply_xy(cx, cy);
-                    push_valid(x, y);
-                }
-            }
-        }
+        dimension_graphics::collect(
+            TextSource { doc, decode: &decode_ctx },
+            layers,
+            dim_ent,
+            d,
+            checked_dimension_children(&dbr.entity_handles)?,
+            &mut push_valid,
+        )?;
     } else {
         for sub in crate::explode::explode_blockless_dimension(doc, dim_ent) {
             match sub {
@@ -1498,31 +1703,51 @@ pub fn effective_xref_layer_states(
     merged
 }
 
-// Layer zero / empty layer inherits the already-visible INSERT layer inside a block definition
-// via canonical `cad_kernel::effective_child_layer`.
-pub fn child_visible_with_layers(
+/// How a block child shows when its placing `INSERT` hands an OFF layer to layer-`"0"`
+/// children (`parent_off`): `None` when hidden, else whether the child, as an `INSERT`, hands
+/// OFF on to its own. Like the expander, an `INSERT` on an OFF (unfrozen) layer still shows its
+/// children on other layers (`layer_blocks_container`); leaves follow `layer_hides_leaf`.
+pub fn block_child_shown(
     doc: &CadDocument,
     common: &acadrust::entities::EntityCommon,
+    is_insert: bool,
     layer_states: Option<&HashMap<String, LayerState>>,
-) -> bool {
-    const VISIBLE_PARENT_SENTINEL: &str = "\x00__visible_parent__";
+    parent_off: bool,
+) -> Option<bool> {
+    const INHERITED: &str = "\x00__inherited_layer__";
     if common.invisible {
-        return false;
+        return None;
     }
-    let eff = cad_kernel::effective_child_layer(&common.layer, VISIBLE_PARENT_SENTINEL, 1);
-    if eff == VISIBLE_PARENT_SENTINEL {
-        return true;
+    let eff = cad_kernel::effective_child_layer(&common.layer, INHERITED, 1);
+    if eff == INHERITED {
+        return (is_insert || !parent_off).then_some(parent_off);
     }
-    if let Some(ls_map) = layer_states {
-        return crate::doc_loader::get_ascii_ci(ls_map, eff)
-            .map(|ls| ls.visible)
-            .unwrap_or(true);
+    let (frozen, hidden) = match layer_states {
+        Some(ls_map) => crate::doc_loader::get_ascii_ci(ls_map, eff)
+            .map_or((false, false), |ls| (ls.frozen, !ls.visible)),
+        None => doc.layers.get(eff).map_or((false, false), |ly| {
+            (ly.is_frozen(), !(ly.is_visible() && !ly.is_frozen() && !ly.is_off()))
+        }),
+    };
+    if is_insert {
+        (!frozen).then_some(hidden)
+    } else {
+        (!hidden).then_some(false)
     }
-    doc.layers
-        .get(eff)
-        .is_none_or(|ly| ly.is_visible() && !ly.is_frozen() && !ly.is_off())
 }
 
+/// [`block_child_shown`] for an entity of a block definition.
+pub fn block_entity_shown(
+    doc: &CadDocument,
+    e: &EntityType,
+    layer_states: Option<&HashMap<String, LayerState>>,
+    parent_off: bool,
+) -> Option<bool> {
+    block_child_shown(doc, e.common(), cad_kernel::is_insert(e), layer_states, parent_off)
+}
+
+/// `parent_off`: the owner of `ins` hands an OFF layer to its layer-`"0"` children
+/// (`block_child_shown`); `false` for a top-level `INSERT`, whose own layer still counts.
 #[allow(clippy::too_many_arguments)]
 pub fn transform_insert_local_box_rotated_with_layers(
     doc: &CadDocument,
@@ -1533,6 +1758,7 @@ pub fn transform_insert_local_box_rotated_with_layers(
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
+    parent_off: bool,
 ) -> Option<(f64, f64, f64, f64)> {
     let apply_rot = |x: f64, y: f64| -> (f64, f64) {
         if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
@@ -1601,23 +1827,39 @@ pub fn transform_insert_local_box_rotated_with_layers(
 
     if !ins.attributes.is_empty() {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
-        for att in &ins.attributes {
-            if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
-                continue;
-            }
-            if let Some(pts) = attrib_visual_corners_2d_with_font(
-                att,
-                &decode_ctx,
-                doc_style_primary_font(doc, &att.text_style),
-            ) {
-                for (ax, ay) in pts {
-                    let (rx, ry) = apply_rot(ax, ay);
-                    if rx.is_finite() && ry.is_finite() {
-                        xmin = xmin.min(rx);
-                        ymin = ymin.min(ry);
-                        xmax = xmax.max(rx);
-                        ymax = ymax.max(ry);
-                        any = true;
+        if let Some(ins_off) = block_child_shown(doc, &ins.common, true, layer_states, parent_off) {
+            // A MINSERT shows its ATTRIBs in every cell moved by the cell offset (#1371); the
+            // offset is affine in (row, col), so the corner cells bound every cell exactly.
+            let (corner_cells, _) = cad_kernel::expand_insert_corner_cells_se3(
+                ins,
+                acadrust::types::Vector3::ZERO,
+                None,
+                cad_kernel::MAX_MINSERT_DIM,
+            );
+            let offsets = cad_kernel::minsert_attrib_offsets_xy(ins, &corner_cells);
+            for att in &ins.attributes {
+                if !attrib_display_visible(att, doc.header.attribute_visibility)
+                    || block_child_shown(doc, &att.common, false, layer_states, ins_off).is_none()
+                {
+                    continue;
+                }
+                if let Some(pts) = attrib_visual_corners_2d_with_font(
+                    att,
+                    &decode_ctx,
+                    doc_style_primary_font(doc, &att.text_style),
+                ) {
+                    let shown = pts
+                        .iter()
+                        .flat_map(|&(ax, ay)| offsets.iter().map(move |&(dx, dy)| (ax + dx, ay + dy)));
+                    for (ax, ay) in shown {
+                        let (rx, ry) = apply_rot(ax, ay);
+                        if rx.is_finite() && ry.is_finite() {
+                            xmin = xmin.min(rx);
+                            ymin = ymin.min(ry);
+                            xmax = xmax.max(rx);
+                            ymax = ymax.max(ry);
+                            any = true;
+                        }
                     }
                 }
             }
@@ -1654,6 +1896,16 @@ impl BlockLeafBounds<'_> {
             _ => entity_raw_bbox_2d_in_doc(e, TextSource { doc, decode: self.decode }),
         }
     }
+
+    /// Bounds of a block member that is not an insert, in the coordinates of its block. Block
+    /// members have instance semantics even when the INSERT transform is identity, so an
+    /// attribute definition contributes only a visible constant default.
+    pub fn member(&self, doc: &CadDocument, e: &EntityType) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
+        if let Some(corners) = attdef_entity_corners(e, TextSource { doc, decode: self.decode }, true) {
+            return Ok(corners.and_then(|pts| aabb_of_4(&pts)));
+        }
+        self.leaf(doc, e)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1662,22 +1914,25 @@ pub struct CachedBlockBbox {
     pub subtree_inserts: usize,
 }
 
+/// `parent_off`: the `INSERT` placing the block hands an OFF layer to its layer-`"0"` children,
+/// so only children on other layers count (`block_child_shown`); `memo` keys it apart.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_block_bbox_rec(
     doc: &CadDocument,
     leaf: &BlockLeafBounds<'_>,
     block_name: &str,
-    layer_states: &HashMap<String, LayerState>,
+    layer_states: Option<&HashMap<String, LayerState>>,
     xclip_index: Option<&crate::scene_ir::XClipIndex>,
     depth: usize,
+    parent_off: bool,
     stack: &mut Vec<String>,
-    memo: &mut HashMap<String, CachedBlockBbox>,
+    memo: &mut HashMap<(String, bool), CachedBlockBbox>,
     step_budget: &mut usize,
 ) -> Result<(Option<(f64, f64, f64, f64)>, usize, bool), crate::CadError> {
     if check_block_expand(depth, block_name, stack) != BlockExpandGuard::Allow {
         return Ok((None, 0, true));
     }
-    let memo_key = block_name.to_ascii_lowercase();
+    let memo_key = (block_name.to_ascii_lowercase(), parent_off);
     if let Some(&cached) = memo.get(&memo_key) {
         if depth.saturating_add(cached.subtree_inserts) < MAX_BLOCK_DEPTH {
             return Ok((cached.bbox, cached.subtree_inserts, false));
@@ -1702,9 +1957,9 @@ pub fn compute_block_bbox_rec(
             let Some(e) = doc.get_entity(*h) else {
                 continue;
             };
-            if !child_visible_with_layers(doc, e.common(), Some(layer_states)) {
+            let Some(child_off) = block_entity_shown(doc, e, layer_states, parent_off) else {
                 continue;
-            }
+            };
             let bb_opt = match e {
                 other if cad_kernel::is_insert(other) => {
                     if let Some(sub) = cad_kernel::as_insert(other) {
@@ -1715,6 +1970,7 @@ pub fn compute_block_bbox_rec(
                             layer_states,
                             xclip_index,
                             depth + 1,
+                            child_off,
                             stack,
                             memo,
                             step_budget,
@@ -1725,18 +1981,49 @@ pub fn compute_block_bbox_rec(
                             doc,
                             sub,
                             sub_blk_box,
-                            Some(layer_states),
+                            layer_states,
                             xclip_index,
                             1.0,
                             0.0,
                             false,
+                            parent_off,
                         )
                     } else {
                         None
                     }
                 }
-                EntityType::AttributeDefinition(_) => None,
-                _ => leaf.leaf(doc, e)?,
+                // Block content is placed like an INSERT, so its block joins this walk: the
+                // shared stack stops a cycle and the memo serves every other instance.
+                other => match crate::entity_geom::leader::placed_block_leader(doc, other) {
+                    Some((ml, content)) => {
+                        let (sub_blk_box, sub_ins_depth, sub_inc) = compute_block_bbox_rec(
+                            doc,
+                            leaf,
+                            content,
+                            layer_states,
+                            xclip_index,
+                            depth + 1,
+                            // A shown leaf hands no OFF layer on: layer "0" of the content
+                            // follows the leader.
+                            child_off,
+                            stack,
+                            memo,
+                            step_budget,
+                        )?;
+                        max_sub_inserts = max_sub_inserts.max(1 + sub_ins_depth);
+                        incomplete |= sub_inc;
+                        crate::entity_geom::leader::multileader_bounds(
+                            TextSource { doc, decode: leaf.decode },
+                            ml,
+                            |_| sub_blk_box,
+                            layer_states,
+                            &crate::transform::Mat4::IDENTITY,
+                            |x, y| (x, y),
+                        )
+                        .map(Into::into)
+                    }
+                    None => leaf.member(doc, other)?,
+                },
             };
             if let Some((x0, y0, x1, y1)) = bb_opt {
                 xmin = xmin.min(x0);
@@ -1797,7 +2084,7 @@ pub fn check_unresolved_cad_bounds(
                 if let Some(ins) = cad_kernel::as_insert(entity) {
                     // A hidden layer can be switched back on in the exported drawing.
                     let (_, _, incomplete) = compute_block_bbox_rec(
-                        doc, &leaf, &ins.block_name, &layers, None, 0,
+                        doc, &leaf, &ins.block_name, Some(&layers), None, 0, false,
                         &mut stack, &mut memo, &mut steps,
                     )?;
                     if incomplete && steps == 0 {
@@ -1828,7 +2115,7 @@ pub fn compute_block_bboxes_with_shown(
 ) -> HashMap<String, (f64, f64, f64, f64)> {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let leaf = BlockLeafBounds { decode: &decode_ctx, shown };
-    let mut memo: HashMap<String, CachedBlockBbox> = HashMap::new();
+    let mut memo: HashMap<(String, bool), CachedBlockBbox> = HashMap::new();
     let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
     let mut step_budget = BLOCK_BBOX_STEPS;
     let mut out = HashMap::new();
@@ -1843,9 +2130,10 @@ pub fn compute_block_bboxes_with_shown(
             doc,
             &leaf,
             &br.name,
-            layer_states,
+            Some(layer_states),
             xclip_index,
             0,
+            false,
             &mut stack,
             &mut memo,
             &mut step_budget,
@@ -1855,6 +2143,46 @@ pub fn compute_block_bboxes_with_shown(
         }
     }
     out
+}
+
+/// Local bounds of `block_name` placed by an `INSERT` that hands an OFF layer to its layer-`"0"`
+/// children (`block_child_shown`), so only what it still shows on other layers counts. The
+/// shared per-name cache ([`compute_block_bboxes_with_shown`]) measures every block as placed
+/// on a shown layer, so the rare OFF placement that misses the exact walk is measured here.
+pub fn off_placed_block_bbox(
+    doc: &CadDocument,
+    decode: &crate::decode_ctx::DocDecodeCtx,
+    block_name: &str,
+    layer_states: Option<&HashMap<String, LayerState>>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
+) -> Option<(f64, f64, f64, f64)> {
+    let built;
+    let layer_states = match layer_states {
+        Some(ls) => ls,
+        None => {
+            built = build_layer_states(doc);
+            &built
+        }
+    };
+    let leaf = BlockLeafBounds { decode, shown: None };
+    let mut memo: HashMap<(String, bool), CachedBlockBbox> = HashMap::new();
+    let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
+    let mut step_budget = BLOCK_BBOX_STEPS;
+    estimated_bounds(
+        compute_block_bbox_rec(
+            doc,
+            &leaf,
+            block_name,
+            Some(layer_states),
+            xclip_index,
+            0,
+            true,
+            &mut stack,
+            &mut memo,
+            &mut step_budget,
+        )
+        .map(|(bounds, _, _)| bounds),
+    )
 }
 
 pub fn compute_block_bboxes(
@@ -1885,6 +2213,87 @@ pub fn insert_xclip_box_wcs(
     Some((arr[0], arr[1], arr[2], arr[3]))
 }
 
+/// Frames a top-level INSERT on an OFF (unfrozen) layer. The kernel `SceneWalker` still expands
+/// it (only FROZEN blocks the container) and the renderer draws its members on visible layers,
+/// so every frame (inspect and the render `PreparedLayout`) must hold them. Layer-"0" members
+/// inherit OFF and stay out, which a cached block box (built for a visible parent) cannot tell
+/// apart, so the box is the union of the visible members of every MINSERT cell, cut to the
+/// INSERT's XCLIP box. The INSERT itself is not a visible entity.
+pub struct OffInsertFrame<'a> {
+    doc: &'a CadDocument,
+    layer_states: &'a HashMap<String, LayerState>,
+    xclip_index: Option<&'a crate::scene_ir::XClipIndex>,
+    /// `(cos_a, sin_a, do_rot)` of the layout's UCS rotation.
+    rotation: (f64, f64, bool),
+}
+
+impl<'a> OffInsertFrame<'a> {
+    pub fn new(
+        doc: &'a CadDocument,
+        layer_states: &'a HashMap<String, LayerState>,
+        xclip_index: Option<&'a crate::scene_ir::XClipIndex>,
+        rotation: (f64, f64, bool),
+    ) -> Self {
+        Self { doc, layer_states, xclip_index, rotation }
+    }
+
+    /// The frame of `e` when it is an INSERT that is hidden as a leaf (OFF) but does not block
+    /// its container (not FROZEN, not invisible), at the active annotation scale; `None` for
+    /// anything else or when none of its members shows.
+    pub fn of_entity(&self, e: &EntityType, anno_scale: &str) -> Option<(f64, f64, f64, f64)> {
+        if entity_is_visible(e, self.layer_states)
+            || crate::doc_loader::entity_blocks_container(e, self.layer_states)
+        {
+            return None;
+        }
+        let ins = cad_kernel::as_insert(e)?;
+        let anno = crate::scene_ir::evaluate_entity_annotative_mat2d(self.doc, e, anno_scale)?;
+        self.of_insert(ins, anno)
+    }
+
+    /// The frame of the members of `ins` placed through `anno_mat`; `None` when none shows.
+    pub fn of_insert(
+        &self,
+        ins: &acadrust::entities::Insert,
+        anno_mat: cad_kernel::KernelMat2D,
+    ) -> Option<(f64, f64, f64, f64)> {
+        let (cos_a, sin_a, do_rot) = self.rotation;
+        let decode = crate::decode_ctx::DocDecodeCtx::from_doc(self.doc, None);
+        let leaf = BlockLeafBounds { decode: &decode, shown: None };
+        let mut members = Vec::new();
+        expand_insert_boxes_rec(
+            self.doc,
+            &leaf,
+            ins,
+            self.layer_states,
+            "",
+            anno_mat,
+            cos_a,
+            sin_a,
+            do_rot,
+            0,
+            &mut Vec::new(),
+            &mut members,
+        );
+        let frame = members
+            .into_iter()
+            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))?;
+        let Some((x0, y0, x1, y1)) = insert_xclip_box_wcs(self.doc, self.xclip_index, ins) else {
+            return Some(frame);
+        };
+        let clip = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].iter().fold(
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            |b, &(x, y)| {
+                let (wx, wy) = anno_mat.apply(x, y);
+                let (x, y) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y))
+            },
+        );
+        let cut = (frame.0.max(clip.0), frame.1.max(clip.1), frame.2.min(clip.2), frame.3.min(clip.3));
+        (cut.0 <= cut.2 && cut.1 <= cut.3).then_some(cut)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn expand_insert_boxes_rec(
     doc: &CadDocument,
@@ -1900,125 +2309,147 @@ pub fn expand_insert_boxes_rec(
     stack: &mut Vec<String>,
     out: &mut Vec<(f64, f64, f64, f64)>,
 ) {
-    if check_block_expand(depth, &ins.block_name, stack) != BlockExpandGuard::Allow {
-        return;
-    }
-    let Some(br) = cad_kernel::resolve_insert_block(doc, ins) else {
-        return;
+    let mut walk = InsertBoxWalk {
+        layer_states,
+        rot: do_rot.then_some((cos_a, sin_a)),
+        leaders: LeaderContentBounds::new(doc, *leaf, Some(layer_states), None),
     };
-    let eff_ins_layer = cad_kernel::effective_child_layer(&ins.common.layer, parent_layer, depth);
-    let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
-    let (corner_cells, _) = cad_kernel::expand_insert_corner_cells_se3(
-        ins,
-        base_pt,
-        None,
-        cad_kernel::MAX_MINSERT_DIM,
-    );
-    stack.push(ins.block_name.clone());
-    for cell in corner_cells {
-        let cur = parent_mat.mul(&cell.mat2d());
-        let xform = |lx: f64, ly: f64| -> (f64, f64) {
-            let (wx, wy) = cur.apply(lx, ly);
-            if do_rot {
-                rot_xy(wx, wy, cos_a, sin_a)
-            } else {
-                (wx, wy)
-            }
-        };
-        for h in &br.entity_handles {
-            let Some(be) = doc.get_entity(*h) else {
-                continue;
+    walk.expand(ins, parent_layer, parent_mat, depth, stack, out);
+}
+
+/// One smart-frame expansion of an INSERT: the layer states and rotation every nested level
+/// shares, and the block leaders met on the way, whose content reads the same states.
+struct InsertBoxWalk<'a> {
+    layer_states: &'a HashMap<String, LayerState>,
+    rot: Option<(f64, f64)>,
+    leaders: LeaderContentBounds<'a>,
+}
+
+impl InsertBoxWalk<'_> {
+    fn shown(&self, layer: &str) -> bool {
+        crate::doc_loader::get_ascii_ci(self.layer_states, layer).is_none_or(|ls| ls.visible)
+    }
+
+    /// Whether a block member on `layer` is walked. An OFF (unfrozen) INSERT still shows its
+    /// children on other layers; its layer-"0" children inherit `layer` and stay hidden.
+    fn member_shown(&self, be: &EntityType, layer: &str) -> bool {
+        if !cad_kernel::is_insert(be) {
+            return self.shown(layer);
+        }
+        crate::doc_loader::get_ascii_ci(self.layer_states, layer)
+            .is_none_or(|ls| !cad_kernel::expander::layer_blocks_container(ls))
+    }
+
+    /// Push the box around `corners` placed by `mat`, then rotated.
+    fn push_placed(
+        &self,
+        corners: [(f64, f64); 4],
+        mat: &cad_kernel::KernelMat2D,
+        out: &mut Vec<(f64, f64, f64, f64)>,
+    ) {
+        let mut b = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for (cx, cy) in corners {
+            let (wx, wy) = mat.apply(cx, cy);
+            let (x, y) = match self.rot {
+                Some((cos_a, sin_a)) => rot_xy(wx, wy, cos_a, sin_a),
+                None => (wx, wy),
             };
-            if be.common().invisible {
-                continue;
-            }
-            let be_ly =
-                cad_kernel::effective_child_layer(&be.common().layer, eff_ins_layer, depth + 1);
-            if !crate::doc_loader::get_ascii_ci(layer_states, be_ly)
-                .map(|ls| ls.visible)
-                .unwrap_or(true)
-            {
-                continue;
-            }
-            match be {
-                other if cad_kernel::is_insert(other) => {
-                    let Some(sub) = cad_kernel::as_insert(other) else {
-                        continue;
-                    };
-                    expand_insert_boxes_rec(
-                        doc,
-                        leaf,
-                        sub,
-                        layer_states,
-                        eff_ins_layer,
-                        cur,
-                        cos_a,
-                        sin_a,
-                        do_rot,
-                        depth + 1,
-                        stack,
-                        out,
-                    );
-                }
-                EntityType::AttributeDefinition(_) => {}
-                _ => {
-                    if let Some((bx0, by0, bx1, by1)) = estimated_bounds(leaf.leaf(doc, be)) {
-                        let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
-                        let mut xmin = f64::INFINITY;
-                        let mut ymin = f64::INFINITY;
-                        let mut xmax = f64::NEG_INFINITY;
-                        let mut ymax = f64::NEG_INFINITY;
-                        for (cx, cy) in corners {
-                            let (wx, wy) = xform(cx, cy);
-                            xmin = xmin.min(wx);
-                            ymin = ymin.min(wy);
-                            xmax = xmax.max(wx);
-                            ymax = ymax.max(wy);
-                        }
-                        if is_finite_box((xmin, ymin, xmax, ymax)) {
-                            out.push((xmin, ymin, xmax, ymax));
-                        }
-                    }
-                }
-            }
+            b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+        }
+        if is_finite_box(b) {
+            out.push(b);
         }
     }
-    // Include visible attached ATTRIB entities (in parent_mat coordinate space, matching scene_ir)
-    for att in &ins.attributes {
-        if att.flags.invisible || att.common.invisible {
-            continue;
-        }
-        let att_ly =
-            cad_kernel::effective_child_layer(&att.common.layer, eff_ins_layer, depth + 1);
-        if !crate::doc_loader::get_ascii_ci(layer_states, att_ly)
-            .map(|ls| ls.visible)
-            .unwrap_or(true)
-        {
-            continue;
-        }
-        if let Some(corners) = attrib_visual_corners_2d_with_font(
-            att,
-            leaf.decode,
-            doc_style_primary_font(doc, &att.text_style),
-        ) {
-            let mut xmin = f64::INFINITY;
-            let mut ymin = f64::INFINITY;
-            let mut xmax = f64::NEG_INFINITY;
-            let mut ymax = f64::NEG_INFINITY;
-            for (cx, cy) in corners {
-                let (wx, wy) = parent_mat.apply(cx, cy);
-                let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                xmin = xmin.min(rx);
-                ymin = ymin.min(ry);
-                xmax = xmax.max(rx);
-                ymax = ymax.max(ry);
+
+    /// Bounds of a block member that is not an insert, in the coordinates of its block. A
+    /// block leader's content reads this walk's (viewport) layer states, as the render walk
+    /// draws it, not the document table a bare leaf reads.
+    fn member_box(
+        &mut self,
+        be: &EntityType,
+        depth: usize,
+        stack: &mut Vec<String>,
+    ) -> Option<(f64, f64, f64, f64)> {
+        let doc = self.leaders.doc;
+        let bounds = match crate::entity_geom::leader::placed_block_leader(doc, be) {
+            Some((ml, content)) => {
+                self.leaders.measure(ml, content, &crate::transform::Mat4::IDENTITY, depth, stack)
             }
-            if is_finite_box((xmin, ymin, xmax, ymax)) {
-                out.push((xmin, ymin, xmax, ymax));
-            }
-        }
+            None => self.leaders.leaf.member(doc, be),
+        };
+        estimated_bounds(bounds)
     }
-    stack.pop();
+
+    fn expand(
+        &mut self,
+        ins: &acadrust::entities::Insert,
+        parent_layer: &str,
+        parent_mat: cad_kernel::KernelMat2D,
+        depth: usize,
+        stack: &mut Vec<String>,
+        out: &mut Vec<(f64, f64, f64, f64)>,
+    ) {
+        let doc = self.leaders.doc;
+        if check_block_expand(depth, &ins.block_name, stack) != BlockExpandGuard::Allow {
+            return;
+        }
+        let Some(br) = cad_kernel::resolve_insert_block(doc, ins) else {
+            return;
+        };
+        let eff_ins_layer = cad_kernel::effective_child_layer(&ins.common.layer, parent_layer, depth);
+        let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
+        let (corner_cells, _) = cad_kernel::expand_insert_corner_cells_se3(
+            ins,
+            base_pt,
+            None,
+            cad_kernel::MAX_MINSERT_DIM,
+        );
+        let attrib_offsets = cad_kernel::minsert_attrib_offsets_xy(ins, &corner_cells);
+        stack.push(ins.block_name.clone());
+        for cell in corner_cells {
+            let cur = parent_mat.mul(&cell.mat2d());
+            for h in &br.entity_handles {
+                let Some(be) = doc.get_entity(*h) else {
+                    continue;
+                };
+                if be.common().invisible {
+                    continue;
+                }
+                let be_ly =
+                    cad_kernel::effective_child_layer(&be.common().layer, eff_ins_layer, depth + 1);
+                if !self.member_shown(be, be_ly) {
+                    continue;
+                }
+                if let Some(sub) = cad_kernel::as_insert(be) {
+                    self.expand(sub, eff_ins_layer, cur, depth + 1, stack, out);
+                } else if let Some((bx0, by0, bx1, by1)) = self.member_box(be, depth + 1, stack) {
+                    self.push_placed([(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)], &cur, out);
+                }
+            }
+        }
+        // Include visible attached ATTRIB entities (in parent_mat coordinate space, matching scene_ir)
+        for att in &ins.attributes {
+            if !attrib_display_visible(att, doc.header.attribute_visibility) {
+                continue;
+            }
+            let att_ly =
+                cad_kernel::effective_child_layer(&att.common.layer, eff_ins_layer, depth + 1);
+            if !self.shown(att_ly) {
+                continue;
+            }
+            if let Some(corners) = attrib_visual_corners_2d_with_font(
+                att,
+                self.leaders.leaf.decode,
+                doc_style_primary_font(doc, &att.text_style),
+            ) {
+                // One box per (corner) cell showing the attribute (#1371).
+                for &(dx, dy) in &attrib_offsets {
+                    self.push_placed(corners.map(|(cx, cy)| (cx + dx, cy + dy)), &parent_mat, out);
+                }
+            }
+        }
+        stack.pop();
+    }
 }
 
 pub fn expand_insert_boxes_for_smart_bbox(
@@ -2060,39 +2491,63 @@ pub fn entity_bbox_rotated(
     entity_bbox_rotated_indexed(doc, e, blk_bboxes, None, cos_a, sin_a, do_rot)
 }
 
+/// Required scene visibility context for entity bounding-box queries, ensuring `layer_states`
+/// cannot be silently omitted at call sites.
+pub struct BboxViewCtx<'a> {
+    pub doc: &'a CadDocument,
+    pub blk_bboxes: &'a HashMap<String, (f64, f64, f64, f64)>,
+    pub layer_states: &'a HashMap<String, LayerState>,
+    pub xclip_index: &'a crate::scene_ir::XClipIndex,
+}
+
 /// Apply the annotation context in world coordinates, before UCS normalization.
-#[allow(clippy::too_many_arguments)]
 pub fn annotated_entity_bbox(
-    doc: &CadDocument,
+    view: &BboxViewCtx<'_>,
     e: &EntityType,
-    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
-    xclip_index: &crate::scene_ir::XClipIndex,
     anno: &crate::scene_ir::SceneMat2D,
-    cos_a: f64,
-    sin_a: f64,
-    do_rot: bool,
+    rot: (f64, f64, bool),
 ) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
+    let (cos_a, sin_a, do_rot) = rot;
     let raw = |rotate| {
         let (c, s) = if rotate { (cos_a, sin_a) } else { (1.0, 0.0) };
         if let EntityType::Dimension(d) = e {
-            return dimension_bounds_2d(doc, e, d, |x, y| rot_xy(x, y, c, s));
+            return dimension_bounds_2d(view.doc, e, d, |x, y| rot_xy(x, y, c, s));
         }
-        Ok(entity_bbox_rotated_indexed(doc, e, blk_bboxes, Some(xclip_index), c, s, rotate))
+        Ok(entity_bbox_rotated_indexed_with_layers(
+            view.doc,
+            e,
+            view.blk_bboxes,
+            Some(view.layer_states),
+            Some(view.xclip_index),
+            c,
+            s,
+            rotate,
+        ))
     };
     if anno.is_identity() && !matches!(e, EntityType::MText(_)) {
         return raw(do_rot);
     }
-    let ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let ctx = crate::decode_ctx::DocDecodeCtx::from_doc(view.doc, None);
+    if let EntityType::Tolerance(tol) = e {
+        let source = TextSource { doc: view.doc, decode: &ctx };
+        return Ok(tolerance::Layout::new(tol, source).bounds(|x, y| {
+            let (wx, wy) = anno.apply(x, y);
+            if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) }
+        }));
+    }
     let corners = match e {
         EntityType::Text(t) => {
-            text_visual_corners_2d_with_font(t, &ctx, doc_style_primary_font(doc, &t.style))
+            text_visual_corners_2d_with_font(t, &ctx, doc_style_primary_font(view.doc, &t.style))
         }
         EntityType::MText(m) => {
-            let source = TextSource { doc, decode: &ctx };
-            let font = if anno.is_identity() { "" } else { doc_style_primary_font(doc, &m.style) };
+            let source = TextSource { doc: view.doc, decode: &ctx };
+            let font = if anno.is_identity() { "" } else { doc_style_primary_font(view.doc, &m.style) };
             mtext_visual_corners_2d_with_font(m, source, font)?
         }
-        _ => raw(false)?.map(|(l, b, r, t)| [(l, b), (r, b), (r, t), (l, t)]),
+        _ => match attdef_entity_corners(e, TextSource { doc: view.doc, decode: &ctx }, false) {
+            Some(corners) => corners,
+            None => raw(false)?.map(|(l, b, r, t)| [(l, b), (r, b), (r, t), (l, t)]),
+        },
     };
     Ok(visual_corners_aabb_xf(corners, Some(*anno), do_rot, cos_a, sin_a)
         .map(|[l, b, r, t]| (l, b, r, t)))
@@ -2145,8 +2600,10 @@ pub fn entity_bbox_rotated_indexed_with_layers(
     };
     match e {
         EntityType::MultiLeader(ml) => {
-            crate::entity_geom::leader::extract_multileader(ml, &decode_ctx, 1.0, apply_r)
-                .map(|ex| (ex.bbox[0], ex.bbox[1], ex.bbox[2], ex.bbox[3]))
+            let source = TextSource { doc, decode: &decode_ctx };
+            let block_box = |name: &str| blk_bboxes.get(name).copied();
+            crate::entity_geom::leader::multileader_bounds(source, ml, block_box, layer_states, &rot_mat, apply_r)
+                .map(Into::into)
         }
         EntityType::Dimension(d) => estimated_bounds(dimension_bounds_2d(doc, e, d, apply_r)),
         other if cad_kernel::is_insert(other) => {
@@ -2166,18 +2623,28 @@ pub fn entity_bbox_rotated_indexed_with_layers(
                 &mut exact_stack,
                 &mut visited_leaf_budget,
                 0,
+                false,
             ) {
                 ExactInsertBbox::Computed(opt) => return opt,
                 ExactInsertBbox::Fallback => {}
             }
-            let blk_box_opt = blk_bboxes
-                .get(&ins.block_name)
-                .or_else(|| {
-                    blk_bboxes
-                        .iter()
-                        .find_map(|(k, v)| k.eq_ignore_ascii_case(&ins.block_name).then_some(v))
-                })
-                .copied();
+            // `blk_bboxes` measures every block as placed on a shown layer. An INSERT on an OFF
+            // (unfrozen) layer hands OFF to its layer-"0" children, so measure what it shows.
+            let Some(ins_off) = block_child_shown(doc, &ins.common, true, layer_states, false) else {
+                return None;
+            };
+            let blk_box_opt = if ins_off {
+                off_placed_block_bbox(doc, &decode_ctx, &ins.block_name, layer_states, xclip_index)
+            } else {
+                blk_bboxes
+                    .get(&ins.block_name)
+                    .or_else(|| {
+                        blk_bboxes
+                            .iter()
+                            .find_map(|(k, v)| k.eq_ignore_ascii_case(&ins.block_name).then_some(v))
+                    })
+                    .copied()
+            };
             transform_insert_local_box_rotated_with_layers(
                 doc,
                 ins,
@@ -2187,6 +2654,7 @@ pub fn entity_bbox_rotated_indexed_with_layers(
                 cos_a,
                 sin_a,
                 do_rot,
+                false,
             )
         }
         _ => {
@@ -2746,7 +3214,53 @@ pub enum ExactInsertBbox {
     Fallback,
 }
 
+/// Boxes of the visible attached `ATTRIB`s of `ins` placed by `parent_mat`, one per displayed
+/// grid cell at its MINSERT offset (#1371), so clipping each box matches what each cell shows.
+/// Each copy keeps the shared attached/constant attribute rules: the style font of
+/// [`attribute_corners_2d`] and the finite-pair rule of [`placed_attribute_bbox`]; `ins_off`
+/// (`ins` hands an OFF layer to its layer-`"0"` children) hides layer-`"0"` copies
+/// ([`block_child_shown`]).
+fn attached_attrib_cell_boxes<'a>(
+    ins: &acadrust::entities::Insert,
+    parent_mat: &crate::transform::Mat4,
+    layer_states: Option<&HashMap<String, LayerState>>,
+    ins_off: bool,
+    source: impl Fn() -> TextSource<'a>,
+) -> Vec<(f64, f64, f64, f64)> {
+    let mut out = Vec::new();
+    if ins.attributes.is_empty() {
+        return out;
+    }
+    let (cells, _) = cad_kernel::expand_insert_cells_se3(
+        ins,
+        acadrust::types::Vector3::ZERO,
+        None,
+        cad_kernel::MAX_MINSERT_DIM,
+    );
+    let offsets = cad_kernel::minsert_attrib_offsets_xy(ins, &cells);
+    for att in &ins.attributes {
+        let src = source();
+        if !attrib_display_visible(att, src.doc.header.attribute_visibility)
+            || block_child_shown(src.doc, &att.common, false, layer_states, ins_off).is_none()
+        {
+            continue;
+        }
+        let Some(pts) = attribute_corners_2d(att, src) else {
+            continue;
+        };
+        for &(dx, dy) in &offsets {
+            let shifted = pts.map(|(x, y)| (x + dx, y + dy));
+            if let Some(b) = placed_attribute_bbox(shifted, parent_mat) {
+                out.push(b);
+            }
+        }
+    }
+    out
+}
+
 /// Exact leaf-level 3D `Mat4` bounding-box evaluator for `INSERT` hierarchies within a leaf budget.
+/// `parent_off`: the owner of `ins` hands an OFF layer to its layer-`"0"` children
+/// (`block_child_shown`); `false` for a top-level `INSERT`, whose own layer still counts.
 #[allow(clippy::too_many_arguments)]
 pub fn exact_insert_bbox_mat4_with_clips(
     doc: &CadDocument,
@@ -2758,17 +3272,13 @@ pub fn exact_insert_bbox_mat4_with_clips(
     stack: &mut Vec<String>,
     leaf_budget: &mut usize,
     depth: usize,
+    parent_off: bool,
 ) -> ExactInsertBbox {
     if *leaf_budget == 0 {
         return ExactInsertBbox::Fallback;
     }
-    match check_block_expand(depth, &ins.block_name, stack) {
-        BlockExpandGuard::Allow => {}
-        BlockExpandGuard::EmptyName
-        | BlockExpandGuard::DepthExceeded
-        | BlockExpandGuard::CycleDetected => {
-            return ExactInsertBbox::Computed(None);
-        }
+    if check_block_expand(depth, &ins.block_name, stack) != BlockExpandGuard::Allow {
+        return ExactInsertBbox::Computed(None);
     }
     let Some(br) = cad_kernel::resolve_insert_block(doc, ins) else {
         return ExactInsertBbox::Computed(None);
@@ -2781,6 +3291,9 @@ pub fn exact_insert_bbox_mat4_with_clips(
     if (cols as usize).saturating_mul(rows as usize) > 16 || br.entity_handles.len() > *leaf_budget {
         return ExactInsertBbox::Fallback;
     }
+    let Some(ins_off) = block_child_shown(doc, &ins.common, true, layer_states, parent_off) else {
+        return ExactInsertBbox::Computed(None);
+    };
     stack.push(ins.block_name.clone());
 
     let mut xmin = f64::INFINITY;
@@ -2847,6 +3360,11 @@ pub fn exact_insert_bbox_mat4_with_clips(
     let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
     let (cells, _) =
         cad_kernel::expand_insert_cells_se3(ins, base_pt, None, cad_kernel::MAX_MINSERT_DIM);
+    let decode = std::cell::LazyCell::new(|| crate::decode_ctx::DocDecodeCtx::from_doc(doc, None));
+    let text_source = || TextSource {
+        doc,
+        decode: &decode,
+    };
     let mut cell_clips = clips.to_vec();
     for cell in cells {
         let cell_m = parent_mat.mul(&cell.mat4);
@@ -2865,11 +3383,21 @@ pub fn exact_insert_bbox_mat4_with_clips(
             let Some(e) = doc.get_entity(*h) else {
                 continue;
             };
-            if !child_visible_with_layers(doc, e.common(), layer_states) {
+            if block_entity_shown(doc, e, layer_states, ins_off).is_none() {
                 continue;
             }
             match e {
-                EntityType::AttributeDefinition(_) => {}
+                EntityType::AttributeDefinition(def) => {
+                    if !def.flags.constant || def.flags.invisible {
+                        continue;
+                    }
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    if let Some(pts) = attdef_corners(def, text_source(), true) {
+                        if let Some(b) = placed_attribute_bbox(pts, &cell_m) {
+                            push_clipped_box!(b, &cell_clips);
+                        }
+                    }
+                }
                 other if cad_kernel::is_insert(other) => {
                     let Some(sub) = cad_kernel::as_insert(other) else {
                         continue;
@@ -2884,6 +3412,7 @@ pub fn exact_insert_bbox_mat4_with_clips(
                         stack,
                         leaf_budget,
                         depth + 1,
+                        ins_off,
                     ) {
                         ExactInsertBbox::Computed(Some(sub_bb)) => push_raw_box!(sub_bb),
                         ExactInsertBbox::Computed(None) => {}
@@ -2914,7 +3443,7 @@ pub fn exact_insert_bbox_mat4_with_clips(
                     push_clipped_xy!(wx, wy, &cell_clips);
                 }
                 _ => {
-                    if let Some(bb_opt) = exact_insert_leaf_bbox_mat4(e, &cell_m) {
+                    if let Some(bb_opt) = exact_insert_leaf_bbox_mat4(e, &cell_m, || TextSource { doc, decode: &decode }) {
                         *leaf_budget = leaf_budget.saturating_sub(1);
                         if let Some(b) = bb_opt {
                             push_clipped_box!(b, &cell_clips);
@@ -2936,35 +3465,10 @@ pub fn exact_insert_bbox_mat4_with_clips(
     if overflowed {
         return ExactInsertBbox::Fallback;
     }
-
-    // Include attached attributes (in parent space OCS; NOT clipped by local_clip, only ancestor `clips`)
-    if !ins.attributes.is_empty() {
-        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
-        for att in &ins.attributes {
-            if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
-                continue;
-            }
-            if let Some(pts) = attrib_visual_corners_2d_with_font(
-                att,
-                &decode_ctx,
-                doc_style_primary_font(doc, &att.text_style),
-            ) {
-                let mut ax0 = f64::INFINITY;
-                let mut ay0 = f64::INFINITY;
-                let mut ax1 = f64::NEG_INFINITY;
-                let mut ay1 = f64::NEG_INFINITY;
-                for (ax, ay) in pts {
-                    let (wx, wy) = parent_mat.apply_xy(ax, ay);
-                    if wx.is_finite() && wy.is_finite() {
-                        ax0 = ax0.min(wx);
-                        ay0 = ay0.min(wy);
-                        ax1 = ax1.max(wx);
-                        ay1 = ay1.max(wy);
-                    }
-                }
-                push_clipped_box!((ax0, ay0, ax1, ay1), clips);
-            }
-        }
+    // Include attached attributes in every cell (in parent space OCS; NOT clipped by local_clip,
+    // only ancestor `clips`), inheriting an off insert layer via `ins_off` (#1371, #1452).
+    for b in attached_attrib_cell_boxes(ins, parent_mat, layer_states, ins_off, text_source) {
+        push_clipped_box!(b, clips);
     }
 
     ExactInsertBbox::Computed(
@@ -3105,6 +3609,9 @@ pub struct LayoutSummary {
     pub raw_name: String,
     pub entities: usize,
     pub annotations: usize,
+    /// Visible top-level TEXT/MTEXT entities owned directly by this layout (excludes INSERT/TABLE/DIMENSION/MULTILEADER).
+    #[serde(skip)]
+    pub direct_texts: usize,
     /// Visible ACAD_TABLE entities owned directly by this layout, before INSERT expansion.
     pub direct_native_tables: usize,
     #[serde(skip)]
@@ -3173,6 +3680,308 @@ mod leaf_bbox_tests {
     use acadrust::entities::{Face3D, InvisibleEdgeFlags, Line};
     use acadrust::tables::BlockRecord;
     use acadrust::types::Vector3;
+
+    #[test]
+    fn standalone_attdef_extents_follow_the_visible_value() {
+        use acadrust::entities::AttributeDefinition;
+        let doc = CadDocument::new();
+        let boxes = HashMap::new();
+        for (default, shown) in [("", "LONGTAGXYZ"), ("  ", "LONGTAGXYZ"), ("AB", "AB")] {
+            let mut def = AttributeDefinition::simple("LONGTAGXYZ");
+            def.default_value = default.into();
+            def.insertion_point = Vector3::new(120., 70., 0.);
+            def.height = 2.5;
+            let right = 120. + estimate_cad_text_width(shown, 2.5, 1.);
+            let e = EntityType::AttributeDefinition(def);
+            let bounds = Some((120., 70., right, 72.5));
+            assert_eq!(entity_raw_bbox_2d(&e), bounds);
+            assert_eq!(entity_bbox_rotated(&doc, &e, &boxes, 1., 0., false), bounds);
+            assert_eq!(
+                entity_bbox_rotated(&doc, &e, &boxes, 0., 1., true),
+                Some((-72.5, 120., -70., right))
+            );
+        }
+        let hidden = EntityType::AttributeDefinition(AttributeDefinition::invisible("KEY", "AB"));
+        assert_eq!(entity_raw_bbox_2d(&hidden), None);
+    }
+
+    #[test]
+    fn constant_attribute_extents_follow_the_containing_insert() {
+        use acadrust::entities::{AttributeDefinition, Insert};
+        for (constant, invisible, value, visible) in [
+            (true, false, "CONSTVAL", true),
+            (false, false, "CONSTVAL", false),
+            (false, false, "", false),
+            (true, false, "", false),
+            (true, true, "CONSTVAL", false),
+        ] {
+            let mut doc = CadDocument::new();
+            let mut def = AttributeDefinition::constant("KEY", value);
+            def.insertion_point = Vector3::new(0.0, 10.0, 0.0);
+            def.height = 2.5;
+            def.flags.constant = constant;
+            def.flags.invisible = invisible;
+            let mut br = BlockRecord::new("LABEL");
+            br.entity_handles.push(doc.add_entity(EntityType::AttributeDefinition(def)).unwrap());
+            doc.block_records.add(br).unwrap();
+            let layers = build_layer_states(&doc);
+            let boxes = compute_block_bboxes(&doc, &layers);
+            let local = visible.then_some((0.0, 10.0, 12.2, 12.5));
+            assert_eq!(boxes.get("LABEL").copied(), local);
+
+            let ins = Insert::new("LABEL", Vector3::new(20.0, 30.0, 0.0));
+            let placed = visible.then_some((20.0, 40.0, 32.2, 42.5));
+            let mut smart = Vec::new();
+            expand_insert_boxes_for_smart_bbox(&doc, &ins, &layers, 1.0, 0.0, false, 0, &mut smart);
+            assert_eq!(smart, placed.into_iter().collect::<Vec<_>>());
+            let mut budget = 8;
+            let exact = exact_insert_bbox_mat4_with_clips(
+                &doc, &ins, &crate::transform::Mat4::IDENTITY, Some(&layers), None,
+                &[], &mut Vec::new(), &mut budget, 0, false,
+            );
+            assert_eq!(exact, ExactInsertBbox::Computed(placed));
+            if visible {
+                assert_eq!(budget, 7);
+            }
+        }
+    }
+
+    #[test]
+    fn exact_insert_attached_attributes_follow_attmode() {
+        use acadrust::entities::{AttributeEntity, Insert};
+        // The exact INSERT path measures attached ATTRIBs with the shared corner helper, which no
+        // longer reads flags; $ATTMODE must still decide which ones reach the bounds.
+        for (mode, hidden, shown) in [
+            (1, false, true),
+            (1, true, false),
+            (0, false, false),
+            (2, true, true),
+        ] {
+            let mut doc = CadDocument::new();
+            doc.header.attribute_visibility = mode;
+            let line = Line::from_coords(10.0, 10.0, 0.0, 20.0, 20.0, 0.0);
+            let line = doc.add_entity(EntityType::Line(line)).unwrap();
+            let mut br = BlockRecord::new("STAMP");
+            br.entity_handles.push(line);
+            doc.block_records.add(br).unwrap();
+            let mut ins = Insert::new("STAMP", Vector3::ZERO);
+            let mut att = AttributeEntity::new("REF".into(), "C34".into());
+            att.insertion_point = Vector3::new(50.0, 50.0, 0.0);
+            att.height = 2.5;
+            att.flags.invisible = hidden;
+            ins.attributes.push(att);
+            let layers = build_layer_states(&doc);
+            let mut budget = 8;
+            let exact = exact_insert_bbox_mat4_with_clips(
+                &doc, &ins, &crate::transform::Mat4::IDENTITY, Some(&layers), None,
+                &[], &mut Vec::new(), &mut budget, 0, false,
+            );
+            let ExactInsertBbox::Computed(Some((x0, y0, x1, y1))) = exact else {
+                panic!("mode={mode} hidden={hidden}: {exact:?}");
+            };
+            assert_eq!((x0, y0), (10.0, 10.0), "mode={mode} hidden={hidden}");
+            if shown {
+                assert!(x1 > 50.0 && y1 >= 52.5 - 1e-9, "mode={mode} hidden={hidden}: {x1} {y1}");
+            } else {
+                assert_eq!((x1, y1), (20.0, 20.0), "mode={mode} hidden={hidden}");
+            }
+        }
+    }
+
+    #[test]
+    fn exact_insert_attached_attributes_follow_block_child_layers_1452() {
+        use acadrust::entities::{AttributeEntity, Insert};
+        use acadrust::tables::Layer;
+        // Placed by an owner that hands an off layer down (`parent_off`), a layer-"0" insert and its
+        // layer-"0" ATTRIB inherit that layer and drop out, while one on its own visible layer still
+        // reaches the bounds.
+        for (att_layer, parent_off, shown) in [
+            ("0", false, true),
+            ("0", true, false),
+            ("", true, false),
+            ("ON", true, true),
+            ("OFF", false, false),
+        ] {
+            let mut doc = CadDocument::new();
+            for name in ["ON", "OFF"] {
+                let mut layer = Layer::new(name);
+                layer.flags.off = name == "OFF";
+                doc.layers.add(layer).unwrap();
+            }
+            let mut line = Line::from_coords(10.0, 10.0, 0.0, 20.0, 20.0, 0.0);
+            line.common.layer = "ON".to_owned();
+            let line = doc.add_entity(EntityType::Line(line)).unwrap();
+            let mut br = BlockRecord::new("STAMP");
+            br.entity_handles.push(line);
+            doc.block_records.add(br).unwrap();
+            let mut ins = Insert::new("STAMP", Vector3::ZERO);
+            let mut att = AttributeEntity::new("REF".into(), "C34".into());
+            att.insertion_point = Vector3::new(50.0, 50.0, 0.0);
+            att.height = 2.5;
+            att.common.layer = att_layer.to_owned();
+            ins.attributes.push(att);
+            let layers = build_layer_states(&doc);
+            let mut budget = 8;
+            let exact = exact_insert_bbox_mat4_with_clips(
+                &doc, &ins, &crate::transform::Mat4::IDENTITY, Some(&layers), None,
+                &[], &mut Vec::new(), &mut budget, 0, parent_off,
+            );
+            let tag = format!("layer={att_layer:?} parent_off={parent_off}");
+            let ExactInsertBbox::Computed(Some((x0, y0, x1, y1))) = exact else {
+                panic!("{tag}: {exact:?}");
+            };
+            assert_eq!((x0, y0), (10.0, 10.0), "{tag}");
+            if shown {
+                assert!(x1 > 50.0 && y1 >= 52.5 - 1e-9, "{tag}: {x1} {y1}");
+            } else {
+                assert_eq!((x1, y1), (20.0, 20.0), "{tag}");
+            }
+        }
+    }
+
+    #[test]
+    fn exact_minsert_bounds_every_cell_attrib_copy_through_attmode() {
+        use acadrust::entities::{AttributeEntity, Insert};
+        // #1371 + the shared attribute rules from main: each MINSERT cell shows its own ATTRIB
+        // copy at the cell offset, and $ATTMODE still decides whether any copy is bounded.
+        let exact_of = |mode: i16, cols: u16| {
+            let mut doc = CadDocument::new();
+            doc.header.attribute_visibility = mode;
+            let line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 1.0, 0.0);
+            let line = doc.add_entity(EntityType::Line(line)).unwrap();
+            let mut br = BlockRecord::new("CELL");
+            br.entity_handles.push(line);
+            doc.block_records.add(br).unwrap();
+            let mut ins = Insert::new("CELL", Vector3::ZERO);
+            ins.column_count = cols;
+            ins.column_spacing = 10.0;
+            let mut att = AttributeEntity::new("REF".into(), "C34".into());
+            att.insertion_point = Vector3::new(50.0, 50.0, 0.0);
+            att.height = 2.5;
+            ins.attributes.push(att);
+            let layers = build_layer_states(&doc);
+            let mut budget = 16;
+            exact_insert_bbox_mat4_with_clips(
+                &doc, &ins, &crate::transform::Mat4::IDENTITY, Some(&layers), None,
+                &[], &mut Vec::new(), &mut budget, 0, false,
+            )
+        };
+        let ExactInsertBbox::Computed(Some(single)) = exact_of(1, 1) else {
+            panic!("single cell must be computed");
+        };
+        assert!(single.2 > 50.0, "{single:?}");
+        // Three cells: the last ATTRIB copy sits 20 units right of the stored one.
+        let ExactInsertBbox::Computed(Some(grid)) = exact_of(1, 3) else {
+            panic!("three cells must be computed");
+        };
+        assert_eq!((grid.0, grid.1, grid.3), (0.0, 0.0, single.3), "{grid:?}");
+        assert!((grid.2 - (single.2 + 20.0)).abs() < 1e-9, "{grid:?} vs {single:?}");
+        // $ATTMODE=0 hides every copy, leaving only the three block cells.
+        assert_eq!(exact_of(0, 3), ExactInsertBbox::Computed(Some((0.0, 0.0, 21.0, 1.0))));
+    }
+
+    #[test]
+    fn block_member_layout_limit_survives_constant_attdef_bounds() {
+        use acadrust::entities::{AttributeDefinition, Insert, MText};
+        let styled = |runs: usize| {
+            let value: String = (0..runs)
+                .map(|i| if i % 2 == 0 { r"{\C1;A}" } else { r"{\C2;A}" })
+                .collect();
+            EntityType::MText(Box::new(MText::with_value(value, Vector3::ZERO).with_height(1.)))
+        };
+        // 8192 runs is the last complete layout; 8193 must stay an error, not a smaller box.
+        for (runs, complete) in [(8192, true), (8193, false)] {
+            let mut doc = CadDocument::new();
+            let mut def = AttributeDefinition::constant("KEY", "CONSTVAL");
+            def.insertion_point = Vector3::new(0.0, 10.0, 0.0);
+            def.height = 2.5;
+            let attdef = doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+            let label = doc.add_entity(styled(runs)).unwrap();
+            let mut br = BlockRecord::new("LABEL");
+            br.entity_handles.extend([attdef, label]);
+            doc.block_records.add(br).unwrap();
+
+            let decode = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
+            let leaf = BlockLeafBounds { decode: &decode, shown: None };
+            let member = |h| leaf.member(&doc, doc.get_entity(h).unwrap());
+            assert_eq!(member(attdef).unwrap(), Some((0.0, 10.0, 12.2, 12.5)));
+            assert_eq!(member(label).is_ok(), complete, "runs = {runs}");
+
+            // The cached block box is all-or-nothing: a partial MTEXT discards it entirely.
+            let layers = build_layer_states(&doc);
+            let cached = compute_block_bboxes(&doc, &layers).get("LABEL").copied();
+            assert_eq!(cached.is_some(), complete, "runs = {runs}: {cached:?}");
+            if let Some((x0, y0, x1, y1)) = cached {
+                assert!(x0 <= 0.0 && y0 <= 10.0 && x1 >= 12.2 && y1 >= 12.5, "{cached:?}");
+            }
+
+            // Per-leaf estimates drop only the unavailable MTEXT and keep the constant value.
+            let ins = Insert::new("LABEL", Vector3::new(20.0, 30.0, 0.0));
+            let mut smart = Vec::new();
+            expand_insert_boxes_for_smart_bbox(&doc, &ins, &layers, 1.0, 0.0, false, 0, &mut smart);
+            assert!(smart.contains(&(20.0, 40.0, 32.2, 42.5)), "runs = {runs}: {smart:?}");
+            assert_eq!(smart.len(), if complete { 2 } else { 1 }, "runs = {runs}: {smart:?}");
+        }
+    }
+
+    #[test]
+    fn shown_leaf_bounds_and_constant_attdef_are_both_block_members() {
+        use acadrust::entities::{AttributeDefinition, Insert};
+        // A shown extent (an attached PDF page) and a constant ATTDEF must both reach the block
+        // box and the per-leaf insert boxes; neither path may drop the other's member.
+        let page = (100.0, 200.0, 300.0, 400.0);
+        let shown: ShownBounds<'_> = &|e: &EntityType| matches!(e, EntityType::Line(_)).then_some(page);
+        for constant in [true, false] {
+            let mut doc = CadDocument::new();
+            let mut def = AttributeDefinition::constant("KEY", "CONSTVAL");
+            def.insertion_point = Vector3::new(0.0, 10.0, 0.0);
+            def.height = 2.5;
+            def.flags.constant = constant;
+            let attdef = doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+            let line = Line::from_coords(1.0, 1.0, 0.0, 2.0, 2.0, 0.0);
+            let line = doc.add_entity(EntityType::Line(line)).unwrap();
+            let mut br = BlockRecord::new("LABEL");
+            br.entity_handles.extend([attdef, line]);
+            doc.block_records.add(br).unwrap();
+            let layers = build_layer_states(&doc);
+
+            let decode = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
+            let leaf = BlockLeafBounds { decode: &decode, shown: Some(shown) };
+            let attdef_box = constant.then_some((0.0, 10.0, 12.2, 12.5));
+            assert_eq!(leaf.member(&doc, doc.get_entity(attdef).unwrap()).unwrap(), attdef_box);
+            assert_eq!(leaf.member(&doc, doc.get_entity(line).unwrap()).unwrap(), Some(page));
+
+            let blk = compute_block_bboxes_with_shown(&doc, &layers, None, Some(shown));
+            let want = if constant { (0.0, 10.0, 300.0, 400.0) } else { page };
+            assert_eq!(blk.get("LABEL").copied(), Some(want), "constant = {constant}");
+
+            // The per-leaf insert boxes run through the same member rule under the INSERT
+            // transform: the shown page and (only when constant) the ATTDEF default.
+            let ins = Insert::new("LABEL", Vector3::new(20.0, 30.0, 0.0));
+            let mut boxes = Vec::new();
+            expand_insert_boxes_rec(
+                &doc,
+                &leaf,
+                &ins,
+                &layers,
+                "",
+                cad_kernel::KernelMat2D::identity(),
+                1.0,
+                0.0,
+                false,
+                0,
+                &mut Vec::new(),
+                &mut boxes,
+            );
+            let shown_box = (120.0, 230.0, 320.0, 430.0);
+            let want = if constant {
+                vec![(20.0, 40.0, 32.2, 42.5), shown_box]
+            } else {
+                vec![shown_box]
+            };
+            assert_eq!(boxes, want, "constant = {constant}");
+        }
+    }
 
     #[test]
     fn unset_dimension_points_do_not_reach_the_origin_373() {
@@ -3249,6 +4058,211 @@ mod leaf_bbox_tests {
         assert!((bb.3 - 200_080.0).abs() < 1e-9);
     }
 
+    /// Visible PARENT holding an ON line and MARK placed on `inner`; MARK holds a far layer-0
+    /// line and an ON line (#1452). An off `inner` hides only what inherits it, a frozen one
+    /// hides the whole reference, so every bounds path agrees with the drawn lines.
+    fn nested_hidden_insert_doc(inner_frozen: bool, parent_line: bool) -> CadDocument {
+        use acadrust::entities::Insert;
+        use acadrust::tables::Layer;
+        let mut doc = CadDocument::new();
+        for name in ["ON", "INNER"] {
+            let mut layer = Layer::new(name);
+            layer.flags.off = name == "INNER" && !inner_frozen;
+            layer.flags.frozen = name == "INNER" && inner_frozen;
+            doc.layers.add(layer).expect("add layer");
+        }
+        let line = |x0: f64, y0: f64, x1: f64, y1: f64, layer: &str| {
+            let mut l = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            l.common.layer = layer.to_owned();
+            EntityType::Line(l)
+        };
+        let mut mark = BlockRecord::new("MARK");
+        for e in [line(-50_000.0, 0.0, -50_000.0, 100.0, "0"), line(0.0, 0.0, 900.0, 300.0, "ON")] {
+            mark.entity_handles.push(doc.add_entity(e).expect("add mark line"));
+        }
+        doc.block_records.add(mark).expect("add MARK");
+        let mut parent = BlockRecord::new("PARENT");
+        if parent_line {
+            let h = doc.add_entity(line(0.0, 0.0, 1000.0, 1000.0, "ON")).expect("add parent line");
+            parent.entity_handles.push(h);
+        }
+        let mut inner = Insert::new("MARK", Vector3::new(2000.0, 0.0, 0.0));
+        inner.common.layer = "INNER".to_owned();
+        parent.entity_handles.push(doc.add_entity(EntityType::Insert(inner)).expect("add inner insert"));
+        doc.block_records.add(parent).expect("add PARENT");
+        doc
+    }
+
+    #[test]
+    fn block_bounds_keep_visible_children_of_inserts_on_off_layers_1452() {
+        use acadrust::entities::Insert;
+        let cases = [
+            (false, true, Some((0.0, 0.0, 2900.0, 1000.0))),
+            (false, false, Some((2000.0, 0.0, 2900.0, 300.0))),
+            (true, true, Some((0.0, 0.0, 1000.0, 1000.0))),
+            (true, false, None),
+        ];
+        for (frozen, parent_line, expected) in cases {
+            let doc = nested_hidden_insert_doc(frozen, parent_line);
+            let layer_states = build_layer_states(&doc);
+            let label = format!("frozen={frozen} parent_line={parent_line}");
+            assert_eq!(compute_block_bboxes(&doc, &layer_states).get("PARENT").copied(), expected, "{label}");
+
+            let mut top = Insert::new("PARENT", Vector3::new(0.0, 0.0, 0.0));
+            top.common.layer = "ON".to_owned();
+            let exact = exact_insert_bbox_mat4_with_clips(
+                &doc,
+                &top,
+                &crate::transform::Mat4::IDENTITY,
+                Some(&layer_states),
+                None,
+                &[],
+                &mut Vec::new(),
+                &mut 2048,
+                0,
+                false,
+            );
+            assert_eq!(exact, ExactInsertBbox::Computed(expected), "{label}");
+
+            let mut boxes = Vec::new();
+            expand_insert_boxes_for_smart_bbox(&doc, &top, &layer_states, 1.0, 0.0, false, 0, &mut boxes);
+            let union = boxes.iter().copied().reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)));
+            assert_eq!(union, expected, "{label}");
+        }
+    }
+
+    /// Layer "0" inside a reference on an off layer resolves to that layer, while an explicit
+    /// layer keeps its own state; an insert stays expandable unless its layer is frozen.
+    #[test]
+    fn block_child_shown_follows_autocad_inheritance_1452() {
+        let doc = nested_hidden_insert_doc(false, true);
+        let ls = build_layer_states(&doc);
+        let common = |layer: &str| {
+            let mut l = Line::from_coords(0.0, 0.0, 0.0, 1.0, 1.0, 0.0);
+            l.common.layer = layer.to_owned();
+            l.common
+        };
+        let effect = |layer: &str, container: bool, parent_off: bool| {
+            block_child_shown(&doc, &common(layer), container, Some(&ls), parent_off)
+        };
+        assert_eq!(effect("ON", false, true), Some(false));
+        assert_eq!(effect("0", false, false), Some(false));
+        assert_eq!(effect("0", false, true), None);
+        assert_eq!(effect("0", true, true), Some(true));
+        assert_eq!(effect("INNER", false, false), None);
+        assert_eq!(effect("INNER", true, false), Some(true));
+        assert_eq!(effect("ON", true, true), Some(false));
+        let frozen = nested_hidden_insert_doc(true, true);
+        let fls = build_layer_states(&frozen);
+        assert_eq!(block_child_shown(&frozen, &common("INNER"), true, Some(&fls), false), None);
+        // Without a layer table the document's own layer flags decide the same way.
+        assert_eq!(block_child_shown(&doc, &common("INNER"), true, None, false), Some(true));
+        assert_eq!(block_child_shown(&frozen, &common("INNER"), true, None, false), None);
+    }
+
+    #[test]
+    fn annotated_entity_bbox_respects_off_and_frozen_insert_layers() {
+        use acadrust::entities::{Insert, Line};
+        use acadrust::tables::Layer;
+        let mut doc = CadDocument::new();
+        let mut off = Layer::new("INS_OFF");
+        off.flags.off = true;
+        doc.layers.add(off).expect("INS_OFF");
+        let mut frz = Layer::new("INS_FRZ");
+        frz.flags.frozen = true;
+        doc.layers.add(frz).expect("INS_FRZ");
+        doc.layers.add(Layer::new("VIS")).expect("VIS");
+        let mut br = BlockRecord::new("B");
+        let mut l0 = Line::from_coords(0.0, 0.0, 0.0, 500.0, 500.0, 0.0);
+        l0.common.layer = "0".into();
+        br.entity_handles.push(doc.add_entity(EntityType::Line(l0)).expect("l0"));
+        let mut lv = Line::from_coords(10.0, 20.0, 0.0, 40.0, 60.0, 0.0);
+        lv.common.layer = "VIS".into();
+        br.entity_handles.push(doc.add_entity(EntityType::Line(lv)).expect("lv"));
+        doc.block_records.add(br).expect("B");
+        let ls = build_layer_states(&doc);
+        let blk_bboxes = compute_block_bboxes(&doc, &ls);
+        let xclip = crate::scene_ir::XClipIndex::default();
+        let view = BboxViewCtx { doc: &doc, blk_bboxes: &blk_bboxes, layer_states: &ls, xclip_index: &xclip };
+        let anno = crate::scene_ir::SceneMat2D::identity();
+        let mut ins_off = Insert::new("B", Vector3::ZERO);
+        ins_off.common.layer = "INS_OFF".into();
+        let bb = annotated_entity_bbox(&view, &EntityType::Insert(ins_off), &anno, (1.0, 0.0, false))
+            .expect("ok")
+            .expect("visible child");
+        assert!((bb.0 - 10.0).abs() < 1e-6 && (bb.1 - 20.0).abs() < 1e-6 && (bb.2 - 40.0).abs() < 1e-6 && (bb.3 - 60.0).abs() < 1e-6, "{bb:?}");
+        let mut ins_frz = Insert::new("B", Vector3::ZERO);
+        ins_frz.common.layer = "INS_FRZ".into();
+        let ins_frz_ent = EntityType::Insert(ins_frz);
+        assert_eq!(annotated_entity_bbox(&view, &ins_frz_ent, &anno, (1.0, 0.0, false)).expect("ok"), None);
+
+        // With `layer_states = None`, `block_child_shown` still reads `doc.layers` directly
+        // (`None` strictly means invisible/FROZEN, never "unknown"): FROZEN stays None, OFF keeps VIS.
+        let mut ins_off_none = Insert::new("B", Vector3::ZERO);
+        ins_off_none.common.layer = "INS_OFF".into();
+        let bb_none = entity_bbox_rotated_indexed_with_layers(
+            &doc, &EntityType::Insert(ins_off_none), &blk_bboxes, None, None, 1.0, 0.0, false,
+        )
+        .expect("VIS child with layer_states=None");
+        assert!((bb_none.0 - 10.0).abs() < 1e-6 && (bb_none.2 - 40.0).abs() < 1e-6, "{bb_none:?}");
+        assert_eq!(
+            entity_bbox_rotated_indexed_with_layers(&doc, &ins_frz_ent, &blk_bboxes, None, None, 1.0, 0.0, false),
+            None
+        );
+
+        // Nested INSERT on layer "0" inside an OFF INSERT still shows inner explicit VIS child.
+        let mut outer_br = BlockRecord::new("OUTER_B");
+        let mut inner = Insert::new("B", Vector3::ZERO);
+        inner.common.layer = "0".into();
+        outer_br.entity_handles.push(doc.add_entity(EntityType::Insert(inner)).expect("inner"));
+        doc.block_records.add(outer_br).expect("OUTER_B");
+        let blk_bboxes = compute_block_bboxes(&doc, &ls);
+        let view_outer = BboxViewCtx { doc: &doc, blk_bboxes: &blk_bboxes, layer_states: &ls, xclip_index: &xclip };
+        let mut outer_ins = Insert::new("OUTER_B", Vector3::ZERO);
+        outer_ins.common.layer = "INS_OFF".into();
+        let bb_nested = annotated_entity_bbox(&view_outer, &EntityType::Insert(outer_ins), &anno, (1.0, 0.0, false))
+            .expect("ok")
+            .expect("nested VIS child");
+        assert!((bb_nested.0 - 10.0).abs() < 1e-6 && (bb_nested.2 - 40.0).abs() < 1e-6, "{bb_nested:?}");
+    }
+
+    /// UCS votes come from the text an insert on an off layer still draws (#1452): its text on a
+    /// visible layer votes, its layer-0 text inherits the off layer and does not, and a frozen
+    /// layer hides the whole reference.
+    #[test]
+    fn detect_ucs_counts_visible_text_inside_inserts_on_off_layers_1452() {
+        use acadrust::entities::{Insert, Text};
+        use acadrust::tables::Layer;
+        let ucs = |inner_off: bool, inner_frozen: bool| {
+            let mut doc = CadDocument::new();
+            let a = 30_f64.to_radians();
+            doc.header.model_space_ucs_x_axis = Vector3::new(a.cos(), a.sin(), 0.0);
+            for name in ["ON", "INNER"] {
+                let mut layer = Layer::new(name);
+                layer.flags.off = name == "INNER" && inner_off;
+                layer.flags.frozen = name == "INNER" && inner_frozen;
+                doc.layers.add(layer).expect("add layer");
+            }
+            // Three ON texts along the UCS, outvoted by four layer-0 texts at 0 deg when shown.
+            let texts = [("ON", a), ("ON", a), ("ON", a), ("0", 0.0), ("0", 0.0), ("0", 0.0), ("0", 0.0)];
+            let mut notes = BlockRecord::new("NOTES");
+            for (i, (layer, rotation)) in texts.into_iter().enumerate() {
+                let mut t = Text::with_value("A", Vector3::new(i as f64 * 10.0, 0.0, 0.0)).with_height(1.0);
+                t.rotation = rotation;
+                t.common.layer = layer.to_owned();
+                notes.entity_handles.push(doc.add_entity(EntityType::Text(t)).expect("add text"));
+            }
+            doc.block_records.add(notes).expect("add NOTES");
+            let mut ins = Insert::new("NOTES", Vector3::new(0.0, 0.0, 0.0));
+            ins.common.layer = "INNER".to_owned();
+            let ins = EntityType::Insert(ins);
+            detect_ucs_deg(&doc, "Model", &[&ins], &build_layer_states(&doc))
+        };
+        assert_eq!(ucs(true, false), 30.0, "off: only the ON-layer texts vote");
+        assert_eq!(ucs(false, false), 0.0, "visible: the layer-0 texts outvote the UCS");
+        assert_eq!(ucs(false, true), 0.0, "frozen: no text votes");
+    }
+
     #[test]
     fn insert_bbox_drops_conics_with_undefined_ocs_normal() {
         use acadrust::entities::{Arc, Circle, Ellipse};
@@ -3268,6 +4282,7 @@ mod leaf_bbox_tests {
                 &mut Vec::new(),
                 &mut 16,
                 0,
+                false,
             )
         };
         let conics = |n: Vector3| {
@@ -3348,6 +4363,7 @@ mod leaf_bbox_tests {
                 &mut Vec::new(),
                 &mut 16,
                 0,
+                false,
             )
         };
         let plan = Vector3::new(0.0, 0.0, 1.0);
@@ -3694,6 +4710,76 @@ mod leaf_bbox_tests {
             "ordinary drawing without Page 2 must not silently alias Page 1"
         );
     }
+
+    fn layout_block_record(doc: &CadDocument, layout_h: Handle) -> Handle {
+        match doc.objects.get(&layout_h) {
+            Some(acadrust::objects::ObjectType::Layout(l)) => l.block_record,
+            _ => panic!("missing layout object for {layout_h:?}"),
+        }
+    }
+
+    #[test]
+    fn paperspace_named_auto_resolves_only_via_exact_raw_without_breaking_selector() {
+        let mut doc = CadDocument::new();
+        doc.header.show_model_space = true;
+        let model_line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+        doc.add_entity(EntityType::Line(model_line)).unwrap();
+        let auto_layout_h = doc.add_layout("auto").unwrap();
+        let auto_br = layout_block_record(&doc, auto_layout_h);
+        let paper_line = Line::from_coords(100.0, 0.0, 0.0, 120.0, 0.0, 0.0);
+        doc.add_entity_to_layout(EntityType::Line(paper_line), "auto")
+            .unwrap();
+        let ls = HashMap::new();
+
+        // Selector syntax keeps auto-selection semantics (#1551).
+        let (sel_raw, _, _, _, sel_reason) =
+            resolve_active_layout_with_reason(&doc, "auto", &ls).expect("auto selector");
+        assert!(sel_raw.eq_ignore_ascii_case("Model"), "{sel_raw}");
+        assert_eq!(sel_reason, "tilemode_1_model");
+
+        // Exact raw lookup hits the literal `auto` paper tab (#1551).
+        let (exact_raw, exact_h, _, _, exact_reason) =
+            resolve_layout_with_selector(&doc, LayoutSelector::ExactRaw("auto"), &ls)
+                .expect("exact raw auto");
+        assert_eq!(exact_raw, "auto");
+        assert_eq!(exact_h, auto_br);
+        assert_eq!(exact_reason, "explicit_arg");
+    }
+
+    #[test]
+    fn explicit_raw_layout_name_beats_earlier_decoded_display_name() {
+        let mut doc = CadDocument::new();
+        let model_line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+        doc.add_entity(EntityType::Line(model_line)).unwrap();
+        // `Tab%%065` decodes to `TabA` and appears before the literal `TabA` tab (#1568).
+        let first_h = doc.add_layout("Tab%%065").unwrap();
+        let first_br = layout_block_record(&doc, first_h);
+        let second_h = doc.add_layout("TabA").unwrap();
+        let second_br = layout_block_record(&doc, second_h);
+        let ls = HashMap::new();
+
+        let (raw_second, h_second, _, _, _) =
+            resolve_active_layout_with_reason(&doc, "TabA", &ls).expect("raw TabA");
+        assert_eq!(raw_second, "TabA");
+        assert_eq!(h_second, second_br);
+
+        let (raw_first, h_first, _, _, _) =
+            resolve_active_layout_with_reason(&doc, "Tab%%065", &ls).expect("raw Tab%%065");
+        assert_eq!(raw_first, "Tab%%065");
+        assert_eq!(h_first, first_br);
+    }
+
+    #[test]
+    fn ambiguous_decoded_layout_name_returns_explicit_error() {
+        let mut doc = CadDocument::new();
+        // Both `%%65` and `%%065` are valid 1-3 digit AutoCAD decimal escapes for `'A'`.
+        doc.add_layout("Sheet%%65").unwrap();
+        doc.add_layout("Sheet%%065").unwrap();
+        let err = resolve_active_layout_with_reason(&doc, "SheetA", &HashMap::new())
+            .err()
+            .expect("ambiguous decoded name must fail loudly");
+        assert!(err.contains("ambiguous"), "{err}");
+    }
 }
 
 #[cfg(test)]
@@ -3922,6 +5008,40 @@ mod attrib_fit_tests {
     }
 
     #[test]
+    fn an_explicit_origin_alignment_point_is_the_anchor_1233() {
+        use acadrust::entities::VerticalAlignment as V;
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let (ins, o) = (Vector3::new(-1000.0, 0.0, 0.0), Vector3::new(0.0, 0.0, 0.0));
+        for nz in [1.0, -1.0] {
+            for (h, v) in [(H::Center, V::Baseline), (H::Right, V::Baseline), (H::Middle, V::Middle), (H::Left, V::Top)] {
+                let mut att = attrib(h, ins, o, nz);
+                att.vertical_alignment = v;
+                assert_eq!(attribute_anchor_ocs_point(h, v, ins, o), o, "{h:?}/{v:?}");
+                assert!(close(attrib_anchor_xy(&att), (0.0, 0.0)), "nz={nz} {h:?}/{v:?}");
+                let (x0, x1) = x_range(attrib_visual_corners_2d(&att, &decode).expect("box"));
+                assert!(x0 <= 1e-9 && x1 >= -1e-9 && x1 - x0 < 100.0, "nz={nz} {h:?}: {x0} {x1}");
+            }
+        }
+        // Left/baseline has no alignment point, and a non-finite one (in x, y, or z) has no defined anchor.
+        assert_eq!(attribute_anchor_ocs_point(H::Left, V::Baseline, ins, o), ins);
+        for bad in [
+            Vector3::new(f64::NAN, 0.0, 0.0),
+            Vector3::new(0.0, 0.0, f64::NAN),
+        ] {
+            assert_eq!(attribute_anchor_ocs_point(H::Center, V::Baseline, ins, bad), ins, "{bad:?}");
+        }
+        let mut tilted = attrib(H::Center, ins, Vector3::new(0.0, 0.0, f64::NAN), 1.0);
+        tilted.normal = Vector3::new(0.0, 1.0, 0.0);
+        assert_eq!(
+            attrib_anchor_xy(&tilted),
+            cad_kernel::transform::ocs_to_wcs_2d(tilted.normal, ins.x, ins.y, ins.z)
+        );
+        // Aligned/Fit keep starting at the insertion point (#1165).
+        assert_eq!(attribute_anchor_ocs_point(H::Fit, V::Baseline, ins, o), ins);
+        assert_eq!(attribute_anchor_ocs_point(H::Aligned, V::Baseline, ins, o), ins);
+    }
+
+    #[test]
     fn left_center_and_right_keep_their_anchors() {
         let decode = crate::decode_ctx::DocDecodeCtx::default_western();
         let (ins, ap) = (Vector3::new(0.0, 0.0, 0.0), Vector3::new(100.0, 0.0, 0.0));
@@ -3942,20 +5062,37 @@ mod attrib_fit_tests {
     }
 
     #[test]
+    fn middle_centers_the_height_but_center_keeps_the_baseline() {
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let ins = Vector3::new(10.0, 5.0, 0.0);
+        let ap = Vector3::new(3000.0, 1000.0, 0.0);
+        for (align, expected) in [(H::Middle, (950.0, 1050.0)), (H::Center, (1000.0, 1100.0))] {
+            let mut att = attrib(align, ins, ap, 1.0);
+            att.height = 100.0;
+            let [(_, bottom), _, (_, top), _] = attrib_visual_corners_2d(&att, &decode).expect("box");
+            assert!(close((bottom, top), expected), "{align:?}: {bottom}..{top}");
+        }
+    }
+
+    #[test]
     fn every_alignment_matches_text_under_a_mirrored_ocs() {
         let decode = crate::decode_ctx::DocDecodeCtx::default_western();
         let (ins, ap) = (Vector3::new(10.0, 5.0, 0.0), Vector3::new(40.0, 5.0, 0.0));
         let pairs = [
             (H::Left, TH::Left),
             (H::Center, TH::Center),
+            (H::Middle, TH::Middle),
             (H::Right, TH::Right),
             (H::Fit, TH::Fit),
             (H::Aligned, TH::Aligned),
         ];
+        let turn = std::f64::consts::FRAC_PI_3;
         for (i, (h, th)) in pairs.into_iter().enumerate() {
-            for nz in [1.0, -1.0] {
-                let att = attrib(h, ins, ap, nz);
+            for (nz, rotation) in [(1.0, 0.0), (-1.0, 0.0), (1.0, turn), (-1.0, turn)] {
+                let mut att = attrib(h, ins, ap, nz);
+                att.rotation = rotation;
                 let mut t = Text::new();
+                t.rotation = rotation;
                 t.value = att.value.clone();
                 t.height = att.height;
                 t.width_factor = 1.0;

@@ -59,7 +59,7 @@ pub(super) fn attach(
     if block.is_anonymous()
         || block.is_model_space()
         || crate::fidelity_ext::is_xref_block(block)
-        || doc.is_dynamic_block(block.handle)
+        || super::is_dynamic_block_record(doc, block.handle)
     {
         return Err("expected static local definition".into());
     }
@@ -156,13 +156,7 @@ pub(crate) fn created_text() -> CreatedText {
 /// its style, as `query` decodes it. A hidden value still keeps its place, so it
 /// is measured as if shown.
 fn readable_width(attr: &AttributeEntity, text: TextSource<'_>) -> Option<f64> {
-    let corners = if attr.flags.invisible {
-        let mut shown = attr.clone();
-        shown.flags.invisible = false;
-        crate::geometry_core::attribute_corners_2d(&shown, text)
-    } else {
-        crate::geometry_core::attribute_corners_2d(attr, text)
-    }?;
+    let corners = crate::geometry_core::attribute_corners_2d(attr, text)?;
     let [a, b, ..] = corners;
     Some((b.0 - a.0).hypot(b.1 - a.1))
 }

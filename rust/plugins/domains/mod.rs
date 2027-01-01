@@ -423,7 +423,11 @@ pub fn compute_audit_domain_payload(
                 })
                 .unwrap_or_default();
 
-            let (mut vrooms_rep, room_extraction_failure) = match
+            // Resolve the saved unit and scale as one prior, exactly as `measure --rooms`
+            // does without flags; an invalid saved scale fails room extraction, not the audit.
+            let room_units =
+                crate::rule_pack_ctx::MeasureUnits::from_saved(pack).map_err(String::from);
+            let (mut vrooms_rep, room_extraction_failure) = match room_units.and_then(|units| {
                 aec_rooms::extract_rooms_on_layers_with_context(
                     doc,
                     file,
@@ -436,9 +440,10 @@ pub fn compute_audit_domain_payload(
                         selected: &layer_set,
                         predecoded_tarch: Some(&decoded_tarch),
                         pack,
-                        units: Default::default(),
+                        units,
                     },
-                ) {
+                )
+            }) {
                 Ok(report) => (Some(report), None),
                 Err(error) => (None, Some(error)),
             };

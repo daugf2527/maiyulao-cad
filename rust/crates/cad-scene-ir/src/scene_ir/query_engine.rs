@@ -35,7 +35,7 @@ const KNOWN_ENTITY_TYPES: &[&str] = &[
     "design_note", "stitched_token", "ole2meta", "ole2table", "placeholder", "proxy", "segments",
     "table", "linetype",
     // aliases understood by the type filter
-    "any_text", "dim", "mleader", "native_table",
+    "any_text", "dim", "mleader", "native_table", "acad_table_cell_direct",
 ];
 
 /// Requested `--type` values that are neither known entity types nor present in `observed`
@@ -349,6 +349,12 @@ pub fn query_entity_view<'a>(
     )
 }
 
+/// Whether a row's etype is an `ACAD_TABLE_CELL`, normalized the same way the
+/// `--type` filter normalizes etypes (trimmed, ASCII case-insensitive).
+fn is_table_cell_etype(etype: &str) -> bool {
+    etype.trim().eq_ignore_ascii_case("ACAD_TABLE_CELL")
+}
+
 pub fn entity_page<'a, Row>(
     scene: &'a NormalizedScene,
     filter: &SceneQueryFilter<'_>,
@@ -367,7 +373,8 @@ pub fn entity_page<'a, Row>(
     } = *filter;
     let PageCursor { offset, limit } = cursor;
     let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let etype_set: HashSet<String> = etypes.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let etype_set: HashSet<String> = etypes.iter().map(|s| s.trim().to_ascii_lowercase()).collect();
+    let direct_cells = etype_set.contains("acad_table_cell_direct");
     let blk_filter = block_name.map(|s| s.to_ascii_lowercase());
     let compiled_re = match text_filter {
         Some((pat, true)) => {
@@ -408,11 +415,18 @@ pub fn entity_page<'a, Row>(
         } else {
             ent.etype.as_str()
         };
-        if !crate::entity_matches_type_filter_with_text(
-            type_filter_name,
-            ent.text.as_deref(),
-            &etype_set,
-        ) {
+        // For mixed type lists a direct cell matches in addition to the
+        // ordinary filters. Exclude projections before counting and paging.
+        let direct_cell = direct_cells
+            && is_table_cell_etype(&ent.etype)
+            && source::viewport(scene, idx).is_none();
+        if !direct_cell
+            && !crate::entity_matches_type_filter_with_text(
+                type_filter_name,
+                ent.text.as_deref(),
+                &etype_set,
+            )
+        {
             return;
         }
         if let Some(ref bn) = blk_filter {
@@ -606,7 +620,7 @@ pub fn query_layouts_paged_typed(
             bbox,
             ..opts.filter
         };
-        let page = QueryPage::load_with_opts(
+        let page = QueryPage::load_exact_with_opts(
             path,
             layout,
             opts.auto_rotate,
@@ -836,6 +850,7 @@ pub fn block_instance_page<'a, Row>(
         .collect();
     let mut instances = Vec::new();
     let mut total = 0;
+    let mut duplicate_attrib_inserts = 0usize;
     let mut visit = |inst: &'a BlockInstanceRow| {
         if let Some(pat) = &blk_pat {
             if !inst.block_name.to_ascii_lowercase().contains(pat)
@@ -848,6 +863,7 @@ pub fn block_instance_page<'a, Row>(
             return;
         }
         observe(inst);
+        duplicate_attrib_inserts += usize::from(inst.has_duplicate_attrib_tags());
         if total >= offset && (limit == 0 || instances.len() < limit) {
             instances.push(project(inst));
         }
@@ -871,7 +887,14 @@ pub fn block_instance_page<'a, Row>(
     let slice_start = offset.min(total);
     let returned = instances.len();
     let has_more = slice_start + returned < total;
-    let degraded_reasons = scene.placement_reasons();
+    let mut degraded_reasons = scene.placement_reasons();
+    if duplicate_attrib_inserts > 0 {
+        // `attribs` keeps one value per tag; the full list rides in each row's `attrib_entries`.
+        degraded_reasons.push(format!(
+            "{}({duplicate_attrib_inserts})",
+            cad_kernel::DUPLICATE_ATTRIB_TAGS_REASON
+        ));
+    }
     BlockInstancesResult {
         snapshot_version: scene.doc_id().map(str::to_owned),
         ok: true,
@@ -981,7 +1004,7 @@ pub fn list_block_instances_rs(
 
 #[cfg(test)]
 mod type_filter_tests {
-    use super::{closest_entity_type, edit_distance, unknown_entity_types};
+    use super::{closest_entity_type, edit_distance, is_table_cell_etype, unknown_entity_types};
     use std::collections::HashSet;
 
     fn types(v: &[&str]) -> Vec<String> {
@@ -1004,5 +1027,24 @@ mod type_filter_tests {
         assert_eq!(closest_entity_type("LWPOLYLIN"), Some("lwpolyline"));
         assert_eq!(closest_entity_type("NOPE_TYPE"), None);
         assert_eq!(edit_distance("kitten", "sitting"), 3);
+    }
+
+    #[test]
+    fn direct_table_cell_etype_match_is_case_insensitive() {
+        let hits = ["ACAD_TABLE_CELL", "acad_table_cell", "Acad_Table_Cell", " ACAD_TABLE_CELL "];
+        for etype in hits {
+            assert!(is_table_cell_etype(etype), "{etype:?}");
+        }
+        let other = [
+            "",
+            "ACAD_TABLE",
+            "ACAD_TABLE_FIELD",
+            "ACAD_TABLE_CELL_DIRECT",
+            "ACAD_TABLE_CELLS",
+            "TEXT",
+        ];
+        for etype in other {
+            assert!(!is_table_cell_etype(etype), "{etype:?}");
+        }
     }
 }

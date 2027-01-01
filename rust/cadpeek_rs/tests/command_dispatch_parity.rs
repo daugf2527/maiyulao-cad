@@ -564,9 +564,7 @@ fn cli_and_mcp_parity_on_measure_rooms_and_reconciliation() {
 #[test]
 fn cli_and_mcp_parity_on_measure_symbols_and_legend_exclusion() {
     let tmp = hermetic_tempdir();
-    let bench_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/takeoff_bench");
-    let dxf3 = tmp.path().join("03_layer0_exploded_symbols.dxf");
-    std::fs::copy(bench_dir.join("03_layer0_exploded_symbols.dxf"), &dxf3).expect("copy dxf3");
+    let dxf3 = stage_symbol_legend(tmp.path());
     let dxf3_s = dxf3.to_str().unwrap();
 
     let (rc3, cli3) = run_cli_json(&["measure", dxf3_s, "--symbols", "--json"]);
@@ -598,6 +596,127 @@ fn cli_and_mcp_parity_on_measure_symbols_and_legend_exclusion() {
     );
 }
 
+#[test]
+fn measure_symbols_pages_one_large_group_without_renumbering() {
+    use acadrust::entities::Circle;
+    use acadrust::{CadDocument, DwgWriter, EntityType};
+
+    let tmp = hermetic_tempdir();
+    let path = tmp.path().join("circles.dwg");
+    let mut doc = CadDocument::new();
+    for i in 0..205 {
+        let x = f64::from(i % 25) * 5000.0;
+        let y = f64::from(i / 25) * 5000.0;
+        doc.add_entity(EntityType::Circle(Circle::from_coords(x, y, 0.0, 300.0)))
+            .expect("add circle");
+    }
+    DwgWriter::write_to_file(&path, &doc).expect("write circles");
+
+    let page = |flags: &[&str]| {
+        let mut args = vec!["measure", support::path_str(&path), "--symbols", "--json"];
+        args.extend_from_slice(flags);
+        let (code, body) = run_cli_json(&args);
+        assert_eq!(code, 0, "{body}");
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["total_field_instances"], 205);
+        body
+    };
+    let first = page(&[]);
+    let group = &first["symbols"][0];
+    assert_eq!(group["field_count"], 205);
+    assert_eq!(group["instances"].as_array().unwrap().len(), 200);
+    assert_eq!(first["returned_field_instances"], 200);
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["next_offset"], 200);
+
+    let tail = page(&["--offset", "200", "--limit", "0"]);
+    let instances = tail["symbols"][0]["instances"].as_array().unwrap();
+    assert_eq!(instances.len(), 5);
+    assert_eq!(instances[0]["index"], 201);
+    assert_eq!(tail["symbols"][0]["field_count"], 205);
+    assert_eq!(tail["truncated"], false);
+    assert!(tail["next_offset"].is_null());
+
+    let past = page(&["--offset", &usize::MAX.to_string(), "--limit", "5"]);
+    assert_eq!(past["symbols"], json!([]));
+    assert_eq!(past["returned"], 0);
+    assert_eq!(past["truncated"], false);
+    assert!(past["next_offset"].is_null());
+}
+
+fn stage_symbol_legend(dir: &Path) -> PathBuf {
+    let fixture = "03_layer0_exploded_symbols.dxf";
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/takeoff_bench");
+    let path = dir.join(fixture);
+    std::fs::copy(source.join(fixture), &path).expect("copy legend fixture");
+    path
+}
+
+#[test]
+fn measure_symbols_keeps_unmatched_legends_after_the_field_instances() {
+    let tmp = hermetic_tempdir();
+    let path = stage_symbol_legend(tmp.path());
+    // The box contains one downlight from the second group, and no smoke detectors.
+    let page = |limit: &str, offset: &str| {
+        let (code, body) = run_cli_json(&[
+            "measure", support::path_str(&path), "--symbols", "--json",
+            "--bbox", "3300,2800,3700,3200", "--limit", limit, "--offset", offset,
+        ]);
+        assert_eq!(code, 0, "{body}");
+        assert_eq!(body["total_field_instances"], 1);
+        body
+    };
+    let first = page("1", "0");
+    let second = page("1", "1");
+    assert_eq!(first["returned_field_instances"], 1);
+    assert_eq!(first["next_offset"], 1);
+    assert_eq!(second["returned_field_instances"], 0);
+    assert_eq!(second["symbols"][0]["field_count"], 0);
+    assert_eq!(second["truncated"], false);
+    assert_eq!(
+        page("0", "0")["symbols"],
+        json!([first["symbols"][0], second["symbols"][0]])
+    );
+}
+
+#[test]
+fn measure_symbols_shares_one_instance_limit_across_legend_groups() {
+    let tmp = hermetic_tempdir();
+    let path = stage_symbol_legend(tmp.path());
+    let page = |limit: &str, offset: usize| {
+        let (code, body) = run_cli_json(&[
+            "measure", support::path_str(&path), "--symbols", "--json",
+            "--limit", limit, "--offset", &offset.to_string(),
+        ]);
+        assert_eq!(code, 0, "{body}");
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["total_field_instances"], 10);
+        assert_eq!(body["total_legend_excluded"], 2);
+        body
+    };
+    let all = page("0", 0);
+    let groups = all["symbols"].as_array().unwrap();
+    let first = groups[0]["instances"].as_array().unwrap();
+    let second = groups[1]["instances"].as_array().unwrap();
+    let split = first.len();
+    let middle = page("3", split - 1);
+    assert_eq!(middle["returned"], 2);
+    assert_eq!(middle["returned_field_instances"], 3);
+    assert_eq!(middle["symbols"][0]["instances"].as_array().unwrap(), &first[split - 1..]);
+    assert_eq!(middle["symbols"][1]["instances"].as_array().unwrap(), &second[..2]);
+    for (i, group) in groups.iter().enumerate() {
+        assert_eq!(middle["symbols"][i]["field_count"], group["field_count"]);
+    }
+    assert_eq!(middle["truncated"], true);
+    assert_eq!(middle["next_offset"], split + 2);
+
+    let last = page("3", 7);
+    assert_eq!(last["returned"], 1);
+    assert_eq!(last["truncated"], false);
+    assert!(last["next_offset"].is_null());
+    assert_eq!(page("3", 10)["symbols"], json!([]));
+}
+
 /// A 100 x 100 square in Model and, on request, a 20 x 10 border in the paper layout.
 fn write_area_fixture(path: &Path, with_paper_border: bool) {
     use acadrust::entities::{LwPolyline, LwVertex};
@@ -617,6 +736,87 @@ fn write_area_fixture(path: &Path, with_paper_border: bool) {
         doc.add_paper_space_entity(rect(20.0, 10.0)).expect("paper border");
     }
     DxfWriter::new(&doc).write_to_file(path).expect("write fixture");
+}
+
+/// #1408: script `norm` is projected on each layout it is measured on, and an explicit world
+/// `bbox` still wins. Runs without the Python harness, so CI checks it on every Rust build.
+#[test]
+fn cad_eval_norm_uses_each_layout_and_preserves_world_bbox_priority() {
+    use acadrust::entities::{LwPolyline, LwVertex};
+    use acadrust::{CadDocument, DxfWriter, EntityType, Vector2};
+
+    let tmp = hermetic_tempdir();
+    let path = tmp.path().join("scopes.dxf");
+    let mut doc = CadDocument::new();
+    let square = |x: f64| {
+        let mut poly = LwPolyline::new();
+        poly.is_closed = true;
+        poly.vertices = [(0., 0.), (10., 0.), (10., 10.), (0., 10.)]
+            .map(|(dx, y)| LwVertex::new(Vector2::new(x + dx, y)))
+            .to_vec();
+        EntityType::LwPolyline(poly)
+    };
+    // One square on each half of Model, and the same pair far away in paper space.
+    for x in [0., 100.] {
+        doc.add_entity(square(x)).unwrap();
+        doc.add_paper_space_entity(square(x + 500.)).unwrap();
+    }
+    DxfWriter::new(&doc).write_to_file(&path).unwrap();
+    let eval = |code: &str| {
+        let (rc, out) =
+            run_cli_json(&["eval", "--workspace", tmp.path().to_str().unwrap(), "--code", code]);
+        assert_eq!(rc, 0, "{code}: {out}");
+        out["result"].clone()
+    };
+    let single = eval(
+        r#"
+        const p = "scopes.dxf";
+        const opts = {layout:"Model", norm:[0,0,0.5,1]};
+        return [
+            cad.query(p, {layout:"Model", norm:opts.norm, count_only:true}).total,
+            cad.measure(p, opts).total_linear_length,
+            cad.audit(p, opts).audit.closed_loops_count,
+            cad.query(p, {layout:"Model", norm:"1,1,0,0"}).total,
+            cad.query(p, {layout:"Model", norm:opts.norm, bbox:[-10,-10,120,15]}).total
+        ];"#,
+    );
+    assert_eq!(single, json!([1, 40, 1, 2, 2]));
+    let all = eval(
+        r#"
+        const p = "scopes.dxf";
+        const opts = {layout:"all", norm:"0,0,0.5,1"};
+        const grouped = cad.measure(p, opts);
+        return [cad.query(p, opts).total, grouped.layouts_data[0].total_linear_length,
+                grouped.layouts_data[1].total_linear_length];"#,
+    );
+    // Model and paper use different coordinates, so each layout keeps its own left square.
+    assert_eq!(all, json!([2, 40, 40]));
+}
+
+/// A `norm` the script cannot honour is refused with an error naming it, never answered with
+/// the whole drawing's totals; that includes a partial norm for `audit` on every layout,
+/// which the CLI projects layout by layout (review of #1484).
+#[test]
+fn cad_eval_norm_rejects_invalid_regions_instead_of_returning_full_totals() {
+    let tmp = hermetic_tempdir();
+    write_area_fixture(&tmp.path().join("region.dxf"), true);
+    for (verb, options) in [
+        ("query", "[0,0,1.1,1]"),
+        ("measure", "[0,0,0,1]"),
+        ("audit", "[0,0,1]"),
+        ("audit", "[0,0,0.5,1],layout:'all'"),
+        ("audit", "'0,0,0.5,1',layout:'ALL'"),
+        ("measure", "[0,0,0,1],rooms:true"),
+        ("measure", "[0,0,1.1,1],rooms:true"),
+        ("query", "[0,0,1,1],source:'42'"),
+        ("measure", "[0,0,1,1],source:'42'"),
+    ] {
+        let code = format!("return cad.{verb}('region.dxf', {{norm:{options}}});");
+        let (rc, out) =
+            run_cli_json(&["eval", "--workspace", tmp.path().to_str().unwrap(), "--code", &code]);
+        assert_ne!(rc, 0, "{code}: {out}");
+        assert!(out["message"].as_str().unwrap_or_default().contains("norm"), "{code}: {out}");
+    }
 }
 
 #[test]
@@ -703,7 +903,7 @@ fn measure_rooms_uses_the_given_unit_and_scale() {
     std::fs::create_dir(&with_context).expect("context directory");
     std::fs::write(
         with_context.join(".maiyulao-context.toml"),
-        "[context]\nbase_unit = \"dm\"\nscale = 2.0\n",
+        "[context]\nbase_unit = \"cm\"\nscale = 20.0\n",
     )
     .expect("write context");
 
@@ -718,7 +918,7 @@ fn measure_rooms_uses_the_given_unit_and_scale() {
         // A 1:20 detail.
         (&plain, "detail.dxf", 4, 50.0, Some("mm"), Some(20.0), true),
         (&plain, "detail.dxf", 4, 50.0, None, Some(20.0), true),
-        // The drawing context says decimetres at 1:2; the options of a call go before it.
+        // The drawing context says centimetres at 1:20; the options of a call go before it.
         (&with_context, "context.dxf", 4, 5.0, None, None, true),
         (&with_context, "context.dxf", 4, 5.0, Some("cm"), Some(20.0), true),
     ] {
@@ -805,14 +1005,10 @@ fn shared_query_and_measure_fields_match_the_compiler_and_cli_extras_are_present
         js_numbers(&mut cli);
         assert!(cli["doc_id"].is_string());
         params["limit"] = json!(3);
-        // The compiler accepts world bounds. Normalized coordinates and face reports
-        // are CLI features, as are axis, block and length-only projections.
+        // Face reports are CLI features, as are axis, block and length-only projections.
+        // `norm` is passed through so the compiler's own projection is compared (#1408).
         if params.get("norm").is_some() {
-            use _rust_core::command_dispatch::{resolve_bbox_or_norm_coords, resolve_measure_norm_layout};
-            let (layout, _) = resolve_measure_norm_layout(file, "auto").unwrap();
-            params = json!({"bbox": resolve_bbox_or_norm_coords(
-                file, &layout, true, None, Some((0.0, 0.0, 0.5, 0.5)), true
-            ).unwrap().unwrap(), "limit":3});
+            params = json!({"norm":[0,0,0.5,0.5], "limit":3});
             assert!(cli["line_faces"].is_object() && cli["mixed_faces"].is_object());
         }
         if params.get("instances").is_some() {

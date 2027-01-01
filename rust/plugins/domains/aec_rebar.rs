@@ -12,11 +12,109 @@
 
 use std::f64::consts::FRAC_PI_4;
 
-use crate::plugin_host::{
-    RebarBar, RebarBarGroup, RebarMark, RebarMarkScope, RebarMarksReport, RebarMember,
-    RebarStirrup, RebarUnitConsistency, RebarUnitEvidence,
-};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::plugin_host::RebarMarkScope;
 use crate::scene_ir::{NormalizedScene, SceneEntity};
+
+/// Annotation-level rebar statistics serialized as `measure.rebar_marks` (#1241). Every mark
+/// points back to its text entity; no anchorage, lap, span length or tonnage is derived.
+#[derive(Debug, Clone, Serialize)]
+pub struct RebarMarksReport {
+    pub basis: &'static str,
+    pub mark_count: usize,
+    pub degraded_count: usize,
+    pub marks: Vec<RebarMark>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub unit_consistency: Option<RebarUnitConsistency>,
+}
+
+/// One parsed text entity with its `handle` / `layer` / `bbox` evidence.
+#[derive(Debug, Clone, Serialize)]
+pub struct RebarMark {
+    pub handle: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")] pub insert_handle_path: Vec<String>,
+    pub layer: String,
+    pub bbox: [f64; 4],
+    pub raw: String,
+    #[serde(skip_serializing_if = "Option::is_none")] pub member: Option<RebarMember>,
+    /// Handle of the member header line this continuation line is stacked under.
+    #[serde(skip_serializing_if = "Option::is_none")] pub member_handle: Option<String>,
+    /// Full instance path of the matched member header line (same instance as `insert_handle_path`).
+    #[serde(skip_serializing_if = "Option::is_none")] pub member_handle_path: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")] pub stirrups: Vec<RebarStirrup>,
+    #[serde(skip_serializing_if = "Vec::is_empty")] pub longitudinal: Vec<RebarBarGroup>,
+    pub degraded: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")] pub degraded_reasons: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")] pub unparsed_tokens: Vec<String>,
+}
+
+/// Member header such as `KL4(3) 250x400` or `KZ1 600x500`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RebarMember {
+    pub code: String,
+    pub kind: &'static str,
+    pub family: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")] pub spans: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub cantilever: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub section_mm: Option<[u32; 2]>,
+}
+
+/// One bar specification: grade symbol, nominal diameter and nominal mass per metre.
+#[derive(Debug, Clone, Serialize)]
+pub struct RebarBar {
+    pub symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")] pub grade_class: Option<&'static str>,
+    pub diameter_mm: u32,
+    pub unit_weight_kg_per_m: f64,
+}
+
+/// Stirrup specification such as `Φ8@100/200(2)`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RebarStirrup {
+    #[serde(flatten)]
+    pub bar: RebarBar,
+    #[serde(skip_serializing_if = "Option::is_none")] pub count: Option<u32>,
+    pub spacing_mm: u32,
+    #[serde(skip_serializing_if = "Option::is_none")] pub spacing_non_dense_mm: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub legs: Option<u32>,
+}
+
+/// Longitudinal bar group such as `4Φ22`, `G4Φ12` or `6Φ25 4/2`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RebarBarGroup {
+    #[serde(flatten)]
+    pub bar: RebarBar,
+    pub count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")] pub position: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub role: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub rows: Option<Vec<u32>>,
+}
+
+/// `$INSUNITS` checked against drawn column outlines whose annotated `b x h` is in millimetres.
+#[derive(Debug, Clone, Serialize)]
+pub struct RebarUnitConsistency {
+    pub status: &'static str,
+    pub header_insunits: i16,
+    #[serde(skip_serializing_if = "Option::is_none")] pub header_scale_to_m: Option<f64>,
+    pub implied_scale_to_m: f64,
+    #[serde(skip_serializing_if = "Option::is_none")] pub implied_unit: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub suggested_length_scale_to_m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub suggested_area_scale_to_m2: Option<f64>,
+    pub evidence_count: usize,
+    pub evidence: Vec<RebarUnitEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub message: Option<String>,
+}
+
+/// One column mark paired with the drawn outline that reproduces its section.
+#[derive(Debug, Clone, Serialize)]
+pub struct RebarUnitEvidence {
+    pub mark_handle: String,
+    pub outline_handle: String,
+    pub section_mm: [u32; 2],
+    pub drawn_size: [f64; 2],
+    pub cad_units_per_mm: f64,
+}
 
 const BASIS: &str = "annotation_level_no_length_no_tonnage";
 /// Density of reinforcing steel behind the GB/T 1499.1 / 1499.2 nominal-mass tables (kg/m³).
@@ -48,12 +146,13 @@ const MEMBER_PREFIXES: &[(&str, &str)] = &[
 ];
 
 /// Annotation-level rebar marks inside a ModelSpace `measure` scope.
-pub fn measure_rebar_marks(scene: &NormalizedScene, scope: &RebarMarkScope<'_>) -> Option<RebarMarksReport> {
+pub fn measure_rebar_marks(scene: &NormalizedScene, scope: &RebarMarkScope<'_>) -> Option<Value> {
     if !scene.is_model_space || crate::domain_lexicons_disabled() {
         return None;
     }
     let ents: Vec<&SceneEntity> = scene.entities.iter().filter(|e| in_scope(scene, e, scope)).collect();
     report_from_entities(&ents, scene.units.insunits_code, scene.units.to_meters)
+        .and_then(|report| serde_json::to_value(report).ok())
 }
 
 fn in_scope(scene: &NormalizedScene, e: &SceneEntity, scope: &RebarMarkScope<'_>) -> bool {
@@ -312,7 +411,8 @@ fn parse_rows(tok: &[char], count: u32) -> Option<Vec<u32>> {
     while c.eat('/') {
         rows.push(c.uint().filter(|&n| n > 0)?);
     }
-    (c.done() && rows.len() >= 2 && rows.iter().sum::<u32>() == count).then_some(rows)
+    let total = rows.iter().try_fold(0u32, |acc, &n| acc.checked_add(n))?;
+    (c.done() && rows.len() >= 2 && total == count).then_some(rows)
 }
 
 fn parse_section(c: &mut Cursor<'_>) -> Option<[u32; 2]> {
@@ -461,7 +561,7 @@ fn member_headers(parsed: &[(&SceneEntity, ParsedMark)]) -> Vec<Option<usize>> {
             parsed
                 .iter()
                 .enumerate()
-                .filter(|(j, _)| *j != i)
+                .filter(|(j, (o, _))| *j != i && o.insert_handle_path == e.insert_handle_path)
                 .filter_map(|(j, (o, _))| stacked_below(o, e).map(|d| (j, d)))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(j, _)| j)
@@ -517,6 +617,8 @@ fn build_mark(e: &SceneEntity, p: &ParsedMark, family: Option<&'static str>, mem
     }
     reasons.sort_unstable();
     reasons.dedup();
+    let member_handle = member_handle.filter(|_| p.member.is_none());
+    let member_handle_path = member_handle.as_ref().map(|_| e.insert_handle_path.to_vec());
     RebarMark {
         handle: e.handle_hex.clone(),
         insert_handle_path: e.insert_handle_path.to_vec(),
@@ -524,7 +626,8 @@ fn build_mark(e: &SceneEntity, p: &ParsedMark, family: Option<&'static str>, mem
         bbox: e.bbox,
         raw: e.text.clone().unwrap_or_default(),
         member: p.member.clone(),
-        member_handle: member_handle.filter(|_| p.member.is_none()),
+        member_handle,
+        member_handle_path,
         stirrups: p.stirrups.clone(),
         longitudinal,
         degraded: !reasons.is_empty(),
@@ -571,18 +674,23 @@ fn bbox_gap(a: [f64; 4], b: [f64; 4]) -> f64 {
     dx.hypot(dy)
 }
 
-/// The smallest nearby outline (gap within its own long side) whose sides are one common
-/// multiple of the annotated section.
+/// The unique nearby outline in the same insert instance (gap within its own long side) whose
+/// sides are one common multiple of the annotated section. Ambiguous multi-candidate matches
+/// return `None` rather than guessing the smallest outline.
 fn pair_outline(mark: &SceneEntity, section: [u32; 2], outlines: &[(&SceneEntity, [f64; 2])]) -> Option<RebarUnitEvidence> {
     let (b, h) = (f64::from(section[0].min(section[1])), f64::from(section[0].max(section[1])));
-    let (outline, sides, k) = outlines
-        .iter()
-        .filter_map(|(o, s)| {
-            let (k0, k1) = (s[0] / b, s[1] / h);
-            (rel_close(k0, k1) && bbox_gap(mark.bbox, o.bbox) <= s[1])
-                .then_some((*o, *s, 0.5 * (k0 + k1)))
-        })
-        .min_by(|x, y| x.1[1].total_cmp(&y.1[1]))?;
+    let mut matches = outlines.iter().filter_map(|(o, s)| {
+        if o.insert_handle_path != mark.insert_handle_path {
+            return None;
+        }
+        let (k0, k1) = (s[0] / b, s[1] / h);
+        (rel_close(k0, k1) && bbox_gap(mark.bbox, o.bbox) <= s[1])
+            .then_some((*o, *s, 0.5 * (k0 + k1)))
+    });
+    let (outline, sides, k) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
     Some(RebarUnitEvidence {
         mark_handle: mark.handle_hex.clone(),
         outline_handle: outline.handle_hex.clone(),
@@ -835,5 +943,42 @@ mod tests {
         let a = text("1", "\u{5DE5}\u{7A0B}\u{540D}\u{79F0} 1:100", [0.0, 0.0], 0.5);
         let g = text("2", "3", [0.0, 5.0], 0.35);
         assert!(report_from_entities(&[&a, &g], 6, Some(1.0)).is_none());
+    }
+
+    #[test]
+    fn parse_rows_rejects_u32_overflow() {
+        let tok: Vec<char> = "4294967295/1".chars().collect();
+        assert_eq!(parse_rows(&tok, 0), None);
+    }
+
+    #[test]
+    fn cross_instance_headers_and_outlines_do_not_pair() {
+        let mut hdr = text("H1", "KL1(1) 250x400", [0.0, 10.0], 0.35);
+        hdr.insert_handle_path = vec!["INS1".to_string()].into();
+        let mut line = text("L1", "4Φ22", [0.0, 9.4], 0.35);
+        line.insert_handle_path = vec!["INS2".to_string()].into();
+        let rep = report_from_entities(&[&hdr, &line], 4, Some(0.001)).unwrap();
+        let bar_mark = rep.marks.iter().find(|m| m.handle == "L1").unwrap();
+        assert!(bar_mark.member_handle.is_none());
+        assert!(bar_mark.member_handle_path.is_none());
+
+        let mut kz = text("K1", "KZ1 600×500", [300.0, 851.0], 0.35);
+        kz.insert_handle_path = vec!["INS1".to_string()].into();
+        let mut foreign_outline = rect("O1", 300.0, 350.0, 600.0, 500.0);
+        foreign_outline.insert_handle_path = vec!["INS2".to_string()].into();
+        assert!(report_from_entities(&[&kz, &foreign_outline], 6, Some(1.0))
+            .unwrap()
+            .unit_consistency
+            .is_none());
+
+        // Ambiguous: two outlines in the same instance match KZ1's section -> no unit guess.
+        let mut same_a = rect("OA", 300.0, 350.0, 600.0, 500.0);
+        same_a.insert_handle_path = vec!["INS1".to_string()].into();
+        let mut same_b = rect("OB", 300.0, 800.0, 60.0, 50.0);
+        same_b.insert_handle_path = vec!["INS1".to_string()].into();
+        assert!(report_from_entities(&[&kz, &same_a, &same_b], 6, Some(1.0))
+            .unwrap()
+            .unit_consistency
+            .is_none());
     }
 }

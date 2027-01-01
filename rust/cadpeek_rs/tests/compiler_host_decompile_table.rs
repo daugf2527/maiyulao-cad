@@ -86,6 +86,141 @@ fn edit_table_dxf(src: &Path, dst: &Path, mods: &[(&str, &str)]) {
     std::fs::write(dst, lines.join("\n")).expect("write dxf");
 }
 
+/// Removes the last cell record (its group 171 up to the end of the entity) from the ACAD_TABLE
+/// in `src`, so its last row holds one cell fewer than the table has columns.
+fn drop_last_table_cell(src: &Path, dst: &Path) {
+    let text = std::fs::read_to_string(src).expect("read dxf");
+    let lines: Vec<&str> = text.split('\n').collect();
+    let start = (0..lines.len() - 1)
+        .find(|&i| lines[i].trim() == "0" && lines[i + 1].trim() == "ACAD_TABLE")
+        .expect("ACAD_TABLE entity");
+    let mut end = start + 2;
+    let mut last_cell = None;
+    while lines[end].trim() != "0" {
+        if lines[end].trim() == "171" {
+            last_cell = Some(end);
+        }
+        end += 2;
+    }
+    let last_cell = last_cell.expect("a cell record");
+    let kept: Vec<&str> = lines[..last_cell].iter().chain(&lines[end..]).copied().collect();
+    std::fs::write(dst, kept.join("\n")).expect("write dxf");
+}
+
+#[test]
+fn the_cell_limit_counts_the_grid_decompile_emits_not_the_cells_stored() {
+    // A row may store fewer cells than the table has columns. decompile() still emits a full
+    // rows × columns grid (missing cells become ""), so the 4096-cell rule it applies is the one
+    // `d.table` applies to that same grid on replay, whatever the file stores.
+    let ws = hermetic_tempdir();
+    let script = r#"const d = new cad.Drawing({ units: "mm" });
+d.line([0, 0], [14, 15]);
+d.table([0, 0], Array.from({ length: 64 }, (_, r) => Array.from({ length: 64 }, (_, c) => `${r}:${c}`)), { row_height: 10, column_width: 30 });
+return d.save("full.dxf").ok;"#;
+    assert_eq!(eval(ws.path(), script), true);
+    let full = ws.path().join("full.dxf");
+
+    // 64 × 64 missing its last cell: 4095 cells stored, the 4096-cell grid emitted and replayed.
+    drop_last_table_cell(&full, &ws.path().join("short.dxf"));
+    let dec = decompile(ws.path(), "short.dxf");
+    assert_eq!(dec["loss_report"]["lossy"], false);
+    assert_eq!(dec["loss_report"]["skipped_count"], 0);
+    let cells = tables(&dec)[0]["cells"].as_array().expect("cells").clone();
+    assert_eq!(cells.len(), 64);
+    assert!(cells.iter().all(|r| r.as_array().is_some_and(|r| r.len() == 64)));
+    assert_eq!(cells[0][0], "0:0");
+    assert_eq!(cells[63][62], "63:62");
+    assert_eq!(cells[63][63], "");
+    let code = dec["code"].as_str().expect("code");
+    assert_eq!(eval(ws.path(), &format!("{code}\nreturn d.save(\"again.dxf\").ok;")), true);
+    let again = decompile(ws.path(), "again.dxf");
+    assert_eq!(again["loss_report"]["lossy"], false);
+    assert_eq!(tables(&again)[0]["cells"], json!(cells));
+
+    // 65 rows declared over the same 4096 stored cells: the grid is 65 × 64, which `d.table`
+    // refuses, so the table is reported and the line beside it is still replayed.
+    edit_table_dxf(&full, &ws.path().join("tall.dxf"), &[("91", "65")]);
+    let dec = decompile(ws.path(), "tall.dxf");
+    assert_eq!(dec["loss_report"]["replayable"], true);
+    assert_eq!(dec["loss_report"]["lossy"], true);
+    assert_eq!(dec["loss_report"]["skipped_by_type"], json!({"Table(too_many_cells)": 1}));
+    assert!(tables(&dec).is_empty());
+    let code = dec["code"].as_str().expect("code");
+    assert!(!code.contains("d.table("));
+    assert_eq!(eval(ws.path(), &format!("{code}\nreturn d.save(\"tall_again.dxf\").ok;")), true);
+    let again = decompile(ws.path(), "tall_again.dxf");
+    let before = dec["entities"].as_array().expect("entities");
+    let after = again["entities"].as_array().expect("entities");
+    assert_eq!((before.len(), after.len()), (1, 1));
+    for key in ["type", "layer", "from", "to"] {
+        assert_eq!(after[0][key], before[0][key], "{key}");
+    }
+    assert_eq!(after[0]["type"], "line");
+}
+
+#[test]
+fn replay_obeys_the_drawing_cell_limit_without_losing_other_entities() {
+    use acadrust::{
+        entities::{Line, TableBuilder},
+        CadDocument, DxfWriter, EntityType, Vector3,
+    };
+
+    // Square and one-sided grids on both sides of 4096 cells: the decompiler must skip exactly
+    // the shapes `d.table` refuses, counting rows × columns the way the writer does.
+    for (rows, cols) in [(64, 64), (65, 64), (1, 4096), (1, 4097), (4096, 1), (4097, 1)] {
+        let fits = rows * cols <= 4096;
+        let ws = hermetic_tempdir();
+        let grid = format!("Array.from({{ length: {rows} }}, () => Array({cols}).fill(\"v\"))");
+        let write = format!(
+            "const d = new cad.Drawing({{ units: \"mm\" }});\n\
+             try {{ d.table([0, 0], {grid}, {{ row_height: 10, column_width: 30 }});\n\
+             return d.save(\"direct.dxf\").ok; }} catch (e) {{ return String(e); }}"
+        );
+        let direct = eval(ws.path(), &write);
+        if fits {
+            assert_eq!(direct, true, "{rows}x{cols}");
+        } else {
+            let err = direct.as_str().unwrap_or_else(|| panic!("{rows}x{cols} accepted: {direct}"));
+            assert!(err.contains("up to 4096 cells"), "{rows}x{cols}: {err}");
+        }
+
+        let mut doc = CadDocument::new();
+        let line = Line::from_points(Vector3::ZERO, Vector3::new(14.0, 15.0, 0.0));
+        doc.add_entity(EntityType::Line(line)).unwrap();
+        let table = TableBuilder::new(rows, cols)
+            .column_width(30.0)
+            .row_height(10.0)
+            .cell_text(0, 0, "first")
+            .cell_text(rows - 1, cols - 1, "last")
+            .build();
+        doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
+        DxfWriter::new(&doc).write_to_file(ws.path().join("input.dxf")).unwrap();
+
+        let dec = decompile(ws.path(), "input.dxf");
+        let report = &dec["loss_report"];
+        let code = dec["code"].as_str().expect("code");
+        assert_eq!(report["replayable"], true);
+        assert_eq!(report["lossy"], !fits, "{rows}x{cols}");
+        assert_eq!(code.contains("d.table("), fits, "{rows}x{cols}");
+        if fits {
+            assert_eq!(report["skipped_count"], 0);
+            let cells = tables(&dec)[0]["cells"].as_array().expect("cells").clone();
+            assert_eq!(cells.len(), rows);
+            assert!(cells.iter().all(|r| r.as_array().is_some_and(|r| r.len() == cols)));
+            assert_eq!(cells[0][0], "first");
+            assert_eq!(cells[rows - 1][cols - 1], "last");
+        } else {
+            assert_eq!(report["skipped_count"], 1);
+            assert_eq!(report["skipped_by_type"], json!({"Table(too_many_cells)": 1}));
+            assert!(tables(&dec).is_empty());
+        }
+        assert_eq!(eval(ws.path(), &format!("{code}\nreturn d.save(\"again.dxf\").ok;")), true);
+        let again = decompile(ws.path(), "again.dxf");
+        assert_eq!(again["entities"], dec["entities"]);
+        assert_eq!(again["entities"][0]["type"], "line");
+    }
+}
+
 #[test]
 fn rows_of_different_heights_and_narrow_columns_are_drawn_again() {
     let ws = hermetic_tempdir();
@@ -174,4 +309,64 @@ return d.save("bad.dxf");"#
         };
         assert!(err.contains(expected), "{opts}: {err}");
     }
+}
+
+#[test]
+fn field_totals_are_replayed_as_display_text_and_reported_as_lossy() {
+    let ws = hermetic_tempdir();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/public_dwgs/blocks_and_tables_-_metric.dwg");
+    std::fs::copy(src, ws.path().join("tables.dwg")).unwrap();
+    let dec = decompile(ws.path(), "tables.dwg");
+    let original = tables(&dec);
+    assert_eq!(original.len(), 2);
+    let nonempty = original.iter()
+        .flat_map(|t| t["cells"].as_array().unwrap())
+        .flat_map(|row| row.as_array().unwrap())
+        .filter(|value| !value.as_str().unwrap().is_empty())
+        .count();
+    assert_eq!(nonempty, 141);
+    let doors = original.iter().find(|t| t["handle"] == "2856E").unwrap();
+    assert_eq!(doors["cells"][2][8], "$378.00");
+    assert_eq!(doors["cells"][3][8], "$1323.00");
+    assert_eq!(doors["cells"][4][8], "$329.00");
+    let values = |tables: &[Value]| {
+        let mut rows: Vec<_> = tables.iter().map(|t| t["cells"].to_string()).collect();
+        rows.sort();
+        rows
+    };
+    let code = dec["code"].as_str().unwrap();
+    assert!(code.contains("$3024.00"));
+    assert_eq!(dec["loss_report"]["lossy"], true);
+    assert_eq!(dec["loss_report"]["skipped_by_type"]["Table(formula_as_value)"], 15);
+    assert_eq!(eval(ws.path(), &format!("{code}\nreturn d.save(\"again.dxf\").ok;")), true);
+    let again = decompile(ws.path(), "again.dxf");
+    assert_eq!(values(&tables(&again)), values(&original));
+    assert!(again["loss_report"]["skipped_by_type"]["Table(formula_as_value)"].is_null());
+}
+
+#[test]
+fn table_replay_preserves_literal_braces_and_paragraph_markers() {
+    use acadrust::{entities::TableBuilder, CadDocument, DxfWriter, EntityType};
+
+    let ws = hermetic_tempdir();
+    let table = TableBuilder::new(1, 4)
+        .column_width(50.0)
+        .row_height(10.0)
+        .cell_text(0, 0, r"A\{B\}C")
+        .cell_text(0, 1, r"A\\PB")
+        .cell_text(0, 2, r"A\PB")
+        .build();
+    let mut doc = CadDocument::new();
+    doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
+    DxfWriter::new(&doc).write_to_file(ws.path().join("source.dxf")).unwrap();
+
+    let dec = decompile(ws.path(), "source.dxf");
+    let expected = json!([["A{B}C", r"A\PB", "A B", ""]]);
+    assert_eq!(tables(&dec)[0]["cells"], expected);
+    let code = dec["code"].as_str().unwrap();
+    assert_eq!(eval(ws.path(), &format!("{code}\nreturn d.save(\"again.dxf\").ok;")), true);
+    let again = decompile(ws.path(), "again.dxf");
+    assert_eq!(tables(&again)[0]["cells"], expected);
+    assert_eq!(again["loss_report"]["lossy"], false);
 }

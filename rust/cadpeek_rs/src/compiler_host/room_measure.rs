@@ -1,5 +1,5 @@
 //! Expose the CLI's room candidates, including provenance and uncertainty.
-use super::{parse_bbox_opt, parse_string_list};
+use super::{parse_string_list, RegionOpts};
 use crate::command_dispatch::{
     execute_measure_rooms, finalize_measure_enrichments, MeasureFinalizeOpts, MeasureFlagSpec,
     MeasureRoomsRequest,
@@ -19,6 +19,7 @@ struct Options {
     #[serde(alias = "layers")]
     layer: Option<Value>,
     bbox: Option<Value>,
+    norm: Option<Value>,
     unit: Option<String>,
     scale: Option<f64>,
     /// Checked with the other counts by `count_options::page_cursor`, which hands the
@@ -67,32 +68,36 @@ pub(super) fn measure(
             return Err(CadError::invalid_args("rooms expects nonempty layer names"));
         }
     }
-    let bbox = parse_bbox_opt(opts.bbox.as_ref()).map_err(CadError::from)?;
+    let region = RegionOpts::from_values(opts.bbox.as_ref(), opts.norm.as_ref())?;
     let context =
         rule_pack_ctx::extract_mcp_context_arg(&serde_json::json!({"context":opts.context}))?;
     let (file, pack) =
         rule_pack_ctx::resolve_rule_pack_readonly(Path::new(path), context.as_deref())?;
-    let (_, scale, unit_from_context) =
+    let (_, _, unit_from_context) =
         rule_pack_ctx::resolve_measure_priors(flags.unit, flags.scale, &pack);
+    let auto_rotate = !opts.no_rotate.unwrap_or(false);
     crate::with_request_layout_snapshot(path, layout, || {
+        let bbox = region.resolve_for_measure(path, layout, auto_rotate)?;
         let body = execute_measure_rooms(&MeasureRoomsRequest {
             file: path,
             layout,
-            auto_rotate: !opts.no_rotate.unwrap_or(false),
+            auto_rotate,
             layers: &layers,
             bbox: bbox.map(Into::into),
             include_vertices: !opts.no_vertices.unwrap_or(false),
             limit,
             unit: flags.unit,
-            scale,
+            scale: flags.scale,
             pack: &pack,
         })?;
         let (_, envelope) = finalize_measure_enrichments(&MeasureFinalizeOpts {
             file: path,
             active_layout: Some(&body.active_layout),
             unit_name: None,
+            calibrated_m_per_unit: body.calibrated_m_per_unit,
             region_bbox: bbox,
             skip_block_enrichments: true,
+            insert_handles: None,
             unit_from_context,
             source_file: file.as_deref(),
             pack: &pack,

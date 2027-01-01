@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { canRedo, canUndo, changedSince, currentOf, isUnsaved, markSaved, pushVersion, setSteps, startHistory, step } from './history.ts'
+import { canRedo, canUndo, changedSince, currentOf, isInRow, isUnsaved, markSaved, pushVersion, setSteps, startHistory, step } from './history.ts'
 
 const doc = (id: string, bytes = 1) => ({ id, name: 'plan.dwg', bytes })
 const open = (...ids: string[]) => ids.slice(1).reduce((h, id) => pushVersion(h, doc(id)).history, startHistory(doc(ids[0]!)))
@@ -25,6 +25,9 @@ test('old versions go when they use too much disk, but one undo always stays', (
   const { history, dropped } = pushVersion(pushVersion(startHistory(doc('a', big)), doc('b', big)).history, doc('c', big))
   assert.deepEqual([history.versions.map((v) => v.id), dropped.map((v) => v.id)], [['b', 'c'], ['a']])
   assert.equal(history.root, 'a')
+  // What is on screen still came from the one that went, but not from one that was undone.
+  assert.deepEqual(['a', 'b', 'c', 'd'].map((id) => isInRow(history, id)), [true, true, true, false])
+  assert.equal(isInRow(pushVersion(step(open('a', 'b'), -1), doc('c')).history, 'b'), false)
 })
 
 test('knows whether the version on screen was saved', () => {
@@ -36,7 +39,7 @@ test('knows whether the version on screen was saved', () => {
 })
 
 test('knows what was drawn and what changed since a version', () => {
-  const add = (id: string) => ({ ...doc(id), added: { op: 'add' as const, layer: id, shapes: [] } })
+  const add = (id: string) => ({ ...doc(id), added: [{ op: 'add' as const, layer: id, shapes: [] }] })
   const drawn = ['b', 'c'].reduce((h, id) => pushVersion(h, add(id)).history, startHistory(doc('a')))
   const moved = pushVersion(drawn, { ...doc('d'), gone: ['1F'] }).history
   assert.deepEqual(changedSince(moved, 'a')?.added.map(({ layer }) => layer), ['b', 'c'])

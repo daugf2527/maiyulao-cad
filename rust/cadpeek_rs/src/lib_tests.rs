@@ -1151,7 +1151,9 @@ fn test_dim_anchors_dimlfac_and_bound_targets() {
 #[test]
 fn test_dynamic_block_name_recovery_acad_field_and_rotated_grid_table() {
     use acadrust::entities::{Insert, Line, Text};
-    use acadrust::objects::{Dictionary, Field, XRecord};
+    use acadrust::objects::{
+        BlockRepresentationData, Dictionary, DynamicBlockData, DynamicBlockObject, Field,
+    };
     use acadrust::tables::BlockRecord;
     use acadrust::types::Vector3;
     use acadrust::DxfWriter;
@@ -1189,10 +1191,21 @@ fn test_dynamic_block_name_recovery_acad_field_and_rotated_grid_table() {
     xdict.entries.push(("AcDbBlockRepresentation".to_string(), rep_h));
     doc.objects.insert(xdict_h, ObjectType::Dictionary(xdict));
 
-    let mut xrec = XRecord::default();
-    xrec.handle = rep_h;
-    xrec.owner = xdict_h;
-    doc.objects.insert(rep_h, ObjectType::XRecord(xrec));
+    // An empty XRecord loses the in-memory parent link on DXF round-trip.
+    doc.objects.insert(
+        rep_h,
+        ObjectType::DynamicBlock(DynamicBlockObject {
+            handle: rep_h,
+            owner: xdict_h,
+            dxf_name: "ACDB_BLOCKREPRESENTATION_DATA".into(),
+            cpp_class_name: "AcDbBlockRepresentationData".into(),
+            data: DynamicBlockData::Representation(BlockRepresentationData {
+                flags: 0,
+                block: dyn_def_h,
+            }),
+            ..Default::default()
+        }),
+    );
     doc.block_representations.insert(rep_h, dyn_def_h);
 
     // 2. ACAD_FIELD object in doc.objects
@@ -1276,7 +1289,9 @@ fn test_dynamic_block_name_recovery_acad_field_and_rotated_grid_table() {
     );
 
     let st_out = stats_impl(p.to_str().unwrap(), "Model", false, None, None).expect("stats");
-    assert!(st_out.by_block.iter().any(|b| b.count == 1 && b.dynamic_count == 1));
+    assert!(st_out.by_block.iter().any(|b| {
+        b.count == 1 && b.dynamic_count == 1 && b.canonical_block.as_deref() == Some("Door_Single")
+    }), "{:?}", st_out.by_block);
 
     // Explicit --unit m & --scale 20 unit/scale differential test on 2m x 2m structure
     let dir2 = std::env::temp_dir().join(format!("cadpeek_v10_unit_scale_{}", std::process::id()));
@@ -1674,6 +1689,25 @@ fn test_phase3_semantics_v11() {
 
     // 3.1: Partial ELLIPSE arc bbox matches SceneIR query union (not acadrust full-radius box)
     {
+        let extents_and_query = |p: &std::path::Path| {
+            let ins = inspect_impl(p.to_str().unwrap(), "Model", false).expect("inspect p31");
+            let q = scene_ir::query_scene_entities_rs(
+                p.to_str().unwrap(),
+                "Model",
+                &scene_ir::SceneQueryFilter::default(),
+                false,
+                100,
+            )
+            .expect("query p31");
+            (ins.extents_bbox.expect("extents_bbox"), q.entities)
+        };
+        let close = |eb: &BBoxDict, qb: [f64; 4]| {
+            (eb.xmin - qb[0]).abs() < 0.05
+                && (eb.ymin - qb[1]).abs() < 0.05
+                && (eb.xmax - qb[2]).abs() < 0.05
+                && (eb.ymax - qb[3]).abs() < 0.05
+        };
+
         let mut doc = CadDocument::with_version(DxfVersion::AC1027);
         let mut el = Ellipse::new();
         el.center = Vector3::new(100.0, 100.0, 0.0);
@@ -1683,42 +1717,55 @@ fn test_phase3_semantics_v11() {
         el.start_parameter = 4.5;
         el.end_parameter = 4.9;
         doc.add_entity(EntityType::Ellipse(el)).unwrap();
-        let mut attdef = AttributeDefinition::new(
-            "TEMPLATE_ONLY".to_string(),
+        // An invisible standalone ATTDEF draws nothing, so it must not pollute extents.
+        let mut hidden = AttributeDefinition::new(
+            "HIDDEN_TAG".to_string(),
             "PROMPT".to_string(),
             "SHOULD_NOT_POLLUTE".to_string(),
         );
-        attdef.insertion_point = Vector3::new(5000.0, 5000.0, 0.0);
-        attdef.height = 5.0;
-        doc.add_entity(EntityType::AttributeDefinition(attdef)).unwrap();
+        hidden.insertion_point = Vector3::new(-5000.0, -5000.0, 0.0);
+        hidden.height = 5.0;
+        hidden.flags.invisible = true;
+        doc.add_entity(EntityType::AttributeDefinition(hidden)).unwrap();
         let p = dir.join("p31_ellipse.dxf");
         DxfWriter::new(&doc).write_to_file(&p).unwrap();
 
-        let ins = inspect_impl(p.to_str().unwrap(), "Model", false).expect("inspect p31");
-        let q = scene_ir::query_scene_entities_rs(
-            p.to_str().unwrap(),
-            "Model",
-            &scene_ir::SceneQueryFilter::default(),
-            false,
-            100,
-        )
-        .expect("query p31");
-        let eb = ins.extents_bbox.as_ref().expect("extents_bbox");
-        let ents: Vec<_> = q
-            .entities
+        let (eb, ents) = extents_and_query(p.as_path());
+        let ents: Vec<_> = ents
             .iter()
-            .filter(|e| !matches!(e.etype.as_str(), "ATTDEF" | "STITCHED_TOKEN" | "RAY" | "XLINE"))
+            .filter(|e| !matches!(e.etype.as_str(), "STITCHED_TOKEN" | "RAY" | "XLINE"))
             .collect();
-        assert_eq!(ents.len(), 1);
+        assert_eq!(ents.len(), 1, "hidden ATTDEF must not reach query: {ents:?}");
+        assert_eq!(ents[0].etype, "ELLIPSE");
         let qb = ents[0].bbox;
-        assert!(
-            (eb.xmin - qb[0]).abs() < 0.05
-                && (eb.ymin - qb[1]).abs() < 0.05
-                && (eb.xmax - qb[2]).abs() < 0.05
-                && (eb.ymax - qb[3]).abs() < 0.05,
-            "3.1 partial ellipse mismatch: extents={eb:?} vs query={qb:?}"
-        );
+        assert!(close(&eb, qb), "3.1 partial ellipse mismatch: extents={eb:?} vs query={qb:?}");
         assert!(eb.ymax < 90.0, "partial ellipse must not expand to center+major_r (140): {eb:?}");
+
+        // A visible standalone ATTDEF draws its value, so extents must grow exactly as query does.
+        let mut shown = AttributeDefinition::new(
+            "STANDALONE_TAG".to_string(),
+            "PROMPT".to_string(),
+            "VISIBLE_DEFAULT".to_string(),
+        );
+        shown.insertion_point = Vector3::new(5000.0, 5000.0, 0.0);
+        shown.height = 5.0;
+        doc.add_entity(EntityType::AttributeDefinition(shown)).unwrap();
+        let p = dir.join("p31_ellipse_attdef.dxf");
+        DxfWriter::new(&doc).write_to_file(&p).unwrap();
+
+        let (eb, ents) = extents_and_query(p.as_path());
+        let attdef = ents
+            .iter()
+            .find(|e| e.etype == "ATTDEF")
+            .unwrap_or_else(|| panic!("standalone ATTDEF missing from query: {ents:?}"));
+        assert_eq!(attdef.text.as_deref(), Some("VISIBLE_DEFAULT"));
+        let ab = attdef.bbox;
+        assert!(ab[0] >= 5000.0 && ab[2] > ab[0] && ab[3] > ab[1], "bad ATTDEF box: {ab:?}");
+        let union = [qb[0].min(ab[0]), qb[1].min(ab[1]), qb[2].max(ab[2]), qb[3].max(ab[3])];
+        assert!(
+            close(&eb, union),
+            "3.1 standalone ATTDEF extents mismatch: extents={eb:?} vs query union={union:?}"
+        );
     }
 
     // 3.2: Even-Odd hole + island subtraction & duplicate-contour non-cancellation across measure/loops/audit
@@ -2636,6 +2683,92 @@ fn test_cut2_xref_texts_cross_pipeline_parity_inspect_query_rich_ir() {
 }
 
 #[test]
+fn test_xref_model_space_attdef_templates_stay_out_of_extents() {
+    use acadrust::entities::{AttributeDefinition, EntityType, Insert, Line};
+    use acadrust::tables::BlockRecord;
+    use acadrust::types::Vector3;
+    use acadrust::{CadDocument, DxfWriter};
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("cadpeek_xref_attdef_extents_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let attdef = |tag: &str, default: &str, at: (f64, f64), constant: bool, invisible: bool| {
+        let mut def = AttributeDefinition::new(tag.to_string(), "PROMPT".to_string(), default.to_string());
+        def.insertion_point = Vector3::new(at.0, at.1, 0.0);
+        def.height = 5.0;
+        def.flags.constant = constant;
+        def.flags.invisible = invisible;
+        EntityType::AttributeDefinition(def)
+    };
+    // Fresh file names per case keep any path-keyed document cache out of the comparison.
+    let write_pair = |with_const: bool| {
+        let mut cdoc = CadDocument::new();
+        cdoc.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0))).unwrap();
+        cdoc.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 0.0, 10.0, 0.0))).unwrap();
+        // Templates inside an XREF instance draw nothing in SceneIR, so their TAG or
+        // prompt default must not reach any extents branch either.
+        cdoc.add_entity(attdef("VAR_TAG_FAR_AWAY", "", (5000.0, 5000.0), false, false)).unwrap();
+        cdoc.add_entity(attdef("VAR_WITH_DEFAULT", "VARDEFAULT", (-3000.0, -3000.0), false, false)).unwrap();
+        cdoc.add_entity(attdef("CONST_EMPTY_TAG", "", (4000.0, -4000.0), true, false)).unwrap();
+        cdoc.add_entity(attdef("CONST_BLANK_TAG", "   ", (-4000.0, 4000.0), true, false)).unwrap();
+        cdoc.add_entity(attdef("CONST_HIDDEN_TAG", "HIDDENVAL", (6000.0, -6000.0), true, true)).unwrap();
+        if with_const {
+            // A visible constant default is real instance text and must still grow extents.
+            cdoc.add_entity(attdef("CONST_TAG", "XCONST", (20.0, 30.0), true, false)).unwrap();
+        }
+        let child_name = format!("child_attdefs_{with_const}.dxf");
+        DxfWriter::new(&cdoc).write_to_file(&dir.join(&child_name)).unwrap();
+        let mut pdoc = CadDocument::new();
+        let mut br = BlockRecord::new("CHILD_ATTDEFS");
+        br.flags.is_xref = true;
+        br.xref_path = child_name;
+        pdoc.block_records.add(br).unwrap();
+        pdoc.add_entity(EntityType::Insert(Insert::new("CHILD_ATTDEFS", Vector3::new(100.0, 200.0, 0.0))))
+            .unwrap();
+        let parent_dxf = dir.join(format!("parent_attdefs_{with_const}.dxf"));
+        DxfWriter::new(&pdoc).write_to_file(&parent_dxf).unwrap();
+        parent_dxf
+    };
+
+    for with_const in [false, true] {
+        let parent_dxf = write_pair(with_const);
+        let pstr = parent_dxf.to_str().unwrap();
+        let ins = inspect_impl(pstr, "Model", false).expect("inspect xref attdefs");
+        let q = scene_ir::query_scene_entities_rs(pstr, "Model", &scene_ir::SceneQueryFilter::default(), false, 100)
+            .expect("query xref attdefs");
+        let texts: Vec<_> = q.entities.iter().filter_map(|e| e.text.as_deref()).collect();
+        assert_eq!(texts, if with_const { vec!["XCONST"] } else { vec![] }, "{:?}", q.entities);
+        let union = q
+            .entities
+            .iter()
+            .filter(|e| !matches!(e.etype.as_str(), "STITCHED_TOKEN" | "RAY" | "XLINE"))
+            .fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |u, e| {
+                [u[0].min(e.bbox[0]), u[1].min(e.bbox[1]), u[2].max(e.bbox[2]), u[3].max(e.bbox[3])]
+            });
+        for (name, b) in [("extents_bbox", ins.extents_bbox.as_ref()), ("bbox", ins.bbox.as_ref())] {
+            let b = b.unwrap_or_else(|| panic!("{name} missing"));
+            assert!(
+                (b.xmin - union[0]).abs() < 0.05
+                    && (b.ymin - union[1]).abs() < 0.05
+                    && (b.xmax - union[2]).abs() < 0.05
+                    && (b.ymax - union[3]).abs() < 0.05,
+                "with_const={with_const}: {name}={b:?} vs query union={union:?}"
+            );
+        }
+        let eb = ins.extents_bbox.as_ref().unwrap();
+        assert!(eb.xmin >= 100.0 - 0.05 && eb.ymin >= 200.0 - 0.05, "template leaked: {eb:?}");
+        if with_const {
+            assert!(eb.xmax > 120.0 && eb.ymax >= 235.0 - 0.05, "constant default dropped: {eb:?}");
+        } else {
+            assert!((eb.xmax - 110.0).abs() < 0.05 && (eb.ymax - 210.0).abs() < 0.05, "{eb:?}");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_wave1_to_wave4_surgical_truth_regressions() {
     use acadrust::entities::{Dimension, DimensionAligned, Line, Viewport};
     use acadrust::tables::Layer;
@@ -3487,4 +3620,72 @@ fn test_issue75_scene_ir_scale_invariance_micro_to_macro() {
             "scale {s}: expected normalized net area 100.0, got {norm_area}"
         );
     }
+}
+
+/// `measure`'s `dynamic_bom_variants` groups exactly the placements `by_block` counts
+/// (#1423): the shared scope follows layers, the region, nesting and the `--instances` filter.
+#[test]
+fn measure_insert_handles_follow_the_counted_block_scope() {
+    let line = "0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n10\n21\n10\n31\n0\n";
+    let insert = |layer: &str, name: &str, x: f64| {
+        format!("0\nINSERT\n8\n{layer}\n2\n{name}\n10\n{x}\n20\n0\n30\n0\n")
+    };
+    let block = |name: &str, body: &str| {
+        format!(
+            "0\nBLOCK\n8\n0\n2\n{name}\n70\n0\n10\n0\n20\n0\n30\n0\n3\n{name}\n1\n\n{body}0\nENDBLK\n8\n0\n"
+        )
+    };
+    let blocks = block("DOOR", line) + &block("ROOM", &insert("0", "DOOR", 0.0));
+    let entities =
+        insert("A", "DOOR", 0.0) + &insert("B", "DOOR", 100.0) + &insert("A", "ROOM", 200.0);
+    let dxf = format!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n0\nSECTION\n2\nBLOCKS\n{blocks}0\nENDSEC\n\
+         0\nSECTION\n2\nENTITIES\n{entities}0\nENDSEC\n0\nEOF\n"
+    );
+    let dir = std::env::temp_dir().join(format!("cadpeek_1423_scope_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("doors.dxf");
+    fs::write(&path, dxf).unwrap();
+    let p = path.to_str().unwrap();
+
+    let handles = |layers: &[&str],
+                   bbox: Option<(f64, f64, f64, f64)>,
+                   instances: bool,
+                   block: Option<&str>| {
+        let layers: Vec<String> = layers.iter().map(|s| (*s).to_string()).collect();
+        crate::measure_search::measure_insert_handles(
+            p,
+            &crate::measure_search::MeasureInsertScope {
+                layout: "Model",
+                auto_rotate: false,
+                layers: &layers,
+                bbox,
+                instances,
+                block,
+            },
+        )
+        .expect("insert scope")
+    };
+    let counted = |layer: Option<&str>, bbox: Option<(f64, f64, f64, f64)>| {
+        stats_impl(p, "Model", false, layer, bbox).expect("stats").total_inserts
+    };
+
+    // Whole drawing: three top-level placements plus the DOOR nested in ROOM.
+    let all = handles(&[], None, false, None);
+    assert_eq!(all.len(), 4);
+    assert_eq!(all.len(), counted(None, None));
+    // Positive: one layer (case-insensitive) and one region select what `by_block` counts.
+    assert_eq!(handles(&["b"], None, false, None).len(), 1);
+    assert_eq!(counted(Some("B"), None), 1);
+    let window = Some((95.0, -5.0, 115.0, 15.0));
+    assert_eq!(handles(&[], window, false, None).len(), 1);
+    assert_eq!(counted(None, window), 1);
+    // Negative: an unused layer or an empty region selects nothing, never the whole drawing.
+    assert!(handles(&["NO_SUCH_LAYER"], None, false, None).is_empty());
+    assert_eq!(counted(Some("NO_SUCH_LAYER"), None), 0);
+    assert!(handles(&[], Some((5000.0, 5000.0, 6000.0, 6000.0)), false, None).is_empty());
+    // `--instances` pages keep their own block filter (nested DOOR included).
+    assert_eq!(handles(&[], None, true, Some("door")).len(), 3);
+    assert!(handles(&[], None, true, Some("NO_SUCH_BLOCK")).is_empty());
+    let _ = fs::remove_dir_all(&dir);
 }
