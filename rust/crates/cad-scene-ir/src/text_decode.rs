@@ -378,14 +378,13 @@ pub fn resolve_effective_block_name_rs(
     // was recovered) even when its block record cannot be found by name.
     let raw_is_anon = ins.block_name.starts_with("*U");
     if let Some(def_h) = cad_kernel::expander::resolve_canonical_definition_handle(doc, ins) {
-        if let Some(name) = find_name_by_handle(def_h) {
+        // Compare handles, not names: the block-record name index is case-insensitive, so a
+        // static INSERT spelled `door` resolves to its own `DOOR` record without any parent.
+        let recovered = raw_br.map(|br| br.handle) != Some(def_h);
+        if recovered || raw_is_dyn || doc.is_dynamic_block(def_h) {
             // A handle still naming its own anonymous definition has not recovered a parent.
-            if !name.starts_with("*U") {
-                let is_dynamic = name != ins.block_name
-                    || raw_is_dyn
-                    || raw_is_anon
-                    || doc.is_dynamic_block(def_h);
-                return (name, is_dynamic);
+            if let Some(name) = find_name_by_handle(def_h).filter(|n| !n.starts_with("*U")) {
+                return (name, true);
             }
         }
     }

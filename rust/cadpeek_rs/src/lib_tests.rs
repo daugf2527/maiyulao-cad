@@ -3810,10 +3810,16 @@ fn test_issue1614_anonymous_dynamic_block_canonical_name_parity() {
     }
 
     fn with_static_block() -> (CadDocument, Handle) {
+        with_static_block_spelled("STATIC_BLK")
+    }
+
+    /// Static block inserted under `spelling`; the block-record name index is case-insensitive,
+    /// so a different-case spelling still resolves to the same (non-dynamic) `STATIC_BLK` record.
+    fn with_static_block_spelled(spelling: &str) -> (CadDocument, Handle) {
         let mut doc = CadDocument::new();
         add_block(&mut doc, "STATIC_BLK", false);
         let ins_h = doc
-            .add_entity(EntityType::Insert(Insert::new("STATIC_BLK", Vector3::ZERO)))
+            .add_entity(EntityType::Insert(Insert::new(spelling, Vector3::ZERO)))
             .unwrap();
         (doc, ins_h)
     }
@@ -3900,6 +3906,30 @@ fn test_issue1614_anonymous_dynamic_block_canonical_name_parity() {
     DxfWriter::new(&doc).write_to_file(&path).unwrap();
     let st = stats_impl(path.to_str().unwrap(), "Model", false, None, None).expect("stats");
     let b = st.by_block.iter().find(|b| b.block == "STATIC_BLK").expect("static row");
+    assert_eq!(b.canonical_block, None);
+    assert_eq!(b.dynamic_count, 0);
+
+    // Negative: a static INSERT whose name differs from its record only by case resolves to the
+    // same record handle, so it is neither dynamic nor given a canonical name in any pipeline.
+    let (doc, ins_h) = with_static_block_spelled("static_blk");
+    let scene = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).expect("scene");
+    let row = &scene.block_instances[0];
+    assert_eq!(row.block_name, "static_blk", "static case-variant keeps the raw spelling");
+    assert_eq!(row.canonical_block, None, "static case-variant has no canonical block");
+    assert!(!row.is_dynamic_block, "static case-variant must not be marked dynamic");
+    let Some(EntityType::Insert(insert)) = doc.get_entity(ins_h) else {
+        panic!("static case-variant insert missing");
+    };
+    let info = cad_enablers::extract_dynamic_block_instance(&doc, insert);
+    assert!(!info.is_dynamic, "enablers must not mark a static case-variant dynamic");
+    let path = dir.join("negative_static_case.dxf");
+    DxfWriter::new(&doc).write_to_file(&path).unwrap();
+    let st = stats_impl(path.to_str().unwrap(), "Model", false, None, None).expect("stats");
+    let b = st
+        .by_block
+        .iter()
+        .find(|b| b.block.eq_ignore_ascii_case("STATIC_BLK"))
+        .expect("static case-variant row");
     assert_eq!(b.canonical_block, None);
     assert_eq!(b.dynamic_count, 0);
 

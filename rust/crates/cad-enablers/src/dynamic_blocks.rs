@@ -39,6 +39,27 @@ fn param_value_from_eval(value: &BlockEvalValue) -> DynamicParamValue {
     }
 }
 
+/// Canonical block name for `insert`, and whether `def_handle` recovered a parent record other
+/// than the one the INSERT references. Handles are compared, not names: the block-record name
+/// index is case-insensitive, so a static INSERT spelled `door` for record `DOOR` is not a
+/// recovered parent (#1614).
+fn canonical_name_and_recovery(
+    doc: &CadDocument,
+    insert: &Insert,
+    def_handle: Option<Handle>,
+) -> (String, bool) {
+    let raw = cad_kernel::resolve_insert_block(doc, insert);
+    // For ordinary definitions use the name index; still read the record's
+    // spelling and fall back to handle lookup for indirect or unset handles.
+    let canonical = def_handle.and_then(|h| {
+        raw.filter(|r| !h.is_null() && r.handle == h)
+            .or_else(|| doc.block_records.iter().find(|r| r.handle == h))
+    });
+    let recovered = canonical.is_some_and(|c| raw.is_none_or(|r| r.handle != c.handle));
+    let name = canonical.map_or_else(|| insert.block_name.clone(), |r| r.name.clone());
+    (name, recovered)
+}
+
 /// Extract full dynamic block metadata, parameters, visibility state, evaluated
 /// lookup/properties-table rows, and merged attributes for an `INSERT`.
 pub fn extract_dynamic_block_instance(
@@ -47,22 +68,14 @@ pub fn extract_dynamic_block_instance(
 ) -> DynamicBlockInstanceInfo {
     let insert_handle_hex = format!("{:X}", insert.common.handle.value());
     let def_handle = resolve_canonical_definition_handle(doc, insert);
-    let canonical_block_name = def_handle
-        .and_then(|h| {
-            // For ordinary definitions use the name index; still read the record's
-            // spelling and fall back to handle lookup for indirect or unset handles.
-            cad_kernel::resolve_insert_block(doc, insert)
-                .filter(|r| !h.is_null() && r.handle == h)
-                .or_else(|| doc.block_records.iter().find(|r| r.handle == h))
-        })
-        .map(|r| r.name.clone())
-        .unwrap_or_else(|| insert.block_name.clone());
+    let (canonical_block_name, recovered_parent) =
+        canonical_name_and_recovery(doc, insert, def_handle);
 
     let has_purge_preventer = detect_purge_preventer(doc, insert, def_handle);
     let graph = def_handle.and_then(|h| find_evaluation_graph(doc, h));
     let is_dynamic = graph.is_some()
         || def_handle.is_some_and(|h| doc.is_dynamic_block(h))
-        || canonical_block_name != insert.block_name
+        || recovered_parent
         || has_purge_preventer;
 
     let mut parameters: BTreeMap<String, DynamicParamValue> = BTreeMap::new();

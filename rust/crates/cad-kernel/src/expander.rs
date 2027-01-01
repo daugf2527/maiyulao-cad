@@ -321,7 +321,9 @@ fn find_representation_block_in_tree(
     }
 }
 
-fn extract_block_rep_btag_handle(xdata: &acadrust::xdata::ExtendedData) -> Option<acadrust::Handle> {
+fn extract_block_rep_btag_handle(
+    xdata: &acadrust::xdata::ExtendedData,
+) -> Option<acadrust::Handle> {
     let record = xdata.get_record("AcDbBlockRepBTag")?;
     record.values.iter().find_map(|v| match v {
         XDataValue::Handle(h) if !h.is_null() => Some(*h),
