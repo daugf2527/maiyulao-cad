@@ -36,6 +36,9 @@ const EARTH_RADIUS_M: f64 = 6_378_137.0;
 const EARTH_HALF_CIRC_M: f64 = PI * EARTH_RADIUS_M;
 const MAX_MERCATOR_LAT: f64 = 85.0511287798066;
 const MAX_TILES_HARD_CAP: usize = 4096;
+/// Deepest zoom a tile export emits; `min_zoom`/`max_zoom` are clamped to it and a previous
+/// export's manifest is trusted only up to it (#1293).
+const MAX_EXPORT_ZOOM: u32 = 22;
 const MAX_TILE_CLIP_MASKS: usize = 16;
 const MAX_TILE_GLYPH_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -2872,6 +2875,51 @@ pub fn generate_tiles_with_opts_rs(
     )
 }
 
+mod stale_purge;
+
+/// Replace `tilemap.json` through a temp file in the same directory and a rename, so a failed or
+/// cancelled write leaves the previous manifest whole instead of truncated (#1293).
+fn write_tilemap_atomic(tilemap_path: &Path, json_text: &str) -> Result<(), crate::CadError> {
+    use std::io::Write as IoWrite;
+    let dir = tilemap_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| crate::CadError::runtime(format!("create temp tilemap.json failed: {e}")))?;
+    tmp.write_all(json_text.as_bytes())
+        .and_then(|()| tmp.flush())
+        .map_err(|e| crate::CadError::runtime(format!("write tilemap.json failed: {e}")))?;
+    crate::cache_version::persist_named_temp_with_umask(tmp, tilemap_path)
+        .map_err(|e| crate::CadError::runtime(format!("write tilemap.json failed: {}", e.error)))
+}
+
+/// Publish the new `tilemap.json`, and only then purge what the previous export listed and the
+/// new one no longer writes (#1293). If publishing fails, the previous manifest and its outputs
+/// stay in place, so the next run can still purge them. A purge that leaves outputs behind is
+/// added to `outcome.degradation` and the manifest is published again to record it.
+fn publish_tilemap_then_purge(
+    out_root: &Path,
+    outcome: &mut TilePyramidOutcome,
+    prior: &stale_purge::PriorExport,
+    next: &stale_purge::NewExport<'_>,
+    render: impl Fn(&TilePyramidOutcome) -> serde_json::Result<String>,
+) -> Result<(), crate::CadError> {
+    let serialize = |o: &TilePyramidOutcome| {
+        render(o).map_err(|e| crate::CadError::runtime(format!("serialize tilemap.json failed: {e}")))
+    };
+    let tilemap_path = out_root.join("tilemap.json");
+    let json_text = serialize(&*outcome)?;
+    crate::cache_version::check_cancelled_typed()?;
+    write_tilemap_atomic(&tilemap_path, &json_text)?;
+    let reasons = prior.purge_superseded(out_root, next).degraded_reasons();
+    if !reasons.is_empty() {
+        outcome.degradation.extend(reasons);
+        write_tilemap_atomic(&tilemap_path, &serialize(&*outcome)?)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn generate_tiles_with_opts_and_layers_rs(
     path_str: &str,
@@ -2902,8 +2950,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         }
     };
     let tile_size = tile_size.clamp(128, 1024);
-    let min_z = min_zoom.min(22);
-    let max_z = max_zoom.max(min_z).min(22);
+    let min_z = min_zoom.min(MAX_EXPORT_ZOOM);
+    let max_z = max_zoom.max(min_z).min(MAX_EXPORT_ZOOM);
 
     let path = Path::new(path_str);
     let (doc, probe, _hit) = load_cached_doc(path)?;
@@ -3000,6 +3048,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         let out_root = Path::new(out_dir);
         crate::batch_frames::create_output_dir(crate::batch_frames::TILES_OUT_LABEL, out_dir)
             .map_err(String::from)?;
+        let prior_export = stale_purge::PriorExport::read(out_root);
         let gj_path = out_root.join("features.geojson");
         let gj_stats =
             export_ir_to_geojson(&ir, mapper.as_ref(), do_rot, cos_a, sin_a, &gj_path)?;
@@ -3029,7 +3078,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                 gj_stats.truncated_segment_features
             ));
         }
-        let outcome = TilePyramidOutcome {
+        let mut outcome = TilePyramidOutcome {
             ok: true,
             out_dir: out_dir.to_string(),
             tilemap_path: tilemap_path.to_string_lossy().into_owned(),
@@ -3066,12 +3115,17 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             truncated_segment_features: (gj_stats.truncated_segment_features > 0)
                 .then_some(gj_stats.truncated_segment_features),
         };
-        let portable = portable_tile_outcome(&outcome);
-        let json_text = serde_json::to_string_pretty(&portable)
-            .map_err(|e| format!("serialize tilemap.json failed: {e}"))?;
-        crate::cache_version::check_cancelled()?;
-        fs::write(&tilemap_path, json_text)
-            .map_err(|e| format!("write tilemap.json failed: {e}"))?;
+        let no_tiles = HashSet::new();
+        let next = stale_purge::NewExport {
+            tiles: &no_tiles,
+            tile_ext: None,
+            writes_geojson: true,
+            writes_index_html: false,
+        };
+        publish_tilemap_then_purge(out_root, &mut outcome, &prior_export, &next, |o| {
+            serde_json::to_string_pretty(&portable_tile_outcome(o))
+        })
+        .map_err(String::from)?;
         return Ok(outcome);
     }
 
@@ -3265,6 +3319,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let out_root = Path::new(out_dir);
     crate::batch_frames::create_output_dir(crate::batch_frames::TILES_OUT_LABEL, out_dir)
         .map_err(String::from)?;
+    // Read before any tile is written: it lists what the previous export owns here (#1293).
+    let prior_export = stale_purge::PriorExport::read(out_root);
 
     let mut dirs = HashSet::new();
     for job in &jobs {
@@ -3447,6 +3503,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             skipped_after_render += 1;
         }
     }
+    let kept_tiles: HashSet<(u32, u32, u32)> =
+        generated_tiles.iter().map(|&(z, x, y, _)| (z, x, y)).collect();
     let tile_count = generated_tiles.len();
     let tiles_index = build_tiles_index(&label_points, &label_rtree, &generated_tiles, fmt);
 
@@ -3469,7 +3527,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     if capped_by_max_tiles {
         tile_degraded_reasons.push(format!("tile_max_tiles_capped({MAX_TILES_HARD_CAP})"));
     }
-    let outcome = TilePyramidOutcome {
+    let mut outcome = TilePyramidOutcome {
         ok: true,
         out_dir: out_dir.to_string(),
         tilemap_path: tilemap_path.to_string_lossy().into_owned(),
@@ -3517,15 +3575,17 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         tiles_index: &'a [TileLabelEntry],
     }
 
-    let portable = portable_tile_outcome(&outcome);
-    let tilemap = TilemapFile {
-        portable: &portable,
-        tiles_index: &tiles_index,
+    let next = stale_purge::NewExport {
+        tiles: &kept_tiles,
+        tile_ext: Some(fmt),
+        writes_geojson: false,
+        writes_index_html: true,
     };
-    let json_text = serde_json::to_string_pretty(&tilemap)
-        .map_err(|e| format!("serialize tilemap.json failed: {e}"))?;
-    crate::cache_version::check_cancelled()?;
-    fs::write(&tilemap_path, json_text).map_err(|e| format!("write tilemap.json failed: {e}"))?;
+    publish_tilemap_then_purge(out_root, &mut outcome, &prior_export, &next, |o| {
+        let portable = portable_tile_outcome(o);
+        serde_json::to_string_pretty(&TilemapFile { portable: &portable, tiles_index: &tiles_index })
+    })
+    .map_err(String::from)?;
     crate::cache_version::check_cancelled()?;
     fs::write(&index_html_path, build_leaflet_html(&outcome))
         .map_err(|e| format!("write index.html failed: {e}"))?;
