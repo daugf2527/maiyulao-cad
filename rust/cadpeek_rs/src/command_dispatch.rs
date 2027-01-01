@@ -340,6 +340,9 @@ pub fn parse_xy_str(pt_str: &str) -> Result<(f64, f64), CadError> {
 // Inspect: strongly-typed request & single-source layout/directory/dst helpers
 // ---------------------------------------------------------------------------
 
+/// JPEG size target of an `inspect --preview` overview when `max_kb` is not given.
+pub const DEFAULT_INSPECT_PREVIEW_MAX_KB: usize = 98;
+
 #[derive(Debug, Clone, Copy)]
 pub struct InspectPreviewOpts<'a> {
     pub out: &'a str,
@@ -347,7 +350,6 @@ pub struct InspectPreviewOpts<'a> {
     pub ctb: Option<&'a str>,
     pub grid: bool,
     pub max_px: u32,
-    pub max_kb: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,6 +376,9 @@ pub struct InspectRequest<'a> {
     pub recursive: bool,
     pub max_files: Option<usize>,
     pub preview: Option<InspectPreviewOpts<'a>>,
+    /// Explicit JPEG size target. Only a `.jpg` preview reads it, so it lives on the request
+    /// (not the preview) to be refused when no preview is written at all.
+    pub max_kb: Option<usize>,
     pub ctx: ContextOpts<'a>,
 }
 
@@ -396,7 +401,20 @@ impl<'a> InspectRequest<'a> {
             }
             error_classify::validate_theme_typed(preview.theme)?;
         }
+        // The preview is written by `render::encode_pixmap` like a `render` raster, so the same
+        // rule applies: a `.png` preview is lossless and no preview writes no image (#1643).
+        let non_jpeg_output = match self.preview {
+            None => Some("inspect without --preview"),
+            Some(preview) if raster_out_is_png(preview.out, None) => Some(".png preview"),
+            Some(_) => None,
+        };
+        refuse_unused_max_kb(self.max_kb.is_some(), non_jpeg_output)?;
         Ok(())
+    }
+
+    /// JPEG size target the preview encoder uses: the explicit `max_kb` or the inspect default.
+    pub fn preview_max_kb(&self) -> usize {
+        self.max_kb.unwrap_or(DEFAULT_INSPECT_PREVIEW_MAX_KB)
     }
 
     /// Resolve the catalog output directory for directory mode (`out` or `<file>/.cadpeek_catalog`).
@@ -3539,6 +3557,7 @@ mod tests {
             recursive: true,
             max_files: None,
             preview: None,
+            max_kb: None,
             ctx: ContextOpts::default(),
         }
     }
@@ -3607,10 +3626,47 @@ mod tests {
             ctb: None,
             grid: false,
             max_px: 980,
-            max_kb: 98,
         });
         let err = bad_preview.validate().unwrap_err();
         assert_eq!(err.code(), CadErrorCode::InvalidArgs);
+    }
+
+    #[test]
+    fn inspect_max_kb_is_kept_only_for_a_jpeg_preview() {
+        let preview = |out| InspectPreviewOpts {
+            out,
+            theme: "color",
+            ctb: None,
+            grid: false,
+            max_px: 980,
+        };
+        // Refused: no preview at all, or a PNG preview in any extension case. `max_kb: 0` is an
+        // explicit value too, so it is refused rather than read as "unset".
+        for (p, kb) in [(None, 50), (None, 0), (Some("a.png"), 50), (Some("a.PNG"), 98), (Some("dir/a.Png"), 0)] {
+            let req = InspectRequest {
+                preview: p.map(preview),
+                max_kb: Some(kb),
+                ..sample_inspect_req()
+            };
+            let err = req.validate().expect_err("max_kb is unused");
+            assert_eq!(err.code(), CadErrorCode::InvalidArgs);
+            assert!(String::from(err).contains("max_kb only applies to JPEG"), "{p:?}");
+            // Leaving it unset keeps every one of these requests valid.
+            assert!(InspectRequest { max_kb: None, ..req }.validate().is_ok(), "{p:?}");
+        }
+        // Kept: JPEG previews (`.jpg`, `.jpeg`, no extension) read it, down to `max_kb: 0`.
+        for p in ["a.jpg", "a.JPEG", "a"] {
+            for kb in [0, 1, usize::MAX] {
+                let req = InspectRequest {
+                    preview: Some(preview(p)),
+                    max_kb: Some(kb),
+                    ..sample_inspect_req()
+                };
+                assert!(req.validate().is_ok(), "{p} {kb}");
+                assert_eq!(req.preview_max_kb(), kb);
+            }
+        }
+        assert_eq!(sample_inspect_req().preview_max_kb(), DEFAULT_INSPECT_PREVIEW_MAX_KB);
     }
 
     #[test]

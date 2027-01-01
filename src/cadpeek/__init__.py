@@ -105,12 +105,18 @@ def measure(
 def render(
     path: str | Path, out_path: str | Path, *, layout: str = "auto", auto_rotate: bool = True,
     theme: str = "color", bbox: tuple[float, float, float, float] | None = None,
-    max_px: int | None = None, max_kb: int = 98, font_path: str | None = None,
+    max_px: int | None = None, max_kb: int | None = None, font_path: str | None = None,
     ctb_path: str | None = None, coord_grid: bool = False, plot: bool = False,
     stb_layers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Render a drawing to PNG/JPG, vector PDF (``.pdf``), or vector SVG (``.svg``)."""
     suffix = Path(out_path).suffix.lower()
+    if max_kb is not None and suffix in (".pdf", ".svg"):
+        # Same rule and message as the CLI, cad.render and render_file (PNG is refused in Rust).
+        raise ValueError(
+            f"max_kb only applies to JPEG output; {suffix} output does not use it, "
+            "so omit max_kb or render a .jpg"
+        )
     if suffix == ".pdf":
         return _call_json(
             _rust_core.export_pdf_file, str(path), str(out_path), layout=layout, auto_rotate=auto_rotate,

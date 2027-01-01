@@ -118,8 +118,8 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
             ctb: None,
             grid: true,
             max_px: 980,
-            max_kb: 98,
         }),
+        max_kb: Some(98),
         ctx: ContextOpts::default(),
     };
     assert!(inspect.validate().is_ok());
@@ -134,7 +134,6 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
         ctb: None,
         grid: false,
         max_px: 980,
-        max_kb: 98,
     });
     assert!(inspect.validate().is_err());
 
@@ -543,7 +542,10 @@ fn refuses_unused_route_options() {
     let dir = tmp.path().join("sheets");
     let tiles = tmp.path().join("tiles");
     let cad = tmp.path().join("cad");
+    let prev_png = tmp.path().join("preview.PNG");
+    let prev_jpg = tmp.path().join("preview.jpg");
     let (png_s, jpg_s, dir_s) = (png.to_str().unwrap(), jpg.to_str().unwrap(), dir.to_str().unwrap());
+    let (prev_png_s, prev_jpg_s) = (prev_png.to_str().unwrap(), prev_jpg.to_str().unwrap());
     for args in [
         vec!["render", file, "-o", pdf.to_str().unwrap(), "--max-kb", "100", "--json"],
         vec!["render", file, "-o", svg.to_str().unwrap(), "--max-kb", "50", "--json"],
@@ -554,6 +556,10 @@ fn refuses_unused_route_options() {
         vec!["render", file, "-o", png_s, "--preview", "--max-kb", "50", "--json"],
         vec!["render", file, "-o", png_s, "--source", "1A.deadbeef", "--max-kb", "50", "--json"],
         vec!["render", file, "-o", dir_s, "--export-cad-dir", cad.to_str().unwrap(), "--max-kb", "50", "--json"],
+        // `inspect --preview` encodes like `render`: a PNG preview or no preview reads no max_kb.
+        vec!["inspect", file, "--preview", prev_png_s, "--max-kb", "50", "--json"],
+        vec!["inspect", file, "--preview", prev_png_s, "--layout", "all", "--max-kb", "0", "--json"],
+        vec!["inspect", file, "--max-kb", "50", "--json"],
         vec!["query", file, "--instances", "--include-points", "--json"],
         vec!["query", file, "--type", "INSERT", "--include-points", "--json"],
         vec!["query", file, "--group-by", " Block_Name ", "--include-points", "--json"],
@@ -562,9 +568,16 @@ fn refuses_unused_route_options() {
         assert_eq!(code, 2, "{args:?}: {body}");
         assert_eq!(body["error_code"], "INVALID_ARGS", "{args:?}: {body}");
     }
-    for path in [&pdf, &svg, &png, &jpg, &dir, &tiles, &cad] {
+    for path in [&pdf, &svg, &png, &jpg, &dir, &tiles, &cad, &prev_png] {
         assert!(!path.exists(), "{path:?} was written");
     }
+    let (code, body) = run_cli_json(&["inspect", file, "--preview", prev_png_s, "--json"]);
+    assert_eq!(code, 0, "{body}");
+    assert!(std::fs::read(&prev_png).unwrap().starts_with(b"\x89PNG"), "PNG preview without max_kb");
+    let (code, body) =
+        run_cli_json(&["inspect", file, "--preview", prev_jpg_s, "--max-kb", "1", "--json"]);
+    assert_eq!(code, 0, "{body}");
+    assert!(std::fs::read(&prev_jpg).unwrap().starts_with(&[0xFF, 0xD8]), "max_kb preview is JPEG");
     assert_eq!(run_cli_json(&["render", file, "-o", svg.to_str().unwrap(), "--json"]).0, 0);
     assert_eq!(run_cli_json(&["render", file, "-o", png_s, "--json"]).0, 0);
     let (code, body) = run_cli_json(&["render", file, "-o", jpg_s, "--max-kb", "1", "--json"]);

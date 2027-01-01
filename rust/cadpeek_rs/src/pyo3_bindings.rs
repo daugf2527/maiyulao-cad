@@ -227,8 +227,11 @@ fn clear_cache(py: Python<'_>) -> PyResult<()> {
     Ok(())
 }
 
+/// JPEG size target of `render_file` / `frames_file` when the caller passes no `max_kb`.
+const PY_DEFAULT_MAX_KB: usize = 98;
+
 #[pyfunction]
-#[pyo3(signature = (path, out_path, layout="auto", auto_rotate=true, theme="color", bbox=None, max_px=980, max_kb=98, font_path=None, ctb_path=None, coord_grid=false))]
+#[pyo3(signature = (path, out_path, layout="auto", auto_rotate=true, theme="color", bbox=None, max_px=980, max_kb=None, font_path=None, ctb_path=None, coord_grid=false))]
 fn render_file(
     py: Python<'_>,
     path: String,
@@ -238,11 +241,18 @@ fn render_file(
     theme: &str,
     bbox: Option<(f64, f64, f64, f64)>,
     max_px: u32,
-    max_kb: usize,
+    max_kb: Option<usize>,
     font_path: Option<String>,
     ctb_path: Option<String>,
     coord_grid: bool,
 ) -> PyResult<String> {
+    // Same rule and message as the CLI and `cad.render`: a PNG is written lossless (#1643).
+    command_dispatch::refuse_unused_max_kb(
+        max_kb.is_some(),
+        command_dispatch::raster_out_is_png(&out_path, None).then_some(".png output"),
+    )
+    .map_err(map_cad_err)?;
+    let max_kb = max_kb.unwrap_or(PY_DEFAULT_MAX_KB);
     let layout_owned = layout.to_string();
     let theme_owned = theme.to_string();
     let out = compute(py, || {
@@ -334,7 +344,7 @@ fn export_pdf_file(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", auto_rotate=true, export_dir=None, export_pdf=None, theme="color", max_px=980, max_kb=98))]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true, export_dir=None, export_pdf=None, theme="color", max_px=980, max_kb=None))]
 fn frames_file(
     py: Python<'_>,
     path: String,
@@ -344,8 +354,15 @@ fn frames_file(
     export_pdf: Option<String>,
     theme: &str,
     max_px: u32,
-    max_kb: usize,
+    max_kb: Option<usize>,
 ) -> PyResult<String> {
+    // Only `export_dir` writes per-frame JPEGs; `export_pdf` alone writes vector PDF only.
+    command_dispatch::refuse_unused_max_kb(
+        max_kb.is_some(),
+        export_dir.is_none().then_some("frames_file without export_dir"),
+    )
+    .map_err(map_cad_err)?;
+    let max_kb = max_kb.unwrap_or(PY_DEFAULT_MAX_KB);
     let layout_owned = layout.to_string();
     let theme_owned = theme.to_string();
     let out = compute(py, || {

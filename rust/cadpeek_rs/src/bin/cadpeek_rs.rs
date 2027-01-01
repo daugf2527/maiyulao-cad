@@ -349,9 +349,10 @@ struct InspectArgs {
     /// Max image edge in pixels for --preview
     #[arg(long, default_value_t = 980)]
     max_px: u32,
-    /// Target max JPEG file size in KB for --preview
-    #[arg(long, default_value_t = 98)]
-    max_kb: usize,
+    /// Target max JPEG file size in KB for a JPEG --preview (default 98); refused for a .png
+    /// preview or without --preview
+    #[arg(long)]
+    max_kb: Option<usize>,
     /// Optional comma-separated top-level inspect fields (e.g. title_block,grid_tables,frames,bbox)
     #[arg(long)]
     fields: Option<String>,
@@ -2321,14 +2322,15 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                     ctb: ctb.as_deref(),
                     grid,
                     max_px,
-                    max_kb,
                 }),
+                max_kb,
                 ctx: ContextOpts {
                     context: context.as_deref(),
                     save_context,
                 },
             };
             inspect_req.validate()?;
+            let preview_max_kb = inspect_req.preview_max_kb();
             let (source_file, pack) =
                 rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             match inspect_req.target_kind() {
@@ -2384,7 +2386,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             &theme,
                             None,
                             max_px,
-                            max_kb,
+                            preview_max_kb,
                             None,
                             ctb.as_deref(),
                             grid,
@@ -2428,7 +2430,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         &theme,
                         None,
                         max_px,
-                        max_kb,
+                        preview_max_kb,
                         None,
                         ctb.as_deref(),
                         grid,
