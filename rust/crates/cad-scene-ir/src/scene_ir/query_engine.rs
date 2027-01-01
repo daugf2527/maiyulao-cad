@@ -606,7 +606,7 @@ pub fn query_layouts_paged_typed(
             bbox,
             ..opts.filter
         };
-        let page = QueryPage::load_with_opts(
+        let page = QueryPage::load_exact_with_opts(
             path,
             layout,
             opts.auto_rotate,
