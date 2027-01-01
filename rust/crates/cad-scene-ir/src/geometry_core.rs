@@ -839,7 +839,7 @@ pub fn checked_mtext_value_corners_2d(
         Some(decode_ctx.legacy_encoding),
         mappers,
         |piece, eff_font| {
-            crate::decode_ctx::decode_cad_text_with_registry(
+            crate::decode_ctx::decode_mtext_span_with_registry(
                 piece,
                 eff_font,
                 &decode_ctx.code_page_name,
