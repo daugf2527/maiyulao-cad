@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use flate2::{Decompress, FlushDecompress, Status};
+use hayro_interpret::hayro_syntax::content::UntypedIter;
 use hayro_interpret::hayro_syntax::object::{Array, Stream};
 use hayro_interpret::hayro_syntax::page::Page;
 use hayro_interpret::hayro_syntax::{Filter, Pdf};
@@ -141,28 +142,6 @@ fn open_pdf_bounded_inner(
     Ok((pdf, pdf_version, len, reservation))
 }
 
-#[inline]
-fn is_pdf_delim_or_ws(b: u8) -> bool {
-    matches!(
-        b,
-        0 | b'\t'
-            | b'\n'
-            | 0x0C
-            | b'\r'
-            | b' '
-            | b'('
-            | b')'
-            | b'<'
-            | b'>'
-            | b'['
-            | b']'
-            | b'{'
-            | b'}'
-            | b'/'
-            | b'%'
-    )
-}
-
 /// Admit a page's decoded content against the process working-set budget, then guard against
 /// `hayro-interpret` `Context::save_state()` unbounded `q` stack growth (`LaurenzV/hayro#1392`),
 /// which can abort via allocator OOM outside `catch_unwind`.
@@ -248,72 +227,24 @@ fn inflated_len_capped(raw: &[u8], cap: usize) -> Option<usize> {
     })
 }
 
-/// Scan raw PDF content-stream operator tokens outside comments, literal strings, hex strings,
-/// and inline-image payloads? Inline images (`BI ... ID ... EI`) can contain arbitrary bytes;
-/// bail safely on `q` depth threshold only outside strings/comments/names.
+/// Check PDF graphics-state (`q`/`Q`) nesting depth using `hayro-syntax`'s own iterative
+/// [`UntypedIter`], so tokenizing matches `hayro-interpret` exactly (including strings, hex
+/// strings, comments, names, and `BI ... ID ... EI` inline images) with no shadow lexer.
 pub(crate) fn scan_content_stream_q_depth(stream: &[u8]) -> Result<(), CadError> {
-    let mut i = 0usize;
     let mut depth = 0usize;
-    let len = stream.len();
-    while i < len {
-        let b = stream[i];
-        match b {
-            b'%' => {
-                while i < len && stream[i] != b'\n' && stream[i] != b'\r' {
-                    i += 1;
+    let mut iter = UntypedIter::new(stream);
+    while let Some(inst) = iter.next() {
+        match &**inst.operator {
+            b"q" => {
+                depth += 1;
+                if depth > MAX_PDF_Q_STACK_DEPTH {
+                    return Err(CadError::resource_limit(format!(
+                        "PDF graphics state stack depth exceeded {MAX_PDF_Q_STACK_DEPTH} (hayro#1392 guard)"
+                    )));
                 }
             }
-            b'(' => {
-                let mut paren = 1usize;
-                i += 1;
-                while i < len && paren > 0 {
-                    match stream[i] {
-                        b'\\' => i = (i + 2).min(len),
-                        b'(' => {
-                            paren += 1;
-                            i += 1;
-                        }
-                        b')' => {
-                            paren -= 1;
-                            i += 1;
-                        }
-                        _ => i += 1,
-                    }
-                }
-            }
-            b'<' if stream.get(i + 1) == Some(&b'<') => i += 2,
-            b'<' => {
-                i += 1;
-                while i < len && stream[i] != b'>' {
-                    i += 1;
-                }
-                i = (i + 1).min(len);
-            }
-            b'/' => {
-                i += 1;
-                while i < len && !is_pdf_delim_or_ws(stream[i]) {
-                    i += 1;
-                }
-            }
-            b if is_pdf_delim_or_ws(b) => i += 1,
-            _ => {
-                let start = i;
-                while i < len && !is_pdf_delim_or_ws(stream[i]) {
-                    i += 1;
-                }
-                match &stream[start..i] {
-                    b"q" => {
-                        depth += 1;
-                        if depth > MAX_PDF_Q_STACK_DEPTH {
-                            return Err(CadError::resource_limit(format!(
-                                "PDF graphics state stack depth exceeded {MAX_PDF_Q_STACK_DEPTH} (hayro#1392 guard)"
-                            )));
-                        }
-                    }
-                    b"Q" => depth = depth.saturating_sub(1),
-                    _ => {}
-                }
-            }
+            b"Q" => depth = depth.saturating_sub(1),
+            _ => {}
         }
     }
     Ok(())
@@ -731,6 +662,12 @@ mod tests {
             "q ".repeat(600)
         );
         scan_content_stream_q_depth(benign.as_bytes()).expect("benign q text must pass");
+
+        // Inline image payload full of `q ` bytes (`0x71 0x20`) must not trip the q-stack guard.
+        let mut inline_img = b"q BI /W 600 /H 2 /CS /G /BPC 8 ID ".to_vec();
+        inline_img.extend_from_slice(b"q ".repeat(600).as_slice());
+        inline_img.extend_from_slice(b" EI Q\n");
+        scan_content_stream_q_depth(&inline_img).expect("inline image payload bytes must pass");
     }
 
     #[test]

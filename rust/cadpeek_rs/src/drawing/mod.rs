@@ -56,9 +56,9 @@ use std::{io::Read, path::Path};
 pub use suggestions::suggest_links;
 pub use lineage::area::{export_net_drawing, replay_areas, pdf::export_evidence_pdf};
 pub use dependencies::dependencies;
-pub(crate) use curves::accepts_hatch_boundary;
+pub(crate) use curves::{accepts_hatch_boundary, check_hatch_boundary};
 pub(crate) use entities::accepts_table_grid;
-pub(crate) use properties::accepts_hatch_style;
+pub(crate) use properties::{accepts_hatch_style, check_lineweight, check_text};
 pub(crate) use parameters::APP as PARAM_APP;
 pub use transaction::{create_blank_web_drawing, edit, edit_and_warm_cache_typed};
 

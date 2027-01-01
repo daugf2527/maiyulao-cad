@@ -114,18 +114,35 @@ pub(super) fn has_scale_tag(s: &str) -> bool {
     })
 }
 
+/// ASCII `scale` label immediately preceding a ratio (ignoring trailing whitespace and
+/// optional `:` / `：` / `-`), e.g. `SCALE 1:100 SCALE 20:10` or `SCALE:20:10`.
+/// Substrings inside words (`GRAYSCALE 20:1`) and non-adjacent labels (`SCALE 1:50 @ A1 12:30`)
+/// return `false`. The CJK label lives with the caller's lexicon.
+pub(super) fn ends_with_scale_tag(before: &str) -> bool {
+    let head = before.trim_end().trim_end_matches([':', '\u{ff1a}', '-']).trim_end();
+    let Some((start, _)) = head.char_indices().rev().nth(4) else {
+        return false;
+    };
+    !head[..start].chars().next_back().is_some_and(is_word)
+        && keyword_end(head, start, "scale") == Some(head.len())
+}
+
 const COLONS: [char; 2] = [':', '\u{ff1a}'];
 const SLASHES: [char; 2] = ['/', '\u{ff0f}'];
 
-/// One `a:b` candidate: the integer digit runs on both sides of a colon, with a
-/// thousands-grouped denominator joined (`1:1,000`, `1:2.500`, `1:1\u{202f}000`). `fragment` marks
-/// a candidate that must not vote on its own: a side longer than five digits, a decimal
-/// (`2.5:1`, `1:100.5`, `1:1,5`), a fraction (`1/2:1`, `1:2/3`), a signed number (`-1:50`,
-/// but not the hyphenated label `DETAIL A-1:50`), one component of a chained ratio
-/// (`20:1:50`), a side written in full-width digits (`１:１００`), or a denominator an ordinary
-/// space leaves ambiguous (`1:1 250` reads as `1:1` and as `1:1250`). `sheet` is the ISO A size
-/// the ratio is printed for (`1:100 @ A1`). Adjacent labels never share a separator.
+/// One `a:b` candidate: the integer digit runs on both sides of a colon, with ISO 80000-1
+/// non-breaking/thin space thousands groups joined (`1:1\u{202f}000`, `1:1\u{a0}000`,
+/// `1:1\u{2009}000`). `.` and `,` are never folded as thousands separators because ISO 80000-1
+/// reserves both as decimal markers across locales (`1:2.500` and `1:1,000` are ambiguous).
+/// `fragment` marks a candidate that must not vote on its own: a side longer than five digits,
+/// a decimal or locale-ambiguous separator (`2.5:1`, `1,2:1`, `1:100.5`, `1:2.500`, `1:1,000`),
+/// a fraction (`1/2:1`, `1:2/3`), a signed number (`-1:50`, but not the hyphenated label
+/// `DETAIL A-1:50`), one component of a chained ratio (`20:1:50`), a side written in full-width
+/// digits (`１:１００`), or a denominator an ordinary space leaves ambiguous (`1:1 250` reads as
+/// `1:1` and as `1:1250`). `sheet` is the ISO A size the ratio is printed for (`1:100 @ A1`).
+/// `before` is the slice preceding the numerator for direct-tag checks.
 pub(super) struct PrintedRatio<'a> {
+    pub before: &'a str,
     pub left: &'a str,
     pub right: Cow<'a, str>,
     pub fragment: bool,
@@ -166,24 +183,29 @@ pub(super) fn printed_ratios(s: &str) -> impl Iterator<Item = PrintedRatio<'_>> 
             || numerator.len() > 5
             || denominator.len() > 5
             || chained
-            || before.ends_with('.')
+            || decimal_or_grouped_numerator(before)
             || signed(before)
             || fraction_numerator(before)
             || after.starts_with(SLASHES)
-            || after.strip_prefix(['.', ',']).is_some_and(|suffix| suffix.starts_with(is_digit))
-            // A joined group runs into a full-width digit (`1:1,000０`).
+            || decimal_or_grouped_tail(after)
+            // A joined group runs into a full-width digit (`1:1\u{a0}000０`).
             || after.starts_with(is_digit);
-        Some(PrintedRatio { left: numerator, right: denominator, fragment, sheet: iso_sheet(after) })
+        Some(PrintedRatio {
+            before,
+            left: numerator,
+            right: denominator,
+            fragment,
+            sheet: iso_sheet(after),
+        })
     })
 }
 
-/// `1,000`, `1.000`, `1\u{a0}000`, `1\u{202f}000`, `1\u{2009}000`: a one-to-three-digit lead and
-/// groups of exactly three digits, one separator kind throughout. Returns the joined digits and
-/// the text after the last group. Three digits that start the next ratio (`1:5 100:1`) are not a
-/// group. An ordinary space is no group separator: it also ends a ratio before the next number,
-/// so [`spaced_group`] marks `1:1 250` ambiguous instead of reading it either way.
+/// ISO 80000-1:2022 §7.2.1 thousands groups using thin / non-breaking spaces only:
+/// `1\u{a0}000`, `1\u{202f}000`, `1\u{2009}000`. `.` and `,` are both decimal signs under
+/// §7.2.2 and must abstain instead of folding. Three digits starting the next ratio (`1:5 100:1`)
+/// are not a group, and ordinary ASCII spaces are handled by [`spaced_group`].
 fn thousands_groups<'a>(lead: &str, after: &'a str) -> Option<(String, &'a str)> {
-    const SEPARATORS: [char; 5] = [',', '.', '\u{a0}', '\u{2009}', '\u{202f}'];
+    const SEPARATORS: [char; 3] = ['\u{a0}', '\u{2009}', '\u{202f}'];
     if lead.len() > 3 || lead.starts_with('0') {
         return None;
     }
@@ -206,6 +228,30 @@ fn thousands_groups<'a>(lead: &str, after: &'a str) -> Option<(String, &'a str)>
         rest = next;
     }
     sep.map(|_| (joined, rest))
+}
+
+/// Reject decimal or locale-grouped denominators (`1:100.5`, `1:2.500`, `1:1,000`, `1:1,5`),
+/// while allowing a compact comma-separated list of ratios (`1:50,1:50`).
+fn decimal_or_grouped_tail(after: &str) -> bool {
+    let Some(suffix) = after.strip_prefix(['.', ',']) else {
+        return false;
+    };
+    let next_digits = suffix.trim_start_matches(is_digit);
+    next_digits.len() < suffix.len() && !next_digits.trim_start().starts_with(COLONS)
+}
+
+/// Reject decimal or locale-grouped numerators (`1,2:1`, `1.2:1`, `1,000:1`, `.5:1`, `,5:1`)
+/// without discarding list separators after a prior ratio (`1:50,1:50`) or abbreviations/labels
+/// (`No.1:50`, `SCALE,1:50`).
+fn decimal_or_grouped_numerator(before: &str) -> bool {
+    let Some(head) = before.strip_suffix(['.', ',']) else {
+        return false;
+    };
+    let prev_digits = head.trim_end_matches(is_digit);
+    if prev_digits.len() < head.len() {
+        return !prev_digits.trim_end().ends_with(COLONS);
+    }
+    !head.chars().next_back().is_some_and(char::is_alphabetic)
 }
 
 /// `1:1 000`, `1:1 250`, `1:50 100`: after a one-to-three-digit denominator, whitespace and then

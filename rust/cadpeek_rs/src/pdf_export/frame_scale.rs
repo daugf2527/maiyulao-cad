@@ -1,5 +1,5 @@
 //! A printed 1:N describes the original sheet, before fitting a crop to PDF.
-use super::{PdfViewport, PreparedLayout, RichPrimitive, RichSceneIR};
+use super::{ModelUnits, PdfViewport, PreparedLayout, RichPrimitive, RichSceneIR};
 use crate::frame_viewports::FrameView;
 use crate::scale_consensus::{resolve_pdf_paper_scale_on_sheet, PdfScaleText};
 use acadrust::CadDocument;
@@ -24,6 +24,7 @@ pub(super) enum FrameScale {
 
 pub(super) fn resolve(
     doc: &CadDocument,
+    model_units: &ModelUnits<'_>,
     layout: &PreparedLayout<'_>,
     page: PdfViewport,
     frame: [f64; 4],
@@ -52,10 +53,10 @@ pub(super) fn resolve(
         .iter()
         .any(|&(_, r)| cad_kernel::round_sig12(r) != cad_kernel::round_sig12(ratio))
     {
-        return mixed_measures(doc, page, views);
+        return mixed_measures(model_units.mm(), page, views);
     }
-    let mm_per_unit = crate::scene_ir::resolve_drawing_units(doc)
-        .to_mm
+    let mm_per_unit = model_units
+        .mm()
         .or_else(|| unitless_witness(doc, layout, page, frame, ir, ratio));
     let Some(mm) = mm_per_unit else {
         return FrameScale::Ambiguous;
@@ -70,8 +71,8 @@ pub(super) fn resolve(
 
 /// Preserve independent ISO /Measure dictionaries without assigning a
 /// page-wide scale. A title-block label cannot supply units for several views.
-fn mixed_measures(doc: &CadDocument, page: PdfViewport, views: Vec<([f64; 4], f64)>) -> FrameScale {
-    let Some(mm) = crate::scene_ir::resolve_drawing_units(doc).to_mm else {
+fn mixed_measures(model_mm: Option<f64>, page: PdfViewport, views: Vec<([f64; 4], f64)>) -> FrameScale {
+    let Some(mm) = model_mm else {
         return FrameScale::Ambiguous;
     };
     // PDF /BBox is expressed in default user space, origin at the lower left.

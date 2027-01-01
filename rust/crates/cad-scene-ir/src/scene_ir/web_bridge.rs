@@ -37,7 +37,15 @@ const SNAP_OBJECT_RECORD_BYTES: usize = 8;
 
 /// Serializable dimension style entry aligned with Web UI `DimStyle`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct WebDimStyleInfo { pub name: String, pub height: f64, pub decimals: i16, pub comma: bool }
+pub struct WebDimStyleInfo {
+    pub name: String,
+    pub height: f64,
+    pub decimals: i16,
+    pub comma: bool,
+    /// `DIMTIH`: the text stays level instead of turning with its line. Left out when off, as `isLevel?: true` on the page.
+    #[serde(rename = "isLevel", skip_serializing_if = "std::ops::Not::not")]
+    pub is_level: bool,
+}
 
 /// Editable non-constant block attribute field aligned with Web UI `BlockText`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -418,6 +426,7 @@ fn collect_dim_styles(doc: &CadDocument) -> Vec<WebDimStyleInfo> {
         let height = ds.dimtxt * scale;
         (!ds.name.is_empty() && height.is_finite() && height > 0.0).then(|| WebDimStyleInfo {
             name: ds.name.clone(), height, decimals: ds.dimdec.clamp(0, 8), comma: ds.dimdsep == i16::from(b','),
+            is_level: ds.dimtih,
         })
     }).collect()
 }
@@ -1001,9 +1010,9 @@ mod tests {
         (doc.version, doc.header.lineweight_display, doc.header.current_dimstyle_name) = (DxfVersion::AC1032, true, "Plan 100".to_owned());
         let _ = doc.line_types.add(LineType::new("HIDDEN"));
         let mut ds = DimStyle::new("Plan 100");
-        (ds.dimtxt, ds.dimscale, ds.dimdec, ds.dimdsep) = (3.5, -100.0, 30, i16::from(b','));
+        (ds.dimtxt, ds.dimscale, ds.dimdec, ds.dimdsep, ds.dimtih) = (3.5, -100.0, 30, i16::from(b','), true);
         let mut ds_zero = DimStyle::new("Annotative");
-        (ds_zero.dimtxt, ds_zero.dimscale, ds_zero.dimdec) = (2.5, 0.0, -2);
+        (ds_zero.dimtxt, ds_zero.dimscale, ds_zero.dimdec, ds_zero.dimtih) = (2.5, 0.0, -2, false);
         let mut ds_bad = DimStyle::new("ZeroHeight");
         ds_bad.dimtxt = 0.0;
         for s in [ds, ds_zero, ds_bad] { let _ = doc.dim_styles.add(s); }
@@ -1046,9 +1055,12 @@ mod tests {
         assert!(props.show_weights && props.inch_patterns && props.line_types.iter().any(|l| l == "HIDDEN") && props.dim_style == "Plan 100");
         assert_eq!(serde_json::to_value(&props).unwrap()["inchPatterns"], serde_json::json!(true));
         let plan = props.dim_styles.iter().find(|d| d.name == "Plan 100").unwrap();
-        assert_eq!((plan.height, plan.decimals, plan.comma), (350.0, 8, true));
+        assert_eq!((plan.height, plan.decimals, plan.comma, plan.is_level), (350.0, 8, true, true));
         let anno = props.dim_styles.iter().find(|d| d.name == "Annotative").unwrap();
-        assert_eq!((anno.height, anno.decimals), (2.5, 0));
+        assert_eq!((anno.height, anno.decimals, anno.is_level), (2.5, 0, false));
+        // DIMTIH reaches the page as `isLevel`, as the Node host sends it, and only when it is on.
+        assert_eq!(serde_json::to_value(plan).unwrap()["isLevel"], serde_json::json!(true));
+        assert!(serde_json::to_value(anno).unwrap().get("isLevel").is_none());
         assert!(!props.dim_styles.iter().any(|d| d.name == "ZeroHeight") && props.own.len() == 5);
         assert_eq!(props.own[&format!("{:X}", h_ln.value())], WebOwnProperties { color: Some(WebOwnColor::Rgb("#0000ff".to_owned())), line_type: Some("HIDDEN".to_owned()), weight: Some(50), ..Default::default() });
         assert_eq!(props.own[&format!("{:X}", h_txt.value())].text.as_deref(), Some("Dia \u{00D8} 12"));

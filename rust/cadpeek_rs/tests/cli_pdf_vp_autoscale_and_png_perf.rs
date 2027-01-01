@@ -151,8 +151,15 @@ fn printed_scale_conflicts_block_dimension_calibration_and_sheet_alternatives_fo
         (A1, "SCALE 1:100 @A1/1:200 @A3", Some(100.0), "printed_scale"),
         // Printed on neither listed sheet, the text abstains and the dimensions decide.
         (A4, "SCALE 1:100 @ A1 / 1:200 @ A3", Some(100.0), "dimension_consensus"),
-        // Thousands groups read as one denominator, never as 1:1.
-        (A4, "SCALE 1:1,000", Some(1000.0), "printed_scale"),
+        // Locale-ambiguous `.` / `,` separators abstain instead of guessing 1000x or dropping prefix digits.
+        (A4, "SCALE 1:1,000", Some(100.0), "dimension_consensus"),
+        (A4, "SCALE 1:2.500", Some(100.0), "dimension_consensus"),
+        (A4, "SCALE 1,2:1", Some(100.0), "dimension_consensus"),
+        // Non-unit ratio directly tagged by SCALE conflicts with an existing vote.
+        (A4, "SCALE 1:100 SCALE 20:10", None, "multi_scale_pdf_uncalibrated"),
+        // A single sheet-bound ratio abstains on a non-matching sheet so dimensions decide.
+        (A3, "SCALE 1:100 @ A1", Some(100.0), "dimension_consensus"),
+        (A1, "SCALE 1:100 @ A1", Some(100.0), "printed_scale"),
         // An ordinary space leaves `1:1` and `1:1000` both open: the text abstains, never reads
         // either, and the dimensions decide as on an unlisted sheet.
         (A4, "SCALE 1:1 000", Some(100.0), "dimension_consensus"),
@@ -295,8 +302,8 @@ fn title_block_iso_wide_polylines_shadings_and_tiling_patterns_roundtrip_cleanly
 
             let tb = null;
             if ({has_tb}) {{
-                const m0 = cad.measure("tb.dwg", {{ loops: true, scale: 1.0, to_m: 0.001 }});
-                const l0 = cad.measure("tb.dwg", {{ length: true, scale: 1.0, to_m: 0.001 }});
+                const m0 = cad.measure("tb.dwg", {{ loops: true, unit: "mm" }});
+                const l0 = cad.measure("tb.dwg", {{ length: true, unit: "mm" }});
                 cad.render("tb.dwg", "tb.pdf");
                 const impTb = cad.importPdf("tb.pdf", "tb_back.dwg", {{ scale: 2.1334348046676813 }});
                 // Also verify automatic /VP import without passing scale!
