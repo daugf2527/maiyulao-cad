@@ -487,7 +487,7 @@ struct FlowTracker {
     entity_emits_by_stage: BTreeMap<String, u64>,
     suppressed_entities_by_stage: BTreeMap<String, u64>,
     entity_limit: Option<u64>,
-    ok: bool,
+    ok: Option<bool>,
     outcome_note: Option<String>,
 }
 
@@ -516,14 +516,14 @@ impl Default for FlowTracker {
             entity_emits_by_stage: BTreeMap::new(),
             suppressed_entities_by_stage: BTreeMap::new(),
             entity_limit: configured_entity_limit(),
-            ok: true,
+            ok: Some(true),
             outcome_note: None,
         }
     }
 }
 
 struct FlowSnapshot {
-    ok: bool,
+    ok: Option<bool>,
     outcome_note: Option<String>,
     steps_total: u64,
     steps_omitted: u64,
@@ -606,7 +606,15 @@ impl FlowTracker {
     }
 
     fn mark_outcome(&mut self, ok: bool, note: &str) {
-        self.ok = ok;
+        self.ok = Some(ok);
+        let trimmed = note.trim();
+        if !trimmed.is_empty() {
+            self.outcome_note = Some(truncate_chars(&sanitize_single_line(trimmed), 64));
+        }
+    }
+
+    fn mark_outcome_unset(&mut self, note: &str) {
+        self.ok = None;
         let trimmed = note.trim();
         if !trimmed.is_empty() {
             self.outcome_note = Some(truncate_chars(&sanitize_single_line(trimmed), 64));
@@ -675,6 +683,20 @@ pub fn mark_outcome(ok: bool, note: &str) {
         if let Some(flow_mtx) = flow_for_stats(&stats) {
             let mut flow = flow_mtx.lock().unwrap_or_else(|e| e.into_inner());
             flow.mark_outcome(ok, note);
+        }
+    }
+}
+
+/// Mark an active span outcome as OpenTelemetry `Unset` (`ok: null`) with an optional note,
+/// e.g. for HTTP 4xx client errors that are neither server success nor server failure.
+pub fn mark_outcome_unset(note: &str) {
+    if ACTIVE_FLOW_SCOPES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if let Some(stats) = identity_stats_scope() {
+        if let Some(flow_mtx) = flow_for_stats(&stats) {
+            let mut flow = flow_mtx.lock().unwrap_or_else(|e| e.into_inner());
+            flow.mark_outcome_unset(note);
         }
     }
 }
@@ -780,7 +802,11 @@ impl Drop for IdentityTrace {
         let mut traj = Map::new();
         traj.insert("verb".into(), Value::String(self.verb.clone()));
         traj.insert("transport".into(), Value::String(self.transport.to_owned()));
-        traj.insert("ok".into(), Value::Bool(snap.ok));
+        let ok_value = match snap.ok {
+            Some(v) => Value::Bool(v),
+            None => Value::Null,
+        };
+        traj.insert("ok".into(), ok_value);
         let code = snap
             .outcome_note
             .as_deref()
@@ -811,10 +837,15 @@ impl Drop for IdentityTrace {
         traj.insert("steps".into(), serde_json::json!(snap.steps));
         emit("flow.trajectory", Value::Object(traj));
         let mut end_data = Map::new();
-        end_data.insert(
-            "ok".into(),
-            Value::Bool(snap.ok && !std::thread::panicking()),
-        );
+        let end_ok = if std::thread::panicking() {
+            Value::Bool(false)
+        } else {
+            match snap.ok {
+                Some(v) => Value::Bool(v),
+                None => Value::Null,
+            }
+        };
+        end_data.insert("ok".into(), end_ok);
         end_data.insert("total_us".into(), serde_json::json!(total_us));
         end_data.insert("error_code".into(), serde_json::json!(code));
         // Always present, so a reader never mistakes an absent field for a complete record.
@@ -997,7 +1028,7 @@ mod tests {
         }
         tracker.mark_outcome(false, "RUNTIME_ERROR");
         let snap = tracker.snapshot();
-        assert!(!snap.ok);
+        assert_eq!(snap.ok, Some(false));
         assert_eq!(snap.suppressed_events, 46);
         assert!(snap.steps.len() <= MAX_FLOW_HEAD_STEPS + MAX_FLOW_TAIL_STEPS + 1);
         assert!(snap

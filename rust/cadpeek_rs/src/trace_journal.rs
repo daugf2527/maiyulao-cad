@@ -195,7 +195,7 @@ impl Replay {
                 ()
             }
             "trace.step" if d["stage"].is_string() => (),
-            "trace.end" if d["ok"].is_boolean() => {
+            "trace.end" if d["ok"].is_boolean() || d["ok"].is_null() => {
                 request.outcome = d["ok"].as_bool();
                 if let Some(stages) = d["trace_entity_suppressed_by_stage"].as_object() {
                     for (stage, count) in stages {

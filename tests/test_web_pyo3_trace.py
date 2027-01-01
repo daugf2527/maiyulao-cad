@@ -118,11 +118,11 @@ def test_live_web_requests_have_independent_scopes(tmp_path):
         # Replay while the server is alive. No server-lifetime CLI trace may remain open.
         verbs, _ = check_replay(trace, "web")
         assert verbs == ["startup", "session", "inspect", "inspect", "measure", "rooms", "unknown", "ask"]
-        # OpenTelemetry server spans: a 4xx stays ok with the body's code, a 5xx fails with it.
+        # OpenTelemetry server spans: a 4xx is Unset (ok=None) with the body's code, a 5xx fails with it.
         assert outcomes(trace) == [
             ("startup", True, None), ("session", True, None), ("inspect", True, None),
             ("inspect", True, None), ("measure", True, None), ("rooms", True, None),
-            ("unknown", True, "NOT_FOUND"), ("ask", False, "ASSISTANT_UNAVAILABLE"),
+            ("unknown", None, "NOT_FOUND"), ("ask", False, "ASSISTANT_UNAVAILABLE"),
         ]
         text = trace.read_text(encoding="utf-8")
         assert not any(secret in text for secret in (banner["token"], "private-route", "private-input"))
@@ -157,9 +157,11 @@ def test_concurrent_web_requests_replay_independently(tmp_path):
         assert Counter(outcomes(trace)) == Counter(
             {("startup", True, None): 1, ("session", True, None): 1, ("inspect", True, None): 6,
              ("measure", True, None): 6, ("rooms", True, None): 6,
-             ("unknown", True, "NOT_FOUND"): 6, ("ask", False, "ASSISTANT_UNAVAILABLE"): 6}
+             ("unknown", None, "NOT_FOUND"): 6, ("ask", False, "ASSISTANT_UNAVAILABLE"): 6}
         )
-        assert sum(success) == len(success) - 6
+        assert sum(s is True for s in success) == len(success) - 12
+        assert sum(s is False for s in success) == 6
+        assert sum(s is None for s in success) == 6
 
 
 def failed_startup(tmp_path, trace, args):

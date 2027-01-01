@@ -263,17 +263,31 @@ fn serve_connection(
             app,
             limits,
         };
-        let resp = process_single_request(&mut ctx, &head);
+        let (req_path, _) = head.path_and_query();
+        let req_is_api = is_api_path(req_path);
+        // Keep the span open through `write_http_response` so disconnects and write failures
+        // are captured as failed server outcomes.
+        let trace = if req_is_api && cad_runtime::cad_trace::is_enabled() {
+            cad_runtime::cad_trace::IdentityTrace::begin("web", routes::trace_verb(req_path))
+        } else {
+            None
+        };
+        let resp = process_single_request(&mut ctx, &head, trace.is_some());
         let close = resp.close_connection || head.wants_close() || shutdown_flag.load(Ordering::Acquire);
         let final_resp = HttpResponse {
             close_connection: close,
             ..resp
         };
         if write_http_response(ctx.stream, &final_resp).is_err() {
+            if trace.is_some() {
+                cad_runtime::cad_trace::mark_outcome(false, "HTTP_WRITE_ERROR");
+            }
             let fallback = WebError::internal("Failed writing response headers.");
             drop(write_http_response(ctx.stream, &HttpResponse::error(&fallback, true)));
+            drop(trace);
             break;
         }
+        drop(trace);
         if close {
             break;
         }
@@ -282,7 +296,11 @@ fn serve_connection(
     drop(stream.shutdown(Shutdown::Both));
 }
 
-fn process_single_request(ctx: &mut ConnCtx<'_>, head: &ParsedHead) -> HttpResponse {
+fn process_single_request(
+    ctx: &mut ConnCtx<'_>,
+    head: &ParsedHead,
+    traced: bool,
+) -> HttpResponse {
     let (path, _) = head.path_and_query();
     let is_api = is_api_path(path);
     let caller = CallerMeta {
@@ -305,18 +323,17 @@ fn process_single_request(ctx: &mut ConnCtx<'_>, head: &ParsedHead) -> HttpRespo
         );
     }
 
-    let trace = if is_api && cad_runtime::cad_trace::is_enabled() {
-        cad_runtime::cad_trace::IdentityTrace::begin("web", routes::trace_verb(path))
-    } else {
-        None
-    };
     let response = dispatch_authorized(ctx, head, is_api);
-    if trace.is_some() && response.status >= 400 {
-        // OpenTelemetry HTTP server spans: a 5xx is the server's failure; a 4xx is the client's,
-        // so the span stays ok and keeps the code only as the reply note.
+    if traced && response.status >= 400 {
+        // OpenTelemetry HTTP server spans: 5xx is Error (`ok=false`), while 4xx is Unset
+        // (`ok=null`) and keeps the stable error code as the outcome note.
         let code = response_error_code(&response);
         let code = code.as_deref().unwrap_or("HTTP_ERROR");
-        cad_runtime::cad_trace::mark_outcome(response.status < 500, code);
+        if response.status >= 500 {
+            cad_runtime::cad_trace::mark_outcome(false, code);
+        } else {
+            cad_runtime::cad_trace::mark_outcome_unset(code);
+        }
     }
     response
 }
