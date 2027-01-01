@@ -4,7 +4,9 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
-- `fillet`/`chamfer` 支持 LINE 与开放 LWPOLYLINE 的端段（#488）：结果为一条多段线，保留多段线句柄并删除 LINE；圆角写为 bulge，倒角写为直线段；仅图层不同时可用 `layer` 指定结果图层。`fillet` 另支持 LINE 与 ARC、ARC 与 ARC：两个源对象保留句柄，并新增原生相切 ARC；有多个解时用 `picks` 选择，无法唯一确定时报错。`compiler.d.ts` 补齐单条多段线写法及 `all`、`layer` 选项。
+### 新增
+
+- **`fillet`/`chamfer` 支持多段线端段与圆弧 (`#488`)**: 支持 LINE 与开放 LWPOLYLINE 的端段，结果为一条多段线，保留多段线句柄并删除 LINE；圆角写为 bulge，倒角写为直线段；仅图层不同时可用 `layer` 指定结果图层。`fillet` 另支持 LINE 与 ARC、ARC 与 ARC：两个源对象保留句柄，并新增原生相切 ARC；有多个解时用 `picks` 选择，无法唯一确定时报错。两个对象之间的圆角/倒角也接受法向为 (0,0,-1) 的 LINE、ARC 与 LWPOLYLINE（`-Z` 拉伸），结果写回源对象所在一侧的坐标。含 ARC 的圆角与 LINE 并入多段线时，`layer` 拒绝锁定图层；含 ARC 的尖角（`radius` 为 0）不新增对象，给出 `layer` 会报错。两条 LINE 之间的连接线保持原有行为：`layer` 可为锁定图层，尖角时忽略 `layer`。`compiler.d.ts` 补齐单条多段线写法及 `all`、`layer` 选项。
 
 ### 修复
 

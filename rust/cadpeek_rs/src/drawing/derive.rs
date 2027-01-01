@@ -448,7 +448,11 @@ fn dispatch_corner(
                 CornerPair::Merge(poly) => {
                     let h = line_poly::merge(doc, batch, ids, poly, &opts)?;
                     let gone = ids[1 - poly];
-                    // As in a join, both sources end here and the polyline goes on with its handle.
+                    // Recorded as a join on purpose, not as `Fillet`/`Chamfer`: those events keep both
+                    // sources alive and name a new connector as their output (`Event::retires` is
+                    // false for them). Here the LINE ends, and the polyline goes on with its own handle,
+                    // which is exactly a join whose output is its first input; a `Fillet` event would
+                    // leave the removed LINE live in the lineage index.
                     batch.record_lineage(Op::Join, &[h, gone], &[h]);
                     result["handle_hex"] = json!(hex(h));
                     result["removed_handles"] = json!([hex(gone)]);
