@@ -40,9 +40,13 @@ EvalFn = Callable[[Path, str], tuple[int, Any, str]]
 STRUCTURE_LAYOUT = "Model"
 STRUCTURE_PAGE = 1
 QUERY_PAGE_ROWS = 1000
-# Reserved layers AutoCAD keeps dimensional constraints on. Same predicate as
-# `cad-scene-ir::explode::is_blockless_dimension`, so both sides classify a row the same way.
-CONSTRAINT_LAYER_PREFIXES = ("*adsk_constraints", "*layernamefordynamicconstraint")
+# Reserved layers AutoCAD keeps dimensional constraints on. Mirrors
+# `cad-scene-ir::explode::is_constraint_dimension_layer` (the predicate behind
+# `is_constraint_dimension` / `is_blockless_dimension`), so both sides classify a row the same
+# way: a base name in any ASCII case, optionally followed by a numbered-variant suffix
+# (empty, ASCII digits, or `_` plus ASCII digits).
+CONSTRAINT_LAYER_BASES = ("*layernamefordynamicconstraint", "*adsk_constraints")
+_ASCII_DIGITS = frozenset("0123456789")
 METRICS = ("instances", "sharing", "attributes", "dimension_types", "constraints")
 # Where a row-level failure happened; each one fails every variant of the row.
 STAGE_SOURCE_QUERY = "source_query"
@@ -72,8 +76,24 @@ VARIANTS: tuple[ImportVariant, ...] = (
 )
 
 
+def _is_constraint_layer_variant_suffix(suffix: str) -> bool:
+    """Empty, or ASCII digits with an optional single leading `_` (`2`, `_1`)."""
+    digits = suffix.removeprefix("_")
+    return suffix == "" or (digits != "" and all(ch in _ASCII_DIGITS for ch in digits))
+
+
+def _ascii_lower(text: str) -> str:
+    # Rust's `to_ascii_lowercase`: `str.lower()` would also fold non-ASCII letters such as
+    # KELVIN SIGN (U+212A) to `k` and accept names the Rust predicate rejects.
+    return "".join(chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch for ch in text)
+
+
 def is_constraint_layer(layer: Any) -> bool:
-    return str(layer or "").strip().lower().startswith(CONSTRAINT_LAYER_PREFIXES)
+    low = _ascii_lower(str(layer or "").strip())
+    return any(
+        low.startswith(base) and _is_constraint_layer_variant_suffix(low[len(base):])
+        for base in CONSTRAINT_LAYER_BASES
+    )
 
 
 def page_rows(runner: Runner, base_args: list[str], key: str) -> tuple[list[dict[str, Any]], bool, str | None]:
