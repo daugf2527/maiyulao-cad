@@ -200,6 +200,51 @@ parse.workspace = true
                                 and "`lopdf`" in e for e in errors))
             self.assertFalse(any("dependencies.engine" in e and "tools/ws/member" in e for e in errors))
 
+    def test_main_manifest_is_scanned_against_its_declared_parsers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Positive: the main crate keeps exactly the parsers it already declares.
+            _write(root, "rust/cadpeek_rs/Cargo.toml", """
+[workspace.dependencies]
+acadrust = "1"
+extra = { package = "hayro-syntax", version = "0.10" }
+[dependencies]
+acadrust = { workspace = true, features = ["render-compile"] }
+hayro_interpret = "0.10"
+lopdf = { version = "0.48", default-features = false }
+[dev-dependencies]
+extra.workspace = true
+[target.'cfg(unix)'.build-dependencies]
+Hayro = "1"
+""")
+            errors = vag.check_shadow_parser_dependencies(root)
+            # Negative: a new parser crate in the main manifest is no longer waved through.
+            self.assertEqual(len(errors), 2, errors)
+            for error in errors:
+                self.assertIn("rust/cadpeek_rs/Cargo.toml", error)
+            self.assertTrue(any("dev-dependencies.extra" in e and "`hayro-syntax`" in e for e in errors))
+            self.assertTrue(any("cfg(unix).build-dependencies.Hayro" in e for e in errors))
+
+    def test_exceptions_do_not_widen_to_other_parsers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "rust/cadpeek_rs/Cargo.toml", "[workspace]\n")
+            _write(root, "rust/crates/cad-vm/Cargo.toml", """
+[dependencies]
+ACADRUST = "1"
+pdf = { package = "LoPDF", version = "0.48" }
+""")
+            _write(root, "scripts/eval/cad3d/Cargo.toml", """
+[workspace]
+[dependencies]
+acad_rust = { package = "acadrust", version = "1" }
+engine = { package = "hayro-interpret", version = "0.10" }
+""")
+            errors = vag.check_shadow_parser_dependencies(root)
+            self.assertEqual(len(errors), 2, errors)
+            self.assertTrue(any("cad-vm/Cargo.toml" in e and "`LoPDF`" in e for e in errors))
+            self.assertTrue(any("cad3d/Cargo.toml" in e and "`hayro-interpret`" in e for e in errors))
+
     def test_parser_list_is_centralized(self) -> None:
         self.assertEqual(vag.SHADOW_PARSER_CRATES, {"acadrust", "hayro", "lopdf"})
         self.assertTrue(vag._is_shadow_parser("hayro_syntax"))

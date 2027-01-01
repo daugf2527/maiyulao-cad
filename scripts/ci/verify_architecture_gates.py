@@ -541,21 +541,31 @@ SHADOW_PARSER_CRATE_PREFIXES = ("hayro-",)
 _MANIFEST_SKIP_DIRS = frozenset({".git", "target", "node_modules", ".venv", "venv", "__pycache__"})
 _MAIN_MANIFEST = "rust/cadpeek_rs/Cargo.toml"
 
-# Keep exceptions bound to the existing consumers, not a package name a new crate can reuse.
-_ACADRUST_CONSUMERS = {
-    f"rust/crates/{name}/Cargo.toml"
-    for name in (
-        "cad-enablers", "cad-kernel", "cad-render-assets", "cad-runtime", "cad-scene-ir",
-        "cad-shx", "cad-sidecar", "cad-standards", "cad-vm",
-    )
-} | {
+# Keep exceptions bound to the existing consumers and to the exact parser crates they already
+# declare, not to a package name a new crate can reuse or a whole manifest (#1370).
+_ACADRUST_ONLY = frozenset({"acadrust"})
+_PARSER_CONSUMERS: dict[str, frozenset[str]] = {
+    # The main crate owns PDF import and the native CAD entry points.
+    _MAIN_MANIFEST: frozenset({"acadrust", "hayro-interpret", "lopdf"}),
+    **{
+        f"rust/crates/{name}/Cargo.toml": _ACADRUST_ONLY
+        for name in (
+            "cad-enablers", "cad-kernel", "cad-render-assets", "cad-runtime", "cad-scene-ir",
+            "cad-shx", "cad-sidecar", "cad-standards", "cad-vm",
+        )
+    },
     # Offline 3D evaluation harness: its own workspace, never linked into a shipped crate.
-    "scripts/eval/cad3d/Cargo.toml",
+    "scripts/eval/cad3d/Cargo.toml": _ACADRUST_ONLY,
 }
 
 
+def _crate_key(package: str) -> str:
+    # Cargo treats `-`/`_` as equivalent and registry names are case-insensitive.
+    return package.replace("_", "-").lower()
+
+
 def _is_shadow_parser(package: str) -> bool:
-    name = package.replace("_", "-")
+    name = _crate_key(package)
     return name in SHADOW_PARSER_CRATES or name.startswith(SHADOW_PARSER_CRATE_PREFIXES)
 
 
@@ -629,8 +639,7 @@ def check_shadow_parser_dependencies(repo_root: Path = REPO) -> list[str]:
             errors.append(f"{tag} {rel}: {exc}")
 
     for rel, manifest in manifests.items():
-        if rel == _MAIN_MANIFEST:
-            continue  # The main crate owns PDF import and the native CAD entry points.
+        allowed = _PARSER_CONSUMERS.get(rel, frozenset())
         # A workspace entry is a shared definition, not a dependency until a member opts in.
         workspace = manifests.get(_workspace_root(rel, manifests), {}).get("workspace", {})
         workspace_deps = workspace.get("dependencies", {}) if isinstance(workspace, dict) else {}
@@ -640,7 +649,7 @@ def check_shadow_parser_dependencies(repo_root: Path = REPO) -> list[str]:
             if package is None:
                 errors.append(f"{tag} {rel} [{location}] is not a valid dependency table")
                 continue
-            if package.replace("_", "-") == "acadrust" and rel in _ACADRUST_CONSUMERS:
+            if _crate_key(package) in allowed:
                 continue
             if _is_shadow_parser(package):
                 errors.append(
