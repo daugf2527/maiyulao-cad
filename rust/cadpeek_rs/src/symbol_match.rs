@@ -26,6 +26,10 @@ const MAX_TEMPLATE_SAMPLES: usize = 180;
 const MAX_CANDIDATE_HYPOTHESES: usize = 4_000;
 const DEFAULT_MATCH_WORK_BUDGET: usize = 250_000;
 const MAX_RETURNED_MATCHES: usize = 2_000;
+/// Two template circle centers closer than this fraction of the template diagonal are treated
+/// as concentric, so drafting noise on a near-concentric ring cannot pick a circle-only
+/// template's orientation.
+const CONCENTRIC_CENTER_REL_TOL: f64 = 1e-3;
 
 /// Lock-free geometric evaluation budget shared across sequential or parallel `rayon` template
 /// matching calls, replacing ad-hoc per-density magic thresholds.
@@ -875,9 +879,10 @@ pub(crate) fn match_template_from_geoms_with_budget(
         let anchor_seg_opt = local_segs.first().copied();
         // Radius order can put several concentric rings first. For a circle-only
         // template, the first distinct center supplies the direction of the pair.
+        let concentric_tol = tpl_diag * CONCENTRIC_CENTER_REL_TOL;
         let offset_circle = local_circs.iter().skip(1).find_map(|&c| {
             let distance = (c.c[0] - anchor_c.c[0]).hypot(c.c[1] - anchor_c.c[1]);
-            (distance > 1e-4).then_some((c, distance))
+            (distance > concentric_tol).then_some((c, distance))
         });
         for dc in all_circs {
             let s = dc.r / anchor_c.r;
@@ -928,6 +933,9 @@ pub(crate) fn match_template_from_geoms_with_budget(
                     [dc.c[0] + search_r, dc.c[1] + search_r],
                 );
                 for node in circ_tree.locate_in_envelope_intersecting(env) {
+                    if !budget.try_consume(1) {
+                        break 'propose true;
+                    }
                     let dc1 = all_circs[node.data];
                     if (dc1.r - c1.r * s).abs() > c1.r * s * 0.12 {
                         continue;
@@ -1475,6 +1483,78 @@ mod tests {
                 assert!(result.matches.iter().all(|m| m.rotation_deg == 0.));
             }
         }
+    }
+
+    #[test]
+    fn circle_template_ignores_drafting_noise_on_a_near_concentric_ring() {
+        // Each r9 ring sits 1e-3 off its r10 ring in the same world direction, so it carries
+        // no orientation. An absolute 1e-4 cutoff took it as the direction circle and left
+        // the rotated instance with only a 0 degree hypothesis.
+        let mut doc = CadDocument::new();
+        for x in [0., 100., 200.] {
+            for (cx, radius) in [(x, 10.), (x + 1e-3, 9.)] {
+                let ring = Circle::from_coords(cx, 0., 0., radius);
+                doc.add_entity(EntityType::Circle(ring)).unwrap();
+            }
+            let (cx, cy) = if x == 200. { (x, 26.) } else { (x + 26., 0.) };
+            let mark = Circle::from_coords(cx, cy, 0., 8.);
+            doc.add_entity(EntityType::Circle(mark)).unwrap();
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let result = match_symbol_in_ir(
+            &ir, [-11., -11., 35., 11.], 0.99, false, false, &[], 0,
+        ).unwrap();
+        assert_eq!(result.total_matches, 3, "{:?}", result.matches);
+        assert!(!result.truncated);
+        assert!(result.matches.iter().any(|m| {
+            m.center == [200., 12.] && m.rotation_deg == 90. && m.score >= 0.99
+        }), "{:?}", result.matches);
+    }
+
+    #[test]
+    fn circle_pair_proposals_draw_from_the_work_budget() {
+        // A dense field of anchor-sized circles whose neighbourhoods hold only wrong-radius
+        // circles: every R-tree visit is rejected, so no hypothesis is added beyond the seed.
+        let mut doc = CadDocument::new();
+        for i in 0_u32..20 {
+            let anchor = Circle::from_coords(1000. + f64::from(i) * 0.5, 0., 0., 10.);
+            doc.add_entity(EntityType::Circle(anchor)).unwrap();
+        }
+        for j in 0_u32..40 {
+            let dot = Circle::from_coords(1000. + f64::from(j), 5., 0., 1.);
+            doc.add_entity(EntityType::Circle(dot)).unwrap();
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let index = SceneGeomIndex::from_rich_ir(&ir, None);
+        let circle = |x: f64, r: f64| Circ2 { c: [x, 0.], r, entity_idx: None, in_block: false };
+        let run = |budget: &MatchWorkBudget| {
+            let opts = MatchOptions {
+                min_score: 0.99,
+                allow_scale: false,
+                scale_band: (0.25, 4.0),
+                allow_mirror: false,
+                strict_local_precision: false,
+                legend_bboxes: &[],
+            };
+            let template = vec![circle(0., 10.), circle(0., 9.), circle(26., 8.)];
+            match_template_from_geoms_with_budget(
+                &index, [-11., -11., 35., 11.], Vec::new(), template, opts, budget,
+            )
+            .unwrap()
+        };
+
+        let tight = MatchWorkBudget::new(200);
+        let capped = run(&tight);
+        assert!(capped.truncated);
+        assert_eq!(capped.degraded_reasons, ["hypothesis_cap_reached"]);
+        assert!(tight.is_exhausted());
+
+        let roomy = run(&MatchWorkBudget::default());
+        assert!(!roomy.truncated);
+        assert!(roomy.degraded_reasons.is_empty());
+        assert_eq!(roomy.total_matches, 0);
     }
 
     #[test]
