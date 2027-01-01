@@ -249,11 +249,81 @@ pub fn resolve_active_layout<'a>(
 ///   when Model is completely empty).
 /// - `$TILEMODE=0` (`doc.header.show_model_space == false`) -> layout owning `*Paper_Space`
 ///   (`"tilemode_0_active_paperspace"`), falling back to richest non-Model layout.
+/// Distinguishes user selector syntax (`""` / `"auto"` auto-selects, then exact raw name,
+/// then unique decoded name) from an exact raw layout name enumerated from the document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutSelector<'a> {
+    Selector(&'a str),
+    ExactRaw(&'a str),
+}
+
+impl<'a> LayoutSelector<'a> {
+    pub fn as_layout_arg(self) -> &'a str {
+        match self {
+            Self::Selector(arg) | Self::ExactRaw(arg) => arg,
+        }
+    }
+
+    pub fn is_exact(self) -> bool {
+        matches!(self, Self::ExactRaw(_))
+    }
+}
+
+fn find_explicit_layout_index(
+    summaries: &[LayoutSummary],
+    layout_arg: &str,
+    model_idx: Option<usize>,
+) -> Result<usize, crate::CadError> {
+    // Exact raw DXF name always wins — even over an earlier layout's decoded display name
+    // or a paper tab literally named `Model`.
+    if let Some(i) = summaries.iter().position(|s| s.raw_name == layout_arg) {
+        return Ok(i);
+    }
+    let decoded_matches: Vec<usize> = summaries
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.name == layout_arg)
+        .map(|(i, _)| i)
+        .collect();
+    match decoded_matches.as_slice() {
+        [i] => return Ok(*i),
+        [] => {}
+        _ => {
+            let names: Vec<&str> = decoded_matches
+                .iter()
+                .map(|&i| summaries[i].raw_name.as_str())
+                .collect();
+            return Err(crate::CadError::invalid_args(format!(
+                "Layout '{layout_arg}' is ambiguous; matching raw layout names: {names:?}"
+            )));
+        }
+    }
+    let wants_model = layout_arg.eq_ignore_ascii_case("Model")
+        || (layout_arg.eq_ignore_ascii_case("Page 1")
+            && summaries.iter().any(|s| s.raw_name.eq_ignore_ascii_case("Page 2")));
+    if let Some(i) = model_idx.filter(|_| wants_model) {
+        return Ok(i);
+    }
+    let avail: Vec<String> = summaries.iter().map(|s| s.name.clone()).collect();
+    Err(crate::CadError::invalid_args(format!(
+        "Layout '{layout_arg}' not found. Available: {avail:?}"
+    )))
+}
+
 pub fn resolve_active_layout_with_reason<'a>(
     doc: &'a CadDocument,
     layout_arg: &str,
     layer_states: &HashMap<String, LayerState>,
 ) -> Result<(String, Handle, Vec<&'a EntityType>, Vec<LayoutSummary>, String), String> {
+    resolve_layout_with_selector(doc, LayoutSelector::Selector(layout_arg), layer_states)
+        .map_err(|err| err.message().to_owned())
+}
+
+pub fn resolve_layout_with_selector<'a>(
+    doc: &'a CadDocument,
+    selector: LayoutSelector<'_>,
+    layer_states: &HashMap<String, LayerState>,
+) -> Result<(String, Handle, Vec<&'a EntityType>, Vec<LayoutSummary>, String), crate::CadError> {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let all_layouts = collect_layouts(doc);
     let mut summaries = Vec::with_capacity(all_layouts.len());
@@ -293,23 +363,24 @@ pub fn resolve_active_layout_with_reason<'a>(
 
     let model_handle = model_block_handle(doc);
     let model_idx = summaries.iter().position(|s| Some(s.block_handle) == model_handle);
-    if !layout_arg.is_empty() && !layout_arg.eq_ignore_ascii_case("auto") {
-        // Keep exact matches first, even for a paper tab named Model.
-        let index = summaries
-            .iter()
-            .position(|s| s.raw_name == layout_arg || s.name == layout_arg)
-            .or_else(|| {
-                let wants_model = layout_arg.eq_ignore_ascii_case("Model")
-                    || (layout_arg.eq_ignore_ascii_case("Page 1")
-                        && summaries.iter().any(|s| s.raw_name.eq_ignore_ascii_case("Page 2")));
-                model_idx.filter(|_| wants_model)
-            });
-        if let Some(i) = index {
-            let (raw_name, br_h, ents, _, _) = cached_ents.swap_remove(i);
-            return Ok((raw_name, br_h, ents, summaries, "explicit_arg".to_string()));
+    match selector {
+        LayoutSelector::ExactRaw(raw) => {
+            if let Some(i) = summaries.iter().position(|s| s.raw_name == raw) {
+                let (raw_name, br_h, ents, _, _) = cached_ents.swap_remove(i);
+                return Ok((raw_name, br_h, ents, summaries, "explicit_arg".to_string()));
+            }
+            let avail: Vec<String> = summaries.iter().map(|s| s.raw_name.clone()).collect();
+            return Err(crate::CadError::invalid_args(format!(
+                "Layout '{raw}' not found. Available raw names: {avail:?}"
+            )));
         }
-        let avail: Vec<String> = summaries.iter().map(|s| s.name.clone()).collect();
-        return Err(format!("Layout '{layout_arg}' not found. Available: {avail:?}"));
+        LayoutSelector::Selector(layout_arg) => {
+            if !layout_arg.is_empty() && !layout_arg.eq_ignore_ascii_case("auto") {
+                let i = find_explicit_layout_index(&summaries, layout_arg, model_idx)?;
+                let (raw_name, br_h, ents, _, _) = cached_ents.swap_remove(i);
+                return Ok((raw_name, br_h, ents, summaries, "explicit_arg".to_string()));
+            }
+        }
     }
 
     let active_ps_handle = doc.block_records.get("*Paper_Space").map(|br| br.handle);
@@ -393,7 +464,7 @@ pub fn resolve_active_layout_with_reason<'a>(
     if let Some((n, h, ents, _, _)) = cached_ents.into_iter().next() {
         return Ok((n, h, ents, summaries, "first_available_layout".to_string()));
     }
-    Err("No layouts found in CAD document".to_string())
+    Err(crate::CadError::empty_drawing("No layouts found in CAD document"))
 }
 
 /// Measure-specific layout resolution (`v5 §2`, user-approved Scheme A):
@@ -4227,6 +4298,76 @@ mod leaf_bbox_tests {
             resolve_active_layout_with_reason(&dwg_doc, "Page 1", &HashMap::new()).is_err(),
             "ordinary drawing without Page 2 must not silently alias Page 1"
         );
+    }
+
+    fn layout_block_record(doc: &CadDocument, layout_h: Handle) -> Handle {
+        match doc.objects.get(&layout_h) {
+            Some(acadrust::objects::ObjectType::Layout(l)) => l.block_record,
+            _ => panic!("missing layout object for {layout_h:?}"),
+        }
+    }
+
+    #[test]
+    fn paperspace_named_auto_resolves_only_via_exact_raw_without_breaking_selector() {
+        let mut doc = CadDocument::new();
+        doc.header.show_model_space = true;
+        let model_line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+        doc.add_entity(EntityType::Line(model_line)).unwrap();
+        let auto_layout_h = doc.add_layout("auto").unwrap();
+        let auto_br = layout_block_record(&doc, auto_layout_h);
+        let paper_line = Line::from_coords(100.0, 0.0, 0.0, 120.0, 0.0, 0.0);
+        doc.add_entity_to_layout(EntityType::Line(paper_line), "auto")
+            .unwrap();
+        let ls = HashMap::new();
+
+        // Selector syntax keeps auto-selection semantics (#1551).
+        let (sel_raw, _, _, _, sel_reason) =
+            resolve_active_layout_with_reason(&doc, "auto", &ls).expect("auto selector");
+        assert!(sel_raw.eq_ignore_ascii_case("Model"), "{sel_raw}");
+        assert_eq!(sel_reason, "tilemode_1_model");
+
+        // Exact raw lookup hits the literal `auto` paper tab (#1551).
+        let (exact_raw, exact_h, _, _, exact_reason) =
+            resolve_layout_with_selector(&doc, LayoutSelector::ExactRaw("auto"), &ls)
+                .expect("exact raw auto");
+        assert_eq!(exact_raw, "auto");
+        assert_eq!(exact_h, auto_br);
+        assert_eq!(exact_reason, "explicit_arg");
+    }
+
+    #[test]
+    fn explicit_raw_layout_name_beats_earlier_decoded_display_name() {
+        let mut doc = CadDocument::new();
+        let model_line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+        doc.add_entity(EntityType::Line(model_line)).unwrap();
+        // `Tab%%065` decodes to `TabA` and appears before the literal `TabA` tab (#1568).
+        let first_h = doc.add_layout("Tab%%065").unwrap();
+        let first_br = layout_block_record(&doc, first_h);
+        let second_h = doc.add_layout("TabA").unwrap();
+        let second_br = layout_block_record(&doc, second_h);
+        let ls = HashMap::new();
+
+        let (raw_second, h_second, _, _, _) =
+            resolve_active_layout_with_reason(&doc, "TabA", &ls).expect("raw TabA");
+        assert_eq!(raw_second, "TabA");
+        assert_eq!(h_second, second_br);
+
+        let (raw_first, h_first, _, _, _) =
+            resolve_active_layout_with_reason(&doc, "Tab%%065", &ls).expect("raw Tab%%065");
+        assert_eq!(raw_first, "Tab%%065");
+        assert_eq!(h_first, first_br);
+    }
+
+    #[test]
+    fn ambiguous_decoded_layout_name_returns_explicit_error() {
+        let mut doc = CadDocument::new();
+        // Both `%%65` and `%%065` are valid 1-3 digit AutoCAD decimal escapes for `'A'`.
+        doc.add_layout("Sheet%%65").unwrap();
+        doc.add_layout("Sheet%%065").unwrap();
+        let err = resolve_active_layout_with_reason(&doc, "SheetA", &HashMap::new())
+            .err()
+            .expect("ambiguous decoded name must fail loudly");
+        assert!(err.contains("ambiguous"), "{err}");
     }
 }
 
