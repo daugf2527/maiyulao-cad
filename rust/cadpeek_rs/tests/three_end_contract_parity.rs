@@ -530,6 +530,27 @@ fn drift7_render_save_context_timing_and_measure_only_output_parity() {
     assert_eq!(rc_len, 0);
 
     assert!(cli_len.get("overlapping_block_duplicates_count").is_none());
+
+    // `--only layer-areas` counts no blocks either, so it carries no block enrichments (#1423).
+    let (rc_areas, cli_areas) = run_cli_json(&[
+        "measure",
+        file_cli,
+        "--layout",
+        "Model",
+        "--only",
+        "layer-areas",
+        "--json",
+    ]);
+    assert_eq!(rc_areas, 0);
+    assert_eq!(cli_areas["only"], "layer-areas");
+    for key in [
+        "overlapping_block_duplicates_count",
+        "dynamic_bom_variants",
+        "by_block",
+        "total_inserts",
+    ] {
+        assert!(cli_areas.get(key).is_none(), "layer-areas must not report {key}: {cli_areas}");
+    }
 }
 
 /// Top-level `inspect` fields CLI and MCP return and PyO3 does not: they describe the CLI/MCP

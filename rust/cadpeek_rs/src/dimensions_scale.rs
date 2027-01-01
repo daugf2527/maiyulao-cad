@@ -705,8 +705,7 @@ pub(crate) fn append_render_doc_degraded_reasons(
     xref_status: &[fidelity_ext::XrefStatusItem],
     shx_dir: Option<&str>,
     drawing_path: Option<&std::path::Path>,
-    cycle_refs_count: usize,
-    depth_truncated_count: usize,
+    skipped: crate::rich_ir::BlockSkips,
 ) {
     append_doc_degraded_reasons(reasons, probe, xref_status);
     let mut push_unique = |tag: String| {
@@ -729,11 +728,14 @@ pub(crate) fn append_render_doc_degraded_reasons(
     if degen_dropped > 0 {
         push_unique(format!("degenerate_entities_dropped({degen_dropped})"));
     }
-    if cycle_refs_count > 0 {
-        push_unique(format!("block_cycle_refs({cycle_refs_count})"));
+    if skipped.cycles > 0 {
+        push_unique(format!("block_cycle_refs({})", skipped.cycles));
     }
-    if depth_truncated_count > 0 {
-        push_unique(format!("block_depth_truncated({depth_truncated_count})"));
+    if skipped.depth > 0 {
+        push_unique(format!("block_depth_truncated({})", skipped.depth));
+    }
+    if skipped.unresolved > 0 {
+        push_unique(crate::DegradedReasonKind::UnresolvedBlockRefs.format_with_count(skipped.unresolved));
     }
     let shx_reg = crate::render::cached_shx_registry_for_drawing(
         shx_dir.filter(|s| !s.trim().is_empty()).map(std::path::Path::new),
@@ -1267,6 +1269,8 @@ pub struct StatsOutput {
     pub depth_truncated_count: usize,
     #[serde(default)]
     pub cycle_refs_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_block_names: Vec<String>,
     #[serde(default)]
     pub invalid_entities_skipped: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]

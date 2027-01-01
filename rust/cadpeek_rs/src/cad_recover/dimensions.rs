@@ -1521,43 +1521,60 @@ fn is_standard_cad_ratio(r: f64) -> bool {
     STD.iter().any(|&s| (r - s).abs() / s <= 0.015)
 }
 
-fn evaluate_scale_clusters(cands: &[ReconstructedCand]) -> (Option<(f64, Vec<usize>)>, &'static str) {
-    if cands.is_empty() {
+fn symmetric_rel_diff(a: f64, b: f64) -> f64 {
+    (a - b).abs() / a.abs().max(b.abs()).max(1e-9)
+}
+
+fn cluster_scale_votes(votes: &[(f64, f64)]) -> (Option<(f64, Vec<usize>)>, &'static str) {
+    let mut order: Vec<usize> = (0..votes.len())
+        .filter(|&i| {
+            let (r, tol) = votes[i];
+            r.is_finite() && (1e-3..=1e6).contains(&r) && tol.is_finite() && (0.0..=0.25).contains(&tol)
+        })
+        .collect();
+    if order.is_empty() {
         return (None, "uncalibrated");
     }
+    order.sort_by(|&a, &b| votes[a].0.total_cmp(&votes[b].0).then_with(|| a.cmp(&b)));
     let mut best_cluster: Vec<usize> = Vec::new();
     let mut best_ratio = 1.0_f64;
-    for c in cands {
-        if !c.ratio_vote.is_finite() || !(1e-3..=1e6).contains(&c.ratio_vote) {
+    for &ci in &order {
+        let (rc, tc) = votes[ci];
+        let members: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|&oi| {
+                let (ro, to) = votes[oi];
+                let tol = tc.max(to).max(0.025);
+                symmetric_rel_diff(ro, rc) <= tol
+            })
+            .collect();
+        if members.is_empty() {
             continue;
         }
-        let members: Vec<usize> = cands
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| {
-                let tol = c.rel_tol.max(o.rel_tol).max(0.025);
-                (o.ratio_vote - c.ratio_vote).abs() / c.ratio_vote <= tol
-            })
-            .map(|(k, _)| k)
-            .collect();
-        if members.len() > best_cluster.len() {
-            let mut r_vals: Vec<f64> = members.iter().map(|&k| cands[k].ratio_vote).collect();
-            best_ratio = median_sorted(&mut r_vals);
+        let mut r_vals: Vec<f64> = members.iter().map(|&k| votes[k].0).collect();
+        let med = median_sorted(&mut r_vals);
+        let better = members.len() > best_cluster.len()
+            || (members.len() == best_cluster.len() && med.total_cmp(&best_ratio).is_lt());
+        if better {
+            best_ratio = med;
             best_cluster = members;
         }
     }
     if best_cluster.is_empty() {
         return (None, "uncalibrated");
     }
-    // Bimodal multi-scale check: look for >=2 self-consistent dimensions outside `best_cluster` (>5% away).
-    let rest: Vec<usize> = (0..cands.len())
-        .filter(|k| (cands[*k].ratio_vote - best_ratio).abs() / best_ratio > 0.05)
+    // Preserved bimodal multi-scale thresholds: >=2 self-consistent votes (>5% from primary, within 2.5%).
+    let rest: Vec<usize> = order
+        .iter()
+        .copied()
+        .filter(|&k| symmetric_rel_diff(votes[k].0, best_ratio) > 0.05)
         .collect();
     for &idx in &rest {
-        let r2 = cands[idx].ratio_vote;
+        let r2 = votes[idx].0;
         let second_cnt = rest
             .iter()
-            .filter(|&&k| (cands[k].ratio_vote - r2).abs() / r2.max(1e-9) <= 0.025)
+            .filter(|&&k| symmetric_rel_diff(votes[k].0, r2) <= 0.025)
             .count();
         if second_cnt >= 2 {
             return (None, "multi_scale_pdf_uncalibrated");
@@ -1568,6 +1585,11 @@ fn evaluate_scale_clusters(cands: &[ReconstructedCand]) -> (Option<(f64, Vec<usi
     } else {
         (None, "uncalibrated")
     }
+}
+
+fn evaluate_scale_clusters(cands: &[ReconstructedCand]) -> (Option<(f64, Vec<usize>)>, &'static str) {
+    let votes: Vec<(f64, f64)> = cands.iter().map(|c| (c.ratio_vote, c.rel_tol)).collect();
+    cluster_scale_votes(&votes)
 }
 
 /// Probe a paper-space (`1:1 mm`) PDF `CadDocument` for unanimous dimension-driven scale consensus.
@@ -1834,4 +1856,53 @@ pub(crate) fn recover_exploded_dimensions(
 
     report.primitives_removed = doc.remove_entities(doomed).len();
     report
+}
+
+#[cfg(test)]
+mod scale_cluster_tests {
+    use super::*;
+
+    #[test]
+    fn cluster_scale_votes_is_symmetric_and_order_independent() {
+        // Symmetric denominator & deterministic ascending tie-break regardless of input order.
+        let a = [(100.0, 0.025), (102.5, 0.025), (50.0, 0.025)];
+        let b = [(50.0, 0.025), (102.5, 0.025), (100.0, 0.025)];
+        let c = [(102.5, 0.025), (50.0, 0.025), (100.0, 0.025)];
+        let (ra, sa) = cluster_scale_votes(&a);
+        let (rb, sb) = cluster_scale_votes(&b);
+        let (rc, sc) = cluster_scale_votes(&c);
+        assert_eq!(sa, "dimension_consensus");
+        assert_eq!(sb, sa);
+        assert_eq!(sc, sa);
+        let va = ra.expect("cluster a").0;
+        let vb = rb.expect("cluster b").0;
+        let vc = rc.expect("cluster c").0;
+        assert_eq!(va, 102.5); // median_sorted picks values[len / 2] (upper median)
+        assert_eq!(vb, va);
+        assert_eq!(vc, va);
+
+        // Non-finite, zero, out-of-range ratios and invalid `rel_tol` values are rejected.
+        let (bad_r, bad_s) = cluster_scale_votes(&[
+            (f64::NAN, 0.03),
+            (0.0, 0.03),
+            (-10.0, 0.03),
+            (100.0, f64::NAN),
+            (100.0, f64::INFINITY),
+            (100.0, -0.1),
+            (100.0, 10.0),
+        ]);
+        assert!(bad_r.is_none());
+        assert_eq!(bad_s, "uncalibrated");
+    }
+
+    #[test]
+    fn cluster_scale_votes_detects_bimodal_sheets_and_breaks_ties_deterministically() {
+        let (r, s) = cluster_scale_votes(&[(100.0, 0.025), (100.0, 0.025), (20.0, 0.025), (20.0, 0.025)]);
+        assert!(r.is_none());
+        assert_eq!(s, "multi_scale_pdf_uncalibrated");
+        let (t1, _) = cluster_scale_votes(&[(100.0, 0.025), (50.0, 0.025)]);
+        let (t2, _) = cluster_scale_votes(&[(50.0, 0.025), (100.0, 0.025)]);
+        assert_eq!(t1.expect("t1").0, 50.0);
+        assert_eq!(t2.expect("t2").0, 50.0);
+    }
 }

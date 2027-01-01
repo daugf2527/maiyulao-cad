@@ -1035,6 +1035,8 @@ pub struct ClosedLoopsResult {
     pub total_net_area_lower_bound: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_gross_area_lower_bound: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_area_scope: Option<String>,
     #[serde(default)]
     pub hatch_area: f64,
     #[allow(dead_code)]
@@ -1235,7 +1237,7 @@ pub(super) struct ViewportRows {
     pub(super) scale: f64,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub(super) struct XrefIssue {
     pub(super) source_document_id: usize,
     pub(super) block_name: String,
@@ -1386,6 +1388,7 @@ pub struct NormalizedScene {
     pub invalid_coords_skipped: usize,
     pub missing_xrefs_count: usize,
     pub missing_xref_blocks: Vec<String>,
+    pub unresolved_blocks: cad_kernel::expander::UnresolvedBlocks,
     pub(super) xref_issues: Vec<XrefIssue>,
     pub occluded_entities_count: usize,
     pub include_hidden_layers: bool,
@@ -1466,6 +1469,10 @@ impl NormalizedScene {
         }
         if let Some(r) = leaf_visit::unknown_extents_reason(self.unknown_underlay_extents) {
             push_unique(r);
+        }
+        if self.unresolved_blocks.count > 0 {
+            push_unique(crate::DegradedReasonKind::UnresolvedBlockRefs
+                .format_with_count(self.unresolved_blocks.count));
         }
         if self.missing_xrefs_count > 0 {
             push_unique(

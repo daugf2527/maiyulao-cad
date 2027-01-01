@@ -18,8 +18,14 @@ use std::collections::HashSet;
 use std::path::Path;
 
 const MAX_SPEC_FINDINGS: usize = 256;
-const ILLEGAL_SYMBOL_CHARS: &str = r#"<>/\":;?*|,=`'"#;
-const SYMBOL_LEN_EXTNAMES: usize = 255;
+/// Characters Autodesk forbids in extended (EXTNAMES=1, R2000+) symbol-table names:
+/// exactly the characters of the AutoLISP `snvalid` table, plus the control
+/// characters that `is_illegal_symbol_char` adds. The apostrophe is legal (the ObjectARX
+/// `DBDictionary` naming rules list it as allowed), so `Owner's` is a valid name.
+/// Every writer that names a symbol record must sanitize against this set.
+pub(crate) const ILLEGAL_SYMBOL_CHARS: &str = r#"<>/\":;?*|,=`"#;
+/// Extended symbol-name length limit, counted in UTF-16 code units.
+pub(crate) const SYMBOL_LEN_EXTNAMES: usize = 255;
 const SYMBOL_LEN_LEGACY: usize = 31;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -164,6 +170,11 @@ fn check_symbol_name(
             message: format!("{section} name '{name}' contains illegal character '{ch}'"),
         });
     }
+}
+
+/// True when `c` may not appear in an extended symbol-table name.
+pub(crate) fn is_illegal_symbol_char(c: char) -> bool {
+    c.is_control() || ILLEGAL_SYMBOL_CHARS.contains(c)
 }
 
 fn has_name_ci<'a>(mut iter: impl Iterator<Item = &'a str>, target: &str) -> bool {
