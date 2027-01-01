@@ -2046,6 +2046,7 @@ mod tests {
             "SCALE 1:100 @ A10",
             "SCALE 1:100 @ A1X",
             "SCALE 1:100 @ A1.5",
+            "SCALE 1:100 @ A1..5",
             "SCALE 1:100 @ A1+",
             "SCALE 1:100 @ A1-ext",
             "SCALE 1:100 @ Letter",

@@ -336,12 +336,19 @@ fn iso_sheet(after: &str) -> SheetQualifier {
     let Some(size) = chars.next().and_then(|c| c.to_digit(10)).filter(|&n| n <= 4) else {
         return SheetQualifier::Unsupported;
     };
-    match chars.next() {
-        Some(c) if is_word(c) || c == '+' => return SheetQualifier::Unsupported,
-        Some('.' | '-') if chars.next().is_some_and(is_word) => {
-            return SheetQualifier::Unsupported;
+    // Allowlist exact trailing delimiters after `@ A0..A4` so malformed suffixes
+    // (`@ A1.5`, `@ A1..5`, `@ A1+`, `@ A1-ext`, `@ A1X`) fail closed as `Unsupported`.
+    let valid_tail = match chars.next() {
+        None => true,
+        Some(c) if c.is_whitespace() => true,
+        Some('/' | '\u{ff0f}' | ',' | '\u{ff0c}' | ';' | '\u{ff1b}' | ')' | '\u{ff09}' | ']') => {
+            true
         }
-        _ => {}
+        Some('.' | '。') => chars.next().is_none_or(char::is_whitespace),
+        Some(_) => false,
+    };
+    if !valid_tail {
+        return SheetQualifier::Unsupported;
     }
     u8::try_from(size).map_or(SheetQualifier::Unsupported, SheetQualifier::Known)
 }
