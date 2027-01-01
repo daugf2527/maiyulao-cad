@@ -419,6 +419,45 @@ def run_takeoff_suite(
 # ---------------------------------------------------------------------------
 # Dimension 4: BIDIRECTIONAL PDF <-> DWG CONVERSION
 # ---------------------------------------------------------------------------
+# The CAD -> PDF -> DWG roundtrip import. No `mode` is given on purpose: the row measures what the
+# default import (`recover` + `useSourceIdentity`) keeps, as a user of `cad.importPdf` gets it.
+ROUNDTRIP_IMPORT_OPTIONS: dict[str, Any] = {"scale": "paper", "curveMode": "native", "allowPartialHybrid": True}
+
+
+def native_blocks_dims_row(
+    import_result: Any,
+    orig_types: dict[str, Any],
+    back_types: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    """Scores `pdf_native_blocks_dims` from the import's own report (#1367).
+
+    `import_mode`, `use_source_identity` and `source_entities` are copied from what `importPdf`
+    returned, never assumed; a missing report stays `None`. A `recover` import that had source
+    identity marks (`source_entities > 0`) yet came back with fewer INSERT or DIMENSION entities is
+    flagged `recover_regression`, so it is not read as the picture baseline.
+    """
+    imp = import_result if isinstance(import_result, dict) else {}
+    mode = imp.get("mode") if isinstance(imp.get("mode"), str) else None
+    source_entities = imp.get("source_entities")
+    if isinstance(source_entities, bool) or not isinstance(source_entities, int):
+        source_entities = None
+    use_source_identity = imp.get("use_source_identity")
+    if not isinstance(use_source_identity, bool):
+        use_source_identity = None
+    before = [int(orig_types.get(k) or 0) for k in ("INSERT", "DIMENSION")]
+    after = [int(back_types.get(k) or 0) for k in ("INSERT", "DIMENSION")]
+    kept_native = all(b == 0 or a >= b for b, a in zip(before, after))
+    detail: dict[str, Any] = {
+        "import_mode": mode,
+        "use_source_identity": use_source_identity,
+        "source_entities": source_entities,
+        "inserts_before_after": [before[0], after[0]],
+        "dims_before_after": [before[1], after[1]],
+        "recover_regression": bool(mode == "recover" and (source_entities or 0) > 0 and not kept_native),
+    }
+    return ("strict_pass" if kept_native else "diff"), detail
+
+
 def _eval_single_pdf_roundtrip_item(
     runner: Any,
     idx: int,
@@ -472,7 +511,7 @@ def _eval_single_pdf_roundtrip_item(
         return idx, local_tally.records, struct_row
 
     rt_js = """
-    const imp = cad.importPdf("exp.pdf", "back.dwg", { scale: "paper", curveMode: "native", allowPartialHybrid: true });
+    const imp = cad.importPdf("exp.pdf", "back.dwg", """ + json.dumps(ROUNDTRIP_IMPORT_OPTIONS) + """);
     const q = cad.query("back.dwg", { limit: 5000 });
     const txts = cad.query("back.dwg", { type: "ANY_TEXT", limit: 2000 }).entities.map(e => e.text || "");
     const bb = (cad.inspect("back.dwg").inspect || cad.inspect("back.dwg")).bbox;
@@ -481,7 +520,8 @@ def _eval_single_pdf_roundtrip_item(
       total: q.total,
       layers: [...new Set(q.entities.map(e => e.layer))],
       texts: txts,
-      bb
+      bb,
+      import: { mode: imp.mode, use_source_identity: imp.use_source_identity, source_entities: imp.source_entities }
     };
     """
     rc_rt, d_rt, err_rt = run_eval(runner, sub, rt_js)
@@ -531,24 +571,14 @@ def _eval_single_pdf_roundtrip_item(
             auto_fit_f1=auto_sim["f1_tol"],
         )
 
-    # Native object (`INSERT` & `DIMENSION`) counts after the default JS import, which is `visual`.
-    # This row is the picture baseline only; block/dimension recovery is the structure matrix above.
+    # Native object (`INSERT` & `DIMENSION`) counts after the default import; record the mode
+    # the import actually reported instead of assuming one (#1367).
     orig_types = ins0.get("entity_types") or {}
-    orig_inserts = int(orig_types.get("INSERT") or 0)
-    orig_dims = int(orig_types.get("DIMENSION") or 0)
-    if orig_inserts > 0 or orig_dims > 0:
+    if int(orig_types.get("INSERT") or 0) > 0 or int(orig_types.get("DIMENSION") or 0) > 0:
         _, ins_b_raw, _ = runner(["inspect", str(back_dwg), "--json"])
         back_types = ((ins_b_raw.get("inspect") or ins_b_raw).get("entity_types")) or {}
-        back_inserts = int(back_types.get("INSERT") or 0)
-        back_dims = int(back_types.get("DIMENSION") or 0)
-        kept_native = (orig_inserts == 0 or back_inserts >= orig_inserts) and (orig_dims == 0 or back_dims >= orig_dims)
-        local_tally.record(
-            "strict_pass" if kept_native else "diff",
-            f"pdf_native_blocks_dims::{it.rel_id}",
-            import_mode="visual",
-            inserts_before_after=[orig_inserts, back_inserts],
-            dims_before_after=[orig_dims, back_dims],
-        )
+        status, detail = native_blocks_dims_row(d_rt.get("import"), orig_types, back_types)
+        local_tally.record(status, f"pdf_native_blocks_dims::{it.rel_id}", **detail)
     return idx, local_tally.records, struct_row
 
 

@@ -298,6 +298,8 @@ impl Compiler {
                 Ok(if u.prefix { Expr::Variable(name) } else { old })
             }
             ast::Expr::Call(call) => {
+                // Runtime positions of a method call sit at its property name.
+                let site = call_site(call);
                 if matches!(call.callee, ast::Callee::Super(_)) {
                     return self.super_call(call);
                 }
@@ -308,7 +310,7 @@ impl Compiler {
                             callee,
                             Expr::Variable("\0this".into()),
                             &call.args,
-                            call.span,
+                            site,
                             None,
                         );
                     }
@@ -324,15 +326,15 @@ impl Compiler {
                         );
                     }
                     let test = self.condition(&call.args[0].expr)?;
-                    let branch = self.emit(call.span, Op::Branch(test, 0));
-                    let success = self.emit(call.span, Op::Jump(0));
+                    let branch = self.emit(site, Op::Branch(test, 0));
+                    let success = self.emit(site, Op::Jump(0));
                     let failure = self.code.len();
                     let error = if let Some(message) = call.args.get(1) {
                         self.lower(&message.expr)?
                     } else {
                         Expr::Value(json!({"message":"assertion failed"}))
                     };
-                    self.emit(call.span, Op::Throw(error));
+                    self.emit(site, Op::Throw(error));
                     let end = self.code.len();
                     self.code[branch].op = match &self.code[branch].op {
                         Op::Branch(test, _) => Op::Branch(test.clone(), failure),
@@ -375,7 +377,7 @@ impl Compiler {
                             };
                             let destination = self.temp();
                             self.emit(
-                                call.span,
+                                site,
                                 Op::Effect(
                                     Some(destination.clone()),
                                     Effect::Require(specifier.to_owned()),
@@ -386,7 +388,7 @@ impl Compiler {
                         let value = self.lower(&call.args[0].expr)?;
                         let destination = self.temp();
                         self.emit(
-                            call.span,
+                            site,
                             Op::Effect(Some(destination.clone()), Effect::RequireValue(value)),
                         );
                         return Ok(Expr::Variable(destination));
@@ -414,19 +416,19 @@ impl Compiler {
                             let receiver = self.lower(&member.obj)?;
                             let receiver = self.snapshot(member.obj.span(), receiver);
                             let key = self.member_key(&member.prop, member.span)?;
-                            return self.call_method_spread(receiver, key, &call.args, call.span);
+                            return self.call_method_spread(receiver, key, &call.args, site);
                         }
                     }
                     let callee = self.lower(target)?;
                     let callee = self.snapshot(target.span(), callee);
                     let array = ast::Expr::Array(ast::ArrayLit {
-                        span: call.span,
+                        span: site,
                         elems: call.args.iter().cloned().map(Some).collect(),
                     });
                     let args = self.lower(&array)?;
                     let dest = self.temp();
                     self.emit(
-                        call.span,
+                        site,
                         Op::Effect(Some(dest.clone()), Effect::Apply { callee, args }),
                     );
                     return Ok(Expr::Variable(dest));
@@ -443,7 +445,7 @@ impl Compiler {
                             }
                             let dest = self.temp();
                             self.emit(
-                                call.span,
+                                site,
                                 Op::Effect(Some(dest.clone()), Effect::Dynamic { callee, args }),
                             );
                             return Ok(Expr::Variable(dest));
@@ -464,7 +466,7 @@ impl Compiler {
                                         Expr::Intrinsic("Promise".into()),
                                         Expr::Value(json!(method.sym.to_string())),
                                         &call.args,
-                                        call.span,
+                                        site,
                                         false,
                                     );
                                 }
@@ -525,7 +527,7 @@ impl Compiler {
                     }
                     let receiver = self.lower_object(&member.obj)?;
                     let receiver = self.snapshot(member.obj.span(), receiver);
-                    return self.call_method_on(receiver, method.sym.as_ref(), &call.args, call.span);
+                    return self.call_method_on(receiver, method.sym.as_ref(), &call.args, site);
                 }
                 if call.args.iter().any(|a| a.spread.is_some()) {
                     return self.error(call.span, "argument spread is unsupported");
@@ -557,7 +559,7 @@ impl Compiler {
                 translated.args = args;
                 let effect = self.effect(&translated)?;
                 let dest = self.temp();
-                self.emit(call.span, Op::Effect(Some(dest.clone()), effect));
+                self.emit(site, Op::Effect(Some(dest.clone()), effect));
                 Ok(Expr::Variable(dest))
             }
             ast::Expr::Class(c)=>self.lower_class(&c.class,c.ident.as_ref().map(|n|n.sym.to_string())),
@@ -677,7 +679,7 @@ impl Compiler {
                     ast::MemberProp::PrivateName(i) => self.private_key(i)?,
                     ast::MemberProp::Computed(c) => self.lower(&c.expr)?,
                 };
-                Ok(Expr::Member(Box::new(object), Box::new(key)))
+                Ok(self.read_property(member_site(m), object, key))
             }
             _ => self.expr(e),
         }

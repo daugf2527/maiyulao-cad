@@ -221,7 +221,8 @@ impl Batch {
     }
     /// The session writes two ordered runs. Restore receipt order before appending operations.
     pub(super) fn restore_input_order(&mut self) {
-        self.created.sort_unstable_by_key(|row| row.0);
+        // Stable: the parts of one request (a center mark's lines) keep their order.
+        self.created.sort_by_key(|row| row.0);
     }
 
     pub(super) fn created_handles(&self) -> Vec<Handle> {
@@ -538,12 +539,9 @@ impl Batch {
             }
             _ => document::weight(&item),
         };
-        // The limits count objects, and a center mark is up to six lines.
-        let planned = if matches!(item.shape, Shape::CenterMark { .. }) {
-            super::center_mark::MAX_LINES
-        } else {
-            1
-        };
+        // The limits count objects, and a center mark is two or six lines. Reserve
+        // what it adds, so a mark near the limit is not refused for lines it never draws.
+        let planned = super::center_mark::object_count(doc, &item).map_err(|e| e.message().to_owned())?;
         self.reserve(planned, weight)?;
         let added = super::center_mark::add_items(doc, item, self.space, self.next_dim)
             .map_err(|e| e.message().to_owned())?;
