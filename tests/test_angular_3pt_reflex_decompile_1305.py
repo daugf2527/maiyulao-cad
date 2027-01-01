@@ -48,9 +48,27 @@ def _angle(p):
     return math.atan2(p[1], p[0]) % math.tau
 
 
-def _source(tmp_path, p1, p2, arc):
+# The DIMSTYLE variables decompile compares with the Standard replay creates (#1260).
+_SIZE_VARS = ("dimtxt", "dimscale", "dimasz", "dimexe", "dimexo", "dimcen", "dimgap", "dimzin", "dimdec", "dimadec")
+
+
+def _replay_standard(binary, workspace, h=2.5):
+    """The Standard dimension style `cad.Drawing({ dimension_height: h })` writes."""
+    code = f'const d = new cad.Drawing({{ units: "mm", dimension_height: {h!r} }});\nd.line(0, 0, 1, 0);\nreturn d.save("std.dxf").ok;'
+    assert _eval(binary, workspace, code) is True
+    std = ezdxf.readfile(workspace / "std.dxf").dimstyles.get("Standard")
+    return {k: std.dxf.get(k) for k in _SIZE_VARS}
+
+
+def _source(tmp_path, binary, p1, p2, arc):
+    # On ezdxf's own EZ_CURVED style, or a Standard replay draws at other
+    # sizes, decompile counts DIMENSION_STYLE (#1260); this is about the sector,
+    # so the source uses the Standard replay rebuilds.
     doc = ezdxf.new("R2010")
-    dim = doc.modelspace().add_angular_dim_3p(base=arc, center=(0, 0), p1=p1, p2=p2)
+    std = doc.dimstyles.get("Standard")
+    for k, v in _replay_standard(binary, tmp_path).items():
+        std.dxf.set(k, v)
+    dim = doc.modelspace().add_angular_dim_3p(base=arc, center=(0, 0), p1=p1, p2=p2, dimstyle="Standard")
     if arc != (0, 0):
         dim.render()
     dim.dimension.dxf.defpoint = (*arc, 0)
@@ -71,9 +89,10 @@ def _source(tmp_path, p1, p2, arc):
 )
 def test_angular_dimension_replays_the_sector_of_its_arc_point(tmp_path, p1, p2, arc, degrees):
     binary = _binary()
-    _source(tmp_path, p1, p2, arc)
+    _source(tmp_path, binary, p1, p2, arc)
     got = _eval(binary, tmp_path, 'return cad.open("source.dxf").decompile();')
     assert got["loss_report"]["skipped_count"] == 0, got["loss_report"]
+    assert got["loss_report"]["lossy"] is False, got["loss_report"]
     angular = [line for line in got["code"].splitlines() if 'mode: "angular"' in line]
     assert len(angular) == 1 and "dim_line_point" in angular[0], angular
     assert _eval(binary, tmp_path, got["code"] + '\nreturn d.save("copy.dxf").ok;') is True
@@ -101,7 +120,7 @@ def test_angular_dimension_replays_the_sector_of_its_arc_point(tmp_path, p1, p2,
 
 def test_angular_dimension_with_its_arc_point_on_the_vertex_is_reported_not_replayed(tmp_path):
     binary = _binary()
-    _source(tmp_path, (0, 10), (10, 0), (0, 0))
+    _source(tmp_path, binary, (0, 10), (10, 0), (0, 0))
     got = _eval(binary, tmp_path, 'return cad.open("source.dxf").decompile();')
     assert got["loss_report"]["skipped_by_type"] == {"Dimension(unsupported)": 1}, got["loss_report"]
     assert 'mode: "angular"' not in got["code"]
