@@ -51,9 +51,46 @@ function within(inner: string, outer: string) {
   )
 }
 
+/** True when Node.js `v` is inside `range`. */
+function allows(range: string, v: Version) {
+  return lanes(range).some((lane) => compare(lane.low, v) <= 0 && (lane.high === null || compare(v, lane.high) < 0))
+}
+
+/** The `node:` matrix list of one top-level job in ci.yml; the job must install `matrix.node`. */
+function nodeMatrix(workflow: string, job: string): string[] {
+  const start = workflow.indexOf(`\n  ${job}:\n`)
+  assert.ok(start >= 0, `ci.yml has no "${job}" job`)
+  const rest = workflow.slice(start + job.length + 5)
+  const end = rest.search(/\n  [A-Za-z0-9_-]+:\n/)
+  const body = end < 0 ? rest : rest.slice(0, end)
+  const list = /^\s+node:\s*\[([^\]]*)\]\s*$/m.exec(body)
+  assert.ok(list, `"${job}" job has no node matrix`)
+  assert.match(body, /node-version:\s*\$\{\{\s*matrix\.node\s*\}\}/, `"${job}" must install matrix.node`)
+  return list[1].split(',').map((item) => item.trim().replace(/^["']|["']$/g, '')).filter(Boolean)
+}
+
+/**
+ * What the CI matrix misses of `range`: an entry outside it (a bare major counts as its x.0.0, so "22" is
+ * below a 22.22.2 floor), a bounded lane whose exact floor is not an entry, or an open lane with no entry
+ * in its floor's major (a bare major there installs the newest release of it).
+ */
+function gaps(matrix: string[], range: string): string[] {
+  const found: string[] = []
+  for (const entry of matrix) if (!allows(range, version(entry))) found.push(`${entry} is outside ${range}`)
+  for (const lane of lanes(range)) {
+    const floor = lane.low.join('.')
+    const covered = matrix.some((entry) =>
+      lane.high === null ? version(entry)[0] === lane.low[0] && allows(range, version(entry)) : compare(version(entry), lane.low) === 0 && /^\d+\.\d+\.\d+$/.test(entry),
+    )
+    if (!covered) found.push(lane.high === null ? `no lane for >=${floor}` : `floor ${floor} is not tested`)
+  }
+  return found
+}
+
 const pkg = read('package.json')
 const lock = read('package-lock.json')
 const supported: string = pkg.engines?.node
+const workflow = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8')
 
 test('declares the Node.js support matrix that jsdom requires', () => {
   assert.equal(supported, '^22.22.2 || ^24.15.0 || >=26.0.0')
@@ -69,6 +106,26 @@ test('every locked dependency supports every declared Node.js version', () => {
     if (!within(supported, needs)) tooNarrow.push(`${path} needs ${needs}`)
   }
   assert.deepEqual(tooNarrow, [])
+})
+
+test('CI runs the web jobs on every declared Node.js lane', () => {
+  for (const job of ['web', 'web-cli']) assert.deepEqual(gaps(nodeMatrix(workflow, job), supported), [], job)
+})
+
+test('the CI lane check catches a matrix that drifts from engines', () => {
+  assert.deepEqual(gaps(['22.22.2', '24.15.0', '26'], supported), [])
+  assert.deepEqual(gaps(['22.22.2', '26'], supported), ['floor 24.15.0 is not tested'])
+  // A bare "22" resolves to the newest 22.x, so the 22.22.2 floor would never run.
+  assert.deepEqual(gaps(['22', '24.15.0', '26'], supported), ['22 is outside ' + supported, 'floor 22.22.2 is not tested'])
+  assert.deepEqual(gaps(['22.22.2', '24.15.0', '25'], supported), ['25 is outside ' + supported, 'no lane for >=26.0.0'])
+  assert.deepEqual(gaps(['22.22.2', '24.15.0', '26.0.0'], supported), [])
+  assert.deepEqual(gaps(['22.22.1', '24.15.0', '26'], supported), ['22.22.1 is outside ' + supported, 'floor 22.22.2 is not tested'])
+  // The pre-fix workflow pinned a single "22" and never installed matrix.node.
+  const pinned = workflow.replace(/node-version: \$\{\{ matrix\.node \}\}/g, 'node-version: "22"')
+  assert.throws(() => nodeMatrix(pinned, 'web'), /must install matrix\.node/)
+  const unmatrixed = workflow.replace(/\n\s+node: \[[^\]]*\]/g, '')
+  assert.throws(() => nodeMatrix(unmatrixed, 'web-cli'), /no node matrix/)
+  assert.throws(() => nodeMatrix(workflow, 'web-missing'), /no "web-missing" job/)
 })
 
 test('the range check rejects matrices a dependency does not cover', () => {
