@@ -210,6 +210,9 @@ test('the AI gets real numbers, also after a change, and cannot leave its folder
   assert.equal(Number(after!.text), Number(before!.text) + 1)
 })
 
+/** An answer that takes long has empty lines too, which only keep the connection open. */
+const eventsIn = (text: string) => text.split('\n').filter(Boolean).map((one) => JSON.parse(one) as ChatEvent)
+
 /** The stand-in runs one `draw` with this script. */
 const scriptQuestion = (title: string, code: string) => `USE draw \`${JSON.stringify({ title, code })}\``
 
@@ -224,7 +227,7 @@ async function drawer() {
     turns.push(turn)
     const log = readFileSync(aiLog, 'utf8').trim().split('\n').map((entry) => JSON.parse(entry) as { tool?: string; result: { content: { text: string }[]; isError?: boolean } })
     const { result } = log.findLast(({ tool }) => tool === 'draw')!
-    const events = text.trim().split('\n').map((one) => JSON.parse(one) as ChatEvent)
+    const events = eventsIn(text)
     return { said: result.content[0]!.text, isError: result.isError === true, events, draft: events.find((event) => event.type === 'draft') }
   }
   const keep = async (draft: ChatEvent | undefined) => {
@@ -343,7 +346,7 @@ d.line(0, 0, 1, 1, { layer: 'No such layer' })`
   const text = await (await post(`/docs/${doc.id}/ask`, {
     chat, turn: randomUUID(), after: [], layout: 'Model', selected: [], service: 'Anthropic', draws: true, question: scriptQuestion('Room', code),
   })).text()
-  const events = text.trim().split('\n').map((one) => JSON.parse(one) as ChatEvent)
+  const events = eventsIn(text)
   const draft = events.find((event) => event.type === 'draft')
   assert.ok(draft?.type === 'draft' && draft.steps === 7, text)
   const bytes = async (id: string) => Buffer.from(await (await post(`/docs/${id}/export`, { kind: 'drawing', layout: 'Model', notes: [], includeAudit: false })).arrayBuffer())
@@ -383,7 +386,7 @@ test('the AI can draw on a new drawing, with sizes that can be read, and Keep an
   const say = async (question: string, after: string[] = []) => {
     const turn = randomUUID()
     const text = await (await post(`/docs/${doc.id}/ask`, { chat, turn, after, layout: 'Model', selected: [], service: 'Anthropic', draws: true, question })).text()
-    return { turn, text, events: text.trim().split('\n').map((one) => JSON.parse(one) as ChatEvent) }
+    return { turn, text, events: eventsIn(text) }
   }
   const seen = await say('USE look `{}`')
   const told = readFileSync(aiLog, 'utf8').trim().split('\n').map((entry) => JSON.parse(entry) as { tool?: string; result: { content: { text: string }[] } })
@@ -417,7 +420,7 @@ test('the AI can draw on canteen.dwg and Keep produces a new version with the dr
   const text = await (await post(`/docs/${doc.id}/ask`, {
     chat, turn: randomUUID(), after: [], layout: 'Model', selected: [], service: 'Anthropic', draws: true, question: scriptQuestion('Reference line', 'd.line(0, 0, 1000, 0)'),
   })).text()
-  const events = text.trim().split('\n').map((one) => JSON.parse(one) as ChatEvent)
+  const events = eventsIn(text)
   const draft = events.find((event) => event.type === 'draft')
   assert.ok(draft?.type === 'draft' && draft.steps === 1, text)
   const { doc: kept, steps: numbers } = (await (await post(`/chats/${chat}/drafts/${draft.draft}`, { doc: doc.id, last: 1 })).json()) as DraftResult
