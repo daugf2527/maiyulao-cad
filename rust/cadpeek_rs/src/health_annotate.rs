@@ -3465,7 +3465,9 @@ mod tests {
             let src = dir.path().join(name);
             fs::write(&src, b"not a drawing\n").unwrap();
             let src = src.to_str().unwrap();
-            let expected = crate::doc_loader::load_cad_doc_cached_typed(src).unwrap_err();
+            let expected = crate::doc_loader::load_cad_doc_cached_typed(src)
+                .err()
+                .expect("load must fail");
             assert_eq!(expected.code(), code, "{name}");
             for overlay in [false, true] {
                 let opts = AnnotateReviewOpts {
