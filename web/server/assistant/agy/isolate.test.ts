@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, test } from 'node:test'
@@ -8,7 +8,7 @@ import type { Json } from '../../cli/run.ts'
 import { permissionReply, toolWatch } from './calls.ts'
 import { cleanAgyEnv } from './env.ts'
 import { isSignedOut, isTooNew, isTooOld, problemOf, said } from './errors.ts'
-import { prepareAgySandbox, sandboxFiles } from './isolate.ts'
+import { prepareAgySandbox, sandboxFiles, writeServer } from './isolate.ts'
 
 const temp = mkdtempSync(path.join(tmpdir(), 'agy sandbox’s '))
 after(() => rmSync(temp, { recursive: true, force: true }))
@@ -35,6 +35,17 @@ test('the agent has no tools of its own, and the settings refuse the rest', asyn
   assert.equal(settings.allowNonWorkspaceAccess, false)
   assert.deepEqual((settings.permissions as Json).allow, ['mcp(cad/*)'])
   for (const rule of ['command(*)', 'unsandboxed(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'download_url(*)']) assert.ok(((settings.permissions as Json).deny as string[]).includes(rule))
+})
+
+test('a tool may wait for a person for longer than the three minutes of agy, and the key is for the owner only', async () => {
+  const sandbox = path.join(temp, 'waiting')
+  await prepareAgySandbox(sandbox, ALLOWED, 'WORD')
+  await writeServer(sandbox, { url: 'http://127.0.0.1:1/x', key: 'KEY' })
+  const file = sandboxFiles(sandbox).servers
+  const { mcpServers } = JSON.parse(readFileSync(file, 'utf8')) as { mcpServers: Record<string, Json> }
+  assert.deepEqual(Object.keys(mcpServers), ['cad'])
+  assert.ok(Number(mcpServers.cad!.timeoutSeconds) >= 60 * 60)
+  if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600)
 })
 
 test('the hook command runs as agy runs it, and lets only our tools through', async () => {

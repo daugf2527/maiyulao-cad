@@ -10,7 +10,7 @@ import { AcpClient } from './acp.ts'
 import { permissionReply, toolWatch } from './calls.ts'
 import { cleanAgyEnv } from './env.ts'
 import { isNoSession, isRefusedChoice, isTooNew, isTooOld, problemOf } from './errors.ts'
-import { AGY_AGENT, AGY_MCP_SERVER, ownRepository, prepareAgySandbox, sandboxFiles } from './isolate.ts'
+import { AGY_AGENT, AGY_MCP_SERVER, ownRepository, prepareAgySandbox, sandboxFiles, writeServer } from './isolate.ts'
 import { agyModelChoice } from './models.ts'
 import { noticeProblem } from './notices.ts'
 import { findAgy, startAgyProgram } from './program.ts'
@@ -66,6 +66,7 @@ async function answer(turn: Turn) {
   const sandbox = path.join(path.dirname(turn.secretFile), 'agy')
   const word = `maiyulao-check ${randomUUID()}`
   await Promise.all([prepareAgySandbox(sandbox, tools.names, word), ownRepository(turn.folder)])
+  await writeServer(sandbox, tools)
   signal.throwIfAborted()
 
   let sessionId: string | undefined

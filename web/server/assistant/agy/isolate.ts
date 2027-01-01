@@ -78,11 +78,26 @@ export const sandboxFiles = (geminiDir: string) => ({
   agent: path.join(geminiDir, 'config', 'agents', AGY_AGENT, 'agent.md'),
   hooks: path.join(geminiDir, 'config', 'hooks.json'),
   guard: path.join(geminiDir, 'config', 'guard.mjs'),
+  servers: path.join(geminiDir, 'config', 'mcp_config.json'),
   checked: path.join(geminiDir, 'config', 'checked'),
   /** The id of the session whose question goes to the model. */
   open: path.join(geminiDir, 'config', 'open'),
   log: path.join(geminiDir, 'agy.log'),
 })
+
+/** In seconds. `ask_person` and "draw more" wait for a person, as long as they need. */
+const REPLY_S = 24 * 60 * 60
+
+/**
+ * Our tool server, with the key for this one answer. The session names it too, but `agy` takes its time limit only from
+ * this file, and would end a tool after three minutes without it.
+ */
+export const writeServer = (geminiDir: string, { url, key }: { url: string; key: string }) =>
+  writeFile(
+    sandboxFiles(geminiDir).servers,
+    JSON.stringify({ mcpServers: { [AGY_MCP_SERVER]: { serverUrl: url, headers: { Authorization: `Bearer ${key}` }, timeoutSeconds: REPLY_S } } }),
+    { mode: 0o600 },
+  )
 
 /**
  * Makes the working folder a repository of its own. Inside a repository, `agy` reads hooks, tool servers and agents from

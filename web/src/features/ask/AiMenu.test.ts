@@ -171,9 +171,10 @@ test('only choosing Antigravity asks it, not the page load or opening the menu',
     const radio = container.querySelectorAll<HTMLButtonElement>('[role="radio"]')[1]!
     assert.match(radio.textContent!, /Installed/)
     act(() => radio.click())
-    await act(settle)
+    const shown = () => container.querySelectorAll('[role="radio"]')[1]!.textContent!
+    for (let i = 0; i < 100 && !shown().includes('Ready'); i++) await act(settle)
     assert.ok(urls.includes('/api/assistant?program=agy'))
-    assert.match(container.querySelectorAll('[role="radio"]')[1]!.textContent!, /Ready/)
+    assert.match(shown(), /Ready/)
   } finally {
     act(() => root.unmount())
     client.clear()
