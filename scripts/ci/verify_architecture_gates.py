@@ -1322,7 +1322,7 @@ LEGACY_TMA_FILES: dict[str, int] = {
     "rust/crates/cad-kernel/src/canonical_scene.rs": 1,
     "rust/crates/cad-kernel/src/expander.rs": 4,
     "rust/crates/cad-scene-ir/src/fidelity_ext.rs": 1,
-    "rust/crates/cad-scene-ir/src/geometry_core.rs": 6,
+    "rust/crates/cad-scene-ir/src/geometry_core.rs": 5,
     "rust/crates/cad-scene-ir/src/scale_consensus.rs": 1,
     "rust/crates/cad-scene-ir/src/scale_metrics.rs": 1,
     "rust/crates/cad-scene-ir/src/scene_ir.rs": 1,
@@ -1503,22 +1503,16 @@ LEGACY_MAP_ERR_TO_STRING_FILES: dict[str, int] = {
 LEGACY_SCORE_MAGIC_FILES: dict[str, int] = {}
 
 LEGACY_UNLAYERED_BBOX_FILES: dict[str, int] = {
-    "rust/cadpeek_rs/src/batch_frames.rs": 1,
     "rust/cadpeek_rs/src/inspect_engine/entity_extract.rs": 1,
-    "rust/cadpeek_rs/src/inspect_engine/layout_analysis.rs": 1,
     "rust/cadpeek_rs/src/inspect_engine/table_extract.rs": 1,
     "rust/cadpeek_rs/src/rich_ir/normalize.rs": 1,
-    "rust/crates/cad-scene-ir/src/geometry_core.rs": 2,
-    "rust/crates/cad-scene-ir/src/text_decode.rs": 1,
+    "rust/crates/cad-scene-ir/src/geometry_core.rs": 1,
 }
 
-LEGACY_GLOBAL_XREF_FILES: dict[str, int] = {
-    "rust/cadpeek_rs/src/bin/cadpeek_rs.rs": 1,
-}
+LEGACY_GLOBAL_XREF_FILES: dict[str, int] = {}
 
 LEGACY_SCALE_HEURISTIC_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/batch_frames.rs": 1,
-    "rust/cadpeek_rs/src/topology.rs": 1,
 }
 
 # Tracking issue #266 (166 legacy production functions > 150 lines; new fns <= 150, legacy growth <= +10)
