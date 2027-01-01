@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { ANTHROPIC, ANTIGRAVITY, type AiStatus } from '../../../shared/chat.ts'
+import { ANTHROPIC, ANTIGRAVITY, type AiStatus, type SettingsChange } from '../../../shared/chat.ts'
 import { activeProgramStatus, modelChoice } from './modelChoice.ts'
 
 const model = (id: string, ...efforts: string[]) => ({ id, name: id, efforts, isOlder: false })
@@ -38,4 +38,13 @@ test('activeProgramStatus picks preferred harness, falls back to first ready, an
     'agy',
   )
   assert.deepEqual([agyChoice.model?.id, agyChoice.effort], ['gemini-4-neon', 'low'])
+})
+
+test('a model is saved for the program of this chat, also when another window chose another program', () => {
+  const sent: SettingsChange[] = []
+  const { change } = modelChoice(status, { agreed: [], search: false, program: 'agy' }, (next) => sent.push(next), 'claude')
+  change({ model: 'a' })
+  change({ effort: null })
+  change({ search: true })
+  assert.deepEqual(sent, [{ program: 'claude', model: 'a' }, { program: 'claude', effort: null }, { search: true }])
 })

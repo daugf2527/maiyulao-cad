@@ -14,7 +14,6 @@ type Props = {
   /** Opens upward, for a button at the bottom of the page. */
   up?: boolean
   disabled?: boolean
-  onOpen?: () => void
   /** Holds more than a list: any buttons and words. It stays open when one of them is used. */
   dialog?: boolean
   /** Without `dialog`, the items need the role `menuitem` or `menuitemradio`. */
@@ -31,15 +30,11 @@ const ITEM = '[role^=menuitem]:not(:disabled)'
 const CONTROL = 'button:not(:disabled), a[href]'
 
 /** A button that opens a small list. The arrow keys move in it. It closes on a choice, on Escape and when the focus leaves. */
-export function Menu({ label, button, buttonClass = 'control', className = '', menuClass = 'w-56', align = 'right', up, disabled, dialog, children, onOpen }: Props) {
+export function Menu({ label, button, buttonClass = 'control', className = '', menuClass = 'w-56', align = 'right', up, disabled, dialog, children }: Props) {
   const [open, setOpen] = useState(false)
   const buttonRef = useRef<HTMLButtonElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const close = () => setOpen(false)
-  const show = () => {
-    setOpen(true)
-    onOpen?.()
-  }
   /** Leaves the keyboard where it was, on the button. */
   const closeAndReturn = () => {
     buttonRef.current?.focus()
@@ -60,7 +55,7 @@ export function Menu({ label, button, buttonClass = 'control', className = '', m
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
     event.preventDefault()
     if (!open) {
-      show()
+      setOpen(true)
       return
     }
     const items = [...(listRef.current?.querySelectorAll<HTMLElement>(dialog ? CONTROL : ITEM) ?? [])]
@@ -93,8 +88,7 @@ export function Menu({ label, button, buttonClass = 'control', className = '', m
         disabled={disabled}
         onClick={(e) => {
           e.currentTarget.focus()
-          if (open) close()
-          else show()
+          setOpen(!open)
         }}
       >
         {button}

@@ -7,7 +7,7 @@ import { after, test } from 'node:test'
 import type { Json } from '../../cli/run.ts'
 import { permissionReply, toolWatch } from './calls.ts'
 import { cleanAgyEnv } from './env.ts'
-import { isSignedOut, isTooNew, isTooOld, problemOf } from './errors.ts'
+import { isSignedOut, isTooNew, isTooOld, problemOf, said } from './errors.ts'
 import { prepareAgySandbox, sandboxFiles } from './isolate.ts'
 
 const temp = mkdtempSync(path.join(tmpdir(), 'agy sandbox’s '))
@@ -121,4 +121,18 @@ test('429 is a limit only as a status, not as the milliseconds of a log time', (
   for (const words of ['E1231 12:00:01.429 1 main.go:12] panic: nil map', 'at error.go:429', 'request 429 bytes long']) {
     assert.equal(code(words), 'AI_FAILED', words)
   }
+})
+
+test('the terminal gets a short text, once, without an address or a key', (t) => {
+  const log = t.mock.method(console, 'error', () => {})
+  const crash = `panic for someone@example.com token=abc "api_key": "def" Authorization: Bearer ghi ${'x'.repeat(5000)}`
+  problemOf(new Error(crash), crash)
+  const line = String(log.mock.calls[0]!.arguments[0])
+  assert.match(line, /^Antigravity: panic for/)
+  assert.equal(line.match(/panic/g)?.length, 1)
+  assert.ok(line.length < 600)
+  assert.doesNotMatch(line, /someone|example|abc|def|ghi/)
+  assert.equal(said('ACP timeout on initialize'), 'ACP timeout on initialize')
+  problemOf(new Error('closed'), 'why it closed')
+  assert.match(String(log.mock.calls[1]!.arguments[0]), /closed\nwhy it closed/)
 })

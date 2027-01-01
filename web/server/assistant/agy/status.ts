@@ -5,7 +5,7 @@ import { createFolder } from '../../documents/store.ts'
 import { list, object } from '../json.ts'
 import { AcpClient } from './acp.ts'
 import { cleanAgyEnv } from './env.ts'
-import { isSignedOut, isTooNew, isTooOld, lacksFlags } from './errors.ts'
+import { isSignedOut, isTooNew, isTooOld, lacksFlags, said } from './errors.ts'
 import { ownRepository, prepareAgySandbox } from './isolate.ts'
 import { groupAgyModels, type RawAgyModel } from './models.ts'
 import { findAgy, startAgyProgram } from './program.ts'
@@ -52,7 +52,7 @@ export async function agyStatus(limit = LIMIT_MS): Promise<AiStatus> {
     if (isSignedOut(error)) return { state: 'signed-out' }
     if ((client.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return { state: 'missing' }
     if (lacksFlags(client.lastStderr)) return { state: 'old' }
-    console.error(`Antigravity could not be checked: ${(error as Error).message}`)
+    console.error(`Antigravity could not be checked: ${said((error as Error).message)}`)
     return { state: 'failed' }
   } finally {
     await client.close()

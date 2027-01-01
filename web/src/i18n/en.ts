@@ -85,6 +85,8 @@ export const en = {
       programs: 'AI programs',
       label: (name: string, state: string) => `AI program: ${name}, ${state}`,
       states: { ready: 'Ready', 'signed-out': 'Sign in', missing: 'Install', waiting: 'Waiting', unchecked: 'Checking…', failed: 'No answer', old: 'Update', new: 'Too new' },
+      /** On this computer, but not chosen, so it was not asked for its state. */
+      installed: 'Installed',
       missing: 'Claude Code is not installed',
       missingProgram: (name: string) => `${name} is not installed`,
       howToInstall: 'The chat runs on it. Install it, then come back.',

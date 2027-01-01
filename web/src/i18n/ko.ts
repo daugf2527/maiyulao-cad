@@ -77,6 +77,7 @@ export const ko: Messages = {
       programs: 'AI 프로그램',
       label: (name, state) => `AI 프로그램: ${name}, ${state}`,
       states: { ready: '준비됨', 'signed-out': '로그인', missing: '설치', waiting: '대기 중', unchecked: '확인 중…', failed: '응답 없음', old: '업데이트', new: '너무 최신' },
+      installed: '설치됨',
       missing: 'Claude Code가 설치되어 있지 않습니다',
       missingProgram: (name) => `${name}: 설치되어 있지 않습니다`,
       howToInstall: '채팅에 필요합니다. 설치한 다음 여기로 돌아오세요.',

@@ -134,7 +134,7 @@ test('AiMenu lists registered programs and switches between Claude Code and Anti
   }
 })
 
-test('the page load does not ask Antigravity, and opening the menu does', async (t) => {
+test('only choosing Antigravity asks it, not the page load or opening the menu', async (t) => {
   const urls: string[] = []
   const programs = (state: 'ready' | 'unchecked') => ({
     state: 'ready', program: 'claude',
@@ -166,6 +166,11 @@ test('the page load does not ask Antigravity, and opening the menu does', async 
     await act(settle)
     assert.ok(!urls.some((url) => url.includes('program=agy')), 'not before the menu is opened')
     act(() => container.querySelector('button')!.click())
+    await act(settle)
+    assert.ok(!urls.some((url) => url.includes('program=agy')), 'its status comes from Google, and nobody chose it yet')
+    const radio = container.querySelectorAll<HTMLButtonElement>('[role="radio"]')[1]!
+    assert.match(radio.textContent!, /Installed/)
+    act(() => radio.click())
     await act(settle)
     assert.ok(urls.includes('/api/assistant?program=agy'))
     assert.match(container.querySelectorAll('[role="radio"]')[1]!.textContent!, /Ready/)

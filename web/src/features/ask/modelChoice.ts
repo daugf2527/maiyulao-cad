@@ -54,5 +54,7 @@ export function modelChoice(
   const saved = program && settings.choices?.[program] ? settings.choices[program] : settings
   const model = models.find(({ id }) => id === saved.model) ?? models.find(({ id }) => id === usual)
   const canSearch = CAN[program ?? 'claude'].search
-  return { models, model, effort: model?.efforts.find((effort) => effort === saved.effort), search: canSearch && settings.search, canSearch, change }
+  // With its program, because another window may have chosen another one since.
+  const save: ModelChoice['change'] = (next) => change(program && (next.model !== undefined || next.effort !== undefined) ? { program, ...next } : next)
+  return { models, model, effort: model?.efforts.find((effort) => effort === saved.effort), search: canSearch && settings.search, canSearch, change: save }
 }

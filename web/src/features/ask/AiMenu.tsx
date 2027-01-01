@@ -23,8 +23,7 @@ const dotColor = (state: ProgramStatus['state'] | 'waiting') =>
  */
 export function AiMenu({ signIn, enabled, asRow }: { signIn: SigningIn; enabled: boolean; asRow?: boolean }) {
   const { ai } = useI18n().t.ask
-  const [wasOpened, setWasOpened] = useState(false)
-  const { data: status, dataUpdatedAt, error, isFetching, refetch: check } = useStatus({ enabled, checks: wasOpened })
+  const { data: status, dataUpdatedAt, error, isFetching, refetch: check } = useStatus({ enabled })
   const { settings, change } = useSettings(() => {})
   const { program: ofChat, locked } = useChatNow()
   const active = activeProgramStatus(status, ofChat ?? settings.program)
@@ -63,7 +62,6 @@ export function AiMenu({ signIn, enabled, asRow }: { signIn: SigningIn; enabled:
   return (
     <Menu
       dialog
-      onOpen={() => setWasOpened(true)}
       up={asRow}
       align={asRow ? 'left' : 'right'}
       label={label}
@@ -101,7 +99,7 @@ export function AiMenu({ signIn, enabled, asRow }: { signIn: SigningIn; enabled:
                 >
                   <span className={`size-1.5 shrink-0 rounded-full ${dotColor(one.state)}`} />
                   <span className="min-w-0 flex-1 truncate text-left font-medium">{one.name}</span>
-                  <span className="text-[11px] text-muted">{ai.states[one.state]}</span>
+                  <span className="text-[11px] text-muted">{one.state === 'unchecked' && !isSelected ? ai.installed : ai.states[one.state]}</span>
                   {isSelected && <CheckIcon className="size-3 shrink-0" aria-hidden="true" />}
                 </button>
               )

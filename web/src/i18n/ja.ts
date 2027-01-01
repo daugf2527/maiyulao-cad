@@ -77,6 +77,7 @@ export const ja: Messages = {
       programs: 'AI プログラム',
       label: (name, state) => `AI プログラム：${name}、${state}`,
       states: { ready: '準備完了', 'signed-out': 'サインイン', missing: 'インストール', waiting: '待機中', unchecked: '確認しています…', failed: '応答なし', old: '更新', new: '新しすぎます' },
+      installed: 'インストール済み',
       missing: 'Claude Code がインストールされていません',
       missingProgram: (name) => `${name} がインストールされていません`,
       howToInstall: 'チャットに必要です。インストールしてから、ここに戻ってください。',

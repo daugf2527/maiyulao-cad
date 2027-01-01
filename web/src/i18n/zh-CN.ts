@@ -77,6 +77,7 @@ export const zhCN: Messages = {
       programs: 'AI 程序',
       label: (name, state) => `AI 程序：${name}，${state}`,
       states: { ready: '就绪', 'signed-out': '登录', missing: '安装', waiting: '等待中', unchecked: '正在检查…', failed: '无回应', old: '更新', new: '版本太新' },
+      installed: '已安装',
       missing: '没有安装 Claude Code',
       missingProgram: (name) => `没有安装 ${name}`,
       howToInstall: '对话需要它才能运行。请安装后回到这里。',

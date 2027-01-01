@@ -88,6 +88,7 @@ export const ru: Messages = {
       programs: 'Программы ИИ',
       label: (name: string, state: string) => `Программа ИИ: ${name}, ${state}`,
       states: { ready: 'Готово', 'signed-out': 'Войти', missing: 'Установить', waiting: 'Ожидание', unchecked: 'Проверка…', failed: 'Нет ответа', old: 'Обновить', new: 'Слишком новый' },
+      installed: 'Установлен',
       missing: 'Claude Code не установлен',
       missingProgram: (name: string) => `Программа ${name} не установлена`,
       howToInstall: 'Он нужен для чата. Установите его и вернитесь сюда.',

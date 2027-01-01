@@ -81,6 +81,7 @@ export const fr: Messages = {
       programs: 'Programmes IA',
       label: (name, state) => `Programme IA : ${name}, ${state}`,
       states: { ready: 'Prêt', 'signed-out': 'Se connecter', missing: 'Installer', waiting: 'En attente', unchecked: 'Vérification…', failed: 'Sans réponse', old: 'Mettre à jour', new: 'Trop récent' },
+      installed: 'Installé',
       missing: 'Claude Code n’est pas installé',
       missingProgram: (name) => `${name} n’est pas installé`,
       howToInstall: 'Le chat en a besoin. Installez-le, puis revenez ici.',

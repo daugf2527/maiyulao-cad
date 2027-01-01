@@ -42,6 +42,11 @@ const LIMIT = /\b(?:quota|rate limit|resource_exhausted|too many requests)\b|\b(
 const isLimit = (error: unknown) => LIMIT.test(textOf(error))
 const isTooMuch = (error: unknown) => /\b(?:context length|token limit|payload too large|request too large|maximum context|maximum number of tokens|inline media budget)\b/i.test(textOf(error))
 
+/** Its words as the terminal may show them: short, and without an email address or a key. */
+export const said = (words: string) => words.trim().slice(0, 500)
+  .replace(/\S+@\S+/g, '…')
+  .replace(/\b(bearer\s+|[\w-]*(?:token|key|secret|password)["']?\s*[=:]\s*["']?)[^\s"',;]+/gi, '$1…')
+
 /** What the page can say about a failed answer. The program's own words stay in the terminal. */
 export function problemOf(error: unknown, stderr: string): AiError {
   if (error instanceof AiError) return error
@@ -49,6 +54,8 @@ export function problemOf(error: unknown, stderr: string): AiError {
   if (isLimit(error)) return new AiError('AI_LIMIT', 'You have reached the Antigravity quota limit.')
   if (isTooMuch(error)) return new AiError('AI_TOO_MUCH', 'Antigravity could not accept these files or the chat is full.')
   if (lacksFlags(stderr)) return new AiError('AI_TOO_OLD', 'This Antigravity is too old.')
-  console.error(`Antigravity: ${textOf(error)}\n${stderr}`)
+  // A program that ended has its last words as the error too.
+  const words = textOf(error)
+  console.error(`Antigravity: ${[words, words === stderr ? '' : stderr].map(said).filter(Boolean).join('\n')}`)
   return new AiError('AI_FAILED', 'Antigravity stopped without an answer.')
 }
