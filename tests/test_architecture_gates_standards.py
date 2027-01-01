@@ -226,6 +226,50 @@ hayro.workspace = true
                     self.assertIn("tools/ws/member/Cargo.toml [dependencies.reader]", errors[0])
                     self.assertIn("`lopdf`", errors[0])
 
+    def test_case_folded_workspace_path_resolves_like_cargo_on_windows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "rust/cadpeek_rs/Cargo.toml", """
+[workspace.dependencies]
+drawing = { package = "acadrust", version = "1" }
+""")
+            for workspace in ("..\\..\\CadPeek_rs", "../../CADPEEK_RS", "..\\..\\cadpeek_rs"):
+                with self.subTest(workspace=workspace):
+                    _write(root, "rust/crates/cad-web/Cargo.toml", f"""
+[package]
+name = "cad-web"
+version = "0.1.0"
+workspace = '{workspace}'
+[dependencies]
+drawing.workspace = true
+""")
+                    errors = vag.check_shadow_parser_dependencies(root)
+                    # The alias is resolved (no workspace error) and the renamed parser is caught.
+                    self.assertEqual(len(errors), 1, errors)
+                    self.assertIn("rust/crates/cad-web/Cargo.toml [dependencies.drawing]", errors[0])
+                    self.assertIn("`acadrust`", errors[0])
+
+    def test_case_folded_workspace_path_prefers_exact_and_rejects_ambiguity(self) -> None:
+        member = {"package": {"workspace": "../WS"}}
+        ws = {"workspace": {}}
+        # An exact key wins over a case-folded sibling.
+        self.assertEqual(
+            vag._workspace_root("tools/m/Cargo.toml",
+                                {"tools/m/Cargo.toml": member, "tools/WS/Cargo.toml": ws,
+                                 "tools/ws/Cargo.toml": ws}),
+            "tools/WS/Cargo.toml",
+        )
+        # Two workspace roots that differ only by case cannot be told apart: fail closed.
+        member = {"package": {"workspace": "../Ws"}}
+        with self.assertRaises(ValueError):
+            vag._workspace_root("tools/m/Cargo.toml",
+                                {"tools/m/Cargo.toml": member, "tools/WS/Cargo.toml": ws,
+                                 "tools/ws/Cargo.toml": ws})
+        # A case-folded match that is not a `[workspace]` is never chosen.
+        with self.assertRaises(ValueError):
+            vag._workspace_root("tools/m/Cargo.toml",
+                                {"tools/m/Cargo.toml": member, "tools/ws/Cargo.toml": {"package": {}}})
+
     def test_unresolvable_explicit_workspace_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

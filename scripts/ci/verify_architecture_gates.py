@@ -45,7 +45,10 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
        compiles for wasm32-unknown-unknown but panics or returns Unsupported at run time
        (`std::time::{Instant,SystemTime}`, `std::thread`, `std::fs`, `std::process`, `std::net`, `rayon`).
    15. `[P2-SHADOW-PARSER-FULL]` (#1370): direct CAD/PDF parser dependencies in any repository
-       Cargo manifest are restricted to existing consumers.
+       Cargo manifest are restricted to existing consumers. `workspace = true` aliases resolve
+       against the owning workspace (`\\` separators and a unique case-folded match accepted, as
+       Cargo does on Windows); an explicit `package.workspace` that does not resolve to an
+       in-repo `[workspace]` manifest fails closed.
 """
 from __future__ import annotations
 
@@ -614,6 +617,16 @@ def _workspace_root(rel: str, manifests: dict[str, dict]) -> str:
         # path, then resolve Windows separators independently of the CI runner.
         if candidate not in manifests and "\\" in explicit:
             candidate = posixpath.normpath(posixpath.join(directory, explicit.replace("\\", "/"), "Cargo.toml"))
+        # Windows and macOS file systems are case-insensitive, so Cargo accepts
+        # `..\..\CadPeek_rs` there. Fall back to a case-folded match, but only to a single
+        # scanned workspace root; an ambiguous fold stays unresolved and fails closed below.
+        if candidate not in manifests:
+            folded = [
+                key for key, value in manifests.items()
+                if key.casefold() == candidate.casefold() and isinstance(value.get("workspace"), dict)
+            ]
+            if len(folded) == 1:
+                candidate = folded[0]
         # Absolute (`/abs`, `C:\...` joined as `member/C:/...`), out-of-repo (`../`) or
         # non-existent targets never match a scanned key; a manifest without `[workspace]`
         # is rejected by Cargo. All of them leave the inherited aliases unresolvable.
