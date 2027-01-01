@@ -1,54 +1,15 @@
 import type { Dimension, DimStyle, Edge, Point, Vec } from '../../shared/types.ts'
-import { heading, isArc, meetings, onArc, pointAt, ROUNDING, toPoint, toVec } from './edges.ts'
-import { distance, turnOf } from './points.ts'
+import { above, across, ALONG, DIGIT, distance, dot, lineEnds, plus, ROUNDING, shownNumber, toPoint, toVec } from '../../shared/sizes.ts'
+import { heading, isArc, meetings, onArc, pointAt } from './edges.ts'
+import { turnOf } from './points.ts'
 
-const plus = ({ x, y }: Point, [dx, dy]: Vec, by: number): Point => ({ x: x + dx * by, y: y + dy * by })
-const across = (a: Point, b: Point): Vec => {
-  const length = distance(a, b)
-  return [(b.x - a.x) / length, (b.y - a.y) / length]
-}
-const dot = (a: Point, b: Point, [x, y]: Vec) => (b.x - a.x) * x + (b.y - a.y) * y
-/** The side that is up for someone who reads along this direction, from below or from the right. */
-const above = ([x, y]: Vec): Vec => (x > ROUNDING || (Math.abs(x) <= ROUNDING && y > 0) ? [-y, x] : [y, -x])
-
-/** About how wide a digit is, as a share of its height. */
-const DIGIT = 0.8
-
-/**
- * Where the middle of the text goes: above the line, with half its height between them. The page works this out,
- * because the CLI (`dimension` in dimensions.rs) leaves the scale of the style out, and the text then covers the line.
- */
-const textAt = (middle: Point, along: Vec, { height }: DimStyle): Vec => toVec(plus(middle, above(along), height))
-
-/** The two ends of the dimension line of a straight size. */
-function lineEnds(from: Point, to: Point, at: Point, along: Vec): [Point, Point] {
-  const up: Vec = [-along[1], along[0]]
-  return [plus(from, up, dot(from, at, up)), plus(to, up, dot(to, at, up))]
-}
-const ALONG: Record<'x' | 'y', Vec> = { x: [1, 0], y: [0, 1] }
+export { straightSize } from '../../shared/sizes.ts'
 
 /** Straight across or straight up: whichever the pointer is further outside of. */
 export function axisFor(from: Point, to: Point, at: Point): 'x' | 'y' {
   const outside = (a: number, b: number, p: number) => Math.max(Math.min(a, b) - p, p - Math.max(a, b))
   return outside(from.y, to.y, at.y) >= outside(from.x, to.x, at.x) ? 'x' : 'y'
 }
-
-/** The size between two points. Without an axis it is their real distance. Null when there is nothing to measure or no room for the line. */
-export function straightSize(from: Point, to: Point, at: Point, axis: 'x' | 'y' | null, style: DimStyle): Dimension | null {
-  const length = distance(from, to)
-  if (length === 0) return null
-  const along = axis ? ALONG[axis] : across(from, to)
-  const [a, b] = lineEnds(from, to, at, along)
-  const close = length * ROUNDING
-  if (distance(a, b) <= close || (distance(a, from) <= close && distance(b, to) <= close)) return null
-  const common = {
-    type: 'dimension', from: toVec(from), to: toVec(to), dim_line_point: toVec(b), style: style.name,
-    text_middle_point: textAt({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, along, style),
-  } as const
-  return axis ? { ...common, mode: 'linear', axis } : { ...common, mode: 'aligned' }
-}
-
-const shownNumber = (value: number, { decimals, comma }: DimStyle) => `${Number(value.toFixed(decimals))}`.replace('.', comma ? ',' : '.')
 
 /** The size of a circle or an arc, with its line toward the pointer and the text at its end, or inside when the pointer is there. */
 export function roundSize(mode: 'radius' | 'diameter', { center, radius }: { center: Vec; radius: number }, at: Point, style: DimStyle): Dimension | null {
@@ -124,10 +85,10 @@ export function dimensionText(size: Dimension, style: DimStyle): { value: string
       return { value: `${isArc(arc!) ? Math.round((Math.abs(arc.sweep) * 180) / Math.PI) : 0}°`, turn: 0 }
     }
     case 'linear':
-      return { value: shownNumber(size.axis === 'x' ? Math.abs(to.x - from.x) : Math.abs(to.y - from.y), style), turn: size.axis === 'x' ? 0 : 90 }
+      return { value: shownNumber(size.axis === 'x' ? Math.abs(to.x - from.x) : Math.abs(to.y - from.y), style), turn: size.axis === 'x' || style.isLevel ? 0 : 90 }
     case 'aligned': {
       const [x, y] = above(across(from, to))
-      return { value: shownNumber(length, style), turn: turnOf(Math.atan2(y, x) - Math.PI / 2) * (180 / Math.PI) }
+      return { value: shownNumber(length, style), turn: style.isLevel ? 0 : turnOf(Math.atan2(y, x) - Math.PI / 2) * (180 / Math.PI) }
     }
   }
 }

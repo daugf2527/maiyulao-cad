@@ -15,6 +15,17 @@ test('the pointer chooses across or up by the side that it is on', () => {
   assert.equal(axisFor(at(0, 0), at(40, 30), at(-20, 10)), 'y')
 })
 
+test('text that stays level is clear of its line, and of the object when there is no room before it', () => {
+  const level: DimStyle = { ...STYLE, isLevel: true }
+  const size = (a: Point, b: Point, line: Point, axis: 'x' | 'y') => straightSize(a, b, line, axis, level)!
+  // "30" is 3.2 wide and 2 high, so its middle is 2.6 beside a line that goes up.
+  near(size(at(0, 0), at(0, 30), at(-20, 5), 'y').text_middle_point, [-22.6, 15])
+  near(size(at(0, 0), at(0, 30), at(20, 5), 'y').text_middle_point, [17.4, 15])
+  near(size(at(0, 0), at(0, 30), at(4, 5), 'y').text_middle_point, [6.6, 15])
+  near(size(at(0, 0), at(40, 0), at(5, 50), 'x').text_middle_point, [20, 52])
+  assert.equal(dimensionText(size(at(0, 0), at(0, 30), at(4, 5), 'y'), level).turn, 0)
+})
+
 test('a straight size reads from below or from the right, with its text above the line', () => {
   const across = straightSize(at(0, 0), at(40, 30), at(5, 50), 'x', STYLE)!
   near(across.text_middle_point, [20, 52])

@@ -512,7 +512,7 @@ pub fn parse_mtext_spans_with_mappers(
                     cleaned
                 };
             } else {
-                span.text = decode_span(&span.text, eff_font).replace('\t', " ");
+                span.text = decode_span(&span.text, eff_font);
             }
             if let Some(ch) = span.text.chars().next_back() {
                 previous_digit = ch.is_ascii_digit();

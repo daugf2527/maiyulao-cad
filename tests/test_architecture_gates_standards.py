@@ -28,6 +28,232 @@ def _write(root: Path, rel: str, content: str) -> Path:
     return path
 
 
+class TestShadowParserDependencies(unittest.TestCase):
+    def test_workspace_aliases_and_target_tables(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "rust/cadpeek_rs/Cargo.toml", """
+[workspace.dependencies]
+drawing = { package = "acadrust", version = "1" }
+unused = { package = "hayro", version = "1" }
+""")
+            _write(root, "rust/crates/cad-web/Cargo.toml", """
+[dependencies]
+drawing = { workspace = true, optional = true }
+[build-dependencies.pdf]
+package = "lopdf"
+version = "0.48"
+[target.'cfg(windows)'.dependencies]
+engine = { package = "hayro-interpret", version = "0.10" }
+[dev-dependencies]
+hayro = "1"
+""")
+            errors = vag.check_shadow_parser_dependencies(root)
+            self.assertEqual(len(errors), 4)
+            for error in errors:
+                self.assertIn("[P2-SHADOW-PARSER-FULL]", error)
+                self.assertIn("rust/crates/cad-web/Cargo.toml", error)
+            for location, package in (
+                ("dependencies.drawing", "acadrust"),
+                ("build-dependencies.pdf", "lopdf"),
+                ("cfg(windows).dependencies.engine", "hayro-interpret"),
+                ("dev-dependencies.hayro", "hayro"),
+            ):
+                self.assertTrue(any(location in e and f"`{package}`" in e for e in errors), errors)
+
+    def test_exceptions_are_per_path_and_parser(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "rust/cadpeek_rs/Cargo.toml", """
+[workspace.dependencies]
+acadrust = "1"
+[dependencies]
+acadrust.workspace = true
+hayro-interpret = "0.10"
+lopdf = "0.48"
+""")
+            _write(root, "rust/crates/cad-kernel/Cargo.toml", """
+[dependencies]
+acadrust.workspace = true
+lopdf = "0.48"
+""")
+            _write(root, "rust/plugins/extra/Cargo.toml", """
+[package]
+name = "cad-kernel"
+[dependencies]
+acadrust = "1"
+""")
+            errors = vag.check_shadow_parser_dependencies(root)
+            self.assertEqual(len(errors), 2)
+            self.assertTrue(any("cad-kernel/Cargo.toml" in e and "`lopdf`" in e for e in errors))
+            self.assertTrue(any("extra/Cargo.toml" in e and "`acadrust`" in e for e in errors))
+
+    def test_metadata_comments_and_build_artifacts_are_not_dependencies(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "rust/cadpeek_rs/Cargo.toml", "[workspace]\n")
+            _write(root, "rust/crates/cad-web/Cargo.toml", """
+[package.metadata]
+lopdf = "1"
+[dependencies]
+# acadrust.workspace = true
+lopdf = { package = "other-crate", version = "1" }
+hayrotools = "1"
+""")
+            _write(root, "rust/cadpeek_rs/target/generated/Cargo.toml", "not valid toml")
+            self.assertEqual(vag.check_shadow_parser_dependencies(root), [])
+
+    def test_manifest_parse_failure_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "rust/cadpeek_rs/Cargo.toml", "[dependencies\n")
+            errors = vag.check_shadow_parser_dependencies(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("rust/cadpeek_rs/Cargo.toml", errors[0])
+
+    def test_scans_crates_outside_rust_and_binds_eval_exception_to_its_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "rust/cadpeek_rs/Cargo.toml", "[workspace]\n")
+            _write(root, "scripts/eval/cad3d/Cargo.toml", """
+[workspace]
+[dependencies]
+acadrust = { git = "https://example.invalid/acadrust.git", rev = "26fd980" }
+lopdf = "0.48"
+""")
+            _write(root, "scripts/eval/polygonize/Cargo.toml", """
+[workspace]
+[dependencies]
+acadrust = "1"
+""")
+            _write(root, "tools/dwg-probe/Cargo.toml", """
+[package]
+name = "cad3d-eval"
+[dependencies]
+dwg = { package = "acadrust", version = "1" }
+""")
+            _write(root, "web/node_modules/pkg/Cargo.toml", "[dependencies]\nlopdf = \"1\"\n")
+            _write(root, ".cache_public_dwgs/x/Cargo.toml", "[dependencies]\nlopdf = \"1\"\n")
+            errors = vag.check_shadow_parser_dependencies(root)
+            self.assertEqual(len(errors), 3, errors)
+            self.assertTrue(any("scripts/eval/cad3d/Cargo.toml" in e and "`lopdf`" in e for e in errors))
+            self.assertTrue(any("scripts/eval/polygonize/Cargo.toml" in e and "`acadrust`" in e for e in errors))
+            self.assertTrue(any("tools/dwg-probe/Cargo.toml" in e and "dependencies.dwg" in e for e in errors))
+            self.assertFalse(any("node_modules" in e or ".cache_public_dwgs" in e for e in errors))
+
+    def test_malformed_dependency_tables_are_reported_not_raised(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "rust/cadpeek_rs/Cargo.toml", "[workspace]\n")
+            _write(root, "rust/crates/a/Cargo.toml", 'dependencies = "x"\n')
+            _write(root, "rust/crates/b/Cargo.toml", 'target = "x"\n')
+            _write(root, "rust/crates/c/Cargo.toml", "[target.'cfg(unix)']\ndev-dependencies = 1\n")
+            _write(root, "rust/crates/d/Cargo.toml", "target = { 'cfg(unix)' = 1 }\n")
+            _write(root, "rust/crates/e/Cargo.toml", "[dependencies]\nx = { package = 1 }\nlopdf = \"1\"\n")
+            errors = vag.check_shadow_parser_dependencies(root)
+            self.assertEqual(len(errors), 6, errors)
+            for rel, location in (
+                ("crates/a/", "[dependencies]"),
+                ("crates/b/", "[target]"),
+                ("crates/c/", "[target.cfg(unix).dev-dependencies]"),
+                ("crates/d/", "[target.cfg(unix)]"),
+                ("crates/e/", "[dependencies.x]"),
+            ):
+                self.assertTrue(
+                    any(rel in e and location in e and "not a valid dependency table" in e for e in errors),
+                    (rel, errors),
+                )
+            self.assertTrue(any("crates/e/" in e and "`lopdf`" in e for e in errors))
+
+    def test_workspace_inheritance_resolves_against_the_owning_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "rust/cadpeek_rs/Cargo.toml", """
+[workspace.dependencies]
+engine = { package = "hayro", version = "1" }
+parse = "1"
+""")
+            # Explicit `package.workspace` points at the main workspace.
+            _write(root, "rust/crates/cad-web/Cargo.toml", """
+[package]
+workspace = "../../cadpeek_rs"
+[dependencies]
+engine.workspace = true
+""")
+            # A nested workspace with the same alias bound to a harmless crate.
+            _write(root, "tools/ws/Cargo.toml", """
+[workspace]
+members = ["member"]
+[workspace.dependencies]
+engine = "1"
+parse = { package = "lopdf", version = "0.48" }
+""")
+            _write(root, "tools/ws/member/Cargo.toml", """
+[dependencies]
+engine.workspace = true
+parse.workspace = true
+""")
+            errors = vag.check_shadow_parser_dependencies(root)
+            self.assertEqual(len(errors), 2, errors)
+            self.assertTrue(any("cad-web/Cargo.toml" in e and "`hayro`" in e for e in errors))
+            self.assertTrue(any("tools/ws/member/Cargo.toml" in e and "dependencies.parse" in e
+                                and "`lopdf`" in e for e in errors))
+            self.assertFalse(any("dependencies.engine" in e and "tools/ws/member" in e for e in errors))
+
+    def test_main_manifest_is_scanned_against_its_declared_parsers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Positive: the main crate keeps exactly the parsers it already declares.
+            _write(root, "rust/cadpeek_rs/Cargo.toml", """
+[workspace.dependencies]
+acadrust = "1"
+extra = { package = "hayro-syntax", version = "0.10" }
+[dependencies]
+acadrust = { workspace = true, features = ["render-compile"] }
+hayro_interpret = "0.10"
+lopdf = { version = "0.48", default-features = false }
+[dev-dependencies]
+extra.workspace = true
+[target.'cfg(unix)'.build-dependencies]
+Hayro = "1"
+""")
+            errors = vag.check_shadow_parser_dependencies(root)
+            # Negative: a new parser crate in the main manifest is no longer waved through.
+            self.assertEqual(len(errors), 2, errors)
+            for error in errors:
+                self.assertIn("rust/cadpeek_rs/Cargo.toml", error)
+            self.assertTrue(any("dev-dependencies.extra" in e and "`hayro-syntax`" in e for e in errors))
+            self.assertTrue(any("cfg(unix).build-dependencies.Hayro" in e for e in errors))
+
+    def test_exceptions_do_not_widen_to_other_parsers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "rust/cadpeek_rs/Cargo.toml", "[workspace]\n")
+            _write(root, "rust/crates/cad-vm/Cargo.toml", """
+[dependencies]
+ACADRUST = "1"
+pdf = { package = "LoPDF", version = "0.48" }
+""")
+            _write(root, "scripts/eval/cad3d/Cargo.toml", """
+[workspace]
+[dependencies]
+acad_rust = { package = "acadrust", version = "1" }
+engine = { package = "hayro-interpret", version = "0.10" }
+""")
+            errors = vag.check_shadow_parser_dependencies(root)
+            self.assertEqual(len(errors), 2, errors)
+            self.assertTrue(any("cad-vm/Cargo.toml" in e and "`LoPDF`" in e for e in errors))
+            self.assertTrue(any("cad3d/Cargo.toml" in e and "`hayro-interpret`" in e for e in errors))
+
+    def test_parser_list_is_centralized(self) -> None:
+        self.assertEqual(vag.SHADOW_PARSER_CRATES, {"acadrust", "hayro", "lopdf"})
+        self.assertTrue(vag._is_shadow_parser("hayro_syntax"))
+        self.assertFalse(vag._is_shadow_parser("hayrotools"))
+
+    def test_repository_manifests_pass(self) -> None:
+        self.assertEqual(vag.check_shadow_parser_dependencies(REPO_ROOT), [])
+
+
 class TestStandardsRatchetGatesP2(unittest.TestCase):
     def test_p2_no_broad_allow(self) -> None:
         with tempfile.TemporaryDirectory() as td:

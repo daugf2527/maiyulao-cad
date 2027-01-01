@@ -356,7 +356,7 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
             json!({
                 "name": l.name,
                 "entities": l.entities,
-                "texts": l.annotations,
+                "texts": l.direct_texts,
                 "direct_native_tables": l.direct_native_tables,
                 "drawing_title": Value::Null,
                 "hint": format!("Switch sheet to \"{}\"", l.name),

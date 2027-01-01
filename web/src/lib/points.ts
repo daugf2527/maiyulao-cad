@@ -1,6 +1,7 @@
+import { distance } from '../../shared/sizes.ts'
 import type { Point } from '../../shared/types.ts'
 
-export const distance = (a: Point, b: Point) => Math.hypot(b.x - a.x, b.y - a.y)
+export { distance }
 
 /** The angle from a to b as AutoCAD shows it: 0 to the right, counted against the clock, in degrees. */
 export function angle(a: Point, b: Point): number {

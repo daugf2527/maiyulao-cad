@@ -2,7 +2,12 @@ $: object
 active_layout: string
 degraded: bool
 degraded_hints: array
+degraded_hints[].message: string
+degraded_hints[].reason_code: string
+degraded_hints[].suggested_call: null
+degraded_hints[]: object
 degraded_reasons: array
+degraded_reasons[]: string
 doc_id: string
 door_openings: array
 door_openings[].clear_width_mm: number
@@ -157,6 +162,7 @@ rooms_count: number
 rooms_meta.area_m2_unavailable_reason: null
 rooms_meta.degraded: bool
 rooms_meta.degraded_reasons: array
+rooms_meta.degraded_reasons[]: string
 rooms_meta.door_openings_truncated: bool
 rooms_meta.segments_filtered: number
 rooms_meta.unit_inferred: bool
