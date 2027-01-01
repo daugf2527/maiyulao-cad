@@ -17,6 +17,9 @@ const PLINEGEN: u16 = 128;
 const SMOOTHED: u16 = 2 | 4;
 /// 3D polyline, polygon mesh and polyface mesh.
 const NOT_2D: u16 = 8 | 16 | 64;
+/// Per-polyline editing cap matching sibling `drawing/` memory guards
+/// (`drawing/mod.rs::MAX_DRAWING_ENTITIES = 120_000`, `drawing/session.rs::MAX_OBSTACLES = 50_000`).
+/// Shrink/remove-only edits (`added == 0`) remain allowed on already-larger polylines.
 const MAX_VERTICES: usize = 100_000;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -694,6 +697,54 @@ mod tests {
         assert_eq!(outline.verts.len(), COUNT - 10_000);
         // A search per entry takes minutes here, one pass takes well under a second.
         assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn vertex_cap_allows_exact_limit_and_shrink_but_rejects_growth_past_max() {
+        let make = |n: usize| Outline {
+            verts: (0..n)
+                .map(|i| Vert {
+                    origin: Some(i),
+                    entry: None,
+                    at: [i as f64, 0.0],
+                    bulge: 0.0,
+                    width: [0.0; 2],
+                })
+                .collect(),
+            closed: false,
+            constant: 0.0,
+        };
+        let mut at_limit = make(MAX_VERTICES - 1);
+        let grow_to_max: Request = serde_json::from_value(serde_json::json!({
+            "op": "set", "handle_hex": "1",
+            "vertex_edits": [{"index": 0, "insert": [0.5, 0.0]}]
+        }))
+        .unwrap();
+        transform(&mut at_limit, &grow_to_max).unwrap();
+        assert_eq!(at_limit.verts.len(), MAX_VERTICES);
+
+        let err = transform(&mut at_limit, &grow_to_max).err().expect("expected too many vertices error");
+        assert!(err.to_string().contains("too many vertices"), "{err}");
+
+        let replace_one: Request = serde_json::from_value(serde_json::json!({
+            "op": "set", "handle_hex": "1",
+            "vertex_edits": [
+                {"index": 1, "remove": true},
+                {"index": 0, "insert": [0.25, 0.0]}
+            ]
+        }))
+        .unwrap();
+        transform(&mut at_limit, &replace_one).unwrap();
+        assert_eq!(at_limit.verts.len(), MAX_VERTICES);
+
+        let mut over = make(MAX_VERTICES + 1);
+        let shrink: Request = serde_json::from_value(serde_json::json!({
+            "op": "set", "handle_hex": "1",
+            "vertex_edits": [{"index": 0, "remove": true}]
+        }))
+        .unwrap();
+        transform(&mut over, &shrink).unwrap();
+        assert_eq!(over.verts.len(), MAX_VERTICES);
     }
 
     /// A curve at unit size, 1e8 units from the origin, and a million times smaller.
