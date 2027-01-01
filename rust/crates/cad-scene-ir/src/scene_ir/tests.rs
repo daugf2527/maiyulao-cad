@@ -510,12 +510,39 @@ fn test_minsert_3x4_instances_and_attribs() {
     let mut att = AttributeEntity::default();
     att.tag = "CODE".to_string();
     att.value = "C-01".to_string();
+    att.height = 1.0;
+    att.insertion_point = Vector3::new(12.0, 21.0, 0.0);
     ins.attributes.push(att);
     doc.add_entity(EntityType::Insert(ins)).unwrap();
 
     let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
     assert_eq!(scene.block_instances.len(), 12);
     assert!(!scene.truncated);
+    // #1371: every cell that reports the ATTRIB also shows it, moved by (10 c, 5 r).
+    let attribs: Vec<_> = scene
+        .entities
+        .iter()
+        .filter(|e| e.etype == "ATTRIB" && e.text.as_deref() == Some("C-01"))
+        .collect();
+    assert_eq!(attribs.len(), 12, "one ATTRIB row per MINSERT cell");
+    let attrib_of = |path: &std::sync::Arc<[String]>| {
+        attribs.iter().find(|e| &e.insert_handle_path == path).copied()
+    };
+    let origin = scene
+        .block_instances
+        .iter()
+        .find(|b| (b.minsert_row, b.minsert_col) == (0, 0))
+        .and_then(|b| attrib_of(&b.insert_handle_path))
+        .expect("cell (0, 0) ATTRIB");
+    let mut seen = std::collections::HashSet::new();
+    for b in &scene.block_instances {
+        let row = attrib_of(&b.insert_handle_path)
+            .unwrap_or_else(|| panic!("cell ({}, {}) lost its ATTRIB", b.minsert_row, b.minsert_col));
+        let (dx, dy) = (10.0 * f64::from(b.minsert_col), 5.0 * f64::from(b.minsert_row));
+        assert!((row.bbox[0] - origin.bbox[0] - dx).abs() < 1e-9, "x offset of {:?}", row.insert_handle_path);
+        assert!((row.bbox[1] - origin.bbox[1] - dy).abs() < 1e-9, "y offset of {:?}", row.insert_handle_path);
+        assert!(seen.insert((b.minsert_row, b.minsert_col)));
+    }
 
     let r2c3 = scene
         .block_instances
@@ -662,6 +689,12 @@ fn repeated_attrib_tags_keep_every_value_and_mark_instances_degraded() {
     let page = list_block_instances_in_scene(&scene, None, None, None, 0);
     assert!(page.degraded);
     assert!(page.degraded_reasons.iter().any(|r| r == "duplicate_attrib_tags(1)"), "{:?}", page.degraded_reasons);
+    // Every raw reason must reach a registered code, or degraded_hints reports it as unclassified.
+    use cad_plugin_api::reason_codes::{classify, ReasonCode};
+    for reason in &page.degraded_reasons {
+        assert_ne!(classify(reason), ReasonCode::Unclassified, "{reason}");
+    }
+    assert_eq!(classify("duplicate_attrib_tags(1)"), ReasonCode::DuplicateAttribTags);
     let wire = serde_json::to_value(&page).unwrap();
     let inst = &wire["instances"][0];
     assert_eq!(inst["attribs"], serde_json::json!({"NAME": "ALICE", "REV": "A first"}));
@@ -1839,6 +1872,63 @@ fn dimension_samples_borrow_contiguous_rows_and_preserve_fallback() {
     let sparse = scene.dim_samples_view(Some([2., 1., 0., 0.]));
     assert!(matches!(sparse, Cow::Owned(_)));
     assert_eq!(sparse.iter().map(|s| s.dimlfac).collect::<Vec<_>>(), [1., 2., 3.]);
+}
+
+#[test]
+fn model_unit_reads_the_dimensions_measure_reads_under_a_wipeout() {
+    use crate::scene_ir::spatial::Representation;
+    // `$INSUNITS = 1` from an English template on a millimetre room with a 900 mm door.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../tests/fixtures/takeoff_bench/02_fake_inches_metric_mm.dxf");
+    let (doc, _) = crate::doc_loader::load_cad_doc(&path).unwrap();
+    assert_eq!(doc.header.insertion_units, 1);
+    let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    // The fixture carries its own dimensions; verify Rule 1 fires with calibrating samples,
+    // then clear them to test empty/unscoped behavior against measure's exact contract.
+    assert!(!scene.dim_samples.is_empty());
+    assert_eq!(scene.model_unit_mm(), Some(1.));
+    scene.dim_samples.clear();
+    // Without calibrating dimensions, measure returns `no_calibrating_dimensions` (not
+    // `insunits`), so Rule 1 does not run and `model_unit_mm` leaves the declared header.
+    assert_eq!(scene.model_unit_mm(), Some(25.4));
+    let (none, unscoped) = scene.unit_dim_samples(None, false);
+    assert!(none.is_empty() && !unscoped);
+
+    // A host dimension whose DIMPOST names a unit, hidden under a WIPEOUT.
+    scene.dim_samples.push(crate::DimScaleSample {
+        bbox: [0., 0., 900., 50.],
+        dimlfac: 1.,
+        dimpost_unit_to_m: Some(0.001),
+        explicit_m_per_cad: None,
+    });
+    scene.entities.push(SceneEntity {
+        representation: Representation::Dimension,
+        occluded_by_wipeout: true,
+        bbox: [0., 0., 900., 50.],
+        ..Default::default()
+    });
+    let (hidden, unscoped) = scene.unit_dim_samples(None, false);
+    assert!(hidden.is_empty() && unscoped);
+    for bbox in [None, Some([0., 0., 900., 50.]), Some([-1e8, -1e8, 1e8, 1e8])] {
+        assert!(scene.unit_dim_samples(bbox, false).1);
+        assert_eq!(scene.unit_dim_samples(bbox, true).0.len(), 1);
+    }
+    // With the host dimension hidden under a WIPEOUT, `unit_dim_samples` abstains and returns
+    // `&[]`, so measure gets `no_calibrating_dimensions` rather than `insunits` or the hidden
+    // `DIMPOST`, and `model_unit_mm` leaves the declared header untouched.
+    assert_eq!(scene.model_unit_mm(), Some(25.4));
+
+    // An occluded dimension from an XREF says nothing about the host's samples.
+    let last = scene.entities.len() - 1;
+    scene.entities[last].source_document_id = 1;
+    let (kept, unscoped) = scene.unit_dim_samples(None, false);
+    assert_eq!((kept.len(), unscoped), (1, false));
+    // A visible host dimension is evidence as before.
+    scene.entities[last].source_document_id = 0;
+    scene.entities[last].occluded_by_wipeout = false;
+    let (kept, unscoped) = scene.unit_dim_samples(None, false);
+    assert_eq!((kept.len(), unscoped), (1, false));
+    assert_eq!(kept.as_ptr(), scene.dim_samples.as_ptr());
 }
 
 #[test]

@@ -1,5 +1,6 @@
 #![cfg(feature = "cli")]
-//! Regression test for enlargement `inferred_scale` precision (#1610).
+//! Regression test for enlargement `inferred_scale` precision (#1610) and for
+//! order-independent grouping of neighboring enlargement votes (#1626, carried from #1629).
 #[path = "support/bounded_cli.rs"]
 mod bounded_cli;
 
@@ -11,6 +12,9 @@ use acadrust::{
 use bounded_cli::{hermetic_tempdir, path_str, run_json};
 use serde_json::Value;
 
+/// One closed frame with one 500-unit horizontal dimension per label, stacked so the
+/// first label is the topmost dimension. All spans stay at 500 so each label's ratio is
+/// `label / 500`.
 fn write_enlarged_dxf(path: &std::path::Path, shown: &[&str]) {
     let mut doc = CadDocument::new();
     doc.header.insertion_units = 4; // millimeters
@@ -23,9 +27,8 @@ fn write_enlarged_dxf(path: &std::path::Path, shown: &[&str]) {
     frame.close();
     doc.add_entity(EntityType::LwPolyline(frame)).unwrap();
 
-    // Inspect visits dimensions from top to bottom. Keep each span at 500.
     for (index, label) in shown.iter().enumerate() {
-        let y = 100.0 + 175.0 * (shown.len() - 1 - index) as f64;
+        let y = 100.0 + 120.0 * (shown.len() - 1 - index) as f64;
         let mut dim =
             DimensionLinear::horizontal(Vector3::new(100.0, y, 0.0), Vector3::new(600.0, y, 0.0));
         dim.definition_point = Vector3::new(100.0, y + 150.0, 0.0);
@@ -47,13 +50,26 @@ fn inspect_and_split_frames_preserve_enlarged_inferred_scale() {
         ("s2", &["2"], 0.004),
         ("s25", &["2.5"], 0.005),
         ("s5", &["5"], 0.01),
-        // Keep the 1:1 vote first. A split pair ties it, a grouped pair beats it.
+        // With span 500, these labels bracket the inclusive 2.5% snap band around 0.01.
+        ("below", &["4.874999"], 0.009749998),
+        ("lower_edge", &["4.875"], 0.01),
+        ("upper_edge", &["5.125"], 0.01),
+        ("above", &["5.125001"], 0.010250002),
+        // #1626 through the CLI, each in both dimension orders. The shared `cluster_scale_ratios`
+        // sorts snapped votes ascending, groups with the symmetric `max(|a|, |b|)` denominator
+        // and breaks vote ties by the smaller scale, so the order never changes the answer.
+        // 0.12 vs 0.12244: 0.00244 / 0.12244 = 0.0199 <= 0.02, grouped, 2 votes beat 1:1.
         ("near", &["500", "60", "61.22"], 0.12),
-        ("near_rev", &["500", "61.22", "60"], 0.12244),
-        ("edge", &["500", "2", "1.96"], 0.004),
-        ("edge_rev", &["500", "1.96", "2"], 0.00392),
-        ("outside", &["500", "2", "1.959999"], 1.0),
-        ("outside_rev", &["500", "1.959999", "2"], 1.0),
+        ("near_rev", &["500", "61.22", "60"], 0.12),
+        // Grouped pair ties two 1:1 votes; the tie goes to the smaller scale.
+        ("near_tie", &["500", "500", "60", "61.22"], 0.12),
+        ("near_tie_rev", &["500", "500", "61.22", "60"], 0.12),
+        // 0.12 vs 0.123: 0.003 / 0.123 = 0.0244 > 0.02, split, so two 1:1 votes win.
+        ("split", &["500", "500", "60", "61.5"], 1.0),
+        ("split_rev", &["500", "500", "61.5", "60"], 1.0),
+        // Three single votes tie; the smallest scale wins in either order.
+        ("split_tie", &["500", "60", "61.5"], 0.12),
+        ("split_tie_rev", &["500", "61.5", "60"], 0.12),
     ];
     for &(name, shown, expected) in cases {
         let dxf = ws.path().join(format!("{name}.dxf"));
@@ -67,12 +83,7 @@ fn inspect_and_split_frames_preserve_enlarged_inferred_scale() {
             .clone();
         let got_inspect = inspect["frames"]["frames"][0]["inferred_scale"]
             .as_f64()
-            .unwrap_or_else(|| {
-                panic!(
-                    "{name} inspect missing inferred_scale: {}",
-                    inspect["frames"]
-                )
-            });
+            .unwrap_or_else(|| panic!("{name} inspect missing inferred_scale: {}", inspect["frames"]));
         assert!(
             (got_inspect - expected).abs() <= 1e-12,
             "{name} inspect: expected {expected}, got {got_inspect}"
@@ -95,10 +106,9 @@ fn inspect_and_split_frames_preserve_enlarged_inferred_scale() {
             ws.path(),
             "render split-frames",
         );
-        let manifest: Value = serde_json::from_slice(
-            &std::fs::read(sheets.join("frames.json")).expect("frames.json"),
-        )
-        .expect("parse frames.json");
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(sheets.join("frames.json")).expect("frames.json"))
+                .expect("parse frames.json");
         let got_manifest = manifest["items"][0]["frame"]["inferred_scale"]
             .as_f64()
             .unwrap_or_else(|| panic!("{name} frames.json missing inferred_scale: {manifest}"));

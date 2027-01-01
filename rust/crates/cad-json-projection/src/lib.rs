@@ -525,13 +525,20 @@ fn prune_bulky_arrays(obj: &mut Map<String, Value>, st: &mut BudgetState<'_>) {
                 } else {
                     st.layout_arg.as_str()
                 };
+                // Native tables retain their cells under WIPEOUT even when
+                // ordinary text and query rows are hidden (#1646).
+                let occluded_arg = if field == "native_tables" {
+                    " --include-occluded"
+                } else {
+                    st.occluded_arg
+                };
                 st.hints.insert(
                     field.to_string(),
                     format!(
                         "maiyulao-cad {}{}{}",
                         tpl.replace("{file}", st.ctx.file_hint),
                         scope_arg,
-                        st.occluded_arg
+                        occluded_arg
                     ),
                 );
             }

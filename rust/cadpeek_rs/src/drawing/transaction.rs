@@ -394,7 +394,7 @@ fn edit_impl(
         "published":output_version.is_some(),"impact":impact,"assertions_checked":request.assertions.len(),
         "input_snapshot_version":request.snapshot_version,"snapshot_version":output_version,
         "changes":batch.changes,"entities":batch.entities(&working),
-        "readback_verified":true,"scope":layout_space::scope(&working, &batch, &touched),"associations_updated":batch.associations_updated,"executed":true});
+        "readback_verified":true,"scope":layout_space::scope(&working, &batch, &touched),"touched_layouts":layout_space::touched_names(&working, &touched),"associations_updated":batch.associations_updated,"executed":true});
     if let Some(cw) = closed_world {
         response["closed_world"] = cw;
     }

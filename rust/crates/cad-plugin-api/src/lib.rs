@@ -34,5 +34,5 @@ pub use rule_pack::{
     save_or_merge_context_toml, unit_conversion_for, unit_conversion_from_insunits,
     ComplianceRule, CountingRule, ProjectContext, RoomClosureRules, RoomLabelRules, RulePack, RulePackMeta,
     ScheduleSchemaRule, SemanticLayerRule, SymbolTakeoffRules, TakeoffRules, UnitConversion,
-    CONFIDENCE_CONTEXT_VERIFIED, CONTEXT_FILE_NAME,
+    CANONICAL_LENGTH_UNITS, CONFIDENCE_CONTEXT_VERIFIED, CONTEXT_FILE_NAME,
 };

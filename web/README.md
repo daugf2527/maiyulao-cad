@@ -16,7 +16,7 @@ Run `maiyulao-cad web --help` for host/port, `--samples-dir`, and `--json` optio
 
 ### Node.js + Vite development mode (includes Claude Code AI chat)
 
-You need Node.js 22.12 or newer, and the `maiyulao-cad` CLI on your `PATH`. Version 12.2 or newer is best, because older ones cannot change text with several lines.
+You need Node.js 22.22.2 or newer in the 22 line, 24.15.0 or newer in the 24 line, or 26 and newer (the same range as `engines.node` in `package.json`, set by `jsdom`), and the `maiyulao-cad` CLI on your `PATH`. Version 12.2 or newer is best, because older ones cannot change text with several lines.
 
 ```bash
 npm install
