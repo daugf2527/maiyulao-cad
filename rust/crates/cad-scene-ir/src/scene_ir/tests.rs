@@ -1719,7 +1719,9 @@ fn model_unit_reads_the_dimensions_measure_reads_under_a_wipeout() {
     let (doc, _) = crate::doc_loader::load_cad_doc(&path).unwrap();
     assert_eq!(doc.header.insertion_units, 1);
     let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
-    assert!(scene.dim_samples.is_empty());
+    // The fixture carries its own dimensions; this test supplies the samples it reasons about.
+    assert!(!scene.dim_samples.is_empty());
+    scene.dim_samples.clear();
     assert_eq!(scene.model_unit_mm(), Some(1.));
     let (none, unscoped) = scene.unit_dim_samples(None, false);
     assert!(none.is_empty() && !unscoped);
