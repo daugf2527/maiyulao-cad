@@ -646,8 +646,8 @@ pub(super) fn apply_dynamic_params(
     if br.flags.is_external || crate::fidelity_ext::is_xref_block(br) {
         return Err(invalid("external reference blocks do not support dynamic_params"));
     }
-    // The definition inspect reads this INSERT's parameters from, so a block inspect
-    // lists as dynamic (an owner-only graph included) is editable here too.
+    // The definition inspect resolves this INSERT to: a block inspect lists as dynamic
+    // (an owner-only graph included) is accepted as dynamic here, not refused as static.
     let def_record = doc
         .get_entity(insert_h)
         .and_then(cad_kernel::as_insert)
@@ -656,6 +656,19 @@ pub(super) fn apply_dynamic_params(
         .ok_or_else(|| invalid(format!("block '{blk_name}' is not a dynamic block")))?;
     let def_h = def_record.handle;
     let graph = find_block_graph(doc, def_h).ok_or_else(|| invalid("missing dynamic evaluation graph"))?;
+    // Parameters are read by `dynamic_block_properties`, whose graph lookup for a DWG
+    // definition follows only the dictionary handle the record saved (acadrust rev
+    // d38da920, `block_graph`), not one found by its owner as `find_block_graph` and
+    // the kernel do. It then returns no parameters at all, so every key would be
+    // reported as unknown; say what actually blocks the edit instead.
+    if !doc.is_dynamic_block(def_h) {
+        return Err(invalid(format!(
+            "dynamic parameters of block '{}' cannot be read: its ACAD_ENHANCEDBLOCK \
+             dictionary is linked only by owner, not by the DWG block record, so \
+             dynamic_params cannot edit it",
+            def_record.name
+        )));
+    }
     let props = doc
         .dynamic_block_properties(def_h, Some(insert_h))
         .map_err(|e| invalid(e.to_string()))?;

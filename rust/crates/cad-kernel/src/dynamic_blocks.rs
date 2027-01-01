@@ -124,9 +124,15 @@ pub fn owner_extension_dictionary(
 /// static record. Decided by [`dynamic_evaluation_graph`] (so a DWG definition whose
 /// `ACAD_ENHANCEDBLOCK` dictionary is found only by its owner counts), then the
 /// record's own `AcDbBlockRepBTag`, then the native link: the same answer INSERT
-/// resolution, inspect and the block-definition export give. Use it, not
-/// `CadDocument::is_dynamic_block`, wherever a block record is asked whether it is
-/// dynamic.
+/// resolution and inspect give. Use it, not `CadDocument::is_dynamic_block`, wherever
+/// a block record is asked whether it is dynamic or stands for a dynamic definition
+/// (the edit gates). To ask only whether the record is itself a definition, as the
+/// block-definition export's `is_dynamic_block` field does (an evaluated `*U`
+/// representation is not one), use [`dynamic_evaluation_graph`] alone.
+///
+/// Either answer only decides "dynamic"; the parameters are still read by
+/// `CadDocument::dynamic_block_properties`, which for a DWG definition misses a
+/// graph found only by its owner and returns none for it.
 pub fn block_record_dynamic_definition(
     doc: &CadDocument,
     block: Handle,

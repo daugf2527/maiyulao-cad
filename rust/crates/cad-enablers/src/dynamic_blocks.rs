@@ -192,6 +192,8 @@ fn extract_defined_instance(
     // 0. Query authoritative `acadrust::CadDocument::dynamic_block_properties`
     //    (handles Visibility, Linear, Polar, Rotation + FlipAction reflection, XY, Point, Flip,
     //    User, and Constraint parameters with uniform scale multiplication).
+    //    An owner-only DWG graph is missed there (acadrust d38da920 `block_graph`),
+    //    so such an INSERT lists no graph-read parameters here.
     let upstream_props = def_handle
         .and_then(|def_h| doc.dynamic_block_properties(def_h, Some(insert.common.handle)).ok())
         .unwrap_or_default();

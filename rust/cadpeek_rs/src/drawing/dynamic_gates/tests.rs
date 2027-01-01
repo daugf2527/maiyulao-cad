@@ -1,8 +1,9 @@
 //! Every edit gate that refuses dynamic blocks decides "dynamic" as inspect and the
 //! block-definition export do: a DWG definition whose `ACAD_ENHANCEDBLOCK` dictionary
 //! is reachable only through its owner (which `CadDocument::is_dynamic_block` misses)
-//! is dynamic, so it is refused by the static-only gates and accepted by
-//! `dynamic_params`.
+//! is dynamic, so it is refused by the static-only gates and accepted as dynamic by
+//! `dynamic_params`, which then refuses it by name because its parameters cannot be
+//! read (`dynamic_block_properties` misses the owner-only graph).
 
 use super::batch::Batch;
 use acadrust::{
@@ -147,19 +148,89 @@ fn batch_insert_expects_a_static_block_by_the_owner_aware_graph() {
     run(&mut doc, add("Bench")).expect("static insert");
 }
 
+/// Give `Parent`'s owner-only graph one Linear parameter named `Width` (0..10).
+fn add_width_parameter(doc: &mut CadDocument) {
+    use acadrust::objects::{
+        BlockElement, BlockEvalExpression, BlockEvaluationNode, BlockLinearParameter,
+        BlockParameter, BlockTwoPointParameter,
+    };
+    let lin_h = doc.allocate_handle();
+    let mut lp = BlockLinearParameter::default();
+    lp.distance_name = "Width".to_owned();
+    lp.parameter = BlockTwoPointParameter {
+        parameter: BlockParameter {
+            element: BlockElement {
+                eval: BlockEvalExpression { node_id: 1, ..Default::default() },
+                ..Default::default()
+            },
+            show_properties: true,
+            ..Default::default()
+        },
+        definition_base_point: Vector3::new(0.0, 0.0, 0.0),
+        definition_end_point: Vector3::new(10.0, 0.0, 0.0),
+        ..Default::default()
+    };
+    let mut lin_obj = DynamicBlockObject::new("BLOCKLINEARPARAMETER", "AcDbBlockLinearParameter");
+    lin_obj.handle = lin_h;
+    lin_obj.data = DynamicBlockData::LinearParameter(Box::new(lp));
+    doc.objects.insert(lin_h, ObjectType::DynamicBlock(lin_obj));
+    let graph = doc
+        .objects
+        .values_mut()
+        .find_map(|o| match o {
+            ObjectType::DynamicBlock(DynamicBlockObject {
+                data: DynamicBlockData::EvaluationGraph(g),
+                ..
+            }) => Some(g),
+            _ => None,
+        })
+        .expect("Parent graph");
+    graph.nodes.push(BlockEvaluationNode { id: 1, expression: lin_h, ..Default::default() });
+}
+
 #[test]
 fn dynamic_params_accept_what_inspect_lists_as_dynamic() {
     let (mut doc, _, [parent_ins, bench_ins]) = fixture();
     let params: BTreeMap<String, Value> = [("Width".to_owned(), json!(10.0))].into();
     let mut batch = Batch::new();
-    // The owner-only definition is found; its empty graph has no such parameter.
+    // The owner-only definition is accepted as dynamic, then refused by name because
+    // its parameters cannot be read, not with a misleading unknown-parameter error.
     let err = super::dyn_block_eval::apply_dynamic_params(&mut doc, &mut batch, parent_ins, &params)
         .unwrap_err()
         .to_string();
     assert!(!err.contains("is not a dynamic block"), "{err}");
+    assert!(err.contains("dynamic parameters of block 'Parent' cannot be read"), "{err}");
+    assert!(!err.contains("unknown dynamic parameter"), "{err}");
     // Negative: a static block is still refused as not dynamic.
     let err = super::dyn_block_eval::apply_dynamic_params(&mut doc, &mut batch, bench_ins, &params)
         .unwrap_err()
         .to_string();
     assert!(err.contains("'Bench' is not a dynamic block"), "{err}");
+}
+
+#[test]
+fn dynamic_params_name_the_unreadable_owner_only_graph_even_when_it_has_the_parameter() {
+    let (mut doc, [parent, _], [parent_ins, _]) = fixture();
+    add_width_parameter(&mut doc);
+    // The DWG property reader sees no graph, so it lists nothing for this definition.
+    assert!(doc.dynamic_block_properties(parent, Some(parent_ins)).expect("props").is_empty());
+    let params: BTreeMap<String, Value> = [("Width".to_owned(), json!(20.0))].into();
+    let apply = |doc: &mut CadDocument| {
+        super::dyn_block_eval::apply_dynamic_params(doc, &mut Batch::new(), parent_ins, &params)
+    };
+    let err = apply(&mut doc).unwrap_err().to_string();
+    assert!(err.contains("dynamic parameters of block 'Parent' cannot be read"), "{err}");
+    assert!(!err.contains("unknown dynamic parameter"), "{err}");
+    // Nothing was written: the INSERT still names the definition.
+    let name = doc
+        .get_entity(parent_ins)
+        .and_then(cad_kernel::as_insert)
+        .map(|i| i.block_name.clone());
+    assert_eq!(name.as_deref(), Some("Parent"));
+
+    // Control: the same graph outside a DWG read is found by the reader through
+    // `extension_dictionary_handle`, so the parameter is listed and edits.
+    doc.dwg_source_version = None;
+    assert!(doc.is_dynamic_block(parent));
+    apply(&mut doc).expect("readable graph edits");
 }

@@ -465,8 +465,10 @@ fn collect_block_def_postorder(doc: &CadDocument, raw_name: &str, export: &mut B
         handle_hex: format!("{:X}", br.handle.value()),
         base_point: [br.base_point.x, br.base_point.y],
         is_anonymous: br.is_anonymous(),
-        // The graph test (as scene, stats and inspect), not `is_dynamic_block`, which
-        // misses a DWG dictionary found only by its owner; `index` keeps it O(1).
+        // Only "is this record itself a definition": the owner-aware graph test, not
+        // `is_dynamic_block` (misses an owner-only DWG dictionary) nor the gates'
+        // `block_record_dynamic_definition` (also counts a tagged `*U`, exported as
+        // false here). `index` keeps it O(1).
         is_dynamic_block: cad_kernel::dynamic_evaluation_graph(doc, br.handle, Some(&export.index))
             .is_some(),
         entity_count: br.entity_handles.len(),
