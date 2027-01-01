@@ -2663,7 +2663,8 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 print_json_pretty(&res)?;
                 return Ok(());
             }
-            let instances = _rust_core::scene_ir::instance_mode(&kinds, instances, group_by.as_deref())?;
+            let group_hint = group_by.as_deref().and_then(command_dispatch::canonical_query_group);
+            let instances = _rust_core::scene_ir::instance_mode(&kinds, instances, group_hint)?;
             let layers_parsed = parse_csv_list(&layer);
             let group_canon = QueryFlagSpec {
                 has_source: source.is_some(),

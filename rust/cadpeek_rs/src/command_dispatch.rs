@@ -1652,14 +1652,15 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
         return pyo3_agent_json(value["snapshot_version"].as_str(), &value, &envelope);
     }
 
-    let instances = crate::scene_ir::instance_mode(opts.types, false, opts.group_by)?;
+    let group_hint = opts.group_by.and_then(canonical_query_group);
+    let instances = crate::scene_ir::instance_mode(opts.types, false, group_hint)?;
     if opts.include_blocks && (!instances || opts.count_only || opts.group_by.is_some()) {
         return Err(CadError::invalid_args(
             "include_blocks requires INSERT instance mode",
         ));
     }
-    pyo3_query_flags(opts, instances).validate()?;
-    if opts.count_only || opts.group_by.is_some() {
+    let group = pyo3_query_flags(opts, instances).validate()?;
+    if opts.count_only || group.is_some() {
         let value = crate::scene_ir::QueryPage::counts(
             opts.path,
             opts.layout,
@@ -1670,7 +1671,7 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             opts.block_name,
             instances,
             opts.include_occluded,
-            opts.group_by,
+            group,
         )?;
         let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
             target_path: file_path,

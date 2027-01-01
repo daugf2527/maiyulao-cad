@@ -515,6 +515,7 @@ fn refuses_unused_route_options() {
         vec!["render", file, "-o", dir.to_str().unwrap(), "--split-frames", "--format", "pdf", "--max-kb", "0", "--json"],
         vec!["query", file, "--instances", "--include-points", "--json"],
         vec!["query", file, "--type", "INSERT", "--include-points", "--json"],
+        vec!["query", file, "--group-by", " Block_Name ", "--include-points", "--json"],
     ] {
         let (code, body) = run_cli_json(&args);
         assert_eq!(code, 2, "{args:?}: {body}");
@@ -523,6 +524,9 @@ fn refuses_unused_route_options() {
     assert!(!pdf.exists() && !svg.exists() && !dir.exists());
     assert_eq!(run_cli_json(&["render", file, "-o", svg.to_str().unwrap(), "--json"]).0, 0);
     assert_eq!(run_cli_json(&["query", file, "--include-points", "--json"]).0, 0);
+    let (code, counts) = run_cli_json(&["query", file, "--group-by", " Block_Name ", "--json"]);
+    assert_eq!(code, 0, "{counts}");
+    assert_eq!(counts["scope"], "instances");
 }
 
 #[test]

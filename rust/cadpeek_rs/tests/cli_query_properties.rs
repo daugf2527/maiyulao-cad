@@ -390,6 +390,12 @@ fn requests_without_rows_of_one_layout_are_refused() {
         include_properties: true,
     };
     assert!(pyo3_query_json(&base).is_ok());
+    let grouped = Pyo3QueryOpts { group_by: Some(" Block_Name "), include_properties: false, ..base };
+    let counts: Value = serde_json::from_str(&pyo3_query_json(&grouped).unwrap()).unwrap();
+    assert_eq!(counts["scope"], "instances");
+    let points = Pyo3QueryOpts { include_points: true, ..grouped };
+    let error = String::from(pyo3_query_json(&points).expect_err("instance groups have no points"));
+    assert!(error.contains("include_points"), "{error}");
     for opts in [
         Pyo3QueryOpts { count_only: true, ..base },
         Pyo3QueryOpts { group_by: Some("layer"), ..base },
