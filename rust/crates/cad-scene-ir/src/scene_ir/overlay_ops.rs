@@ -154,6 +154,82 @@ pub fn polygon_difference_components(
     clips: &[&[[f64; 2]]],
     origin: [f64; 2],
 ) -> BooleanPolygonsResult {
+    difference_in_local_frame(subj_ccw, origin, |[ox, oy]| {
+        clips
+            .iter()
+            .filter(|c| ring_is_finite(c))
+            .map(|c| {
+                let mut v: Vec<[f64; 2]> = c.iter().map(|p| [p[0] - ox, p[1] - oy]).collect();
+                if contour_signed_area(&v) < 0.0 {
+                    v.reverse();
+                }
+                v
+            })
+            .collect()
+    })
+}
+
+/// Compute `subject \ (⋃ clips)` where each clip removes exactly the region that its ring,
+/// filled on its own, paints under `clip_rule`.
+///
+/// The rules differ only where a ring overlaps itself: the core of a pentagram, or a
+/// rectangle traced twice, has winding number 2 and stays unpainted under `EvenOdd`. Each
+/// clip is therefore resolved alone before the union, so clips never cancel one another.
+/// For a simple ring both rules paint its interior and the result equals
+/// [`polygon_difference_components`].
+pub fn polygon_difference_painted_components(
+    subj_ccw: &[[f64; 2]],
+    clips: &[&[[f64; 2]]],
+    clip_rule: PathFillRule,
+    origin: [f64; 2],
+) -> BooleanPolygonsResult {
+    difference_in_local_frame(subj_ccw, origin, |[ox, oy]| {
+        clips
+            .iter()
+            .filter(|c| ring_is_finite(c))
+            .flat_map(|c| {
+                let local = c.iter().map(|p| [p[0] - ox, p[1] - oy]).collect();
+                painted_material_rings(local, clip_rule)
+            })
+            .collect()
+    })
+}
+
+/// CCW shells and CW holes of the region `ring` paints alone under `rule`. Their winding is
+/// 1 on that region and 0 elsewhere, so a `NonZero` sum over several clips is their union.
+fn painted_material_rings(mut ring: Vec<[f64; 2]>, rule: PathFillRule) -> Vec<Vec<[f64; 2]>> {
+    if ring.len() <= FILL_RULE_EXACT_SCAN_MAX_EDGES && !ring_self_touches(&ring) {
+        if contour_signed_area(&ring) < 0.0 {
+            ring.reverse();
+        }
+        return vec![ring];
+    }
+    // A ring that cannot be snapped onto the overlay grid removes nothing.
+    if validate_ring_coords(&ring, "clip ring").is_err() {
+        return Vec::new();
+    }
+    // `i32` in the origin-shifted local frame: see `polygon_difference_components`.
+    let mut overlay = FloatOverlay::<[f64; 2], i32>::new_empty(
+        polygon_output_options(),
+        SINGLE_THREAD_OVERLAY_SOLVER,
+        0,
+    );
+    let subj = vec![ring];
+    overlay.reinit_with_subj(&subj);
+    overlay
+        .overlay(OverlayRule::Subject, overlay_fill_rule(rule))
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Shared tail of the difference entry points. `local_clips` receives `origin` and returns
+/// the clip rings already shifted into the local frame, wound so `NonZero` reads them.
+fn difference_in_local_frame(
+    subj_ccw: &[[f64; 2]],
+    origin: [f64; 2],
+    local_clips: impl FnOnce([f64; 2]) -> Vec<Vec<[f64; 2]>>,
+) -> BooleanPolygonsResult {
     if !origin[0].is_finite() || !origin[1].is_finite() || !ring_is_finite(subj_ccw) {
         return BooleanPolygonsResult { polygons: Vec::new(), area: 0., perimeter: 0. };
     }
@@ -170,17 +246,7 @@ pub fn polygon_difference_components(
         return BooleanPolygonsResult { polygons: Vec::new(), area: 0., perimeter: 0. };
     }
 
-    let raw_clips: Vec<Vec<[f64; 2]>> = clips
-        .iter()
-        .filter(|c| ring_is_finite(c))
-        .map(|c| {
-            let mut v: Vec<[f64; 2]> = c.iter().map(|p| [p[0] - ox, p[1] - oy]).collect();
-            if contour_signed_area(&v) < 0.0 {
-                v.reverse();
-            }
-            v
-        })
-        .collect();
+    let raw_clips = local_clips(origin);
     if raw_clips.is_empty() {
         let world_subj: Vec<[f64; 2]> = subj_local
             .into_iter()
@@ -643,6 +709,13 @@ pub enum PathFillRule {
     EvenOdd,
 }
 
+fn overlay_fill_rule(rule: PathFillRule) -> FillRule {
+    match rule {
+        PathFillRule::NonZero => FillRule::NonZero,
+        PathFillRule::EvenOdd => FillRule::EvenOdd,
+    }
+}
+
 /// Above this many ring edges the exact `O(E²)` parity-equivalence scan is skipped and the
 /// rings always go through the `O(E log E)` sweep of `i_overlay`.
 const FILL_RULE_EXACT_SCAN_MAX_EDGES: usize = 4096;
@@ -689,11 +762,7 @@ pub fn resolve_fill_rule_rings(
         0,
     );
     overlay.reinit_with_subj(&local);
-    let fill = match rule {
-        PathFillRule::NonZero => FillRule::NonZero,
-        PathFillRule::EvenOdd => FillRule::EvenOdd,
-    };
-    let shapes = overlay.overlay(OverlayRule::Subject, fill);
+    let shapes = overlay.overlay(OverlayRule::Subject, overlay_fill_rule(rule));
     let (polygons, _) = shapes_to_overlay_polygons(shapes, origin);
     let mut out = Vec::with_capacity(polygons.iter().map(|p| 1 + p.holes.len()).sum());
     for poly in polygons {
@@ -957,6 +1026,63 @@ mod tests {
         // A simple concave single ring is untouched (no vertex re-ordering or snapping).
         let l_shape = vec![[0.0, 0.0], [20.0, 0.0], [20.0, 5.0], [5.0, 5.0], [5.0, 20.0], [0.0, 20.0]];
         assert_eq!(resolve_fill_rule_rings(vec![l_shape.clone()], PathFillRule::NonZero), vec![l_shape]);
+    }
+
+    #[test]
+    fn painted_difference_removes_only_what_each_clip_paints_alone() {
+        let star: Vec<[f64; 2]> = (0..5)
+            .map(|k| {
+                let t = std::f64::consts::FRAC_PI_2 + (k as f64) * 4.0 * std::f64::consts::PI / 5.0;
+                [100.0 * t.cos(), 100.0 * t.sin()]
+            })
+            .collect();
+        // The square sits inside the pentagram's winding-2 core.
+        let core = rect_ccw(-10.0, -10.0, 20.0, 20.0);
+        let eo = polygon_difference_painted_components(&core, &[&star], PathFillRule::EvenOdd, [0.0, 0.0]);
+        assert!((eo.area - 400.0).abs() < 1e-6, "even-odd leaves the core: {}", eo.area);
+        let nz = polygon_difference_painted_components(&core, &[&star], PathFillRule::NonZero, [0.0, 0.0]);
+        assert!(nz.polygons.is_empty(), "non-zero paints the core: {nz:?}");
+        // A tip (winding 1) is painted under both rules.
+        let tip = rect_ccw(-2.0, 70.0, 4.0, 4.0);
+        for rule in [PathFillRule::EvenOdd, PathFillRule::NonZero] {
+            let out = polygon_difference_painted_components(&tip, &[&star], rule, [0.0, 0.0]);
+            assert!(out.polygons.is_empty(), "{rule:?}: {out:?}");
+        }
+
+        // A square traced twice, in either direction, paints nothing under even-odd,
+        // but a second clip still adds to the union instead of cancelling it.
+        let sq = rect_ccw(-20.0, -20.0, 40.0, 40.0);
+        let mut sq_cw = sq.clone();
+        sq_cw.reverse();
+        for twice in [[sq.clone(), sq.clone()].concat(), [sq_cw.clone(), sq_cw].concat()] {
+            let out = polygon_difference_painted_components(&core, &[&twice], PathFillRule::EvenOdd, [0.0, 0.0]);
+            assert!((out.area - 400.0).abs() < 1e-9, "{twice:?}: {}", out.area);
+            let out = polygon_difference_painted_components(&core, &[&twice, &sq], PathFillRule::EvenOdd, [0.0, 0.0]);
+            assert!(out.polygons.is_empty(), "{out:?}");
+            let out = polygon_difference_painted_components(&core, &[&twice], PathFillRule::NonZero, [0.0, 0.0]);
+            assert!(out.polygons.is_empty(), "{out:?}");
+        }
+
+        // Simple clips of either orientation match `polygon_difference_components` exactly,
+        // also far from the origin.
+        for offset in [0.0, 1e9] {
+            let shift = |r: Vec<[f64; 2]>| -> Vec<[f64; 2]> { r.into_iter().map(|[x, y]| [x + offset, y + offset]).collect() };
+            let subject = shift(rect_ccw(0.0, 0.0, 10.0, 10.0));
+            let left = shift(rect_cw(-1.0, -1.0, 5.0, 12.0));
+            let notch = shift(vec![[6.0, -1.0], [11.0, -1.0], [11.0, 11.0], [6.0, 11.0], [8.0, 5.0]]);
+            let plain = polygon_difference_components(&subject, &[&left, &notch], [offset, offset]);
+            let painted = polygon_difference_painted_components(
+                &subject, &[&left, &notch], PathFillRule::EvenOdd, [offset, offset],
+            );
+            assert!((plain.area - painted.area).abs() < 1e-6, "offset={offset}");
+            assert!(plain.area > 0.0);
+        }
+        // Non-finite clips are ignored; a non-finite subject yields nothing.
+        let nan = [[f64::NAN, 0.0], [1.0, 0.0], [1.0, 1.0]];
+        let out = polygon_difference_painted_components(&core, &[&nan], PathFillRule::EvenOdd, [0.0, 0.0]);
+        assert!((out.area - 400.0).abs() < 1e-9);
+        let out = polygon_difference_painted_components(&nan, &[&core], PathFillRule::EvenOdd, [0.0, 0.0]);
+        assert!(out.polygons.is_empty());
     }
 
     #[test]

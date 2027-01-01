@@ -7,7 +7,7 @@
 //! samples text on a 5×5 grid and would erase labels seen through a narrow seam.
 use super::{PixelLabelItem, PixelProjector, RichPrimitive, RichSceneIR, SvgViewport};
 use crate::render::intersect_polygon_rect_f64;
-use crate::scene_ir::polygon_difference_components;
+use crate::scene_ir::{polygon_difference_painted_components, PathFillRule};
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use std::collections::HashMap;
@@ -102,6 +102,8 @@ impl DrawnLabels {
         scope.remaining = scope.remaining.saturating_sub(1);
         // A mask below every label hides none of them. A ring with a
         // non-finite vertex has no exact shape to certify coverage with.
+        // Self-overlapping rings are kept verbatim: `run_covered` reads each
+        // ring by the even-odd rule the renderers fill it with.
         if scope.labels.is_empty()
             || ring.len() < 3
             || !ring.iter().all(|p| p.0.is_finite() && p.1.is_finite())
@@ -156,10 +158,17 @@ impl DrawnLabels {
 
 /// `true` only when `run \ ⋃ masks` is empty.
 ///
+/// Each mask covers what its ring paints alone under `EvenOdd`, the rule the
+/// SVG, vello and raster paths fill a `WipeoutMask` with. Where a ring overlaps
+/// itself (a pentagram's core, a boundary traced twice) the winding is even and
+/// nothing is painted, so the text there stays visible. For one ring the
+/// even-odd region lies inside the non-zero one, so this never claims coverage
+/// that a non-zero fill would not paint either.
+///
 /// Each mask is first cut to a window that extends one run size beyond the run.
 /// The cut lies outside the run, so it neither opens nor closes any gap inside
-/// it, and the overlay's integer grid scales with the label instead of with a
-/// sheet-sized mask.
+/// it and keeps every winding number inside the window, and the overlay's
+/// integer grid scales with the label instead of with a sheet-sized mask.
 fn run_covered(run: [f64; 4], masks: &[&Mask]) -> bool {
     let [x0, y0, x1, y1] = run;
     if masks.is_empty() || !run.iter().all(|v| v.is_finite()) || x1 <= x0 || y1 <= y0 {
@@ -192,7 +201,7 @@ fn run_covered(run: [f64; 4], masks: &[&Mask]) -> bool {
     }
     let clips: Vec<&[[f64; 2]]> = rings.iter().map(Vec::as_slice).collect();
     let rect = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-    polygon_difference_components(&rect, &clips, [x0, y0])
+    polygon_difference_painted_components(&rect, &clips, PathFillRule::EvenOdd, [x0, y0])
         .polygons
         .is_empty()
 }
@@ -273,6 +282,72 @@ mod tests {
         // A run without area cannot be certified.
         assert!(!covered([0., 0., 0., 10.], &[rect(-1., -1., 101., 11.)]));
         assert!(!covered([0., 0., f64::NAN, 10.], &[rect(-1., -1., 101., 11.)]));
+    }
+
+    fn ring(points: &[(f64, f64)]) -> Mask {
+        let bbox = points.iter().fold(
+            [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+            |[x0, y0, x1, y1], &(x, y)| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+        );
+        Mask { ring: points.to_vec(), bbox }
+    }
+
+    /// A pentagram around the run's centre; its core pentagon (winding 2)
+    /// contains the whole run.
+    fn pentagram(radius: f64) -> Vec<(f64, f64)> {
+        (0..5_u32)
+            .map(|k| {
+                let t = std::f64::consts::FRAC_PI_2 + f64::from(k) * 4.0 * std::f64::consts::PI / 5.0;
+                (50. + radius * t.cos(), 5. + radius * t.sin())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn self_overlapping_masks_cover_only_what_even_odd_paints() {
+        // Renderers leave the pentagram's core unpainted, so the text shows.
+        assert!(!covered(RUN, &[ring(&pentagram(1000.))]));
+        // The same outline as a simple decagon paints the core.
+        let star = pentagram(1000.);
+        let inner = 1000. * (0.4 * std::f64::consts::PI).cos() / (0.2 * std::f64::consts::PI).cos();
+        let decagon: Vec<(f64, f64)> = (0..10_u32)
+            .map(|k| {
+                let r = if k % 2 == 0 { 1000. } else { inner };
+                let t = std::f64::consts::FRAC_PI_2 + f64::from(k) * std::f64::consts::PI / 5.0;
+                (50. + r * t.cos(), 5. + r * t.sin())
+            })
+            .collect();
+        assert!((decagon[0].0 - star[0].0).abs() < 1e-9 && (decagon[0].1 - star[0].1).abs() < 1e-9);
+        assert!(covered(RUN, &[ring(&decagon)]));
+
+        // A covering rectangle traced twice, in either direction, paints nothing.
+        let mut twice = cover();
+        twice.extend(cover());
+        assert!(!covered(RUN, &[ring(&twice)]));
+        twice.reverse();
+        assert!(!covered(RUN, &[ring(&twice)]));
+        // Masks still union: a later simple mask covers what the doubled one leaves.
+        assert!(covered(RUN, &[ring(&twice), rect(-1., -1., 101., 11.)]));
+        assert!(!covered(RUN, &[ring(&twice), rect(-1., -1., 60., 11.)]));
+
+        // A self-crossing bow-tie whose left lobe (winding 1) holds the run
+        // covers it: crossing rings are read, not rejected.
+        let bow_tie = [(-1., -1.), (101., -1.), (300., 50.), (300., -40.), (101., 11.), (-1., 11.)];
+        assert!(covered(RUN, &[ring(&bow_tie)]));
+        // A sheet-sized pentagram still keeps the run through its core.
+        assert!(!covered(RUN, &[ring(&pentagram(1e9))]));
+    }
+
+    #[test]
+    fn labels_under_unpainted_self_overlaps_survive() {
+        let mut twice = cover();
+        twice.extend(cover());
+        let mut drawn = labels(&[(None, 2)]);
+        drawn.push(item("in the core"), None, &[RUN], || None);
+        drawn.push(item("doubled"), None, &[[0., 2000., 100., 2010.]], || None);
+        drawn.push_mask(pentagram(1000.), None);
+        drawn.push_mask(twice.into_iter().map(|(x, y)| (x, y + 2000.)).collect(), None);
+        assert_eq!(texts(drawn), ["in the core", "doubled"]);
     }
 
     fn item(text: &str) -> PixelLabelItem {
