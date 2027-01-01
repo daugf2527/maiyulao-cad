@@ -1429,6 +1429,42 @@ mod tests {
         out
     }
 
+    /// Carries #1399: an `UnknownEntity` (no proxy graphics) must hand its opaque DWG merged-stream
+    /// bitstream to the enabler view unchanged, so class-specific TArch adapters can decode it.
+    /// Absent `raw_dwg_data` must stay empty rather than being fabricated.
+    #[test]
+    fn test_unknown_tarch_dwg_record_raw_bytes_reach_enabler_view() {
+        use acadrust::entities::UnknownEntity;
+
+        let mut doc = CadDocument::new();
+        let mut with_raw = UnknownEntity::new("TCH_TEXT");
+        with_raw.raw_dwg_data = Some(vec![0xA5, 0x5A, 0x13, 0x37]);
+        with_raw.dwg_handle_bits = 17;
+        doc.add_entity(EntityType::Unknown(with_raw)).unwrap();
+        doc.add_entity(EntityType::Unknown(UnknownEntity::new("TCH_TEXT")))
+            .unwrap();
+
+        let rep = decode_document_custom_entities(&doc, &HashMap::new(), 100, 16);
+        assert_eq!(rep.matched_total, 2);
+        assert_eq!(rep.samples.len(), 2);
+        let mut lens: Vec<u64> = rep
+            .samples
+            .iter()
+            .map(|s| {
+                assert_eq!(s.enabler_id, "enabler-tarch");
+                assert_eq!(s.source, "unknown_entity");
+                // Opaque bytes alone are never promoted to semantics or measurable geometry.
+                assert_eq!(s.geometry_status, "metadata_only");
+                assert_eq!(s.semantics_status, "none");
+                assert!(!s.measurable);
+                s.semantic_props["raw_bytes_len"]
+                    .as_u64()
+                    .expect("raw_bytes_len must be reported")
+            })
+            .collect();
+        lens.sort_unstable();
+        assert_eq!(lens, vec![0, 4]);
+    }
     #[test]
     fn test_phase5_enabler_overlap_precedence_no_match_no_native_and_proxy_fallback() {
         use acadrust::entities::{
