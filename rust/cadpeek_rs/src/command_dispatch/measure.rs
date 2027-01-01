@@ -132,6 +132,40 @@ impl<'a> MeasureRequest<'a> {
         }
     }
 
+    /// Host INSERT placements one layout's response counts, so `dynamic_bom_variants`
+    /// shares the scope of `by_block` (or of the `--instances` rows).
+    fn insert_handles(&self, layout: &str, bbox: Bounds, instances: bool) -> Result<Vec<u64>, CadError> {
+        let o = &self.options;
+        crate::measure_search::measure_insert_handles(
+            o.file,
+            &crate::measure_search::MeasureInsertScope {
+                layout,
+                auto_rotate: o.auto_rotate,
+                layers: o.layers,
+                bbox,
+                instances,
+                block: self.block,
+            },
+        )
+    }
+
+    /// Union of every layout's counted placements for `--layout all`.
+    fn all_insert_handles(
+        &self,
+        layouts: &[String],
+        bounds: &impl Fn(&str) -> Result<Bounds, CadError>,
+        instances: bool,
+    ) -> Result<Option<Vec<u64>>, CadError> {
+        if self.finalize.skip_block_enrichments {
+            return Ok(None);
+        }
+        let mut handles = Vec::new();
+        for layout in layouts {
+            handles.extend(self.insert_handles(layout, bounds(layout)?, instances)?);
+        }
+        Ok(Some(handles))
+    }
+
     pub fn instances(&self, region: &MeasureRegion<'_>) -> Result<QueryPage<'a>, CadError> {
         let o = &self.options;
         Ok(QueryPage::load(
@@ -191,18 +225,26 @@ impl<'a> MeasureRequest<'a> {
         let o = &self.options;
         let bbox = region.bbox;
         let arr = bbox.map(Into::into);
-        let finish =
-            |layout: &str, unit: Option<&str>, skip| self.finalize.finish(Some(layout), unit, arr, skip);
+        // `calibrated` is the metres per CAD unit the projection resolved from drawing evidence
+        // (`drawing_calibrated_m_per_unit`): a calibrated `$INSUNITS = 0` drawing is then not
+        // asked for its base unit in the same response that reports its scale (#1312/#1320).
+        let finish = |layout: &str, unit: Option<&str>, calibrated: Option<f64>, skip: bool, instances: bool| {
+            let inserts = (!skip).then(|| self.insert_handles(layout, bbox, instances)).transpose();
+            let finalize = MeasureFinalizeOpts { calibrated_m_per_unit: calibrated, ..self.finalize };
+            inserts.and_then(|h| finalize.finish(Some(layout), unit, arr, skip, h.as_deref()))
+        };
         let id = || request_doc_id_or_derive(o.file);
         if self.flags.symbols {
             let body = self.symbols(bbox)?;
-            let (_, context) = finish(&body.active_layout, None, true)?;
+            let (_, context) =
+                finish(&body.active_layout, None, body.calibrated_m_per_unit, true, false)?;
             return output
                 .write("measure symbols result", &ResponseEnvelope::with_context(id(), body, context));
         }
         if self.flags.rooms {
             let body = self.rooms(bbox)?;
-            let (_, context) = finish(&body.active_layout, None, true)?;
+            let (_, context) =
+                finish(&body.active_layout, None, body.calibrated_m_per_unit, true, false)?;
             return output
                 .write("measure rooms result", &ResponseEnvelope::with_context(id(), body, context));
         }
@@ -223,7 +265,17 @@ impl<'a> MeasureRequest<'a> {
             )?;
             // Preserve the compatibility wrapper's JSON map order on the CLI.
             let value = serde_json::to_value(&result).map_err(|e| CadError::runtime(e.to_string()))?;
-            let (a, b) = finish(&result.active_layout, Some(&result.units.name), mode == "lengths")?;
+            // Block enrichments ride only on the projection that counts blocks; `lengths` and
+            // `layer-areas` count none, so they carry no variants or duplicate count either.
+            let skip = !crate::measure_search::only_counts_blocks(mode);
+            // Only `lengths` resolves a scale; `blocks`/`layer-areas` carry none (#1320).
+            let (a, b) = finish(
+                &result.active_layout,
+                Some(&result.units.name),
+                result.calibrated_m_per_unit(),
+                skip,
+                false,
+            )?;
             let doc_id = id();
             return output.write(
                 "measure_only result",
@@ -234,7 +286,8 @@ impl<'a> MeasureRequest<'a> {
         if self.flags.instances && !self.flags.loops {
             let page = self.instances(region)?;
             let result = page.instances()?;
-            let (native, context) = finish(&result.active_layout, Some(&result.units.name), self.finalize.skip_block_enrichments)?;
+            // Instance pages resolve no scale.
+            let (native, context) = finish(&result.active_layout, Some(&result.units.name), None, self.finalize.skip_block_enrichments, true)?;
             let body = BlockInstancesPageBody::from_instances_result(&result, None, None).with_measure_meta(
                 region.reason,
                 o.unit_from_context,
@@ -248,7 +301,11 @@ impl<'a> MeasureRequest<'a> {
         if self.flags.loops {
             let mut res = execute_loops(&self.loops(bbox))?;
             apply_measure_context_verified_to_loops(&mut res, o.unit_from_context);
-            let (a, b) = finish(&res.active_layout, Some(&res.units.name), self.finalize.skip_block_enrichments)?;
+            let calibrated = crate::measure_search::drawing_calibrated_m_per_unit(
+                res.meters_per_scaled_unit,
+                &res.scale_source,
+            );
+            let (a, b) = finish(&res.active_layout, Some(&res.units.name), calibrated, self.finalize.skip_block_enrichments, false)?;
             let c = self.faces(&res.active_layout, face_bounds)?;
             let doc_id = id();
             let env = TypedAgentEnvelope::with_doc_id(&res, doc_id.as_deref(), Chain3 { a, b, c });
@@ -260,7 +317,13 @@ impl<'a> MeasureRequest<'a> {
         }
         let mut res = execute_stats(&self.stats(bbox))?;
         apply_measure_context_verified_to_stats(&mut res, o.unit_from_context);
-        let (a, b) = finish(&res.active_layout, Some(&res.units.name), self.finalize.skip_block_enrichments)?;
+        let (a, b) = finish(
+            &res.active_layout,
+            Some(&res.units.name),
+            res.calibrated_m_per_unit(),
+            self.finalize.skip_block_enrichments,
+            false,
+        )?;
         let c = self.faces(&res.active_layout, face_bounds)?;
         let doc_id = id();
         let env = TypedAgentEnvelope::with_doc_id(&res, doc_id.as_deref(), Chain3 { a, b, c });
@@ -279,8 +342,12 @@ impl<'a> MeasureRequest<'a> {
     ) -> Result<O::Output, CadError> {
         let o = &self.options;
         if self.flags.instances && !self.flags.loops {
+            let inserts = self.all_insert_handles(layouts, &bounds, true)?;
             let val = self.all_instances(layouts, bounds)?;
-            let (a, b) = finalize_measure_enrichments(&self.finalize)?;
+            let (a, b) = finalize_measure_enrichments(&MeasureFinalizeOpts {
+                insert_handles: inserts.as_deref(),
+                ..self.finalize
+            })?;
             let doc_id = request_doc_id_or_derive(o.file);
             return output.write(
                 "multi-layout instances",
@@ -293,7 +360,12 @@ impl<'a> MeasureRequest<'a> {
         for layout in layouts {
             data.push(agg.measure_layout(o, layout, bounds(layout)?)?);
         }
-        let (native, context) = finalize_measure_enrichments(&self.finalize)?;
+        let inserts = self.all_insert_handles(layouts, &bounds, false)?;
+        let (native, context) = finalize_measure_enrichments(&MeasureFinalizeOpts {
+            insert_handles: inserts.as_deref(),
+            calibrated_m_per_unit: agg.calibrated_m_per_unit(),
+            ..self.finalize
+        })?;
         let body = agg.into_body(data).with_measure_finalize(o.unit_from_context, Some(native));
         output.write(
             "multi-layout measure",

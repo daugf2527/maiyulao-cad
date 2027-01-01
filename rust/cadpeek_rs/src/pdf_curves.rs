@@ -616,17 +616,33 @@ fn subpath_to_cubics(sp: &[PathEl], closed: bool) -> Vec<CubicBez> {
     cubics
 }
 
-/// Convert any connected cubic/quadratic Bézier subpath into an exact clamped degree-3 B-spline
+/// Most knots a single exported degree-3 `SPLINE` may carry. LibreDWG's decoder (`dwg.spec`,
+/// SPLINE and the HATCH spline edge alike) rejects `num_knots > 10000` as out of bounds and drops
+/// the entity, so a longer Bézier chain is written as several splines instead (#1285).
+pub(crate) const MAX_SPLINE_KNOTS: usize = 10_000;
+/// Cubic segments per spline: `m` segments need `3m + 1` control points and `3m + 5` knots.
+const MAX_SPLINE_CUBICS: usize = (MAX_SPLINE_KNOTS - 5) / 3;
+
+/// Convert any connected cubic/quadratic Bézier subpath into exact clamped degree-3 B-splines
 /// with multiplicity-3 interior knots (zero approximation error across every segment).
-pub(crate) fn bez_to_clamped_cubic_spline(sp: &[PathEl], closed: bool) -> Option<FittedCurve> {
+///
+/// A chain longer than `MAX_SPLINE_CUBICS` segments is cut at segment boundaries into
+/// consecutive open splines that share their joint control point, so the curve is unchanged and
+/// every spline stays within `MAX_SPLINE_KNOTS`. Only an uncut spline keeps `closed`.
+pub(crate) fn bez_to_clamped_cubic_splines(sp: &[PathEl], closed: bool) -> Vec<FittedCurve> {
     let cubics = subpath_to_cubics(sp, closed);
-    if cubics.is_empty() {
-        return None;
-    }
+    let chunked = cubics.len() > MAX_SPLINE_CUBICS;
+    cubics
+        .chunks(MAX_SPLINE_CUBICS)
+        .map(|run| clamped_cubic_spline(run, closed && !chunked))
+        .collect()
+}
+
+fn clamped_cubic_spline(cubics: &[CubicBez], closed: bool) -> FittedCurve {
     let m = cubics.len();
     let mut cps = Vec::with_capacity(3 * m + 1);
     cps.push([cubics[0].p0.x, cubics[0].p0.y]);
-    for c in &cubics {
+    for c in cubics {
         cps.push([c.p1.x, c.p1.y]);
         cps.push([c.p2.x, c.p2.y]);
         cps.push([c.p3.x, c.p3.y]);
@@ -639,11 +655,11 @@ pub(crate) fn bez_to_clamped_cubic_spline(sp: &[PathEl], closed: bool) -> Option
     }
     let km = m as f64;
     knots.extend([km, km, km, km]);
-    Some(FittedCurve::Spline {
+    FittedCurve::Spline {
         control_points: cps,
         knots,
         closed,
-    })
+    }
 }
 
 /// Convert any cubic/quadratic Bézier subpath into a G1 bulge polyline via Walton–Meek biarcs.
@@ -739,13 +755,104 @@ mod tests {
         }
     }
 
+    /// A wavy open chain of `n` cubic segments around `origin`, scaled by `s`.
+    fn wave_chain(n: usize, origin: (f64, f64), s: f64) -> Vec<PathEl> {
+        let mut bez = BezPath::new();
+        bez.move_to((origin.0, origin.1));
+        for i in 0..n {
+            let x0 = origin.0 + i as f64 * s;
+            let amp = if i % 2 == 0 { 0.4 * s } else { -0.4 * s };
+            bez.curve_to(
+                (x0 + 0.3 * s, origin.1 + amp),
+                (x0 + 0.7 * s, origin.1 - amp),
+                (x0 + s, origin.1 + 0.1 * s * (i % 3) as f64),
+            );
+        }
+        bez.elements().to_vec()
+    }
+
+    fn spline_parts(c: &FittedCurve) -> (&[[f64; 2]], &[f64], bool) {
+        match c {
+            FittedCurve::Spline { control_points, knots, closed } => {
+                (control_points.as_slice(), knots.as_slice(), *closed)
+            }
+            other => panic!("expected spline, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn long_bezier_chain_splits_into_splines_within_libredwg_knot_limit_1285() {
+        // Largest uncut chain: one spline at the knot limit, closed flag kept.
+        // The closing segment of a closed chain counts too: `cap - 1` drawn + 1 closing = cap.
+        let at_cap = bez_to_clamped_cubic_splines(&wave_chain(MAX_SPLINE_CUBICS - 1, (0.0, 0.0), 1.0), true);
+        assert_eq!(at_cap.len(), 1);
+        let (cps, knots, closed) = spline_parts(&at_cap[0]);
+        assert!(closed, "an uncut closed chain stays one closed spline");
+        assert!(knots.len() <= MAX_SPLINE_KNOTS);
+        assert_eq!(knots.len(), cps.len() + 4);
+
+        // One segment over the cap, and the 3848-segment chain seen on the WSDOT drawing.
+        for n in [MAX_SPLINE_CUBICS + 1, 3848, 3 * MAX_SPLINE_CUBICS + 7] {
+            for (origin, s) in [((0.0, 0.0), 1e-3), ((0.0, 0.0), 1.0), ((5e6, 3e6), 1e4)] {
+                let sp = wave_chain(n, origin, s);
+                let parts = bez_to_clamped_cubic_splines(&sp, false);
+                assert_eq!(parts.len(), n.div_ceil(MAX_SPLINE_CUBICS), "n={n}");
+                let mut joined: Vec<[f64; 2]> = Vec::new();
+                let mut segs = 0usize;
+                for part in &parts {
+                    let (cps, knots, closed) = spline_parts(part);
+                    assert!(!closed);
+                    assert!(knots.len() <= MAX_SPLINE_KNOTS, "n={n}: {} knots", knots.len());
+                    assert_eq!(knots.len(), cps.len() + 4);
+                    assert!(knots.windows(2).all(|w| w[0] <= w[1]));
+                    if let Some(&last) = joined.last() {
+                        // Consecutive splines meet exactly at their shared control point.
+                        assert_eq!(last, cps[0]);
+                        joined.extend_from_slice(&cps[1..]);
+                    } else {
+                        joined.extend_from_slice(cps);
+                    }
+                    segs += (cps.len() - 1) / 3;
+                }
+                assert_eq!(segs, n);
+                // Bit-identical to the uncut control polygon: the cut changes no geometry.
+                let mut whole = vec![[origin.0, origin.1]];
+                for el in &sp {
+                    if let PathEl::CurveTo(a, b, c) = el {
+                        whole.extend([[a.x, a.y], [b.x, b.y], [c.x, c.y]]);
+                    }
+                }
+                assert_eq!(joined, whole, "n={n} s={s}");
+            }
+        }
+    }
+
+    #[test]
+    fn closed_long_chain_cut_into_open_splines_still_returns_to_start_1285() {
+        let sp = wave_chain(MAX_SPLINE_CUBICS + 50, (10.0, 20.0), 1.0);
+        let parts = bez_to_clamped_cubic_splines(&sp, true);
+        assert_eq!(parts.len(), 2);
+        let (first, _, c0) = spline_parts(&parts[0]);
+        let (last, _, c1) = spline_parts(&parts[1]);
+        assert!(!c0 && !c1, "a cut chain is written as open pieces");
+        assert_eq!(first[0], [10.0, 20.0]);
+        assert_eq!(*last.last().unwrap(), [10.0, 20.0], "closing segment is kept");
+    }
+
+    #[test]
+    fn empty_subpath_yields_no_spline() {
+        assert!(bez_to_clamped_cubic_splines(&[PathEl::MoveTo(Point::new(1.0, 1.0))], false).is_empty());
+    }
+
     #[test]
     fn cubic_to_spline_exact_and_biarc_bounded() {
         let mut bez = BezPath::new();
         bez.move_to((0.0, 0.0));
         bez.curve_to((10.0, 25.0), (30.0, -15.0), (40.0, 10.0));
         let sp: Vec<PathEl> = bez.elements().iter().copied().collect();
-        match bez_to_clamped_cubic_spline(&sp, false).expect("spline") {
+        let splines = bez_to_clamped_cubic_splines(&sp, false);
+        assert_eq!(splines.len(), 1);
+        match splines.into_iter().next().expect("spline") {
             FittedCurve::Spline { control_points, knots, closed } => {
                 assert!(!closed);
                 assert_eq!(control_points.len(), 4);

@@ -45,6 +45,9 @@ pub(super) fn select(
             "drawing changed during placement lookup",
         ));
     }
+    // Only traversal limits can hide a duplicate row or the target itself. A missing block
+    // definition has no rows in the index or the scene, so it cannot make the match ambiguous;
+    // a target that disappeared is reported below as a stale source.
     if scene.truncated || index.depth_truncated_count > 0 || index.cycle_refs_count > 0 {
         return Err(CadError::ambiguous_source("incomplete placement traversal"));
     }

@@ -55,6 +55,10 @@ pub struct SymbolTakeoffReport {
     pub active_layout: String,
     pub unit_to_mm: f64,
     pub unit_inferred: bool,
+    /// Scale source from `scale_consensus` (or `"insunits"` / `"inferred"`), kept off the wire
+    /// so `measure --symbols` can exclude `explicit_override` from `base_unit` elicitation.
+    #[serde(skip)]
+    pub scale_source: String,
     pub legend_tables_found: usize,
     pub legend_templates_count: usize,
     pub unlabeled_clusters_count: usize,
@@ -83,7 +87,7 @@ fn compute_bbox(segs: &[Seg2], circs: &[Circ2]) -> Option<[f64; 4]> {
 fn estimate_scene_diag_and_unit_to_mm(
     scene: &NormalizedScene,
     SymbolTakeoffContext { pack, units }: SymbolTakeoffContext<'_>,
-) -> (f64, f64, bool) {
+) -> (f64, f64, bool, String) {
     let mut x0 = f64::INFINITY;
     let mut y0 = f64::INFINITY;
     let mut x1 = f64::NEG_INFINITY;
@@ -124,7 +128,7 @@ fn estimate_scene_diag_and_unit_to_mm(
     let local_dim_samples = scene.dim_samples_view(None);
     let scene_evidence =
         scene.host_scale_evidence(None, false);
-    let (resolved_to_m, _cal, _src, reason, emit_conflict) =
+    let (resolved_to_m, _cal, src, reason, emit_conflict) =
         crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             units.to_m.or(context_to_m),
             units.scale,
@@ -138,7 +142,7 @@ fn estimate_scene_diag_and_unit_to_mm(
         );
 
     if let Some(m) = resolved_to_m.filter(|v| v.is_finite() && *v > 0.0) {
-        return (sheet_diag, m * 1000.0 * units.scale.unwrap_or(1.0), false);
+        return (sheet_diag, m * 1000.0 * units.scale.unwrap_or(1.0), false, src);
     }
     let note_to_m = declared_unit_vote
         .verified_len_to_m()
@@ -150,7 +154,7 @@ fn estimate_scene_diag_and_unit_to_mm(
         if let Some(hm) = scene.units.to_meters.filter(|v| v.is_finite() && *v > 0.0) {
             let note_conflicts = note_to_m.is_some_and(|nm| (nm - hm).abs() / hm > 0.02);
             if !note_conflicts {
-                return (sheet_diag, hm * 1000.0, false);
+                return (sheet_diag, hm * 1000.0, false, "insunits".to_string());
             }
         }
     }
@@ -172,7 +176,7 @@ fn estimate_scene_diag_and_unit_to_mm(
             1.0
         }
     };
-    (sheet_diag, inferred_mm, true)
+    (sheet_diag, inferred_mm, true, "inferred".to_string())
 }
 
 /// Cluster sorted 1D coordinates within `tol`, returning sorted cluster medians.
@@ -911,7 +915,8 @@ pub fn extract_exploded_symbols_from_scene(
         Some(layers.iter().map(|s| s.to_ascii_lowercase()).collect())
     };
     let index = SceneGeomIndex::from_scene(scene, layer_filter.as_ref());
-    let (sheet_diag, unit_to_mm, unit_inferred) = estimate_scene_diag_and_unit_to_mm(scene, ctx);
+    let (sheet_diag, unit_to_mm, unit_inferred, scale_source) =
+        estimate_scene_diag_and_unit_to_mm(scene, ctx);
     let mm_to_unit = 1.0 / unit_to_mm.max(1e-9);
     let min_symbol_cad = (rules.min_symbol_mm * mm_to_unit).max(1e-3);
     let max_symbol_cad = (rules.max_symbol_mm * mm_to_unit)
@@ -1093,6 +1098,7 @@ pub fn extract_exploded_symbols_from_scene(
         active_layout: scene.active_layout.clone(),
         unit_to_mm,
         unit_inferred,
+        scale_source,
         legend_tables_found,
         legend_templates_count,
         unlabeled_clusters_count,
