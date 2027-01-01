@@ -336,8 +336,12 @@ fn iso_sheet(after: &str) -> SheetQualifier {
     let Some(size) = chars.next().and_then(|c| c.to_digit(10)).filter(|&n| n <= 4) else {
         return SheetQualifier::Unsupported;
     };
-    if chars.next().is_some_and(is_word) {
-        return SheetQualifier::Unsupported;
+    match chars.next() {
+        Some(c) if is_word(c) || c == '+' => return SheetQualifier::Unsupported,
+        Some('.' | '-') if chars.next().is_some_and(is_word) => {
+            return SheetQualifier::Unsupported;
+        }
+        _ => {}
     }
     u8::try_from(size).map_or(SheetQualifier::Unsupported, SheetQualifier::Known)
 }

@@ -2041,10 +2041,19 @@ mod tests {
         assert_eq!(resolve(&["SCALE 1:50, 20:10"], None), multi);
         assert_eq!(resolve(&["SCALE 1:50.20:10"], None), none);
         // Unsupported sheet qualifiers abstain instead of degrading into free votes.
-        for line in ["SCALE 1:100 @ A5", "SCALE 1:100 @ A10", "SCALE 1:100 @ A1X", "SCALE 1:100 @ Letter"] {
+        for line in [
+            "SCALE 1:100 @ A5",
+            "SCALE 1:100 @ A10",
+            "SCALE 1:100 @ A1X",
+            "SCALE 1:100 @ A1.5",
+            "SCALE 1:100 @ A1+",
+            "SCALE 1:100 @ A1-ext",
+            "SCALE 1:100 @ Letter",
+        ] {
             assert_eq!(resolve(&[line], a1), none, "{line}");
             assert_eq!(resolve(&[line, "SCALE 1:100"], a1), multi, "{line} + 1:100");
         }
+        assert_eq!(resolve(&["SCALE 1:100 @ A1."], a1), printed(100.0));
         // Deferred preferred-list check: A1×100 [83800, 84400] overlaps A2×141 [83472, 84036].
         let a2 = Some((420.0, 594.0));
         assert_eq!(resolve(&["SCALE 1:100 @ A1 / 1:141 @ A2"], a1), printed(100.0));
