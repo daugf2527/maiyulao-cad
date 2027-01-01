@@ -17,7 +17,7 @@
 //! `max_files_truncated`, `project_graph_limit_reached` and the fallback `unclassified`.
 
 /// Vocabulary version; incremented whenever codes are appended.
-pub const REASON_CODES_VERSION: u32 = 12;
+pub const REASON_CODES_VERSION: u32 = 13;
 
 /// Coarse grouping of reason codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -313,6 +313,36 @@ reason_codes! {
         "Some entities could not be included in the scene. Query results and measurements may be incomplete.";
     HatchPathLimit => "hatch_path_limit", Budget,
         "Some HATCH or MPOLYGON geometry was omitted because the number of boundary paths exceeded the rendering limit.";
+    VirtualRoomsStep1BudgetExceeded => "virtual_rooms_step1_budget_exceeded", Budget,
+        "Wall pair detection reached its work budget.";
+    VirtualRoomsStep2BudgetExceeded => "virtual_rooms_step2_budget_exceeded", Budget,
+        "Wall processing reached its work budget.";
+    VirtualRoomsWallStripCapReached => "virtual_rooms_wall_strip_cap_reached", Budget,
+        "The wall strip limit was reached during room extraction.";
+    VirtualRoomsColumnSegmentCapApplied => "virtual_rooms_column_segment_cap_applied", Budget,
+        "Column geometry exceeded the segment budget for room extraction.";
+    VirtualRoomsIslandSegmentCapApplied => "virtual_rooms_island_segment_cap_applied", Budget,
+        "Interior obstacles exceeded the segment budget for room extraction.";
+    VirtualRoomsGraphSegmentCapApplied => "virtual_rooms_graph_segment_cap_applied", Budget,
+        "The room boundary graph reached its segment limit.";
+    VirtualRoomsCandidateFaceCapApplied => "virtual_rooms_candidate_face_cap_applied", Budget,
+        "Some candidate room faces exceeded the face limit.";
+    VirtualRoomsContainmentBudgetExceeded => "virtual_rooms_containment_budget_exceeded", Budget,
+        "Room containment checks reached their work budget.";
+    VirtualRoomsOverlayBudgetExceeded => "virtual_rooms_overlay_budget_exceeded", Budget,
+        "Room overlay operations reached their work budget.";
+    VirtualRoomsFaceClipCapSkipped => "virtual_rooms_face_clip_cap_skipped", Budget,
+        "Some room faces were skipped because their clipping limit was exceeded.";
+    VirtualRoomsAmbiguousCompoundNames => "virtual_rooms_ambiguous_compound_names", Semantic,
+        "Multiple names were equally plausible for a compound room.";
+    VirtualRoomsGeometryContractInvalid => "virtual_rooms_geometry_contract_invalid", Topology,
+        "A room failed the geometry consistency checks.";
+    VirtualRoomsUnprojectedTarchExcluded => "virtual_rooms_unprojected_tarch_excluded", Unsupported,
+        "Unprojected TArch entities were excluded from layout room extraction.";
+    VirtualRoomsExtractionFailed => "virtual_rooms_extraction_failed", Other,
+        "Room extraction failed. Room measurements may be unavailable.";
+    VirtualRoomsNamedFacesBelowMinPartArea => "virtual_rooms_named_faces_below_min_part_area", Topology,
+        "Some named rooms were dropped because every connected part was below the minimum room area.";
     UnitContextConflictsWithCalibration => "unit_context_conflicts_with_calibration", ScaleUnits,
         "The saved project unit conflicts with the drawing calibration. Check the unit before using the measurements.";
 }
@@ -348,8 +378,11 @@ pub const FROZEN_V10: &[&str] = FROZEN_V11.split_at(110).0;
 /// V11 appended only `hatch_path_limit`.
 pub const FROZEN_V11: &[&str] = FROZEN_V12.split_at(111).0;
 
-/// V12 appended the project unit conflict reason.
-pub const FROZEN_V12: &[&str] = &[
+/// V12 adds room extraction, layout, topology and work budget diagnostics.
+pub const FROZEN_V12: &[&str] = FROZEN_V13.split_at(126).0;
+
+/// V13 appended only `unit_context_conflicts_with_calibration`.
+pub const FROZEN_V13: &[&str] = &[
     "spline_nonfinite",
     "spline_point_budget",
     "spline_work_budget",
@@ -461,6 +494,21 @@ pub const FROZEN_V12: &[&str] = &[
     "wide_dash_pattern_unresolved",
     "skipped_scene_inputs",
     "hatch_path_limit",
+    "virtual_rooms_step1_budget_exceeded",
+    "virtual_rooms_step2_budget_exceeded",
+    "virtual_rooms_wall_strip_cap_reached",
+    "virtual_rooms_column_segment_cap_applied",
+    "virtual_rooms_island_segment_cap_applied",
+    "virtual_rooms_graph_segment_cap_applied",
+    "virtual_rooms_candidate_face_cap_applied",
+    "virtual_rooms_containment_budget_exceeded",
+    "virtual_rooms_overlay_budget_exceeded",
+    "virtual_rooms_face_clip_cap_skipped",
+    "virtual_rooms_ambiguous_compound_names",
+    "virtual_rooms_geometry_contract_invalid",
+    "virtual_rooms_unprojected_tarch_excluded",
+    "virtual_rooms_extraction_failed",
+    "virtual_rooms_named_faces_below_min_part_area",
     "unit_context_conflicts_with_calibration",
 ];
 
