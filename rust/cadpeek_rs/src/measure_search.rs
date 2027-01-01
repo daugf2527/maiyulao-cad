@@ -108,6 +108,8 @@ pub struct MeasureOnlyOutput {
     pub degraded_reasons: Vec<String>,
     pub depth_truncated_count: usize,
     pub cycle_refs_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_block_names: Vec<String>,
     pub invalid_entities_skipped: usize,
     #[serde(flatten)]
     pub detail: MeasureOnlyDetail,
@@ -436,13 +438,8 @@ fn resolve_length_units(
     }
 
     let vote = detect_declared_unit_vote_from_texts(scene.unit_note_texts(include_occluded), bounds.is_some());
-    let samples = scene.dim_samples_view(bounds);
-    // Only host dimensions contribute samples. Their occlusion is resolved after sampling.
-    let unscoped_samples = !include_occluded && !samples.is_empty()
-        && scene.entities.iter().any(|ent| {
-            ent.representation == scene_ir::spatial::Representation::Dimension
-                && ent.source_document_id == 0 && ent.occluded_by_wipeout
-        });
+    // Shared with PDF `/Measure`, so an export reads the unit from the same dimensions.
+    let (samples, unscoped_samples) = scene.unit_dim_samples(bounds, include_occluded);
     let header = scene.units.to_meters;
     let scene_evidence = scene.host_scale_evidence(bounds, include_occluded);
     let (to_m, cal, source, mut reason, mut conflict) =
@@ -453,7 +450,7 @@ fn resolve_length_units(
             header,
             None,
             &vote,
-            if unscoped_samples { &[] } else { samples.as_ref() },
+            samples.as_ref(),
             scene.pdf_scale_provenance.as_ref(),
             &scene_evidence,
         );
@@ -622,6 +619,7 @@ pub fn measure_only_typed(
         degraded_reasons: reasons,
         depth_truncated_count: scene.depth_truncated_count,
         cycle_refs_count: scene.cycle_refs_count,
+        unresolved_block_names: scene.unresolved_blocks.names.clone(),
         invalid_entities_skipped: scene.invalid_entities_skipped + q.skipped_nonfinite_len,
         detail,
     })
@@ -1041,6 +1039,7 @@ pub fn stats_impl_with_opts(
         unit_mismatch_warning,
         depth_truncated_count: scene.depth_truncated_count,
         cycle_refs_count: scene.cycle_refs_count,
+        unresolved_block_names: scene.unresolved_blocks.names.clone(),
         invalid_entities_skipped: scene.invalid_entities_skipped + skipped_nonfinite_len,
         measure_unit: unit_arg.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()),
         measure_scale: scale_arg,

@@ -12,7 +12,7 @@ use crate::render::{render_file_ex, render_file_with_revclouds};
 use crate::scene_ir::{OwnLineweight, OwnProperties};
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, dxftype_name,
-    entity_bbox_rotated, entity_is_visible, resolve_active_layout, rot_xy,
+    entity_bbox_rotated, entity_bbox_rotated_indexed_with_layers, entity_is_visible, resolve_active_layout, rot_xy,
 };
 use acadrust::{CadDocument, EntityType};
 use rstar::primitives::{GeomWithData, Rectangle};
@@ -270,6 +270,8 @@ pub struct AuditOutcome {
     pub total_gross_area_cad_lower_bound: Option<f64>,
     #[serde(default)]
     pub loops_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_block_names: Vec<String>,
     #[serde(flatten)]
     pub degradation: cad_kernel::DegradationMeta,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -825,29 +827,8 @@ pub(crate) fn audit_doc_filtered_with_source(
         }
     }
 
-    // Multi-scale dimension clustering (detects dual-scale sheets like 9-8: 1:100 main + 1:20 detail)
-    let std_scales = [
-        0.001, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0,
-        1000.0,
-    ];
-    let snap_scale = |v: f64| -> f64 {
-        for &s in &std_scales {
-            if (v - s).abs() / s.max(1e-6) <= 0.025 {
-                return s;
-            }
-        }
-        (v * 100.0).round() / 100.0
-    };
-    let mut clusters: Vec<(f64, usize)> = Vec::new();
-    for &r in &dim_ratios {
-        let sn = snap_scale(r);
-        if let Some(c) = clusters.iter_mut().find(|(s, _)| (sn - *s).abs() / s.max(1e-6) <= 0.03) {
-            c.1 += 1;
-        } else {
-            clusters.push((sn, 1));
-        }
-    }
-    clusters.sort_by(|a, b| b.1.cmp(&a.1));
+    // Multi-scale dimension clustering (shared deterministic consensus, fixes #1626 & precision).
+    let clusters = crate::scale_consensus::cluster_scale_ratios(&dim_ratios);
     let inferred_scale = clusters.first().map(|c| c.0);
     let inferred_scale_unavailable_reason = if inferred_scale.is_some() {
         None
@@ -1403,6 +1384,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         total_net_area_cad_lower_bound,
         total_gross_area_cad_lower_bound,
         loops_incomplete,
+        unresolved_block_names: scene.unresolved_blocks.names.clone(),
         degradation,
         partial_reasons: loop_summary.partial_reasons.clone(),
         loop_work_used: loop_summary.loop_work_used,
@@ -1443,8 +1425,10 @@ pub(crate) fn audit_doc_filtered_with_source(
     })
 }
 
+mod alignment;
 mod hidden_frame;
 use hidden_frame::{note_frame_change, HiddenFrame};
+mod outline;
 mod space_polyline;
 use space_polyline::{diff_space_polyline, space_digest, space_points, space_within_tol};
 
@@ -2330,29 +2314,25 @@ fn exploded_support(
     }
     let tree = unmatched_diff_index(lines, used_line);
     let mut count = 0;
-    let mut reserved = Vec::new();
     for (layer, edges) in candidates {
-        reserved.clear();
-        for &(p, q) in &edges {
+        let occupied = &*used_line;
+        let reserved = outline::distinct_lines(edges.len(), |i| {
+            let (p, q) = edges[i];
             let bounds = AABB::from_corners(
                 [p[0].min(q[0]) - tol, p[1].min(q[1]) - tol],
                 [p[0].max(q[0]) + tol, p[1].max(q[1]) + tol],
             );
-            let found = tree.locate_in_envelope_intersecting(bounds).find_map(|item| {
+            tree.locate_in_envelope_intersecting(bounds).filter_map(move |item| {
                 let j = item.data;
                 let DiffGeom::Line(a, b) = lines[j].geom else { return None };
-                (!used_line[j] && &lines[j].layer == layer && same_segment(p, q, a, b, tol))
+                (!occupied[j] && &lines[j].layer == layer && same_segment(p, q, a, b, tol))
                     .then_some(j)
-            });
-            let Some(j) = found else { break };
-            used_line[j] = true;
-            reserved.push(j);
-        }
-        if reserved.len() == edges.len() {
+            })
+        });
+        if let Some(reserved) = reserved {
             count += 1;
-        } else {
-            for &j in &reserved {
-                used_line[j] = false;
+            for j in reserved {
+                used_line[j] = true;
             }
         }
     }
@@ -2367,37 +2347,21 @@ fn same_segment(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) ->
 /// Compare geometry across bins. A color or linetype change can be
 /// reported after alignment without invalidating its spatial evidence.
 /// Stream hits instead of allocating a second pair list.
-fn alignment_support(a: &[DiffEnt], b: &[DiffEnt], tol: f64) -> usize {
+fn alignment_support(
+    a: &[DiffEnt], b: &[DiffEnt], tol: f64,
+) -> Result<usize, crate::CadError> {
     let (mut used, mut matched_b, pairs, _) = match_exact_diff_entities(a, b, tol);
     let mut count = pairs.len();
     if count == a.len().min(b.len()) {
-        return count;
+        return Ok(count);
     }
-    let tree = unmatched_diff_index(a, &used);
-    for (bi, e) in b.iter().enumerate() {
-        if matched_b[bi] {
-            continue;
-        }
-        let bounds = AABB::from_corners(
-            [e.bbox.0 - tol, e.bbox.1 - tol],
-            [e.bbox.2 + tol, e.bbox.3 + tol],
-        );
-        for item in tree.locate_in_envelope_intersecting(bounds) {
-            let ai = item.data;
-            if !used[ai] && diff_geom_within_tol(&a[ai], e, tol, false) {
-                used[ai] = true;
-                matched_b[bi] = true;
-                count += 1;
-                break;
-            }
-        }
-    }
-    drop(tree);
+    drop(pairs);
+    count += alignment::match_remaining(a, b, tol, &mut used, &mut matched_b)?;
     if count < a.len().min(b.len()) {
         count += exploded_support(a, &used, b, &mut matched_b, tol);
         count += exploded_support(b, &matched_b, a, &mut used, tol);
     }
-    count
+    Ok(count)
 }
 
 fn improves_alignment(
@@ -2406,13 +2370,13 @@ fn improves_alignment(
     target: &[DiffEnt],
     tol: f64,
     info: &mut DiffAlignmentInfo,
-) -> bool {
-    let baseline = alignment_support(original, target, tol);
-    let support = alignment_support(aligned, target, tol);
+) -> Result<bool, crate::CadError> {
+    let baseline = alignment_support(original, target, tol)?;
+    let support = alignment_support(aligned, target, tol)?;
     // A two-point similarity interpolates its defining pair exactly. Those
     // two correspondences alone cannot confirm a drawing-wide transformation.
     if support > baseline && (info.inliers != 2 || support > 2) {
-        return true;
+        return Ok(true);
     }
     *info = DiffAlignmentInfo {
         requested: true,
@@ -2425,7 +2389,7 @@ fn improves_alignment(
         total_landmarks: info.total_landmarks,
         rms_error: 0.0,
     };
-    false
+    Ok(false)
 }
 
 fn estimate_diff_alignment_ransac(
@@ -2911,12 +2875,62 @@ fn hash_polygon_canonical_dn(pts: &[[f64; 2]], q: &impl Fn(f64) -> i64) -> (usiz
     hash_polyline_canonical_dn(&qpts, true)
 }
 
+/// Each vertex owns the bulge and widths of its outgoing edge. Keep the last
+/// vertex of a run of duplicates, before projection or fingerprint rounding:
+/// even a real arc can have coincident projected endpoints on a tilted plane.
+///
+/// `widths` is read from the entity ([`diff_widths`]) apart from `spec`, so it is
+/// aligned to the vertices here, before both are compacted in lockstep: an absent
+/// entry is a zero width, the default [`hash_directed_polyline`] already reads.
+/// The result always holds exactly one width per kept vertex, the invariant the
+/// [`DiffGeom::Polyline`] comparisons index by.
+fn compact_diff_polyline(
+    spec: &mut cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
+    widths: &mut Vec<[f64; 2]>,
+) {
+    let vertices = &mut spec.raw_vertices;
+    let n = vertices.len();
+    debug_assert!(
+        widths.is_empty() || widths.len() == n,
+        "per-vertex widths ({}) out of step with polyline vertices ({n})",
+        widths.len(),
+    );
+    widths.resize(n, [0.; 2]);
+    if n == 0 {
+        return;
+    }
+    let first = vertices[0].0;
+    let mut kept = 0;
+    for i in 0..n {
+        if i + 1 < n || spec.closed {
+            let ((x, y), _) = vertices[i];
+            let (u, v) = if i + 1 < n { vertices[i + 1].0 } else { first };
+            if (x - u).hypot(y - v) <= cad_kernel::ScaleContext::segment_zero_eps([x, y], [u, v]) {
+                continue;
+            }
+        }
+        vertices[kept] = vertices[i];
+        widths[kept] = widths[i];
+        kept += 1;
+    }
+    // Preserve the position of a collapsed closed path. Neither that point
+    // nor the end of an open path has a drawn outgoing edge.
+    if kept == 0 || !spec.closed {
+        kept = kept.max(1);
+        vertices[kept - 1].1 = 0.;
+        widths[kept - 1] = [0.; 2];
+    }
+    vertices.truncate(kept);
+    widths.truncate(kept);
+}
+
 fn extract_diff_planar_polyline(
-    spec: cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
-    widths: Vec<[f64; 2]>,
+    mut spec: cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
+    mut widths: Vec<[f64; 2]>,
     q: &impl Fn(f64) -> i64,
     tag: &'static str,
 ) -> (DiffGeom, String) {
+    compact_diff_polyline(&mut spec, &mut widths);
     let [a, b, c, d, _, _] = spec.plane.to_affine2d();
     let mirrored = (a * d - b * c) < 0.0;
     let mut cpts = Vec::with_capacity(spec.raw_vertices.len());
@@ -3186,10 +3200,6 @@ fn hash_entity_local_content(
     if let Some(key) = crate::presentation::digest(doc, e, 1., q_step) {
         hash_bytes(&mut h, &key.to_le_bytes());
     }
-    let poly_hash = |pts: &[(i64, i64, i64)], closed| {
-        let widths: Vec<_> = diff_widths(e, 1.).into_iter().map(|w| w.map(q)).collect();
-        hash_directed_polyline(pts, closed, &widths).1
-    };
     match e {
         EntityType::Line(ln) => {
             if let Some(ex) =
@@ -3246,9 +3256,12 @@ fn hash_entity_local_content(
                 ),
                 _ => None,
             };
-            if let Some(spec) = spec {
+            if let Some(mut spec) = spec {
+                let mut widths = diff_widths(e, 1.);
+                compact_diff_polyline(&mut spec, &mut widths);
                 let qpts = hash_planar_polyline_spec(&spec, &q);
-                let ph = poly_hash(&qpts, spec.closed);
+                let widths: Vec<_> = widths.into_iter().map(|w| w.map(q)).collect();
+                let ph = hash_directed_polyline(&qpts, spec.closed, &widths).1;
                 hash_bytes(&mut h, &ph.to_le_bytes());
             }
         }
@@ -3678,7 +3691,7 @@ fn extract_diff_entities_aligned(
         if blk_hashes.hides_top_level(doc, e, &layer_states) {
             continue;
         }
-        let Some(raw_bb) = entity_bbox_rotated(doc, e, &blk_bboxes, cos_a, sin_a, do_rot) else {
+        let Some(raw_bb) = entity_bbox_rotated_indexed_with_layers(doc, e, &blk_bboxes, Some(&layer_states), None, cos_a, sin_a, do_rot) else {
             if matches!(e, EntityType::Spline(_) | EntityType::Arc(_) | EntityType::Circle(_) | EntityType::Ellipse(_)) {
                 unresolved += 1;
             }
@@ -4231,7 +4244,7 @@ pub fn diff_impl_opts_with_theme(
             let evidence_tol = explicit_tol.unwrap_or_else(|| {
                 base_unchanged_tol.max(residual_tol.min(candidate_tol))
             });
-            if improves_alignment(&ents_a, &aligned_a, &ents_b, evidence_tol, &mut info) {
+            if improves_alignment(&ents_a, &aligned_a, &ents_b, evidence_tol, &mut info)? {
                 eff_unchanged_tol = candidate_tol;
                 ents_a = aligned_a;
                 unresolved_a = unresolved;
@@ -4480,34 +4493,43 @@ pub fn diff_impl_opts_with_theme(
                 })
                 .collect();
             let b_tree = RTree::bulk_load(b_items);
-            let mut used_b_seg = vec![false; b_segs.len()];
-            let mut pairs: Vec<(usize, usize)> = Vec::new(); // (ai, bi)
             let tol_seg = eff_unchanged_tol.max(scale_b.geom_eps());
 
-            for &(ai, p0, p1) in &a_segs {
+            // Pair segments with the same distinct matching as `exploded_support`, one A entity
+            // at a time: an earlier segment gives up a line a later one needs when it has
+            // another, and an A entity that cannot be covered whole keeps no B segment. A
+            // first-fit scan depended on R-tree order and could reject the very outline the
+            // auto-align evidence accepted (#1665).
+            let (seg_a, seg_b, side_a, side_b) = (&a_segs[..], &b_segs[..], &ents_a[..], &ents_b[..]);
+            let candidates = |si: usize| {
+                let (ai, p0, p1) = seg_a[si];
                 let env = AABB::from_corners(
                     [p0[0].min(p1[0]) - tol_seg, p0[1].min(p1[1]) - tol_seg],
                     [p0[0].max(p1[0]) + tol_seg, p0[1].max(p1[1]) + tol_seg],
                 );
-                let mut chosen: Option<usize> = None;
-                for it in b_tree.locate_in_envelope_intersecting(env) {
+                b_tree.locate_in_envelope_intersecting(env).filter_map(move |it| {
                     let sbi = it.data;
-                    if used_b_seg[sbi] {
-                        continue;
-                    }
-                    let (bi, q0, q1) = b_segs[sbi];
-                    if ents_a[ai].attribute_change(&ents_b[bi], eff_unchanged_tol).is_none()
-                        && same_segment(p0, p1, q0, q1, tol_seg)
-                    {
-                        chosen = Some(sbi);
-                        break;
-                    }
-                }
-                if let Some(sbi) = chosen {
-                    used_b_seg[sbi] = true;
-                    pairs.push((ai, b_segs[sbi].0));
-                }
+                    let (bi, q0, q1) = seg_b[sbi];
+                    (side_a[ai].attribute_change(&side_b[bi], eff_unchanged_tol).is_none()
+                        && same_segment(p0, p1, q0, q1, tol_seg))
+                    .then_some(sbi)
+                })
+            };
+            let mut matching = outline::DistinctMatching::new(seg_a.len());
+            let mut start = 0;
+            while start < seg_a.len() {
+                let ai = seg_a[start].0;
+                let end = seg_a[start..]
+                    .iter()
+                    .position(|&(other, ..)| other != ai)
+                    .map_or(seg_a.len(), |len| start + len);
+                matching.cover_group(start..end, &candidates);
+                start = end;
             }
+            // (ai, bi), in A segment order as before.
+            let mut pairs: Vec<(usize, usize)> = (0..seg_a.len())
+                .filter_map(|si| matching.mate(si).map(|sbi| (seg_a[si].0, seg_b[sbi].0)))
+                .collect();
             if pairs.is_empty() {
                 continue;
             }
@@ -4700,6 +4722,8 @@ pub fn diff_impl_opts_with_theme(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod redundant_vertices;
 
     #[test]
     fn att_offset_quantizer_maps_offsets_like_apply_r_without_translation() {

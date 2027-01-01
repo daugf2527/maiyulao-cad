@@ -383,11 +383,13 @@ fn write_blocks_on_hidden_layers(path: &Path, with_visible: bool) {
     acadrust::DxfWriter::new(&doc).write_to_file(path).expect("write fixture dxf");
 }
 
-/// Framing a top-level OFF reference must agree with the visible layout walk (#1441).
+/// Framing a top-level OFF reference must agree with the visible layout walk (#1441). The
+/// references on OFF frame by the members they still draw but, like the frozen one, are not
+/// visible entities themselves (`OffInsertFrame`): only the ON reference counts.
 #[test]
 fn inspect_and_render_blocks_on_off_and_frozen_layers() {
     let ws = temp_ws();
-    for (mixed, expected, count) in [(false, 10., 2), (true, 3000., 3)] {
+    for (mixed, expected, count) in [(false, 10., 0), (true, 3000., 1)] {
         write_blocks_on_hidden_layers(&ws.path().join("mark.dxf"), mixed);
         let run = |args: &[&str]| -> Value {
             let out = Command::new(BIN)
@@ -460,15 +462,16 @@ fn write_self_referencing_block(path: &Path, layer: &str) {
     acadrust::DxfWriter::new(&doc).write_to_file(path).expect("write fixture dxf");
 }
 
-/// A self-referencing block on an OFF layer opens like the same reference on a visible layer:
-/// the cycle is cut and its visible line still frames the drawing (#1444).
+/// A self-referencing block on an OFF layer frames like the same reference on a visible layer:
+/// the cycle is cut and its visible line still frames the drawing (#1444). Only the reference on
+/// ON counts as a visible entity.
 #[test]
 fn inspect_and_render_self_referencing_block_on_off_layer() {
     let ws = temp_ws();
-    for (name, layer) in [("loop_off.dxf", "OFF"), ("loop_on.dxf", "ON")] {
+    for (name, layer, count) in [("loop_off.dxf", "OFF", 1), ("loop_on.dxf", "ON", 2)] {
         write_self_referencing_block(&ws.path().join(name), layer);
         let inspect = run_framed(ws.path(), &["inspect", name])["inspect"].clone();
-        assert_eq!(inspect["visible_entities"], 2, "{name}");
+        assert_eq!(inspect["visible_entities"], count, "{name}");
         assert_eq!(inspect["bbox"]["xmax"].as_f64(), Some(50.), "{name}");
         assert_eq!(inspect["bbox"]["ymax"].as_f64(), Some(20.), "{name}");
         let render = run_framed(ws.path(), &["render", name, "-o", "loop.svg"]);
@@ -529,23 +532,24 @@ fn write_sparse_cluster(path: &Path, top: &str, nested: Option<&str>, with_line:
 
 /// A drawing of one block reference is framed by the leaves of the block, so the far line is an
 /// outlier. That holds the same when the reference, or a reference nested in it, is on a layer
-/// that is off but still draws the lines on ON: the frame never stretches to the far line, and
-/// inspect and render agree. Only a frozen nested reference draws nothing.
+/// that is off but still draws the lines on ON: its `OffInsertFrame` is replaced by the leaves,
+/// the frame never stretches to the far line, and inspect and render agree. A top-level
+/// reference on OFF is not a visible entity. Only a frozen nested reference draws nothing.
 #[test]
 fn sparse_reference_frames_by_its_leaves_on_off_layers() {
     let ws = temp_ws();
     let cases = [
-        ("on", "ON", None),
-        ("off", "OFF", None),
-        ("nest_on", "ON", Some("ON")),
-        ("nest_off", "ON", Some("OFF")),
-        ("off_nest_off", "OFF", Some("OFF")),
+        ("on", "ON", None, 1),
+        ("off", "OFF", None, 0),
+        ("nest_on", "ON", Some("ON"), 1),
+        ("nest_off", "ON", Some("OFF"), 1),
+        ("off_nest_off", "OFF", Some("OFF"), 0),
     ];
-    for (name, top, nested) in cases {
+    for (name, top, nested, visible) in cases {
         let file = format!("{name}.dxf");
         write_sparse_cluster(&ws.path().join(&file), top, nested, false);
         let (count, frame, _) = framed_strokes(ws.path(), &file);
-        assert_eq!(count, 1, "{name}");
+        assert_eq!(count, visible, "{name}");
         assert_eq!(frame, [0., 0., 27., 1.], "{name}");
         let extents = &run_framed(ws.path(), &["inspect", &file])["inspect"]["extents_bbox"];
         assert_eq!(extents["xmax"].as_f64(), Some(10_001.), "{name}: the far line is still drawn");
@@ -702,9 +706,10 @@ fn svg_strokes(svg: &str) -> Vec<String> {
 /// An XREF on an OFF layer is entered by the scene walker like one on a visible layer: the
 /// content on its own layers is drawn, and so is its layer-0 content, which takes the host layer
 /// OFF as looked up in the external drawing's own layer table, where it does not exist (#1444).
-/// inspect and render count and frame exactly what the SVG draws: the same strokes and frame as
-/// the reference on a visible layer. When the external drawing has its own OFF layer that is
-/// off, the layer-0 line is hidden, and the frame and strokes equal those of a drawing without it.
+/// inspect and render frame exactly what the SVG draws: the same strokes and frame as the
+/// reference on a visible layer, while the reference on OFF is not itself a visible entity. When
+/// the external drawing has its own OFF layer that is off, the layer-0 line is hidden, and the
+/// frame and strokes equal those of a drawing without it.
 #[test]
 fn inspect_and_render_agree_on_xref_on_off_layer() {
     let ws = temp_ws();
@@ -721,7 +726,7 @@ fn inspect_and_render_agree_on_xref_on_off_layer() {
     assert_eq!(on_frame, [0., 0., 5100., 30.]);
     assert_eq!(on_strokes.len(), 4, "{on_strokes:?}");
     let (off_count, off_frame, off_strokes) = case("xref_off.dxf", "OFF", "child");
-    assert_eq!(off_count, on_count);
+    assert_eq!(off_count, 2, "only the two host lines count");
     assert_eq!(off_frame, on_frame);
     assert_eq!(off_strokes, on_strokes);
 
@@ -734,7 +739,7 @@ fn inspect_and_render_agree_on_xref_on_off_layer() {
     assert_eq!(bare_strokes.len(), 3, "{bare_strokes:?}");
     write_xref_child(dir, "shadow", true, true);
     let (shadow_count, shadow_frame, shadow_strokes) = case("xref_shadow.dxf", "OFF", "shadow");
-    assert_eq!(shadow_count, bare_count);
+    assert_eq!(shadow_count, 2, "only the two host lines count");
     assert_eq!(shadow_frame, bare_frame);
     assert_eq!(shadow_strokes, bare_strokes);
 }
@@ -787,6 +792,7 @@ fn xref_frames_visible_children_of_its_own_off_layer_inserts() {
     assert_eq!(nested_frame, flat_frame);
     assert_eq!(nested_strokes, flat_strokes);
 }
+
 /// `summary()` follows the same layer rules for blocks as `entities()`: a layer that is off
 /// hides what is drawn on it and the layer "0" content that inherits it, not the whole block.
 #[test]

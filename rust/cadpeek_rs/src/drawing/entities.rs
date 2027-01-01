@@ -305,11 +305,15 @@ pub(crate) fn escape_mtext_literal(value: &str) -> String {
         .replace('\n', "\\P")
 }
 
+/// A name `cad.Drawing` writes as a symbol-table record (layer, block, linetype,
+/// text or dimension style): nonempty, no surrounding whitespace, within the
+/// extended-name length, and free of the characters `audit --spec` checks, so a
+/// record the Drawing creates never fails its own audit.
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.trim() == name
-        && name.encode_utf16().count() <= 255
-        && !name.contains(|c: char| c.is_control() || r#"<>/\":;?*|,=`"#.contains(c))
+        && name.encode_utf16().count() <= crate::writeback::spec_audit::SYMBOL_LEN_EXTNAMES
+        && !name.contains(crate::writeback::spec_audit::is_illegal_symbol_char)
 }
 
 pub(super) fn block_record(
@@ -816,5 +820,49 @@ impl MtextLayout {
             m.line_spacing_factor = f;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod name_rule_tests {
+    use super::valid_name;
+    use crate::writeback::spec_audit::{audit_dxf_spec, ILLEGAL_SYMBOL_CHARS};
+    use acadrust::{tables::Layer, CadDocument, DxfVersion};
+
+    #[test]
+    fn symbol_names_follow_the_spec_audit_charset_1300() {
+        for c in ILLEGAL_SYMBOL_CHARS.chars().chain(['\t', '\n', '\u{7f}']) {
+            let name = format!("A{c}B");
+            assert!(!valid_name(&name), "{name:?}");
+        }
+        // Autodesk allows the apostrophe in extended names (review of #1387).
+        for name in ["Owner's", "'", "OWNER'S", "云 墙-1", "$PLAN_01", "#1 (B)", "Café-€", "A-WALL 2", "0", "a.b+c~d"] {
+            assert!(valid_name(name), "{name}");
+        }
+        let (long_ascii, long_emoji) = ("x".repeat(256), "😀".repeat(128));
+        for name in ["", " A", "A ", long_ascii.as_str(), long_emoji.as_str()] {
+            assert!(!valid_name(name), "{name:?}");
+        }
+        assert!(valid_name(&"x".repeat(255)));
+        assert!(valid_name(&"墙".repeat(255)));
+    }
+
+    /// `valid_name` and `audit --spec` agree name by name: what the Drawing
+    /// accepts the audit passes, and what it refuses the audit flags.
+    #[test]
+    fn valid_name_agrees_with_the_spec_audit_1300() {
+        let names = ["Owner's", "'", "云 墙-1", "a.b+c~d", "A,B", "x`y", "a;b", "a=b", "A<B"];
+        for name in names {
+            let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+            doc.header.extended_names = true;
+            let mut layer = Layer::new(name);
+            layer.handle = doc.allocate_handle();
+            doc.layers.add(layer).expect("add layer");
+            let flagged = audit_dxf_spec(&doc)
+                .findings
+                .iter()
+                .any(|f| f.code == "symbol_name_illegal_char");
+            assert_eq!(flagged, !valid_name(name), "{name}");
+        }
     }
 }

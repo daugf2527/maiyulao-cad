@@ -20,7 +20,8 @@ use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, Color, EntityType, Handle, Layer};
 use cad_scene_ir::decode_ctx::DocDecodeCtx;
 use cad_scene_ir::geometry_core::{
-    attribute_corners_2d, dimension_bounds_2d, leaf_entity_bbox_mat4_scaled, TextSource,
+    attribute_corners_2d, block_multileader_bounds, dimension_bounds_2d,
+    leaf_entity_bbox_mat4_scaled, TextSource,
 };
 use cad_scene_ir::scene_ir::{build_xclip_index, ActiveClip, XClipIndex, XClipPoly};
 use cad_scene_ir::transform::Mat4;
@@ -74,10 +75,6 @@ fn union_bbox(acc: &mut Option<[f64; 4]>, b: (f64, f64, f64, f64)) {
 const EXTENTS_MAX_EXPANDED: usize = cad_kernel::expander::DEFAULT_MAX_EXPANDED_ENTITIES;
 const EXTENTS_MAX_MEMO_ENTRIES: usize = 50_000;
 
-/// A subtree cut at a cycle or the depth limit, by what the cut depends on: the layer-0 variant,
-/// the nesting depth of the reference, the blocks being walked above it (sorted) and its block.
-type PrunedExtentKey = (usize, usize, Vec<String>, String);
-
 #[derive(Clone, Copy, Default)]
 struct BlockExtent {
     bbox: Option<[f64; 4]>,
@@ -85,9 +82,6 @@ struct BlockExtent {
     max_subdepth: usize,
     any_entity: bool,
     any_non_point: bool,
-    /// A reference in the subtree was skipped at a cycle or the depth limit. What is skipped
-    /// depends on the references above the subtree, so the extent is never shared through the memo.
-    pruned: bool,
 }
 
 struct ExtentsCtx<'a> {
@@ -100,21 +94,10 @@ struct ExtentsCtx<'a> {
     zero_hidden: bool,
     /// Block extents by lowercase name, one map for each value of `zero_hidden`.
     memo: [HashMap<String, BlockExtent>; 2],
-    /// Extents of subtrees cut at a cycle or the depth limit, which only hold where the same
-    /// blocks are being walked at the same depth.
-    pruned_memo: HashMap<PrunedExtentKey, BlockExtent>,
-    /// Entities walked for the current reference, cached subtrees counted once. Skipping makes
-    /// subtrees depend on where they are placed, so it bounds the real work by this, as the
-    /// scene walker bounds its block visits, and not only by the expanded entities in `visited`.
-    walked: usize,
-    max_walked: usize,
     /// XCLIP boundaries by insert; empty unless only visible geometry counts.
     clip_index: XClipIndex,
     /// Boundaries of the clipped inserts being walked, in the coordinates of the walk.
     clips: Vec<ActiveClip>,
-    /// Skip a nested reference that would recurse into itself or past the depth limit and keep
-    /// its siblings, as the scene walker draws it. Extents of a whole drawing still fail.
-    skip_unexpandable: bool,
 }
 
 impl<'a> ExtentsCtx<'a> {
@@ -132,12 +115,8 @@ impl<'a> ExtentsCtx<'a> {
             stack: Vec::new(),
             zero_hidden: false,
             memo: Default::default(),
-            pruned_memo: HashMap::new(),
-            walked: 0,
-            max_walked: EXTENTS_MAX_EXPANDED,
             clip_index: if clipped { build_xclip_index(doc) } else { XClipIndex::default() },
             clips: Vec::new(),
-            skip_unexpandable: false,
         }
     }
 
@@ -167,7 +146,6 @@ fn layer_effect_for_extents(raw_ly: &str, ctx: &ExtentsCtx<'_>, depth: usize) ->
 }
 
 fn merge_block_extent(dst: &mut BlockExtent, src: BlockExtent, world: &Mat4) {
-    dst.pruned |= src.pruned;
     dst.any_entity |= src.any_entity;
     dst.any_non_point |= src.any_non_point;
     if let Some(bbox) = src.bbox {
@@ -202,22 +180,6 @@ fn get_or_compute_block_extent(
 ) -> Result<BlockExtent, String> {
     let variant = usize::from(ctx.zero_hidden);
     if let Some(&cached) = ctx.memo[variant].get(b_low) {
-        // A cached subtree is whole, so it reaches as deep below every placement. When skipping,
-        // one that would pass the depth limit from here is walked again to cut only what is past it.
-        if !ctx.skip_unexpandable || !exceeds_block_depth(depth, &cached) {
-            return Ok(cached);
-        }
-    }
-    // Only skipping cuts a subtree, and a cut one is the same wherever the same blocks are being
-    // walked at the same depth, since that decides each cut. Sharing it keeps a block reached
-    // again and again under a cycle from being walked once per path to it.
-    let pruned_key = ctx.skip_unexpandable.then(|| {
-        let mut walking = ctx.stack.clone();
-        walking.sort_unstable();
-        walking.dedup();
-        (variant, depth, walking, b_low.to_owned())
-    });
-    if let Some(&cached) = pruned_key.as_ref().and_then(|key| ctx.pruned_memo.get(key)) {
         return Ok(cached);
     }
     let mut local = BlockExtent::default();
@@ -228,22 +190,10 @@ fn get_or_compute_block_extent(
     ctx.clips = outer_clips;
     ctx.stack.pop();
     res?;
-    if !local.pruned {
-        if ctx.memo[variant].len() < EXTENTS_MAX_MEMO_ENTRIES {
-            ctx.memo[variant].insert(b_low.to_owned(), local);
-        }
-    } else if let Some(key) = pruned_key {
-        if ctx.pruned_memo.len() < EXTENTS_MAX_MEMO_ENTRIES {
-            ctx.pruned_memo.insert(key, local);
-        }
+    if ctx.memo[variant].len() < EXTENTS_MAX_MEMO_ENTRIES {
+        ctx.memo[variant].insert(b_low.to_owned(), local);
     }
     Ok(local)
-}
-
-/// Whether placing a block whose extent is `local` at nesting `depth` enters a reference past
-/// the depth limit.
-fn exceeds_block_depth(depth: usize, local: &BlockExtent) -> bool {
-    depth.saturating_add(1).saturating_add(local.max_subdepth) > cad_kernel::MAX_BLOCK_DEPTH
 }
 
 fn expand_insert_extents(
@@ -258,11 +208,7 @@ fn expand_insert_extents(
         cad_kernel::BlockExpandGuard::EmptyName => return Ok(()),
         cad_kernel::BlockExpandGuard::DepthExceeded
         | cad_kernel::BlockExpandGuard::CycleDetected => {
-            if ctx.skip_unexpandable {
-                acc.pruned = true;
-                return Ok(());
-            }
-            return Err("nested block exceeds geometry budget or depth".into());
+            return Err("nested block exceeds geometry budget or depth".into())
         }
     }
     let Some(br) = cad_kernel::resolve_insert_block(ctx.doc, ins) else {
@@ -280,10 +226,9 @@ fn expand_insert_extents(
     let outer_clips = ctx.clips.len();
     if !sample_m.projects_z() {
         let local = get_or_compute_block_extent(br, &b_low, ctx, depth)?;
-        if exceeds_block_depth(depth, &local) {
+        if depth.saturating_add(1).saturating_add(local.max_subdepth) > cad_kernel::MAX_BLOCK_DEPTH {
             return Err("nested block exceeds geometry budget or depth".into());
         }
-        acc.pruned |= local.pruned;
         acc.max_subdepth = acc.max_subdepth.max(local.max_subdepth.saturating_add(1));
         acc.visited = acc.visited.saturating_add(local.visited.saturating_mul(cell_count));
         if acc.visited > EXTENTS_MAX_EXPANDED {
@@ -452,10 +397,65 @@ fn visit_extent_entity(
             return Ok(());
         }
     }
-    if let Some(b) = clipped_leaf_extent(ent, world, is_identity, ctx).map_err(|e| e.to_string())? {
+    let bounds = visible_leaf_extent(ent, world, is_identity, ctx, acc, depth);
+    if let Some(b) = bounds.map_err(|e| e.to_string())? {
         union_bbox(&mut acc.bbox, b);
     }
     Ok(())
+}
+
+/// A block MULTILEADER frames its content through this walk; any other leaf frames itself.
+/// Either is cut by the active clips.
+fn visible_leaf_extent(
+    ent: &EntityType,
+    world: &Mat4,
+    is_identity: bool,
+    ctx: &mut ExtentsCtx<'_>,
+    acc: &mut BlockExtent,
+    depth: usize,
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
+    let doc = ctx.doc;
+    match cad_scene_ir::entity_geom::leader::placed_block_leader(doc, ent) {
+        Some((ml, content)) => Ok(block_leader_extent(ml, content, world, ctx, acc, depth)?
+            .and_then(|b| ctx.clips.iter().try_fold(b, |b, clip| clip.clamp_box(b)))),
+        None => clipped_leaf_extent(ent, world, is_identity, ctx),
+    }
+}
+
+/// Frame of a block MULTILEADER placed by `world`. Its content block is measured by this walk,
+/// like the block of an INSERT: with the walk's layer states, the XCLIPs of inserts nested in
+/// it, and the shared block memo. Layer "0" of the content follows the leader, which is shown.
+/// A content block that cannot be expanded (a cycle, the depth limit, an XREF) leaves the
+/// leader lines alone, as the scene measure does.
+fn block_leader_extent(
+    ml: &acadrust::entities::MultiLeader,
+    content: &str,
+    world: &Mat4,
+    ctx: &mut ExtentsCtx<'_>,
+    acc: &mut BlockExtent,
+    depth: usize,
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
+    let expandable = cad_kernel::check_block_expand(depth, content, &ctx.stack)
+        == cad_kernel::BlockExpandGuard::Allow;
+    let record = cad_kernel::resolve_block_record(ctx.doc, content)
+        .filter(|br| expandable && !crate::fidelity_ext::is_xref_block(br));
+    let mut content_box = None;
+    if let Some(br) = record {
+        let outer = std::mem::replace(&mut ctx.zero_hidden, false);
+        let local = get_or_compute_block_extent(br, &content.to_ascii_lowercase(), ctx, depth);
+        ctx.zero_hidden = outer;
+        let local = local?;
+        if depth.saturating_add(1).saturating_add(local.max_subdepth) <= cad_kernel::MAX_BLOCK_DEPTH {
+            acc.max_subdepth = acc.max_subdepth.max(local.max_subdepth.saturating_add(1));
+            acc.visited = acc.visited.saturating_add(local.visited);
+            content_box = local.bbox.map(|[x0, y0, x1, y1]| (x0, y0, x1, y1));
+        }
+    }
+    // Without layer states every layer counts, as for the attributes of an INSERT.
+    let all_layers = HashMap::new();
+    let layer_states = Some(ctx.layer_states.unwrap_or(&all_layers));
+    let source = TextSource { doc: ctx.doc, decode: ctx.decode };
+    Ok(block_multileader_bounds(source, ml, content_box, layer_states, world))
 }
 
 fn walk_extents_recursive(
@@ -468,10 +468,6 @@ fn walk_extents_recursive(
     for &h in handles {
         if acc.visited % 2048 == 0 {
             crate::cache_version::check_cancelled()?;
-        }
-        ctx.walked = ctx.walked.saturating_add(1);
-        if ctx.skip_unexpandable && ctx.walked > ctx.max_walked {
-            return Err(format!("extents walk exceeded {} walked entities", ctx.max_walked));
         }
         let Some(ent) = ctx.doc.get_entity(h) else {
             continue;
@@ -526,136 +522,6 @@ pub(super) fn extents_of(doc: &CadDocument, handles: &[Handle]) -> Result<Option
     let mut acc = BlockExtent::default();
     walk_extents_recursive(handles, &Mat4::IDENTITY, &mut ctx, &mut acc, 0)?;
     Ok(acc.bbox.filter(|b| b.iter().all(|v| v.is_finite())))
-}
-
-/// Whether `ent` is an external reference the scene walker enters: one on a layer that is off
-/// but not frozen draws its external drawing like a reference on a visible layer.
-pub(crate) fn is_entered_xref(
-    doc: &CadDocument,
-    layers: &HashMap<String, cad_kernel::expander::LayerState>,
-    ent: &EntityType,
-) -> bool {
-    cad_kernel::as_insert(ent).is_some_and(|ins| {
-        !crate::doc_loader::entity_blocks_container(ent, layers)
-            && cad_kernel::resolve_insert_block(doc, ins).is_some_and(crate::fidelity_ext::is_xref_block)
-    })
-}
-
-/// Reuse the visible-layout walk for a block reference on an OFF layer, which the scene walker
-/// still enters to draw the contents on their own visible layers. A definition-wide box would
-/// include the layer-0 geometry that inherits the OFF layer.
-/// Allocate the walk and its per-layer block cache only on the first such reference.
-///
-/// An external reference has an empty block in the drawing that holds it, so only its own
-/// attributes are bounded here; callers frame the external drawing from its resolved file. A
-/// reference adds no box when its contents cannot be bounded (too many entities, invalid
-/// geometry). Framing never fails on it.
-pub(crate) struct OffInsertBounds<'a> {
-    doc: &'a CadDocument,
-    decode: &'a DocDecodeCtx,
-    layers: &'a HashMap<String, cad_kernel::expander::LayerState>,
-    walk: Option<ExtentsCtx<'a>>,
-}
-
-impl<'a> OffInsertBounds<'a> {
-    pub(crate) fn new(
-        doc: &'a CadDocument,
-        decode: &'a DocDecodeCtx,
-        layers: &'a HashMap<String, cad_kernel::expander::LayerState>,
-    ) -> Self {
-        Self { doc, decode, layers, walk: None }
-    }
-
-    pub(crate) fn is_entered_xref(&self, ent: &EntityType) -> bool {
-        is_entered_xref(self.doc, self.layers, ent)
-    }
-
-    /// Bounds of a top-level reference `ent` on an OFF layer, placed by its annotative matrix and
-    /// then by the view `rotation`.
-    pub(crate) fn bounds(
-        &mut self,
-        ent: &EntityType,
-        anno: crate::scene_ir::SceneMat2D,
-        rotation: Option<(f64, f64)>,
-    ) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
-        let mut world = anno.embedded();
-        if let Some((c, s)) = rotation {
-            world = Mat4::from_affine2d([c, -s, s, c, 0., 0.]).mul(&world);
-        }
-        self.placed_bounds(ent, &world, 0, false, &[])
-    }
-
-    /// Bounds of the reference `ent` at nesting `depth`, placed by `world` and cut by `clips`
-    /// (in the coordinates of `world`). `inherited_hidden` says that layer-0 content at this
-    /// depth takes a layer that is off, which is how a layer-0 reference itself becomes hidden.
-    pub(crate) fn placed_bounds(
-        &mut self,
-        ent: &EntityType,
-        world: &Mat4,
-        depth: usize,
-        inherited_hidden: bool,
-        clips: &[ActiveClip],
-    ) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
-        // The walk itself skips a reference that is invisible or on a frozen layer, judging a
-        // layer-0 one by the layer it inherits.
-        if !cad_kernel::is_insert(ent) {
-            return Ok(None);
-        }
-        let ctx = self.walk.get_or_insert_with(|| {
-            let mut ctx = ExtentsCtx::new(self.doc, self.decode, Some(self.layers));
-            ctx.skip_unexpandable = true;
-            ctx
-        });
-        let mut acc = BlockExtent::default();
-        ctx.walked = 0;
-        ctx.zero_hidden = inherited_hidden;
-        ctx.clips.clear();
-        ctx.clips.extend_from_slice(clips);
-        let res = visit_extent_entity(ent, world, ctx, &mut acc, depth);
-        ctx.stack.clear();
-        ctx.clips.clear();
-        ctx.zero_hidden = false;
-        match res {
-            Ok(()) => Ok(acc.bbox.map(|[l, b, r, t]| (l, b, r, t))),
-            Err(error) => {
-                crate::cache_version::check_cancelled_typed()?;
-                if crate::cad_trace::is_enabled() {
-                    crate::cad_trace::emit(
-                        "draw.extents.off_insert_skipped",
-                        json!({ "handle": ent.common().handle.value(), "reason": error }),
-                    );
-                }
-                Ok(None)
-            }
-        }
-    }
-}
-
-/// Box of a top-level entity `e` of a layout in the frame turned by `rotation` (its cosine and
-/// sine), as the layout walk frames it: placed by its annotative matrix, and a block reference on
-/// an OFF layer by the contents it still draws. `None` when it draws nothing or has no box. Every
-/// frame turned upright for a rotated layout takes its boxes from here, so all hold the same rows.
-pub(crate) fn rotated_layout_entity_bbox(
-    off: &mut OffInsertBounds<'_>,
-    e: &EntityType,
-    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
-    xclip_index: &XClipIndex,
-    anno_scale: &str,
-    (cos_a, sin_a): (f64, f64),
-) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
-    let hidden = !crate::doc_loader::entity_is_visible(e, off.layers);
-    if hidden && !cad_kernel::is_insert(e) {
-        return Ok(None);
-    }
-    let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(off.doc, e, anno_scale) else {
-        return Ok(None);
-    };
-    if hidden {
-        return off.bounds(e, anno, Some((cos_a, sin_a)));
-    }
-    Ok(cad_scene_ir::geometry_core::annotated_entity_bbox(
-        off.doc, e, blk_bboxes, xclip_index, &anno, cos_a, sin_a, true,
-    )?)
 }
 
 fn paper_viewport_bounds(doc: &CadDocument, vp: &acadrust::entities::Viewport) -> Option<[f64; 4]> {
@@ -1436,7 +1302,7 @@ impl NativeDrawingBuilder {
         }
         self.restore_model_order(&counts).map_err(String::from)?;
         let operation_lines = std::mem::take(&mut self.operation_lines);
-        let base_op = self.batch.created_count();
+        let base_op = self.batch.next_input_index();
         self.batch
             .source_lines
             .extend(operation_lines.into_iter().map(|(i, line)| (base_op + i, line)));
@@ -2093,6 +1959,70 @@ mod tests {
         assert_eq!(clipped_extents("TOP", far, true), [98.0, -2.0, 210.0, 40.0]);
     }
 
+    /// Visible extents of a TAG leader in block HOST, which is inserted at (100, 0), and of
+    /// the same leader at the top level. TAG draws a symbol from (2, 2) to (4, 4) on layer 0,
+    /// and a stroke to (60, 4) and a value at (21, 4) on NOTES; the leader places it at
+    /// (10, 20). `hide` marks NOTES hidden in the states, as a viewport freeze does.
+    fn block_leader_extents(hide: bool) -> ([f64; 4], [f64; 4]) {
+        use acadrust::entities::{AttributeDefinition, BlockAttribute, Insert, Line, MultiLeader};
+        use acadrust::tables::BlockRecord;
+        use acadrust::types::Vector3;
+        fn member(doc: &mut CadDocument, e: EntityType) -> Handle {
+            let h = doc.add_entity(e).unwrap();
+            doc.block_records.get_mut("*Model_Space").unwrap().entity_handles.retain(|&x| x != h);
+            h
+        }
+        let mut doc = CadDocument::new();
+        doc.layers.add(Layer::new("NOTES")).unwrap();
+        let mut tag = BlockRecord::new("TAG");
+        tag.handle = doc.allocate_handle();
+        let symbol = Line::from_coords(2., 2., 0., 4., 4., 0.);
+        tag.entity_handles.push(member(&mut doc, EntityType::Line(symbol)));
+        let mut far = Line::from_coords(2., 2., 0., 60., 4., 0.);
+        far.common.layer = "NOTES".into();
+        tag.entity_handles.push(member(&mut doc, EntityType::Line(far)));
+        let mut def = AttributeDefinition::simple("ID");
+        def.insertion_point = Vector3::new(21., 4., 0.);
+        def.height = 1.5;
+        def.common.layer = "NOTES".into();
+        let def_h = member(&mut doc, EntityType::AttributeDefinition(def));
+        tag.entity_handles.push(def_h);
+        let mut ml = MultiLeader::new();
+        ml.set_block_content(tag.handle, Vector3::new(10., 20., 0.));
+        let mut attr = BlockAttribute::new("T42");
+        attr.attribute_definition_handle = Some(def_h);
+        ml.block_attributes.push(attr);
+        doc.block_records.add(tag).unwrap();
+        let leader = EntityType::MultiLeader(Box::new(ml));
+        let mut host = BlockRecord::new("HOST");
+        host.handle = doc.allocate_handle();
+        host.entity_handles.push(member(&mut doc, leader.clone()));
+        doc.block_records.add(host).unwrap();
+        let mut states = cad_kernel::expander::build_layer_states(&doc);
+        if hide {
+            states.get_mut("notes").unwrap().visible = false;
+        }
+        let hosted = EntityType::Insert(Insert::new("HOST", Vector3::new(100., 0., 0.)));
+        let measure = |e: &EntityType| fast_visible_layout_extents(&doc, "Model", &[e], &states).unwrap();
+        (measure(&hosted), measure(&leader))
+    }
+
+    #[test]
+    fn visible_extents_measure_block_leader_content_with_the_walk_states() {
+        let close = |a: [f64; 4], b: [f64; 4]| {
+            assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9), "{a:?} != {b:?}");
+        };
+        // NOTES is shown: the stroke reaches x 70 and the value y 25.5, nested or not.
+        let (hosted, top) = block_leader_extents(false);
+        close(top, [12., 22., 70., 25.5]);
+        close(hosted, [112., 22., 170., 25.5]);
+        // Hidden by the states, as a viewport freeze hides it from the render walk, only the
+        // symbol on layer 0 is left. The content used to be measured with the document table.
+        let (hosted, top) = block_leader_extents(true);
+        close(top, [12., 22., 14., 24.]);
+        close(hosted, [112., 22., 114., 24.]);
+    }
+
     /// Visible extents of a block reference in block TOP, which is inserted at the origin. Its
     /// block has a line from (0, 0) to (10, 0) on layer "0", and its attribute covers
     /// (100, 50) to (125.5, 55). `change` edits that reference.
@@ -2162,200 +2092,5 @@ mod tests {
         assert_eq!(clipped(false, [5.0, 5.0]), [0.0, 0.0, 125.5, 55.0]);
         assert_eq!(clipped(true, [5.0, 5.0]), [0.0, 0.0, 5.0, 0.0]);
         assert_eq!(clipped(true, [110.0, 52.0]), [0.0, 0.0, 110.0, 52.0]);
-    }
-
-    /// A drawing with `blocks` and the Model references in `top`. Each `(index, block)` of `nest`
-    /// moves the reference at that index of `top` into `block`, which the builder refuses when it
-    /// makes a cycle or passes the depth limit. The references left in Model are put on a layer
-    /// that is off and returned in order.
-    fn off_reference_doc(blocks: Vec<Value>, top: Vec<Value>, nest: &[(usize, &str)]) -> (CadDocument, Vec<Handle>) {
-        let mut b = NativeDrawingBuilder::new(&Map::new()).unwrap();
-        for block in blocks {
-            b.define_block(&block).unwrap();
-        }
-        b.push_chunk(top).unwrap();
-        let mut doc = b.doc;
-        let mut off = Layer::new("OFF_REFS");
-        off.flags.off = true;
-        doc.layers.add(off).unwrap();
-        let handles = doc.block_records.get("*Model_Space").unwrap().entity_handles.clone();
-        let moved: Vec<Handle> = nest.iter().map(|&(i, _)| handles[i]).collect();
-        for &(i, block) in nest {
-            doc.block_records.get_mut(block).unwrap().entity_handles.push(handles[i]);
-        }
-        doc.block_records.get_mut("*Model_Space").unwrap().entity_handles.retain(|h| !moved.contains(h));
-        let kept: Vec<Handle> = handles.into_iter().filter(|h| !moved.contains(h)).collect();
-        for &h in &kept {
-            match doc.get_entity_mut(h) {
-                Some(EntityType::Insert(ins)) => ins.common.layer = "OFF_REFS".into(),
-                other => panic!("no block reference: {other:?}"),
-            }
-        }
-        (doc, kept)
-    }
-
-    /// Bounds of the OFF references `refs`, framed in order by one walk that shares its cache.
-    fn off_reference_bounds(doc: &CadDocument, refs: &[Handle]) -> Vec<Option<(f64, f64, f64, f64)>> {
-        off_reference_bounds_within(doc, refs, EXTENTS_MAX_EXPANDED)
-    }
-
-    /// `off_reference_bounds` with a walk that gives up past `max_walked` entities a reference.
-    fn off_reference_bounds_within(
-        doc: &CadDocument,
-        refs: &[Handle],
-        max_walked: usize,
-    ) -> Vec<Option<(f64, f64, f64, f64)>> {
-        let decode = DocDecodeCtx::from_doc(doc, None);
-        let layers = cad_kernel::expander::build_layer_states(doc);
-        let mut off = OffInsertBounds::new(doc, &decode, &layers);
-        let mut walk = ExtentsCtx::new(doc, &decode, Some(&layers));
-        walk.skip_unexpandable = true;
-        walk.max_walked = max_walked;
-        off.walk = Some(walk);
-        refs.iter()
-            .map(|&h| {
-                let ent = doc.get_entity(h).unwrap();
-                off.bounds(ent, crate::scene_ir::SceneMat2D::identity(), None).unwrap()
-            })
-            .collect()
-    }
-
-    #[test]
-    fn off_reference_bounds_do_not_reuse_a_subtree_cut_at_a_cycle() {
-        // A holds a far line and a reference to B; B holds a near line and a reference to A.
-        let far = json!({"type": "line", "layer": "SHOWN", "from": [1000.0, 1000.0], "to": [1001.0, 1001.0]});
-        let near = json!({"type": "line", "layer": "SHOWN", "from": [0.0, 0.0], "to": [1.0, 1.0]});
-        let (doc, refs) = off_reference_doc(
-            vec![
-                json!({"name": "A", "entities": [far]}),
-                json!({"name": "B", "entities": [near, {"type": "insert", "block": "A", "at": [0.0, 0.0]}]}),
-            ],
-            vec![
-                json!({"type": "insert", "block": "B", "at": [0.0, 0.0]}),
-                json!({"type": "insert", "block": "A", "at": [0.0, 0.0]}),
-                json!({"type": "insert", "block": "B", "at": [0.0, 0.0]}),
-            ],
-            &[(0, "A")],
-        );
-        // Each reference draws both lines and skips only the reference back into itself, so B
-        // must not reuse the B walked inside A, which had A cut away.
-        let whole = Some((0.0, 0.0, 1001.0, 1001.0));
-        assert_eq!(off_reference_bounds(&doc, &refs), [whole, whole]);
-        assert_eq!(off_reference_bounds(&doc, &refs[1..]), [whole]);
-        assert_eq!(off_reference_bounds(&doc, &[refs[1], refs[1], refs[0]]), [whole, whole, whole]);
-    }
-
-    #[test]
-    fn off_reference_bounds_cut_a_cached_subtree_at_the_depth_limit() {
-        // P holds a line and a chain C10 -> ... -> C0 down to another line; F60 -> ... -> F1 holds
-        // a line, and F1 refers to P, so the chain passes the depth limit below F60.
-        let line = |[x, y]: [f64; 2]| json!({"type": "line", "layer": "SHOWN", "from": [x, y], "to": [x + 1.0, y + 1.0]});
-        let insert = |block: String| json!({"type": "insert", "block": block, "at": [0.0, 0.0]});
-        let mut blocks = vec![json!({"name": "C0", "entities": [line([-50.0, -50.0])]})];
-        blocks.extend((1..=10).map(|i| json!({"name": format!("C{i}"), "entities": [insert(format!("C{}", i - 1))]})));
-        blocks.push(json!({"name": "P", "entities": [line([5.0, 5.0]), insert("C10".into())]}));
-        blocks.push(json!({"name": "F1", "entities": [line([100.0, 0.0])]}));
-        blocks.extend((2..=60).map(|i| json!({"name": format!("F{i}"), "entities": [insert(format!("F{}", i - 1))]})));
-        let (doc, refs) = off_reference_doc(
-            blocks,
-            vec![insert("P".into()), insert("P".into()), insert("F60".into())],
-            &[(0, "F1")],
-        );
-        // P enters level 60 below F60, so of P only its own line and C10..C8 stay within the limit.
-        let shallow = Some((-50.0, -50.0, 6.0, 6.0));
-        let deep = Some((5.0, 0.0, 101.0, 6.0));
-        assert_eq!(off_reference_bounds(&doc, &refs[1..]), [deep]);
-        // P walked whole at the top must not fail or drop F60 when reached past the limit.
-        assert_eq!(off_reference_bounds(&doc, &refs), [shallow, deep]);
-        // A cut P is not cached either, so P at the top stays whole after it.
-        assert_eq!(off_reference_bounds(&doc, &[refs[1], refs[0]]), [deep, shallow]);
-    }
-
-    /// Leave in `block` only the references moved into it by `off_reference_doc`.
-    fn keep_only_moved(doc: &mut CadDocument, block: &str) {
-        doc.block_records.get_mut(block).unwrap().entity_handles.remove(0);
-    }
-
-    fn line_at_origin() -> Value {
-        json!({"type": "line", "layer": "SHOWN", "from": [0.0, 0.0], "to": [1.0, 1.0]})
-    }
-
-    fn insert_of(block: &str) -> Value {
-        json!({"type": "insert", "block": block, "at": [0.0, 0.0]})
-    }
-
-    #[test]
-    fn off_reference_bounds_walk_a_subtree_cut_at_a_cycle_once_per_context() {
-        // L0 refers to itself and each Lk refers to Lk-1 twice, down 40 levels below T. Every Lk
-        // is cut at the same cycle, so it is walked once rather than once for each of 2^k paths.
-        let mut blocks = vec![json!({"name": "L0", "entities": [line_at_origin()]})];
-        blocks.extend((1..=40).map(|k| json!({"name": format!("L{k}"), "entities": [insert_of(&format!("L{}", k - 1))]})));
-        blocks.push(json!({"name": "T", "entities": [line_at_origin(), insert_of("L40")]}));
-        let (mut doc, refs) = off_reference_doc(blocks, vec![insert_of("L0"), insert_of("T")], &[(0, "L0")]);
-        keep_only_moved(&mut doc, "L0");
-        for k in 1..=40 {
-            let block = doc.block_records.get_mut(&format!("L{k}")).unwrap();
-            let child = block.entity_handles[0];
-            block.entity_handles.push(child);
-        }
-        let line = Some((0.0, 0.0, 1.0, 1.0));
-        assert_eq!(off_reference_bounds_within(&doc, &refs, 1_000), [line]);
-        assert_eq!(off_reference_bounds(&doc, &[refs[0], refs[0]]), [line, line]);
-    }
-
-    #[test]
-    fn off_reference_bounds_give_up_on_a_walk_past_its_budget() {
-        // Each Lk reaches Lk-1 through both Ak and Bk, and L0 refers back to T at the top, so each
-        // of the 2^12 paths walks the cut subtree with other blocks above it.
-        let mut blocks = vec![json!({"name": "L0", "entities": [line_at_origin()]})];
-        for k in 1..=12 {
-            let below = format!("L{}", k - 1);
-            blocks.push(json!({"name": format!("A{k}"), "entities": [insert_of(&below)]}));
-            blocks.push(json!({"name": format!("B{k}"), "entities": [insert_of(&below)]}));
-            blocks.push(json!({"name": format!("L{k}"), "entities": [insert_of(&format!("A{k}")), insert_of(&format!("B{k}"))]}));
-        }
-        blocks.push(json!({"name": "T", "entities": [line_at_origin(), insert_of("L12")]}));
-        let (mut doc, refs) = off_reference_doc(blocks, vec![insert_of("T"), insert_of("T")], &[(0, "L0")]);
-        keep_only_moved(&mut doc, "L0");
-        let line = Some((0.0, 0.0, 1.0, 1.0));
-        assert_eq!(off_reference_bounds(&doc, &refs), [line]);
-        // Past the budget the reference adds no box, each time it is framed, instead of walking
-        // every path; a budget above the real walk frames it.
-        assert_eq!(off_reference_bounds_within(&doc, &[refs[0], refs[0]], 1_000), [None, None]);
-        assert_eq!(off_reference_bounds_within(&doc, &refs, 100_000), [line]);
-    }
-
-    /// The box `rotated_layout_entity_bbox` gives the reference `h` on `layer`, a quarter turn.
-    fn quarter_turned_box(doc: &mut CadDocument, h: Handle, layer: &str) -> Option<(f64, f64, f64, f64)> {
-        match doc.get_entity_mut(h) {
-            Some(EntityType::Insert(ins)) => ins.common.layer = layer.into(),
-            other => panic!("no block reference: {other:?}"),
-        }
-        let doc = &*doc;
-        let decode = DocDecodeCtx::from_doc(doc, None);
-        let layers = cad_kernel::expander::build_layer_states(doc);
-        let blk_bboxes = crate::compute_block_bboxes(doc, &layers);
-        let anno_scale = cad_enablers::document_annotation_scale(doc).name;
-        let mut off = OffInsertBounds::new(doc, &decode, &layers);
-        let e = doc.get_entity(h).unwrap();
-        rotated_layout_entity_bbox(&mut off, e, &blk_bboxes, &build_xclip_index(doc), &anno_scale, (0.0, 1.0)).unwrap()
-    }
-
-    #[test]
-    fn rotated_layout_boxes_frame_an_off_reference_by_what_it_draws() {
-        // B holds a short line on a visible layer and a long one on layer 0, which takes the
-        // layer of the reference.
-        let shown = json!({"type": "line", "layer": "SHOWN", "from": [0.0, 0.0], "to": [10.0, 5.0]});
-        let zero = json!({"type": "line", "layer": "0", "from": [0.0, 0.0], "to": [1000.0, 0.0]});
-        let (mut doc, refs) = off_reference_doc(vec![json!({"name": "B", "entities": [shown, zero]})], vec![insert_of("B")], &[]);
-        let mut frozen = Layer::new("FROZEN_REFS");
-        frozen.flags.frozen = true;
-        doc.layers.add(frozen).unwrap();
-        // A quarter turn takes (x, y) to (-y, x).
-        assert_eq!(quarter_turned_box(&mut doc, refs[0], "0"), Some((-5.0, 0.0, 0.0, 1000.0)));
-        // On an OFF layer the reference still draws the short line, and only that.
-        assert_eq!(quarter_turned_box(&mut doc, refs[0], "OFF_REFS"), Some((-5.0, 0.0, 0.0, 10.0)));
-        // On a frozen layer it draws nothing.
-        assert_eq!(quarter_turned_box(&mut doc, refs[0], "FROZEN_REFS"), None);
     }
 }
