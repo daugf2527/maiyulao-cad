@@ -437,7 +437,7 @@ pub fn inspect_single_layout_enriched(
     pack: &RulePack,
 ) -> Result<Value, CadError> {
     let tb_aliases = rule_pack_ctx::compile_titleblock_aliases_arc(pack);
-    let (res, frames) = inspect_for_output_with_aliases(
+    let (res, mut frames) = inspect_for_output_with_aliases(
         req.file,
         cached,
         InspectOutputOpts {
@@ -475,6 +475,9 @@ pub fn inspect_single_layout_enriched(
         },
     )?;
 
+    if let Some(fr) = &mut frames {
+        fr.limit_inspect_notes(req.full, req.max_texts);
+    }
     let mut val = format_inspect_typed_value(
         &res,
         res.doc_id.clone(),
@@ -500,7 +503,7 @@ fn inspect_single_layout_raw(
     lay: &str,
     tb_aliases: Option<std::sync::Arc<crate::cad_protocol::TitleBlockAliasMap>>,
 ) -> Result<(InspectOutput, Option<FramesOutput>, Box<serde_json::value::RawValue>), CadError> {
-    let (res, frames) = inspect_for_output_with_aliases(
+    let (res, mut frames) = inspect_for_output_with_aliases(
         req.file,
         cached,
         InspectOutputOpts {
@@ -513,6 +516,9 @@ fn inspect_single_layout_raw(
             tb_aliases,
         },
     )?;
+    if let Some(fr) = &mut frames {
+        fr.limit_inspect_notes(req.full, req.max_texts);
+    }
     let obj_val = format_inspect_typed_value(
         &res,
         res.doc_id.clone(),
@@ -974,6 +980,25 @@ pub fn finalize_render_envelope(
     } else {
         Ok(elicitation_eval::finalize_context_only(&env_opts)?)
     }
+}
+
+/// The specification applies to the drawing, not to each sheet. Attach one report
+/// to the outer result while the caller still holds its request snapshot.
+#[derive(Serialize)]
+pub struct DrawingAudit<T> {
+    #[serde(flatten)]
+    body: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spec_audit: Option<crate::SpecAuditReport>,
+}
+
+pub fn with_drawing_spec<T: Serialize>(
+    body: T,
+    path: &Path,
+    requested: bool,
+) -> Result<DrawingAudit<T>, CadError> {
+    let spec_audit = requested.then(|| crate::audit_dxf_spec_path(path)).transpose()?;
+    Ok(DrawingAudit { body, spec_audit })
 }
 
 /// Options for [`prepare_audit_layout`] and [`build_audit_layout_value`].
@@ -1687,6 +1712,16 @@ pub fn pyo3_audit_json(
     auto_rotate: bool,
     gap_tol: Option<f64>,
 ) -> Result<String, CadError> {
+    pyo3_audit_json_with_spec(path, layout, auto_rotate, gap_tol, false)
+}
+
+pub fn pyo3_audit_json_with_spec(
+    path: &str,
+    layout: &str,
+    auto_rotate: bool,
+    gap_tol: Option<f64>,
+    spec: bool,
+) -> Result<String, CadError> {
     crate::with_request_layout_snapshot(path, layout, || -> Result<String, CadError> {
         let file_path = Path::new(path);
         let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(file_path, None)?;
@@ -1749,9 +1784,10 @@ pub fn pyo3_audit_json(
             line_faces: None,
             spec_audit: None,
         });
+        let checked = with_drawing_spec(body, file_path, spec)?;
         serde_json::to_string(&ResponseEnvelope::new(
             crate::request_doc_id_or_derive(path),
-            body,
+            checked,
         ))
         .map_err(|e| CadError::runtime(e.to_string()))
     })
@@ -1957,9 +1993,78 @@ pub fn validate_render_format_for_ext(
     }
 }
 
+/// Refuse `labels_json` / `grid` on a route that never consumes them, instead of exiting 0 with
+/// the option silently dropped (and a stale labels file from an earlier render left in place).
+///
+/// Only the single-image raster route exports pixel-space labels (`render_scene`), and the SVG
+/// writer, the tile pyramid and the native preview thumbnail never draw the coordinate grid.
+/// `export_cad_dir` without `--split-frames` draws it only on the combined PDF it writes for a
+/// `.pdf` / `--format pdf` output; otherwise it writes CAD sheets alone and has nothing to draw on.
+fn refuse_unconsumed_overlays(
+    route: RenderRoute,
+    labels_json: Option<&str>,
+    grid: bool,
+    export_cad_writes_pdf: bool,
+) -> Result<(), CadError> {
+    let mode = match route {
+        RenderRoute::Raster => return Ok(()),
+        RenderRoute::Source => "source",
+        RenderRoute::Preview => "preview",
+        RenderRoute::Tiles => "tiles",
+        RenderRoute::ExportCad => "export_cad_dir",
+        RenderRoute::SplitFrames { .. } => "split_frames",
+        RenderRoute::Pdf => ".pdf output",
+        RenderRoute::Svg => ".svg output",
+    };
+    if labels_json.is_some() {
+        return Err(CadError::invalid_args(format!(
+            "{mode} does not write labels_json; labels are exported only for a single .png/.jpg render, so render to .png/.jpg or omit labels_json"
+        )));
+    }
+    let draws_grid = match route {
+        RenderRoute::Pdf | RenderRoute::SplitFrames { .. } => true,
+        RenderRoute::ExportCad => export_cad_writes_pdf,
+        _ => false,
+    };
+    if grid && !draws_grid {
+        let hint = if route == RenderRoute::ExportCad {
+            " without a .pdf output (it writes CAD sheets only); add a .pdf output or --split-frames"
+        } else {
+            "; render a .png, .jpg or .pdf"
+        };
+        return Err(CadError::invalid_args(format!(
+            "{mode} does not draw the grid{hint}, or omit grid"
+        )));
+    }
+    Ok(())
+}
+
 impl<'a> RenderRequest<'a> {
     /// Fail-closed validation and polymorphic route resolution shared by CLI `render` and MCP `cad_render`.
+    ///
+    /// An option the resolved route would drop is refused rather than ignored (#1341).
     pub fn validate_and_route(&self) -> Result<RenderRoute, CadError> {
+        let route = self.resolve_route()?;
+        refuse_unconsumed_overlays(
+            route,
+            self.labels_json,
+            self.grid,
+            self.export_cad_writes_pdf(),
+        )?;
+        Ok(route)
+    }
+
+    /// Whether the `ExportCad` route also writes a combined frames PDF: a `.pdf` output path or
+    /// `--format pdf`. The CLI dispatch and the route-time `--grid` check share this one rule.
+    pub fn export_cad_writes_pdf(&self) -> bool {
+        let ext_is_pdf = Path::new(self.out)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        ext_is_pdf || self.format.is_some_and(|f| f.eq_ignore_ascii_case("pdf"))
+    }
+
+    fn resolve_route(&self) -> Result<RenderRoute, CadError> {
         if self.file.trim().is_empty() {
             return Err(CadError::invalid_args(
                 "missing required string argument 'file'",
@@ -3039,7 +3144,7 @@ pub fn execute_diff(req: DiffRequest<'_>) -> Result<(DiffOutcome, Value), CadErr
             attach_axis_locations_to_json_with_pack(
                 &mut v,
                 req.file_b,
-                req.layout,
+                &res.target_layout,
                 req.auto_rotate,
                 Some(&pack),
             )?;
@@ -3621,6 +3726,147 @@ mod tests {
             bad_norm.validate_and_route().unwrap_err().code(),
             CadErrorCode::InvalidBBox
         );
+    }
+
+    /// #1341: `labels_json` is written only by the single-image raster route, and `grid` is never
+    /// drawn by SVG, tiles, preview or source; every other route refuses them instead of exiting 0
+    /// with the option dropped. Routes that do consume them keep accepting them.
+    #[test]
+    fn render_refuses_labels_json_and_grid_on_routes_that_drop_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let split_dir = dir.path().join("frames");
+        let tiles_dir = dir.path().join("tiles");
+        let cad_dir = dir.path().join("cad");
+        let split_s = split_dir.to_str().unwrap();
+        let tiles_s = tiles_dir.to_str().unwrap();
+        let cad_s = cad_dir.to_str().unwrap();
+        let route_req = |kind: &str| {
+            let mut req = sample_render_req();
+            match kind {
+                "png" => req.out = "sheet.png",
+                "jpg_ext_less" => req.out = "sheet",
+                "pdf" => req.out = "sheet.pdf",
+                "pdf_fmt" => {
+                    req.out = "sheet.png";
+                    req.format = Some("pdf");
+                }
+                "svg" => req.out = "sheet.svg",
+                "svg_fmt" => {
+                    req.out = "sheet";
+                    req.format = Some("svg");
+                }
+                "split_jpg" | "split_png" | "split_pdf" => {
+                    req.out = split_s;
+                    req.split_frames = true;
+                    req.format = Some(match kind {
+                        "split_png" => "png",
+                        "split_pdf" => "pdf",
+                        _ => "jpg",
+                    });
+                }
+                "tiles" => {
+                    req.out = tiles_s;
+                    req.tiles = true;
+                }
+                "preview" => {
+                    req.out = "thumb.png";
+                    req.preview = true;
+                }
+                "source" => req.source = Some("1A2B"),
+                "export_cad" => {
+                    req.out = "frames.pdf";
+                    req.export_cad_dir = Some(cad_s);
+                }
+                "export_cad_upper_pdf" => {
+                    req.out = "FRAMES.PDF";
+                    req.export_cad_dir = Some(cad_s);
+                }
+                "export_cad_fmt_pdf" => {
+                    req.out = "frames";
+                    req.format = Some("PDF");
+                    req.export_cad_dir = Some(cad_s);
+                }
+                "export_cad_no_pdf" => {
+                    req.out = "frames";
+                    req.export_cad_dir = Some(cad_s);
+                }
+                "export_cad_png" => {
+                    req.out = "frames.png";
+                    req.export_cad_dir = Some(cad_s);
+                }
+                other => unreachable!("{other}"),
+            }
+            req
+        };
+
+        // Positive: the raster route writes labels and draws the grid.
+        for kind in ["png", "jpg_ext_less"] {
+            let mut req = route_req(kind);
+            req.labels_json = Some("labels.json");
+            req.grid = true;
+            assert_eq!(req.validate_and_route().unwrap(), RenderRoute::Raster, "{kind}");
+        }
+        // Positive: PDF, split frames and frame export with a combined PDF keep drawing the grid.
+        for kind in [
+            "pdf", "pdf_fmt", "split_jpg", "split_png", "split_pdf", "export_cad",
+            "export_cad_upper_pdf", "export_cad_fmt_pdf",
+        ] {
+            let mut req = route_req(kind);
+            req.grid = true;
+            assert!(req.validate_and_route().is_ok(), "{kind} grid must stay accepted");
+        }
+        // Positive: no overlay option changes nothing on any route.
+        for kind in [
+            "svg", "svg_fmt", "tiles", "preview", "source", "export_cad_no_pdf", "export_cad_png",
+        ] {
+            assert!(route_req(kind).validate_and_route().is_ok(), "{kind}");
+        }
+
+        // Negative: every non-raster route refuses labels_json, with or without grid.
+        for kind in [
+            "pdf", "pdf_fmt", "svg", "svg_fmt", "split_jpg", "split_png", "split_pdf", "tiles",
+            "preview", "source", "export_cad", "export_cad_fmt_pdf", "export_cad_no_pdf",
+        ] {
+            for path in ["labels.json", ""] {
+                let mut req = route_req(kind);
+                req.labels_json = Some(path);
+                let err = req.validate_and_route().unwrap_err();
+                assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{kind}: {err}");
+                assert_eq!(err.classify().exit_code, 2, "{kind}");
+                assert!(err.to_string().contains("labels_json"), "{kind}: {err}");
+                assert!(err.to_string().contains(".png/.jpg"), "{kind}: {err}");
+            }
+        }
+        // Negative: SVG, tiles, preview and source refuse grid.
+        for kind in ["svg", "svg_fmt", "tiles", "preview", "source"] {
+            let mut req = route_req(kind);
+            req.grid = true;
+            let err = req.validate_and_route().unwrap_err();
+            assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{kind}: {err}");
+            assert!(err.to_string().contains("grid"), "{kind}: {err}");
+        }
+        // Negative: frame export without a combined PDF writes CAD sheets only, so grid is refused.
+        for kind in ["export_cad_no_pdf", "export_cad_png"] {
+            let mut req = route_req(kind);
+            req.grid = true;
+            let err = req.validate_and_route().unwrap_err();
+            assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{kind}: {err}");
+            assert_eq!(err.classify().exit_code, 2, "{kind}");
+            assert!(err.to_string().contains("grid"), "{kind}: {err}");
+            assert!(err.to_string().contains(".pdf"), "{kind}: {err}");
+        }
+        // The dispatch and the route check share one combined-PDF rule for frame export.
+        assert!(route_req("export_cad").export_cad_writes_pdf());
+        assert!(route_req("export_cad_upper_pdf").export_cad_writes_pdf());
+        assert!(route_req("export_cad_fmt_pdf").export_cad_writes_pdf());
+        assert!(!route_req("export_cad_no_pdf").export_cad_writes_pdf());
+        assert!(!route_req("export_cad_png").export_cad_writes_pdf());
+
+        // Route errors keep precedence over the overlay refusal.
+        let mut glb = route_req("png");
+        glb.out = "model.glb";
+        glb.labels_json = Some("labels.json");
+        assert_eq!(glb.validate_and_route().unwrap_err().code(), CadErrorCode::UnsupportedFormat);
     }
 
     /// `--format pdf|svg` is the explicit vector selector that replaces the retired `pdf`/`svg`

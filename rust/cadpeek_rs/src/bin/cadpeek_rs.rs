@@ -510,7 +510,7 @@ struct MeasureArgs {
     /// Zero-based offset for instances or LINE face details (does not page ordinary loops)
     #[arg(long, default_value_t = 0)]
     offset: usize,
-    /// Maximum number of loops or instances to return (0 = unlimited)
+    /// Maximum results per list (0 = unlimited). With --rooms, cap rooms and door openings separately
     #[arg(long, default_value_t = 200)]
     limit: usize,
     /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
@@ -558,7 +558,7 @@ struct RenderArgs {
     /// Target max JPEG size in KB (use <=100 for VLM context windows)
     #[arg(long, default_value_t = 100)]
     max_kb: usize,
-    /// Overlay CAD world coordinate ruler grid
+    /// Overlay CAD world coordinate ruler grid (.jpg/.png/.pdf and --split-frames, incl. combined frame PDFs; not .svg, --tiles, or --export-cad-dir without a .pdf output)
     #[arg(long)]
     grid: bool,
     /// Optional explicit TTF/TTC/OTF CJK font file path
@@ -567,7 +567,7 @@ struct RenderArgs {
     /// Directory containing AutoCAD .shx fonts (overrides/augments MAIYULAO_SHX_DIR / CADPEEK_SHX_DIR)
     #[arg(long)]
     shx_dir: Option<String>,
-    /// Export grounded pixel/world bounding boxes for visible text/labels to JSON
+    /// Export grounded pixel/world bounding boxes for visible text/labels to JSON (single .jpg/.png render only)
     #[arg(long)]
     labels_json: Option<String>,
     /// Auto-detect all drawing frames and export one JPEG, PDF, or CAD sheet per frame
@@ -993,7 +993,7 @@ AI AGENT NOTES:
         file_a: String,
         /// Revised (new) .dwg or .dxf file
         file_b: String,
-        /// Layout name (default: auto)
+        /// Layout name (default: auto = Model whenever Model has visible entities, as in measure/audit)
         #[arg(long, default_value = "auto")]
         layout: String,
         /// Disable automatic UCS rotation normalization
@@ -2085,6 +2085,17 @@ fn execute_tile_cmd(
     Ok(())
 }
 
+fn print_audit_spec(path: &Path) -> Result<(), CadError> {
+    let report = _rust_core::audit_dxf_spec_path(path)?;
+    println!(
+        "DXF Spec    : {} errors, {} warnings{}",
+        report.error_count,
+        report.warning_count,
+        if report.truncated { " (truncated)" } else { "" }
+    );
+    Ok(())
+}
+
 fn print_audit_native(native: &native_enablers_bridge::AuditNativeEnrichments) {
     if let Some(ref sa) = native.standards_audit {
         if let Ok(v) = serde_json::to_value(sa) {
@@ -2402,7 +2413,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 InspectTarget::FileSingleLayout => {
                 let (cached, _) = load_cad_doc_cached_with_hit(&file)?;
                 let tb_aliases = rule_pack_ctx::compile_titleblock_aliases_arc(&pack);
-                let (res, frames_out) = inspect_for_output_with_aliases(
+                let (res, mut frames_out) = inspect_for_output_with_aliases(
                     &file,
                     &cached,
                     InspectOutputOpts {
@@ -2474,6 +2485,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 maybe_trim_heap(100_000);
                 if json {
                     let doc_id = inspect_doc_id(&res, &file);
+                    if let Some(fr) = &mut frames_out {
+                        fr.limit_inspect_notes(full, max_texts);
+                    }
                     let fmt_opts = InspectFormatOpts {
                         frames_out: frames_out.as_ref(),
                         fields: fields.as_deref(),
@@ -3208,10 +3222,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         .and_then(|e| e.to_str())
                         .map(|e| e.eq_ignore_ascii_case("pdf"))
                         .unwrap_or(false);
-                    let fmt_is_pdf = req
-                        .format
-                        .is_some_and(|f| f.eq_ignore_ascii_case("pdf"));
-                    let out_is_pdf = ext_is_pdf || fmt_is_pdf;
+                    let out_is_pdf = req.export_cad_writes_pdf();
                     let pdf_target = if out_is_pdf && !ext_is_pdf && out_path.is_dir() {
                         Some(out_path.join("frames.pdf").to_string_lossy().into_owned())
                     } else {
@@ -3370,6 +3381,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             let (source_file, pack) =
                 rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             if Path::new(&file).is_dir() || project_audit::is_dst_path(Path::new(&file)) {
+                if spec {
+                    return Err(CadError::invalid_args("audit: --spec requires a single drawing"));
+                }
                 project_audit::validate_project_audit_region(bbox.is_some(), norm.is_some())?;
                 let opts = ProjectAuditOptions { recursive: recursive && !no_recursive, max_files };
                 let val = project_audit::audit_project_graph_path(Path::new(&file), &opts)?;
@@ -3431,7 +3445,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         multi_body.native = Some(&native);
                         let env = ResponseEnvelope::with_context(
                             doc_id,
-                            multi_body,
+                            command_dispatch::with_drawing_spec(multi_body, Path::new(&file), spec)?,
                             envelope.unwrap_or_default(),
                         );
                         print_json_pretty(&env)?;
@@ -3446,6 +3460,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             multi_body.dim_chain_anomalies_total
                         );
                         print_audit_native(&native);
+                        if spec {
+                            print_audit_spec(Path::new(&file))?;
+                        }
                     }
                 } else {
                     let norm_layout = if norm.is_some() && layout.eq_ignore_ascii_case("auto") {
@@ -3562,13 +3579,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             );
                             print_audit_native(&native);
                             if spec {
-                                let report = _rust_core::audit_dxf_spec_path(Path::new(&file))?;
-                                println!(
-                                    "DXF Spec    : {} errors, {} warnings{}",
-                                    report.error_count,
-                                    report.warning_count,
-                                    if report.truncated { " (truncated)" } else { "" }
-                                );
+                                print_audit_spec(Path::new(&file))?;
                             }
                         }
                     } else {
@@ -3595,13 +3606,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             res.total_net_area_cad
                         );
                         if spec {
-                            let report = _rust_core::audit_dxf_spec_path(Path::new(&file))?;
-                            println!(
-                                "DXF Spec    : {} errors, {} warnings{}",
-                                report.error_count,
-                                report.warning_count,
-                                if report.truncated { " (truncated)" } else { "" }
-                            );
+                            print_audit_spec(Path::new(&file))?;
                         }
                         for a in res.dim_anomalies.iter().take(15) {
                             println!(

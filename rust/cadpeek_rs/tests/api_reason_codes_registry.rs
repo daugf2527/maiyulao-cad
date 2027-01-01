@@ -465,6 +465,9 @@ fn every_non_reserved_code_has_an_emitter() {
             // The old width prefix was removed. Keep the frozen vocabulary readable.
             assert_eq!(classify("virtual_rooms_door_openings_truncated(kept=256,total=257)"), *code);
             assert!(!corpus.contains(s), "door truncation was reintroduced");
+            // `.as_str()` on the variant would emit the same retired text.
+            let variant = format!("{code:?}");
+            assert!(!corpus.contains(&variant), "door truncation was reintroduced via {variant}");
             continue;
         }
         if RESERVED.contains(&s) {

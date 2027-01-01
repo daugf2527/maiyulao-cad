@@ -1423,7 +1423,7 @@ pub(crate) fn manual_scale_stacks(factor: f64, to_m: f64, header: Option<f64>) -
 
 // The caller already scales geometry. Resolve all unit evidence first, then decide
 // whether the resulting conversion can safely be used on the scaled coordinates.
-pub(crate) fn with_manual_scale(
+pub fn with_manual_scale(
     baseline: ScaleResolution,
     factor: f64,
     header: Option<f64>,
