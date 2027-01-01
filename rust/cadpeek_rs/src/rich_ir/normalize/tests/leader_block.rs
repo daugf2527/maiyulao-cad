@@ -506,6 +506,67 @@ fn multileader_block_values_read_the_viewport_layer_states() {
     assert_box(measure(Some(&states)), (12., 22., 14., 24.));
 }
 
+/// HOST holds one TAG leader at (10, 20). TAG draws its symbol on layer 0, and a stroke to
+/// (60, 4) and its value on NOTES.
+fn hosted_notes_leader() -> CadDocument {
+    let mut doc = CadDocument::new();
+    let mut notes = acadrust::tables::Layer::new("NOTES");
+    notes.handle = doc.allocate_handle();
+    doc.layers.add(notes).expect("add layer");
+    let ml = valued_leader(&mut doc, "NOTES");
+    let mut far = Line::from_coords(2., 2., 0., 60., 4., 0.);
+    far.common.layer = "NOTES".into();
+    let far = doc.add_entity(EntityType::Line(far)).expect("add stroke");
+    doc.block_records.get_mut("TAG").expect("TAG").entity_handles.push(far);
+    let mut host = BlockRecord::new("HOST");
+    host.handle = doc.allocate_handle();
+    host.entity_handles.push(
+        doc.add_entity(EntityType::MultiLeader(Box::new(ml)))
+            .expect("add leader"),
+    );
+    doc.block_records.add(host).expect("add host");
+    doc
+}
+
+#[test]
+fn multileader_block_inside_an_insert_reads_the_viewport_layer_states() {
+    let doc = hosted_notes_leader();
+    let decode = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
+    let leaf = crate::geometry_core::BlockLeafBounds { decode: &decode, shown: None };
+    let ins = acadrust::entities::Insert::new("HOST", Vector3::new(100., 0., 0.));
+    let expanded = |states: &HashMap<String, crate::LayerState>| {
+        let mut out = Vec::new();
+        crate::geometry_core::expand_insert_boxes_rec(
+            &doc,
+            &leaf,
+            &ins,
+            states,
+            "",
+            cad_kernel::KernelMat2D::identity(),
+            1.,
+            0.,
+            false,
+            0,
+            &mut Vec::new(),
+            &mut out,
+        );
+        out.into_iter()
+            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+    };
+    let mut states = crate::build_layer_states(&doc);
+    // The document shows NOTES: the stroke (to x 170) and the value are framed.
+    let shown = expanded(&states).expect("frame");
+    assert_box(Some(shown), (112., 22., 170., 25.5));
+    // A viewport that freezes NOTES hides the stroke and the value from the render walk, so
+    // the smart frame of the insert keeps only the symbol on layer 0.
+    for state in states.values_mut() {
+        if state.canonical_name.eq_ignore_ascii_case("NOTES") {
+            state.visible = false;
+        }
+    }
+    assert_box(expanded(&states), (112., 22., 114., 24.));
+}
+
 #[test]
 fn multileader_block_in_its_own_block_stops_at_the_cycle() {
     let mut doc = CadDocument::new();
