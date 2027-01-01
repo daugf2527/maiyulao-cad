@@ -1697,6 +1697,10 @@ pub fn effective_xref_layer_states(
                     ovr.canonical_name = sub_key.to_string();
                 }
             }
+            // A host override can switch the xref layer on or off, but never makes a layer the
+            // xref drawing itself can never plot (Defpoints, constraint system layers) plottable
+            // again: consumers such as `hide_unplottable` read only `plottable` (#1329).
+            ovr.plottable &= !cad_kernel::is_never_plotted_layer(sub_key);
             merged.insert(sub_key.to_string(), ovr);
         }
     }
@@ -1736,13 +1740,18 @@ pub fn block_child_shown(
     }
 }
 
-/// [`block_child_shown`] for an entity of a block definition.
+/// [`block_child_shown`] for an entity of a block definition, as the block bounds paths measure
+/// it. A member on a dimensional-constraint system layer never plots, so like a top-level one it
+/// frames nothing, at any nesting depth (#1329).
 pub fn block_entity_shown(
     doc: &CadDocument,
     e: &EntityType,
     layer_states: Option<&HashMap<String, LayerState>>,
     parent_off: bool,
 ) -> Option<bool> {
+    if cad_kernel::is_dynamic_constraint_layer(&e.common().layer) {
+        return None;
+    }
     block_child_shown(doc, e.common(), cad_kernel::is_insert(e), layer_states, parent_off)
 }
 
@@ -2331,8 +2340,13 @@ impl InsertBoxWalk<'_> {
     }
 
     /// Whether a block member on `layer` is walked. An OFF (unfrozen) INSERT still shows its
-    /// children on other layers; its layer-"0" children inherit `layer` and stay hidden.
+    /// children on other layers; its layer-"0" children inherit `layer` and stay hidden. A member
+    /// on a dimensional-constraint system layer never plots and so frames nothing (#1329), as in
+    /// [`block_entity_shown`].
     fn member_shown(&self, be: &EntityType, layer: &str) -> bool {
+        if cad_kernel::is_dynamic_constraint_layer(layer) {
+            return false;
+        }
         if !cad_kernel::is_insert(be) {
             return self.shown(layer);
         }
@@ -4129,6 +4143,126 @@ mod leaf_bbox_tests {
             let union = boxes.iter().copied().reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)));
             assert_eq!(union, expected, "{label}");
         }
+    }
+
+    /// PARENT holds an ON line, a far constraint line, MARK placed on ON and MARK placed on a
+    /// constraint layer; MARK holds an ON line and a far constraint line. Constraint members
+    /// never plot, so no nested bounds path counts them (#1329).
+    #[test]
+    fn nested_dimensional_constraints_frame_no_block_bounds_1329() {
+        use acadrust::entities::Insert;
+        use acadrust::tables::Layer;
+        let mut doc = CadDocument::new();
+        for name in ["ON", "*ADSK_CONSTRAINTS", "*LayerNameForDynamicConstraint", "*ADSK_CONSTRAINTS_OLD"] {
+            let mut layer = Layer::new(name);
+            layer.is_plottable = true;
+            doc.layers.add(layer).expect("add layer");
+        }
+        let line = |x0: f64, y0: f64, x1: f64, y1: f64, layer: &str| {
+            let mut l = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            l.common.layer = layer.to_owned();
+            EntityType::Line(l)
+        };
+        let mut mark = BlockRecord::new("MARK");
+        for e in [
+            line(0.0, 0.0, 900.0, 300.0, "ON"),
+            line(-50_000.0, 0.0, -50_000.0, 100.0, "*ADSK_CONSTRAINTS"),
+        ] {
+            mark.entity_handles.push(doc.add_entity(e).expect("add mark line"));
+        }
+        doc.block_records.add(mark).expect("add MARK");
+        let mut parent = BlockRecord::new("PARENT");
+        for e in [
+            line(0.0, 0.0, 1000.0, 1000.0, "ON"),
+            line(5000.0, 5000.0, 6000.0, 6000.0, "*LayerNameForDynamicConstraint"),
+        ] {
+            parent.entity_handles.push(doc.add_entity(e).expect("add parent line"));
+        }
+        let mut shown = Insert::new("MARK", Vector3::new(2000.0, 0.0, 0.0));
+        shown.common.layer = "ON".to_owned();
+        let mut constraint = Insert::new("MARK", Vector3::new(0.0, 90_000.0, 0.0));
+        constraint.common.layer = "*ADSK_CONSTRAINTS_1".to_owned();
+        for ins in [shown, constraint] {
+            parent.entity_handles.push(doc.add_entity(EntityType::Insert(ins)).expect("add insert"));
+        }
+        doc.block_records.add(parent).expect("add PARENT");
+        let layer_states = build_layer_states(&doc);
+        let expected = Some((0.0, 0.0, 2900.0, 1000.0));
+
+        let cached = compute_block_bboxes(&doc, &layer_states);
+        assert_eq!(cached.get("PARENT").copied(), expected);
+        assert_eq!(cached.get("MARK").copied(), Some((0.0, 0.0, 900.0, 300.0)));
+
+        let mut top = Insert::new("PARENT", Vector3::new(0.0, 0.0, 0.0));
+        top.common.layer = "ON".to_owned();
+        let exact = exact_insert_bbox_mat4_with_clips(
+            &doc,
+            &top,
+            &crate::transform::Mat4::IDENTITY,
+            Some(&layer_states),
+            None,
+            &[],
+            &mut Vec::new(),
+            &mut 2048,
+            0,
+            false,
+        );
+        assert_eq!(exact, ExactInsertBbox::Computed(expected));
+
+        let mut boxes = Vec::new();
+        expand_insert_boxes_for_smart_bbox(&doc, &top, &layer_states, 1.0, 0.0, false, 0, &mut boxes);
+        let union = boxes.iter().copied().reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)));
+        assert_eq!(union, expected);
+
+        // An ordinary layer that only starts with a system name still frames.
+        let mut doc2 = CadDocument::new();
+        let mut br = BlockRecord::new("LOOKALIKE");
+        br.entity_handles.push(
+            doc2.add_entity(line(0.0, 0.0, 10.0, 10.0, "*ADSK_CONSTRAINTS_OLD")).expect("add line"),
+        );
+        doc2.block_records.add(br).expect("add LOOKALIKE");
+        let ls2 = build_layer_states(&doc2);
+        assert_eq!(compute_block_bboxes(&doc2, &ls2).get("LOOKALIKE").copied(), Some((0.0, 0.0, 10.0, 10.0)));
+    }
+
+    /// A host override of an xref layer (`XR|*ADSK_CONSTRAINTS`, `XR|Defpoints`) keeps its
+    /// visibility but can never make the xref's never-plotted layer plottable again (#1329).
+    #[test]
+    fn xref_override_cannot_make_never_plotted_child_layers_plottable_1329() {
+        use acadrust::tables::Layer;
+        let mut child_doc = CadDocument::new();
+        for name in ["*ADSK_CONSTRAINTS", "Defpoints", "WALL"] {
+            let mut layer = Layer::new(name);
+            layer.is_plottable = true;
+            child_doc.layers.add_or_replace(layer);
+        }
+        let mut host_doc = CadDocument::new();
+        for (name, off) in [("XR|*ADSK_CONSTRAINTS", true), ("XR|Defpoints", false), ("XR|WALL", false)] {
+            let mut layer = Layer::new(name);
+            layer.is_plottable = true;
+            layer.flags.off = off;
+            host_doc.layers.add(layer).expect("add host override layer");
+        }
+        let host_states = build_layer_states(&host_doc);
+        // The xref-dependent host names are ordinary layers to the predicate.
+        assert!(host_states["xr|*adsk_constraints"].plottable);
+        let child = crate::fidelity_ext::ResolvedXref {
+            block_name: "XR".into(),
+            raw_xref_path: "xr.dwg".into(),
+            resolved_path: "xr.dwg".into(),
+            is_overlay: false,
+            decode_ctx: crate::decode_ctx::DocDecodeCtx::from_doc(&child_doc, None),
+            layer_states: build_layer_states(&child_doc),
+            doc: std::sync::Arc::new(child_doc),
+            text_styles: Default::default(),
+            children: Vec::new(),
+        };
+        let merged = effective_xref_layer_states(&host_states, &child);
+        assert!(!merged["*adsk_constraints"].plottable);
+        assert!(!merged["*adsk_constraints"].visible, "the host OFF override still applies");
+        assert!(!merged["defpoints"].plottable);
+        assert!(merged["defpoints"].visible);
+        assert!(merged["wall"].plottable);
     }
 
     /// Layer "0" inside a reference on an off layer resolves to that layer, while an explicit

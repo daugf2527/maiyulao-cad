@@ -709,7 +709,7 @@ fn inspect_with_rows_inner(
         ctx.rotation.cos_a,
         ctx.rotation.sin_a,
         ctx.rotation.do_rot,
-        accum.visible_entities,
+        accum.framing_entities,
         &mut accum.boxes,
         &mut accum.box_is_text,
     );

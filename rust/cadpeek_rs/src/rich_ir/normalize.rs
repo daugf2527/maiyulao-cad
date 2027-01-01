@@ -327,6 +327,7 @@ impl<'a> PreparedLayout<'a> {
             .collect();
 
         let mut visible_entities = 0usize;
+        let mut framing_entities = 0usize; // visible minus never-plotted constraints (#1329)
         let mut visible_texts = 0usize;
         let mut boxes = Vec::new();
         let mut box_is_text = Vec::new();
@@ -353,9 +354,10 @@ impl<'a> PreparedLayout<'a> {
                 EntityType::RasterImage(_) => has_image = true,
                 _ => {}
             }
-            // Dimensional constraints never reach a plotted sheet (#1329), so they do not
-            // take part in auto-framing; plotted geometry alone decides the frame.
-            if need_bbox && !cad_kernel::is_dynamic_constraint_layer(&e.common().layer) {
+            // Constraints never reach a plotted sheet (#1329): no frame box, no sparse count.
+            let frames = !cad_kernel::is_dynamic_constraint_layer(&e.common().layer);
+            framing_entities += usize::from(frames);
+            if need_bbox && frames {
                 if let Some(ins) = cad_kernel::as_insert(e) {
                     if prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
                         let rot = Rotation2D { do_rot, cos_a, sin_a };
@@ -407,7 +409,7 @@ impl<'a> PreparedLayout<'a> {
         let is_ps = !raw_layout.eq_ignore_ascii_case("Model");
         if need_bbox {
             append_ps_viewport_boxes(is_ps, &ps_viewports, &mut boxes, &mut box_is_text);
-            if visible_entities <= 4 {
+            if framing_entities <= 4 {
                 expand_sparse_inserts_into_boxes(
                     &BboxScanCtx {
                         doc,
@@ -665,6 +667,11 @@ fn expand_sparse_inserts_into_boxes(
     let mut replaced = Vec::new();
     let scale = cad_enablers::document_annotation_scale(doc).name;
     for &e in ents {
+        // A reference on a dimensional-constraint layer never plots (#1329): it framed nothing
+        // before expansion, so its expansion frames nothing either.
+        if cad_kernel::is_dynamic_constraint_layer(&e.common().layer) {
+            continue;
+        }
         if cad_kernel::is_insert(e) {
             if crate::doc_loader::entity_blocks_container(e, layer_states) {
                 continue;
@@ -974,7 +981,9 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
 }
 
 /// Fast smart-bbox finalizer for `inspect_doc_rs` reusing already-collected entity `boxes`
-/// without allocating `SortOrderIndex` or duplicating `ordered_ents`.
+/// without allocating `SortOrderIndex` or duplicating `ordered_ents`. `framing_entities` counts
+/// the visible top-level entities that can frame the sheet (dimensional constraints excluded,
+/// #1329), as [`PreparedLayout`] counts them for the same sparse-drawing threshold.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     doc: &'a CadDocument,
@@ -987,7 +996,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
-    visible_entities: usize,
+    framing_entities: usize,
     boxes: &mut Vec<(f64, f64, f64, f64)>,
     box_is_text: &mut Vec<bool>,
 ) -> Option<SmartBBoxResult> {
@@ -1043,7 +1052,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
         Vec::new()
     };
     append_ps_viewport_boxes(is_ps, &ps_viewports, boxes, box_is_text);
-    if visible_entities <= 4 {
+    if framing_entities <= 4 {
         expand_sparse_inserts_into_boxes(
             &BboxScanCtx {
                 doc,

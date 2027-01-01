@@ -153,6 +153,10 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
         anno_mat: SceneMat2D,
     ) -> Result<(), crate::CadError> {
         self.accum.visible_entities += 1;
+        // A dimensional constraint never plots (#1329): it stays a visible entity with its row,
+        // but neither its box nor its count takes part in auto-framing.
+        let frames = !cad_kernel::is_dynamic_constraint_layer(ly);
+        self.accum.framing_entities += usize::from(frames);
         let dt = dxftype_name(e);
         *self.accum.entity_types.entry(dt.to_string()).or_insert(0) += 1;
         *self.accum.layers_counts.entry(ly.to_string()).or_insert(0) += 1;
@@ -167,9 +171,7 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
 
         let view = BboxViewCtx { doc: self.ctx.doc, blk_bboxes: &self.ctx.blk_bboxes, layer_states: &self.ctx.layer_states, xclip_index: &self.ctx.xclip_index };
         if let Some(eb) = annotated_entity_bbox(&view, e, &anno_mat, (self.ctx.rotation.cos_a, self.ctx.rotation.sin_a, self.ctx.rotation.do_rot))? {
-            // A dimensional constraint never plots (#1329): it keeps its entity row, but it
-            // must not stretch the auto-framed sheet the way plotted geometry does.
-            if !cad_kernel::is_dynamic_constraint_layer(ly) {
+            if frames {
                 self.accum.boxes.push(eb);
                 self.accum
                     .box_is_text

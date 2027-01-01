@@ -8,6 +8,7 @@ inspectable through query.
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -18,7 +19,10 @@ REPO = Path(__file__).resolve().parents[1]
 PUBLIC = REPO / "tests/fixtures/public_dwgs"
 MECH = PUBLIC / "mechanical_example-imperial.dwg"
 ARCH = PUBLIC / "architectural_example-imperial.dwg"
-CONSTRAINT_PREFIXES = ("*layernamefordynamicconstraint", "*adsk_constraints")
+# Whole-name, case-insensitive, untrimmed, like `cad_kernel::is_dynamic_constraint_layer`.
+CONSTRAINT_LAYER = re.compile(
+    r"\*(?:layernamefordynamicconstraint|adsk_constraints(?:_[0-9]+)?)", re.ASCII | re.IGNORECASE
+)
 
 
 def cad_bin() -> str:
@@ -36,7 +40,16 @@ def cli_json(*args):
 
 
 def is_constraint_layer(name) -> bool:
-    return str(name or "").strip().lower().startswith(CONSTRAINT_PREFIXES)
+    return CONSTRAINT_LAYER.fullmatch(str(name or "")) is not None
+
+
+def test_constraint_layer_match_is_whole_name_1329():
+    for name in ("*LayerNameForDynamicConstraint", "*ADSK_CONSTRAINTS", "*adsk_constraints_12"):
+        assert is_constraint_layer(name), name
+    for name in ("*ADSK_CONSTRAINTSX", "*ADSK_CONSTRAINTS_", "*ADSK_CONSTRAINTS_OLD", "*ADSK_CONSTRAINTS_1A",
+                 "*LayerNameForDynamicConstraint2", " *ADSK_CONSTRAINTS", "*ADSK_CONSTRAINTS ",
+                 "XREF|*ADSK_CONSTRAINTS", "ADSK_CONSTRAINTS", "*ADS\u212a_CONSTRAINTS", "", None):
+        assert not is_constraint_layer(name), name
 
 
 def render_with_labels(path: Path, tmp_path: Path):
@@ -103,36 +116,50 @@ def test_architectural_constraints_do_not_stretch_the_frame_1329(tmp_path):
 
 
 def _constraint_fixture(tmp_path: Path) -> Path:
-    """A drawing whose `*ADSK_CONSTRAINTS` layer has its plot flag ON, plus a look-alike layer."""
+    """A drawing whose `*ADSK_CONSTRAINTS` / `*ADSK_CONSTRAINTS_2` layers have their plot flag
+    ON, plus look-alike layers (`ADSK_CONSTRAINTS`, `*ADSK_CONSTRAINTS_OLD`) that must plot."""
     doc = ezdxf.new("R2010")
     doc.layers.add("QQSYSCONSTRAINTQQ").dxf.plot = 1
+    doc.layers.add("QQNUMBEREDCONSTRAINTQQ").dxf.plot = 1
+    doc.layers.add("QQPREFIXEDLOOKALIKEQQ").dxf.plot = 1
     doc.layers.add("ADSK_CONSTRAINTS").dxf.plot = 1
     msp = doc.modelspace()
     msp.add_line((0, 0), (10, 10))
     msp.add_text("PLOTTED_LOOKALIKE", height=1,
                  dxfattribs={"layer": "ADSK_CONSTRAINTS"}).set_placement((1, 1))
+    msp.add_text("PLOTTED_PREFIXED", height=1,
+                 dxfattribs={"layer": "QQPREFIXEDLOOKALIKEQQ"}).set_placement((1, 4))
     msp.add_text("WIDTH=SYS_CONSTRAINT", height=1,
                  dxfattribs={"layer": "QQSYSCONSTRAINTQQ"}).set_placement((2, 14))
+    msp.add_text("DEPTH=NUMBERED_CONSTRAINT", height=1,
+                 dxfattribs={"layer": "QQNUMBEREDCONSTRAINTQQ"}).set_placement((2, 17))
     msp.add_line((-8, 0), (-8, 10), dxfattribs={"layer": "QQSYSCONSTRAINTQQ"})
     raw = tmp_path / "raw.dxf"
     doc.saveas(raw)
-    # ezdxf refuses '*' in layer names, so rename the layer in the DXF text afterwards.
+    # ezdxf refuses '*' in layer names, so rename the layers in the DXF text afterwards.
     out = tmp_path / "constraints.dxf"
-    out.write_text(raw.read_text(encoding="utf-8").replace("QQSYSCONSTRAINTQQ", "*ADSK_CONSTRAINTS"),
-                   encoding="utf-8")
+    text = raw.read_text(encoding="utf-8")
+    for placeholder, name in (("QQSYSCONSTRAINTQQ", "*ADSK_CONSTRAINTS"),
+                              ("QQNUMBEREDCONSTRAINTQQ", "*ADSK_CONSTRAINTS_2"),
+                              ("QQPREFIXEDLOOKALIKEQQ", "*ADSK_CONSTRAINTS_OLD")):
+        text = text.replace(placeholder, name)
+    out.write_text(text, encoding="utf-8")
     return out
 
 
 def test_plot_flag_cannot_bring_constraints_back_but_lookalike_layers_still_plot_1329(tmp_path):
     path = _constraint_fixture(tmp_path)
     layers = {e["layer"] for e in model_entities(path)}
-    assert "*ADSK_CONSTRAINTS" in layers and "ADSK_CONSTRAINTS" in layers
+    assert {"*ADSK_CONSTRAINTS", "*ADSK_CONSTRAINTS_2", "*ADSK_CONSTRAINTS_OLD", "ADSK_CONSTRAINTS"} <= layers
 
     res, labels = render_with_labels(path, tmp_path)
     texts = {x["text"] for x in labels}
     assert "PLOTTED_LOOKALIKE" in texts
+    # Only the whole system name is a constraint layer: a prefixed ordinary layer still plots.
+    assert "PLOTTED_PREFIXED" in texts
     assert "WIDTH=SYS_CONSTRAINT" not in texts
-    # The constraint text above (y=14) and line to the left (x=-8) must not frame the sheet.
+    assert "DEPTH=NUMBERED_CONSTRAINT" not in texts
+    # The constraint texts above (y=14, y=17) and line to the left (x=-8) must not frame the sheet.
     for frame in (res["bbox"], inspect_bbox(path)):
         assert frame[0] >= -0.01 and frame[1] >= -0.01, frame
         assert frame[3] <= 10.01, frame
@@ -141,3 +168,4 @@ def test_plot_flag_cannot_bring_constraints_back_but_lookalike_layers_still_plot
     cli_json("render", str(path), "-o", str(svg_path), "--json")
     svg = svg_path.read_text(encoding="utf-8", errors="ignore")
     assert "SYS_CONSTRAINT" not in svg
+    assert "NUMBERED_CONSTRAINT" not in svg
