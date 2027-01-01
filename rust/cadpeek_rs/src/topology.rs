@@ -1528,6 +1528,14 @@ pub struct DiffOutcome {
     pub file_a: String,
     pub file_b: String,
     pub layout: String,
+    /// How `layout` was chosen, in the vocabulary of `measure` / `audit` (Scheme A, #1351).
+    pub layout_selection_reason: String,
+    /// Drawing B's layout under its `$TILEMODE`, reported beside the Scheme A choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_layout_per_tilemode: Option<String>,
+    /// Drawing B's compared layout. The redline and `--with-axes` are drawn on B.
+    #[serde(skip)]
+    pub target_layout: String,
     pub total_a: usize,
     pub total_b: usize,
     pub unresolved_a: usize,
@@ -2055,10 +2063,14 @@ impl Similarity2D {
 
     #[inline]
     fn apply_pt(&self, x: f64, y: f64) -> (f64, f64) {
-        (
-            self.a * x - self.b * y + self.tx,
-            self.b * x + self.a * y + self.ty,
-        )
+        let (vx, vy) = self.apply_vec(x, y);
+        (vx + self.tx, vy + self.ty)
+    }
+
+    /// Linear part only: maps a displacement, so offsets stay free of the translation.
+    #[inline]
+    fn apply_vec(&self, x: f64, y: f64) -> (f64, f64) {
+        (self.a * x - self.b * y, self.b * x + self.a * y)
     }
 
     #[inline]
@@ -2675,14 +2687,24 @@ fn table_content_summary_and_hash(
     (parts.join("|"), h.digest())
 }
 
+/// Digest of an INSERT's visible attributes. Each anchor is hashed as its WCS offset from the
+/// INSERT's own WCS placement point, mapped by `q_offset` into the caller's comparison frame
+/// (rotation/scale only, never translation) and quantised there. The digest therefore follows the
+/// attribute's position relative to its block reference: a drawing moved as a whole keeps it,
+/// while an attribute dragged away from its INSERT still changes it.
 fn hash_insert_attributes(
     doc: &CadDocument,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     ins: &acadrust::entities::Insert,
     ins_eff_layer: &str,
     layer_states: &HashMap<String, crate::LayerState>,
-    q: impl Fn(f64) -> i64,
+    q_offset: impl Fn(f64, f64) -> (i64, i64),
 ) -> (String, u64) {
+    // Cheap exit before computing the placement; same result as the visible-rows check below.
+    if ins.attributes.is_empty() {
+        return (String::new(), 0);
+    }
+    let (ins_x, ins_y, _, _) = insert_ocs_wcs_placement(ins);
     let mut rows: Vec<(String, String, String, i64, i64)> = ins
         .attributes
         .iter()
@@ -2701,8 +2723,9 @@ fn hash_insert_attributes(
             }
             let tag = decode_ctx.decode_text(&a.tag, "").trim().to_string();
             let val = decode_ctx.extract_attrib_text(doc, a, "").trim().to_string();
-            let [ox, oy] = crate::wcs_view::attrib_anchor_wcs_2d(a);
-            Some((tag, val, eff_ly.to_string(), q(ox), q(oy)))
+            let [ax, ay] = crate::wcs_view::attrib_anchor_wcs_2d(a);
+            let (qx, qy) = q_offset(ax - ins_x, ay - ins_y);
+            Some((tag, val, eff_ly.to_string(), qx, qy))
         })
         .collect();
     // No attributes and no visible attributes describe the same placement.
@@ -3046,6 +3069,7 @@ fn hash_curve_samples_canonical(
 #[derive(Clone, Copy)]
 struct CachedBlockDigest {
     digest: u64,
+    has_content: bool,
     subtree_inserts: usize,
     /// The hidden spline frames in the block, apart from what it shows; 0 for none.
     frames: u64,
@@ -3069,9 +3093,45 @@ impl Default for BlockDigests {
 
 impl BlockDigests {
     #[inline]
+    // A layer-zero child inherits this particular instance's effective layer.
     fn key(block_name: &str, parent_layer: &str) -> (String, String) {
         let p = if parent_layer.is_empty() { "0" } else { parent_layer };
         (block_name.to_ascii_lowercase(), p.to_ascii_lowercase())
+    }
+
+    // Only complete traversals enter the cache. An OFF placement with no
+    // visible contents must not become a change just because it moved.
+    // Attributes follow the same $ATTMODE rule as the layout (#1482).
+    fn empty_off_insert(
+        &self,
+        doc: &CadDocument,
+        ins: &acadrust::entities::Insert,
+        layer: &str,
+        states: &HashMap<String, crate::LayerState>,
+    ) -> bool {
+        self.hashes.get(&Self::key(&ins.block_name, layer)).is_some_and(|c| !c.has_content)
+            && !ins.attributes.iter().any(|a| {
+                let raw = cad_kernel::effective_child_layer(&a.common.layer, layer, 1);
+                let effective = if raw.is_empty() { "0" } else { raw };
+                cad_kernel::attrib_display_visible(a, doc.header.attribute_visibility)
+                    && !states.get(&effective.to_ascii_lowercase())
+                        .is_some_and(cad_kernel::expander::layer_hides_leaf)
+            })
+    }
+
+    // A hidden top-level INSERT still shows its children on ON layers unless it is
+    // frozen, suppressed, or OFF with nothing visible left.
+    fn hides_top_level(
+        &self,
+        doc: &CadDocument,
+        e: &EntityType,
+        states: &HashMap<String, crate::LayerState>,
+    ) -> bool {
+        !entity_is_visible(e, states)
+            && cad_kernel::as_insert(e).is_none_or(|ins| {
+                crate::doc_loader::entity_blocks_container(e, states)
+                    || self.empty_off_insert(doc, ins, &ins.common.layer, states)
+            })
     }
 }
 
@@ -3110,7 +3170,7 @@ fn hash_entity_local_content(
     max_sub_inserts: &mut usize,
     incomplete: &mut bool,
 ) -> u64 {
-    let q = |v: f64| (v * q_step).round() as i64;
+    let q = |v: f64| quantize(v, q_step);
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     hash_str(&mut h, dxftype_name(e));
     hash_str(&mut h, eff_layer);
@@ -3277,8 +3337,9 @@ fn hash_entity_local_content(
                 );
                 *max_sub_inserts = (*max_sub_inserts).max(1 + sub_depth);
                 *incomplete |= sub_inc;
+                let q_att = att_offset_quantizer(None, None, q_step);
                 let (_att_sum, att_h) =
-                    hash_insert_attributes(doc, decode_ctx, ins, eff_layer, layer_states, q);
+                    hash_insert_attributes(doc, decode_ctx, ins, eff_layer, layer_states, q_att);
                 let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
                 let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
                 hash_str(&mut h, &decode_ctx.decode_text(&eff_block, ""));
@@ -3384,12 +3445,15 @@ fn compute_block_hash_rec(
             let raw_ly =
                 cad_kernel::effective_child_layer(&be.common().layer, eff_parent, child_depth);
             let eff_ly = if raw_ly.is_empty() { "0" } else { raw_ly };
-            let vis = layer_states
-                .get(&eff_ly.to_ascii_lowercase())
-                .map(|ls| ls.visible)
-                .unwrap_or(true);
-            if vis {
-                item_hashes.push(hash_entity_local_content(
+            let state = layer_states.get(&eff_ly.to_ascii_lowercase());
+            let insert = cad_kernel::as_insert(be);
+            let blocked = if insert.is_some() {
+                state.is_some_and(cad_kernel::expander::layer_blocks_container)
+            } else {
+                state.is_some_and(cad_kernel::expander::layer_hides_leaf)
+            };
+            if !blocked {
+                let digest = hash_entity_local_content(
                     doc,
                     decode_ctx,
                     be,
@@ -3400,7 +3464,13 @@ fn compute_block_hash_rec(
                     q_step,
                     &mut max_sub_inserts,
                     &mut incomplete,
-                ));
+                );
+                if state.is_some_and(|ls| ls.off)
+                    && insert.is_some_and(|ins| cache.empty_off_insert(doc, ins, eff_ly, layer_states))
+                {
+                    continue;
+                }
+                item_hashes.push(digest);
                 frames.extend(hidden_frame::block_child_frame(be, eff_ly, cache, q_step));
             }
         }
@@ -3409,10 +3479,11 @@ fn compute_block_hash_rec(
     item_hashes.sort_unstable();
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     let bp = cad_kernel::block_base_point(doc, block_name);
-    let q = |v: f64| (v * q_step).round() as i64;
+    let q = |v: f64| quantize(v, q_step);
     hash_i64(&mut h, q(bp.x));
     hash_i64(&mut h, q(bp.y));
     hash_i64(&mut h, item_hashes.len() as i64);
+    let has_content = !item_hashes.is_empty();
     for ih in item_hashes {
         hash_bytes(&mut h, &ih.to_le_bytes());
     }
@@ -3422,6 +3493,7 @@ fn compute_block_hash_rec(
             cache_key,
             CachedBlockDigest {
                 digest,
+                has_content,
                 subtree_inserts: max_sub_inserts,
                 frames: hidden_frame::combine_frames(frames),
             },
@@ -3441,7 +3513,7 @@ fn compute_block_content_hashes_for_ents(
     let mut stack = Vec::new();
     for &e in ents {
         if let Some(ins) = cad_kernel::as_insert(e) {
-            if entity_is_visible(e, layer_states) {
+            if !crate::doc_loader::entity_blocks_container(e, layer_states) {
                 let raw_ly = cad_kernel::effective_child_layer(&ins.common.layer, "", 0);
                 let eff_ly = if raw_ly.is_empty() { "0" } else { raw_ly };
                 compute_block_hash_rec(
@@ -3460,6 +3532,57 @@ fn compute_block_content_hashes_for_ents(
     cache
 }
 
+/// The layouts one `diff` request compares, one per revision.
+#[derive(Debug)]
+struct DiffLayouts {
+    a: String,
+    b: String,
+    reason: String,
+    active_layout_per_tilemode: Option<String>,
+}
+
+/// `diff` chooses its layout with the measure/audit rule (`resolve_measure_layout_with_reason`,
+/// Scheme A): `auto` compares Model whenever Model holds visible entities, so an edit to model
+/// geometry of a drawing saved on a sheet tab is compared instead of the sheet's top-level
+/// VIEWPORT / title block (#1351). Both revisions compare the same space: when only one has a
+/// non-empty Model, the other compares its (empty) Model too, so erasing or first drawing every
+/// model entity is reported rather than one revision's Model being compared with the other's sheet.
+/// An explicit `--layout` resolves to that layout in each revision. `measure_*` are the
+/// `(layout, reason, active_layout_per_tilemode)` that rule gives for each revision.
+fn pick_diff_layouts(
+    doc_a: &CadDocument,
+    doc_b: &CadDocument,
+    measure_a: (String, String, Option<String>),
+    measure_b: (String, String, Option<String>),
+) -> DiffLayouts {
+    const MODEL: &str = "measure_defaults_to_model_space";
+    let ((raw_a, reason_a, _), (raw_b, reason_b, active_b)) = (measure_a, measure_b);
+    if reason_a != MODEL && reason_b != MODEL {
+        return DiffLayouts {
+            a: raw_a,
+            b: raw_b,
+            reason: reason_b,
+            active_layout_per_tilemode: active_b,
+        };
+    }
+    let model_of = |doc: &CadDocument, resolved: String, reason: &str| {
+        if reason == MODEL {
+            return resolved;
+        }
+        crate::collect_layouts(doc)
+            .into_iter()
+            .map(|(name, _)| name)
+            .find(|name| crate::is_model_layout(doc, name))
+            .unwrap_or(resolved)
+    };
+    DiffLayouts {
+        a: model_of(doc_a, raw_a, &reason_a),
+        b: model_of(doc_b, raw_b, &reason_b),
+        reason: MODEL.to_string(),
+        active_layout_per_tilemode: active_b,
+    }
+}
+
 fn probe_diff_scale_ctx(
     doc: &CadDocument,
     layout_arg: &str,
@@ -3473,6 +3596,30 @@ fn probe_diff_scale_ctx(
         &layer_states,
         &blk_bboxes,
     ))
+}
+
+/// The one quantisation step every diff digest uses, so coordinates and offsets bin alike.
+#[inline]
+fn quantize(v: f64, q_step: f64) -> i64 {
+    (v * q_step).round() as i64
+}
+
+/// Quantised ATTRIB offsets in the diff comparison frame: the linear part of the UCS de-rotation
+/// followed by the alignment similarity (the same frame `apply_r` maps points into), without
+/// their translation, so an offset is unaffected by where the drawing sits.
+fn att_offset_quantizer(
+    ucs: Option<(f64, f64)>,
+    align: Option<Similarity2D>,
+    q_step: f64,
+) -> impl Fn(f64, f64) -> (i64, i64) + Copy {
+    move |dx, dy| {
+        let (rx, ry) = match ucs {
+            Some((cos_a, sin_a)) => rot_xy(dx, dy, cos_a, sin_a),
+            None => (dx, dy),
+        };
+        let (x, y) = align.map_or((rx, ry), |sim| sim.apply_vec(rx, ry));
+        (quantize(x, q_step), quantize(y, q_step))
+    }
 }
 
 fn extract_diff_entities_aligned(
@@ -3525,9 +3672,10 @@ fn extract_diff_entities_aligned(
         }
     };
 
-    let q = |v: f64| (v * q_step).round() as i64;
+    let q = |v: f64| quantize(v, q_step);
+    let q_att = att_offset_quantizer(do_rot.then_some((cos_a, sin_a)), align, q_step);
     for &e in &ents {
-        if !entity_is_visible(e, &layer_states) {
+        if blk_hashes.hides_top_level(doc, e, &layer_states) {
             continue;
         }
         let Some(raw_bb) = entity_bbox_rotated(doc, e, &blk_bboxes, cos_a, sin_a, do_rot) else {
@@ -3558,7 +3706,7 @@ fn extract_diff_entities_aligned(
                 if let Some(ins) = cad_kernel::as_insert(other) {
                     let bname = decode_ctx.decode_text(&ins.block_name, "");
                     let (att_s, _) =
-                        hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, &q);
+                        hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, q_att);
                     if att_s.is_empty() {
                         bname
                     } else {
@@ -3750,7 +3898,7 @@ fn extract_diff_entities_aligned(
                         .map(|c| c.digest)
                         .unwrap_or(0);
                     let (_att_s, att_h) =
-                        hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, q);
+                        hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, q_att);
                     let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
                     let eff_name = decode_ctx.decode_text(&eff_block, "");
                     let rot_deg = (eff_rot + align_rot).to_degrees().rem_euclid(360.0);
@@ -4030,8 +4178,13 @@ pub fn diff_impl_opts_with_theme(
     let xref_b = crate::fidelity_ext::collect_xref_status_rs(&doc_b, pb_path);
     crate::append_doc_degraded_reasons(&mut diff_degraded_reasons, &probe_a, &xref_a);
     crate::append_doc_degraded_reasons(&mut diff_degraded_reasons, &probe_b, &xref_b);
+    let measure_b =
+        crate::resolve_measure_layout_with_reason(&doc_b, layout_arg, &build_layer_states(&doc_b))?;
+    let measure_a =
+        crate::resolve_measure_layout_with_reason(&doc_a, layout_arg, &build_layer_states(&doc_a))?;
+    let layouts = pick_diff_layouts(&doc_a, &doc_b, measure_a, measure_b);
     // Lightweight scale probe on doc_b (avoids extracting & hashing doc_b twice!)
-    let scale_b_probe = probe_diff_scale_ctx(&doc_b, layout_arg)?;
+    let scale_b_probe = probe_diff_scale_ctx(&doc_b, &layouts.b)?;
     let q_bin = (scale_b_probe.sheet_diag * 1e-6).max(scale_b_probe.coincident_tol());
     let q_step = {
         let inv = 1.0 / q_bin;
@@ -4042,9 +4195,9 @@ pub fn diff_impl_opts_with_theme(
         }
     };
     let (layout_name, mut ents_a, _scale_a, mut unresolved_a) =
-        extract_diff_entities_aligned(&doc_a, Some(pa_path), layout_arg, auto_rotate, None, q_step)?;
+        extract_diff_entities_aligned(&doc_a, Some(pa_path), &layouts.a, auto_rotate, None, q_step)?;
     let (_layout_b, ents_b, scale_b, unresolved_b) =
-        extract_diff_entities_aligned(&doc_b, Some(pb_path), layout_arg, auto_rotate, None, q_step)?;
+        extract_diff_entities_aligned(&doc_b, Some(pb_path), &layouts.b, auto_rotate, None, q_step)?;
     let tol = tol_opt
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or_else(|| scale_b.default_diff_tol());
@@ -4063,7 +4216,7 @@ pub fn diff_impl_opts_with_theme(
             let (_la, aligned_a, _, unresolved) = extract_diff_entities_aligned(
                 &doc_a,
                 Some(pa_path),
-                layout_arg,
+                &layouts.a,
                 auto_rotate,
                 Some(sim),
                 q_step,
@@ -4464,7 +4617,7 @@ pub fn diff_impl_opts_with_theme(
         export_diff_redline_pdf(
             path_b,
             pdf_p,
-            layout_arg,
+            &layouts.b,
             auto_rotate,
             theme,
             &revclouds,
@@ -4478,7 +4631,7 @@ pub fn diff_impl_opts_with_theme(
         render_file_with_revclouds(
             path_b,
             jpg_p,
-            layout_arg,
+            &layouts.b,
             auto_rotate,
             theme,
             None,
@@ -4518,6 +4671,9 @@ pub fn diff_impl_opts_with_theme(
         file_a: path_a.to_string(),
         file_b: path_b.to_string(),
         layout: layout_name,
+        layout_selection_reason: layouts.reason,
+        active_layout_per_tilemode: layouts.active_layout_per_tilemode,
+        target_layout: layouts.b,
         total_a: total_a + unresolved_a,
         total_b: total_b + unresolved_b,
         unresolved_a,
@@ -4544,6 +4700,42 @@ pub fn diff_impl_opts_with_theme(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn att_offset_quantizer_maps_offsets_like_apply_r_without_translation() {
+        let q_step = 1000.0;
+        let rad = (-30f64).to_radians();
+        let (cos_a, sin_a) = (rad.cos(), rad.sin());
+        // Turns 90° and doubles, with a translation that must never reach an offset.
+        let sim = Similarity2D::from_ab_t(0.0, 2.0, 8500.0, -1234.5).unwrap();
+        // The point map `extract_diff_entities_aligned` builds as `apply_r`: UCS, then alignment.
+        let apply_r = |x: f64, y: f64| {
+            let (rx, ry) = rot_xy(x, y, cos_a, sin_a);
+            sim.apply_pt(rx, ry)
+        };
+        let q_att = att_offset_quantizer(Some((cos_a, sin_a)), Some(sim), q_step);
+        let (dx, dy) = (10.0, 20.0);
+        for (ox, oy) in [(100.0, 100.0), (12_345_678.9, -987_654.3)] {
+            let (px, py) = (ox + dx, oy + dy);
+            let (ax, ay) = sim.apply_pt(px, py);
+            let (bx, by) = sim.apply_pt(ox, oy);
+            let (vx, vy) = sim.apply_vec(dx, dy);
+            let near = (ax - bx - vx).abs() < 1e-6 && (ay - by - vy).abs() < 1e-6;
+            assert!(near, "apply_pt(p) - apply_pt(o) != apply_vec(p - o) at {ox},{oy}");
+            let (fp, fo) = (apply_r(px, py), apply_r(ox, oy));
+            assert_eq!(
+                q_att(dx, dy),
+                (quantize(fp.0 - fo.0, q_step), quantize(fp.1 - fo.1, q_step)),
+                "offset from {ox},{oy}"
+            );
+        }
+        assert_eq!(q_att(dx, dy), (-24_641, 37_321));
+        // The translation stays out: mapping the offset as a point would move it by (tx, ty).
+        let (tx, ty) = apply_r(dx, dy);
+        assert_ne!(q_att(dx, dy), (quantize(tx, q_step), quantize(ty, q_step)));
+        // Without UCS or alignment the offset is only quantised.
+        assert_eq!(att_offset_quantizer(None, None, q_step)(dx, dy), (10_000, 20_000));
+    }
 
     #[test]
     fn canonical_order_matches_exhaustive_rotations() {
@@ -5856,5 +6048,95 @@ mod tests {
         // Real measurable dimensions alongside parenthesized detail/grid callouts
         assert!(!is_descriptive_or_range_dim("3600 (B/2)"));
         assert!(!is_descriptive_or_range_dim("2400 (A/3)"));
+    }
+
+    /// A drawing saved on its sheet tab (`$TILEMODE=0`): a sheet border on Layout1 plus,
+    /// when given, one model LINE on `model_layer`, and the border on `border_layer`.
+    fn tilemode0_sheet_doc(model_layer: Option<&str>, border_layer: &str) -> acadrust::CadDocument {
+        use acadrust::entities::{Line, LwPolyline};
+        use acadrust::types::Vector2;
+        let mut doc = acadrust::CadDocument::new();
+        doc.header.show_model_space = false;
+        if let Some(layer) = model_layer {
+            let mut line = Line::from_coords(0.0, 0.0, 0.0, 40.0, 0.0, 0.0);
+            line.common.layer = layer.to_string();
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        }
+        let mut border = LwPolyline::from_points(vec![
+            Vector2::new(0.0, 0.0),
+            Vector2::new(841.0, 0.0),
+            Vector2::new(841.0, 594.0),
+            Vector2::new(0.0, 594.0),
+        ]);
+        border.close();
+        border.common.layer = border_layer.to_string();
+        doc.add_entity_to_layout(EntityType::LwPolyline(border), "Layout1").unwrap();
+        doc
+    }
+
+    fn diff_tilemode0_pair(
+        a: &acadrust::CadDocument,
+        b: &acadrust::CadDocument,
+        layout: &str,
+    ) -> DiffOutcome {
+        let dir = tempfile::tempdir().unwrap();
+        let (pa, pb) = (dir.path().join("a.dxf"), dir.path().join("b.dxf"));
+        acadrust::DxfWriter::new(a).write_to_file(&pa).unwrap();
+        acadrust::DxfWriter::new(b).write_to_file(&pb).unwrap();
+        diff_impl_opts(pa.to_str().unwrap(), pb.to_str().unwrap(), layout, false, None, None, None, false)
+            .unwrap()
+    }
+
+    #[test]
+    fn diff_auto_compares_model_space_of_a_drawing_saved_on_its_sheet() {
+        let a = tilemode0_sheet_doc(Some("Deck"), "FRAME");
+        let b = tilemode0_sheet_doc(Some("Stairs"), "FRAME");
+        let out = diff_tilemode0_pair(&a, &b, "auto");
+        assert_eq!(out.layout_selection_reason, "measure_defaults_to_model_space");
+        assert!(crate::is_model_layout(&b, &out.target_layout), "{}", out.target_layout);
+        assert_eq!(out.active_layout_per_tilemode.as_deref(), Some("Layout1"));
+        assert_eq!((out.modified, out.total_changes), (1, 1), "{:?}", out.changes.iter().map(|c| &c.detail).collect::<Vec<_>>());
+        assert_eq!(out.changes[0].detail, "layer: 'Deck' -> 'Stairs'");
+
+        // An explicit sheet is still honoured: its only entity, the border, did not change.
+        let sheet = diff_tilemode0_pair(&a, &b, "Layout1");
+        assert_eq!(sheet.layout_selection_reason, "explicit_arg");
+        assert_eq!(sheet.target_layout, "Layout1");
+        assert!(sheet.total_a >= 1, "the border is compared");
+        assert_eq!(sheet.total_changes, 0);
+    }
+
+    #[test]
+    fn diff_auto_keeps_both_revisions_in_model_when_one_model_is_empty() {
+        let drawn = tilemode0_sheet_doc(Some("Deck"), "FRAME");
+        let erased = tilemode0_sheet_doc(None, "FRAME");
+        let removed = diff_tilemode0_pair(&drawn, &erased, "auto");
+        assert_eq!(removed.layout_selection_reason, "measure_defaults_to_model_space");
+        assert_eq!((removed.removed, removed.added, removed.total_changes), (1, 0, 1));
+        let added = diff_tilemode0_pair(&erased, &drawn, "auto");
+        assert_eq!((added.removed, added.added, added.total_changes), (0, 1, 1));
+        assert!(crate::is_model_layout(&erased, &added.layout), "{}", added.layout);
+    }
+
+    #[test]
+    fn diff_auto_falls_back_to_the_sheet_when_both_models_are_empty() {
+        let a = tilemode0_sheet_doc(None, "FRAME");
+        let b = tilemode0_sheet_doc(None, "TITLE");
+        let out = diff_tilemode0_pair(&a, &b, "auto");
+        assert_eq!(out.layout_selection_reason, "measure_fallback_empty_model");
+        assert_eq!(out.target_layout, "Layout1");
+        assert_eq!((out.modified, out.total_changes), (1, 1));
+    }
+
+    #[test]
+    fn diff_auto_on_a_model_tab_drawing_is_unchanged_by_scheme_a() {
+        let mut a = tilemode0_sheet_doc(Some("Deck"), "FRAME");
+        let mut b = tilemode0_sheet_doc(Some("Stairs"), "FRAME");
+        a.header.show_model_space = true;
+        b.header.show_model_space = true;
+        let out = diff_tilemode0_pair(&a, &b, "auto");
+        assert_eq!(out.layout_selection_reason, "measure_defaults_to_model_space");
+        assert_eq!(out.active_layout_per_tilemode.as_deref(), Some(out.layout.as_str()));
+        assert_eq!(out.modified, 1);
     }
 }

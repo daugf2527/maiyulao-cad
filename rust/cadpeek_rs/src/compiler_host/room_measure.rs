@@ -96,6 +96,7 @@ pub(super) fn measure(
             unit_name: None,
             region_bbox: bbox,
             skip_block_enrichments: true,
+            insert_handles: None,
             unit_from_context,
             source_file: file.as_deref(),
             pack: &pack,
