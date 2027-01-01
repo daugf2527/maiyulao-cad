@@ -1192,6 +1192,10 @@ pub struct MeasureRoomsBody {
     pub truncated: bool,
     pub rooms_count: usize,
     pub rooms_total_area_m2: Option<f64>,
+    /// Metres per CAD unit the room takeoff calibrated from drawing evidence (`None` when inferred
+    /// or overridden by `--unit`).
+    #[serde(skip)]
+    pub calibrated_m_per_unit: Option<f64>,
     pub rooms_meta: Value,
     pub rooms: Vec<Value>,
     /// `--limit` page of the window-selected door openings, paged independently of
@@ -1227,6 +1231,10 @@ pub struct MeasureSymbolsBody {
     pub total_field_instances: usize,
     pub total_legend_excluded: usize,
     pub symbols: Vec<crate::symbol_takeoff::ExplodedSymbolGroup>,
+    /// Metres per CAD unit the symbol takeoff calibrated from drawing evidence (`None` when
+    /// inferred or overridden by `--unit`).
+    #[serde(skip)]
+    pub calibrated_m_per_unit: Option<f64>,
     pub degraded: bool,
     pub degraded_reasons: Vec<String>,
     pub degraded_hints: Vec<Value>,

@@ -926,6 +926,9 @@ pub struct MeasureFinalizeOpts<'a> {
     pub file: &'a str,
     pub active_layout: Option<&'a str>,
     pub unit_name: Option<&'a str>,
+    /// Metres per CAD unit this measure calibrated from *drawing evidence*; a `$INSUNITS = 0`
+    /// drawing with one is not asked for its base unit. Never a `--unit`/`--scale` override.
+    pub calibrated_m_per_unit: Option<f64>,
     pub region_bbox: Option<[f64; 4]>,
     pub skip_block_enrichments: bool,
     /// Host INSERT placements the response counted (see
@@ -992,6 +995,7 @@ pub fn finalize_measure_enrichments(
         Some(Path::new(opts.file)),
         opts.active_layout,
         opts.unit_name,
+        opts.calibrated_m_per_unit,
     );
     let envelope = elicitation_eval::finalize_context_and_envelope(
         Some(VerbKind::Measure),
@@ -1545,6 +1549,7 @@ fn pyo3_stats_in_request(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), Ca
         file: opts.path,
         active_layout: Some(&res.active_layout),
         unit_name: Some(&res.units.name),
+        calibrated_m_per_unit: res.calibrated_m_per_unit(),
         region_bbox: opts.region_bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
         skip_block_enrichments: false,
         insert_handles: Some(&inserts),
@@ -2754,6 +2759,11 @@ impl<'a> QueryFlagSpec<'a> {
                 "counts cannot combine with text, source, like_bbox or offset",
             ));
         }
+        if self.has_like_bbox && (self.has_spatial_filter || self.has_type_filter) {
+            return Err(CadError::invalid_args(
+                "`like_bbox` cannot be combined with `bbox`, `norm`, or `type`",
+            ));
+        }
         if self.has_like_bbox && (self.has_text || self.has_instances || self.has_block) {
             return Err(CadError::invalid_args(
                 "`like_bbox` cannot be combined with `text`, `instances`, or `block`",
@@ -3045,6 +3055,10 @@ fn execute_measure_symbols_at(
         total_field_instances: rep.total_field_instances,
         total_legend_excluded: rep.total_legend_excluded,
         symbols: rep.symbols,
+        calibrated_m_per_unit: crate::measure_search::drawing_calibrated_m_per_unit(
+            (!rep.unit_inferred).then_some(rep.unit_to_mm / 1000.0),
+            &rep.scale_source,
+        ),
         degraded,
         degraded_reasons,
         degraded_hints,
@@ -3348,6 +3362,9 @@ pub struct MultiLayoutMeasureAggregator {
     pub context_conflict: bool,
     /// Every measured layout converted with the saved project unit.
     pub layouts_used_context: bool,
+    /// Metres per CAD unit each measured layout resolved from drawing evidence
+    /// ([`crate::measure_search::drawing_calibrated_m_per_unit`]); PaperSpace layouts report none.
+    pub calibrated_scales: Vec<f64>,
 }
 
 impl MeasureFinalizeOpts<'_> {
@@ -3435,6 +3452,10 @@ impl MultiLayoutMeasureAggregator {
             decision.report(&mut res.degraded, &mut res.degraded_reasons);
             apply_measure_context_verified_to_loops(&mut res, req.unit_from_context);
             self.push_space(res.paper.is_none(), res.total_net_area, None);
+            self.push_calibration(crate::measure_search::drawing_calibrated_m_per_unit(
+                res.meters_per_scaled_unit,
+                &res.scale_source,
+            ));
             LayoutMeasurement::Loops(res)
         } else {
             let mut res = stats_impl_with_all_opts(
@@ -3444,6 +3465,7 @@ impl MultiLayoutMeasureAggregator {
             decision.report(&mut res.degraded, &mut res.degraded_reasons);
             apply_measure_context_verified_to_stats(&mut res, req.unit_from_context);
             self.push_space(res.paper.is_none(), res.total_net_area, Some(res.total_linear_length));
+            self.push_calibration(res.calibrated_m_per_unit());
             LayoutMeasurement::Stats(res)
         };
         Ok(TypedAgentEnvelope::hints_only(result, crate::response_envelope::EmptyExtra))
@@ -3458,7 +3480,21 @@ impl MultiLayoutMeasureAggregator {
             linear_length_acc: 0.0,
             context_conflict: false,
             layouts_used_context: true,
+            calibrated_scales: Vec::new(),
         }
+    }
+
+    fn push_calibration(&mut self, m_per_unit: Option<f64>) {
+        self.calibrated_scales.extend(m_per_unit);
+    }
+
+    /// The one scale every calibrated layout agrees on, for the drawing-wide `base_unit`
+    /// question of `--layout all`. Layouts that disagree leave the base unit open (None), as
+    /// does a set with no calibrated layout at all.
+    pub fn calibrated_m_per_unit(&self) -> Option<f64> {
+        let (&first, rest) = self.calibrated_scales.split_first()?;
+        let key = crate::round_sig12(first);
+        rest.iter().all(|&m| crate::round_sig12(m) == key).then_some(first)
     }
 
     /// Compatibility entry point for callers with canonical space labels only.
@@ -3549,6 +3585,36 @@ impl MultiLayoutMeasureAggregator {
 mod tests {
     use super::*;
     use crate::error_classify::CadErrorCode;
+
+    #[test]
+    fn layout_all_feeds_base_unit_only_the_scale_every_calibrated_layout_agrees_on() {
+        let calibrated = |scales: &[Option<f64>]| {
+            let mut agg = MultiLayoutMeasureAggregator::new(false);
+            for &m in scales {
+                agg.push_calibration(m);
+            }
+            agg.calibrated_m_per_unit()
+        };
+        assert_eq!(calibrated(&[]), None);
+        // PaperSpace layouts resolve no scale and do not veto the ModelSpace calibration.
+        assert_eq!(calibrated(&[Some(0.01), None, None]), Some(0.01));
+        assert_eq!(calibrated(&[None, Some(0.01), Some(0.01)]), Some(0.01));
+        // Same scale up to 12 significant digits still agrees; a real difference leaves it open.
+        assert_eq!(calibrated(&[Some(0.01), Some(0.010_000_000_000_001)]), Some(0.01));
+        assert_eq!(calibrated(&[Some(0.01), Some(0.001)]), None);
+        assert_eq!(calibrated(&[None, None]), None);
+    }
+
+    #[test]
+    fn only_drawing_evidence_calibrates_the_base_unit() {
+        use crate::measure_search::drawing_calibrated_m_per_unit as cal;
+        assert_eq!(cal(Some(0.01), "dimlfac×area_label_corroborated"), Some(0.01));
+        assert_eq!(cal(Some(0.001), "insunits"), Some(0.001));
+        assert_eq!(cal(Some(0.001), "explicit_override"), None);
+        for bad in [None, Some(0.0), Some(-0.0), Some(-1e-12), Some(f64::NAN), Some(f64::INFINITY)] {
+            assert_eq!(cal(bad, "dimlfac×area_label_corroborated"), None, "{bad:?}");
+        }
+    }
 
     fn sample_inspect_req<'a>() -> InspectRequest<'a> {
         InspectRequest {

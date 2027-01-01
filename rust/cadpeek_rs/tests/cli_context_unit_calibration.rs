@@ -9,6 +9,7 @@ use std::process::Command;
 const CONFLICT: &str = "unit_context_conflicts_with_calibration";
 /// Covers the room, its dimensions and its area label in the calibrated fixture.
 const REGION: &str = "--bbox=-50,-50,650,450";
+const REGION_REVERSED: &str = "--bbox=100000,100000,-100000,-100000";
 
 fn measure(path: &Path, args: &[&str]) -> Value {
     let mut full = vec!["--json"];
@@ -559,4 +560,23 @@ fn text_output_warns_for_regions_and_all_layouts() {
         let err = stderr(&path, mode);
         assert!(!err.contains(CONFLICT), "{mode:?}: {err}");
     }
+}
+
+#[test]
+fn reversed_region_decides_on_the_measured_region() {
+    let tmp = project();
+    let path = calibrated(tmp.path());
+    for mode in [&[REGION_REVERSED][..], &[REGION_REVERSED, "--loops"]] {
+        let out = measure(&path, mode);
+        assert_eq!(out["total_net_area_m2"], 24.0, "{mode:?}");
+        assert_eq!(out["meters_per_scaled_unit"], 0.01, "{mode:?}");
+        assert_eq!(out["area_m2_confidence"], "conflicted", "{mode:?}");
+        assert_ne!(out["units_source"], "context_verified", "{mode:?}");
+        assert!(has_conflict(&out) && has_conflict_hint(&out), "{mode:?}");
+        let args = [&["--context", r#"{"base_unit":"cm"}"#][..], mode].concat();
+        let matched = measure(&path, &args);
+        assert_eq!(matched["units_source"], "context_verified", "{mode:?}");
+        assert!(!has_conflict(&matched), "{mode:?}");
+    }
+    assert!(stderr(&path, &[REGION_REVERSED]).contains(&format!("warning: {CONFLICT}")));
 }

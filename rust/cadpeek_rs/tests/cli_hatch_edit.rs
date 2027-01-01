@@ -840,6 +840,57 @@ fn an_operation_that_needs_a_detach_does_not_detach_a_restyled_hatch() {
 }
 
 #[test]
+fn an_operation_that_needs_a_detach_does_not_detach_a_hatch_whose_outline_keeps_its_shape() {
+    for ext in FORMATS {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, found) = ringed(dir.path(), ext, 2);
+        let [[a, outline, _], [b, ..]] = found[..] else {
+            panic!("two hatches")
+        };
+        let alone = json!({"op": "move", "handle_hex": hex(b), "etype": "HATCH", "delta": [5, 0]});
+        for (name, fields) in [
+            ("width", json!({"constant_width": 2})),
+            ("generation", json!({"plinegen": true})),
+            (
+                "one_width",
+                json!({"vertex_edits": [{"index": 0, "width": [2, 1]}]}),
+            ),
+        ] {
+            let mut op = json!({"op": "set", "handle_hex": hex(outline)});
+            op.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let (out, result) = run(&src, name, json!([op, alone]));
+            let report = ok(result)["degraded_reasons"].to_string();
+            assert!(
+                report.contains("association_detached_fallback(1)"),
+                "{ext} {name}: {report}"
+            );
+            let doc = read(&out);
+            assert!(
+                hatch_at(&doc, a).is_associative,
+                "{ext} {name}: detached too"
+            );
+            assert!(!hatch_at(&doc, b).is_associative, "{ext} {name}");
+        }
+    }
+}
+
+#[test]
+fn one_set_takes_hatch_fields_or_polyline_fields_not_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, found) = ringed(dir.path(), "dwg", 1);
+    let [[hatch, outline, _]] = found[..] else {
+        panic!("one hatch")
+    };
+    for target in [hatch, outline] {
+        let op = json!([{"op": "set", "handle_hex": hex(target),
+            "pattern": "ANSI37", "constant_width": 2}]);
+        refused(&src, op, "not both");
+    }
+}
+
+#[test]
 fn a_linked_hatch_added_in_the_batch_takes_no_new_boundary() {
     let dir = tempfile::tempdir().unwrap();
     let outline =

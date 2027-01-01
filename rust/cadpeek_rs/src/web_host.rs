@@ -98,6 +98,7 @@ pub struct NativeWebBackend {
     sheet_cache: Mutex<VecDeque<CachedSheetEntry>>,
     sheet_locks: cad_scene_ir::cache_version::KeyLocks,
     active_doc: Mutex<Option<PinnedWebDoc>>,
+    allow_external_xrefs: bool,
 }
 
 fn evict_idle_web_backends() {
@@ -126,12 +127,18 @@ fn evict_idle_web_backends() {
 }
 
 impl NativeWebBackend {
-    fn new() -> Self {
+    fn new(allow_external_xrefs: bool) -> Self {
         Self {
             sheet_cache: Mutex::new(VecDeque::with_capacity(MAX_WEB_SHEET_CACHE)),
             sheet_locks: cad_scene_ir::cache_version::KeyLocks::new(),
             active_doc: Mutex::new(None),
+            allow_external_xrefs,
         }
+    }
+
+    fn with_xref_scope<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _xrefs = crate::fidelity_ext::enter_allow_external_xrefs(self.allow_external_xrefs);
+        f()
     }
 
     fn evict_doc(&self, doc_path: &Path) {
@@ -151,7 +158,11 @@ impl NativeWebBackend {
     }
 
     pub fn new_shared() -> Arc<Self> {
-        let backend = Arc::new(Self::new());
+        Self::with_allow_external_xrefs(false)
+    }
+
+    pub fn with_allow_external_xrefs(allow_external_xrefs: bool) -> Arc<Self> {
+        let backend = Arc::new(Self::new(allow_external_xrefs));
         let reg = WEB_BACKENDS.get_or_init(|| {
             cad_runtime::memory_budget::register_cache_eviction_hook(evict_idle_web_backends);
             Mutex::new(Vec::new())
@@ -345,7 +356,7 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
             json!({
                 "name": l.name,
                 "entities": l.entities,
-                "texts": l.annotations,
+                "texts": l.direct_texts,
                 "direct_native_tables": l.direct_native_tables,
                 "drawing_title": Value::Null,
                 "hint": format!("Switch sheet to \"{}\"", l.name),
@@ -648,6 +659,7 @@ fn measure_in_request(
             file,
             active_layout: Some("all"),
             unit_name: None,
+            calibrated_m_per_unit: None,
             region_bbox: None,
             skip_block_enrichments: true,
             insert_handles: None,
@@ -990,27 +1002,31 @@ impl WebCadBackend for NativeWebBackend {
         full_info: bool,
     ) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || {
-            if !full_info && !layout.eq_ignore_ascii_case("all") {
-                inspect_web_fast(self, doc_path, layout)
-            } else {
-                inspect_in_request(doc_path, layout)
-            }
+        self.with_xref_scope(|| {
+            with_request_layout_snapshot(file, layout, || {
+                if !full_info && !layout.eq_ignore_ascii_case("all") {
+                    inspect_web_fast(self, doc_path, layout)
+                } else {
+                    inspect_in_request(doc_path, layout)
+                }
+            })
         })
     }
 
     fn layers(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || {
-            let (resolved, _) = self.resolve_layout_version(doc_path, layout)?;
-            layers_in_request(doc_path, &resolved)
+        self.with_xref_scope(|| {
+            with_request_layout_snapshot(file, layout, || {
+                let (resolved, _) = self.resolve_layout_version(doc_path, layout)?;
+                layers_in_request(doc_path, &resolved)
+            })
         })
     }
 
     fn layer_table(&self, doc_path: &Path, _layout: &str) -> Result<Value, CadError> {
         ensure_not_cancelled()?;
         let file = path_str(doc_path)?;
-        let cached = doc_loader::load_cad_doc_cached_typed(file)?;
+        let cached = self.with_xref_scope(|| doc_loader::load_cad_doc_cached_typed(file))?;
         serde_json::to_value(extract_web_layer_table(&cached))
             .map_err(|e| CadError::runtime(format!("Failed serializing layer table: {e}")))
     }
@@ -1027,7 +1043,8 @@ impl WebCadBackend for NativeWebBackend {
     ) -> Result<Value, CadError> {
         ensure_not_cancelled()?;
         let file = path_str(doc_path)?;
-        let (cached, _, _) = doc_loader::load_versioned_doc_for_layout(file, layout, None)?;
+        let (cached, _, _) =
+            self.with_xref_scope(|| doc_loader::load_versioned_doc_for_layout(file, layout, None))?;
         serde_json::to_value(extract_web_sheet_properties_filtered(&cached, layout, handles)?)
             .map_err(|e| CadError::runtime(format!("Failed serializing properties: {e}")))
     }
@@ -1043,15 +1060,19 @@ impl WebCadBackend for NativeWebBackend {
         fast: bool,
     ) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || {
-            measure_in_request(doc_path, layout, WebMeasureMode::Stats { fast })
+        self.with_xref_scope(|| {
+            with_request_layout_snapshot(file, layout, || {
+                measure_in_request(doc_path, layout, WebMeasureMode::Stats { fast })
+            })
         })
     }
 
     fn rooms(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || {
-            measure_in_request(doc_path, layout, WebMeasureMode::Rooms)
+        self.with_xref_scope(|| {
+            with_request_layout_snapshot(file, layout, || {
+                measure_in_request(doc_path, layout, WebMeasureMode::Rooms)
+            })
         })
     }
 
@@ -1066,13 +1087,17 @@ impl WebCadBackend for NativeWebBackend {
 
     fn audit_with_spec(&self, doc_path: &Path, layout: &str, spec: bool) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || audit_in_request(doc_path, layout, spec))
+        self.with_xref_scope(|| {
+            with_request_layout_snapshot(file, layout, || audit_in_request(doc_path, layout, spec))
+        })
     }
 
     fn instances(&self, doc_path: &Path, layout: &str, block: &str) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || {
-            measure_in_request(doc_path, layout, WebMeasureMode::Instances(block))
+        self.with_xref_scope(|| {
+            with_request_layout_snapshot(file, layout, || {
+                measure_in_request(doc_path, layout, WebMeasureMode::Instances(block))
+            })
         })
     }
 
@@ -1088,7 +1113,9 @@ impl WebCadBackend for NativeWebBackend {
 
     fn search(&self, doc_path: &Path, layout: &str, text: &str) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || search_in_request(doc_path, layout, text))
+        self.with_xref_scope(|| {
+            with_request_layout_snapshot(file, layout, || search_in_request(doc_path, layout, text))
+        })
     }
 
     fn pick_at(
@@ -1106,7 +1133,7 @@ impl WebCadBackend for NativeWebBackend {
         doc_path: &Path,
         query: cad_web::WebPickQuery<'_>,
     ) -> Result<Value, CadError> {
-        let index = self.sheet_index(doc_path, query.layout)?;
+        let index = self.with_xref_scope(|| self.sheet_index(doc_path, query.layout))?;
         let res = index.query_at_with_mode(query.bbox, query.limit, query.inside_only)?;
         serde_json::to_value(res)
             .map_err(|e| CadError::runtime(format!("Failed serializing picked entities: {e}")))
@@ -1118,25 +1145,25 @@ impl WebCadBackend for NativeWebBackend {
         layout: &str,
         handles: &[String],
     ) -> Result<Value, CadError> {
-        let index = self.sheet_index(doc_path, layout)?;
+        let index = self.with_xref_scope(|| self.sheet_index(doc_path, layout))?;
         let res = index.query_handles(handles)?;
         serde_json::to_value(res)
             .map_err(|e| CadError::runtime(format!("Failed serializing handle entities: {e}")))
     }
 
     fn pick_binary(&self, doc_path: &Path, layout: &str) -> Result<Option<cad_web::SharedBytes>, CadError> {
-        let index = self.sheet_index(doc_path, layout)?;
+        let index = self.with_xref_scope(|| self.sheet_index(doc_path, layout))?;
         Ok(Some(index.pick_binary_shared()?))
     }
 
     fn snap_json(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
-        let index = self.sheet_index(doc_path, layout)?;
+        let index = self.with_xref_scope(|| self.sheet_index(doc_path, layout))?;
         serde_json::to_value(index.to_snap_json()?)
             .map_err(|e| CadError::runtime(format!("Failed serializing snap geometry: {e}")))
     }
 
     fn snap_binary(&self, doc_path: &Path, layout: &str) -> Result<cad_web::SharedBytes, CadError> {
-        let index = self.sheet_index(doc_path, layout)?;
+        let index = self.with_xref_scope(|| self.sheet_index(doc_path, layout))?;
         Ok(index.snap_binary_shared())
     }
 
@@ -1148,17 +1175,19 @@ impl WebCadBackend for NativeWebBackend {
     ) -> Result<WebDrawingSvg, CadError> {
         ensure_not_cancelled()?;
         let file = path_str(doc_path)?;
-        match export_svg_to_vec(&SvgExportMemOpts {
-            path: file,
-            layout,
-            auto_rotate: PAGE_AUTO_ROTATE,
-            theme,
-            bbox_override: None,
-            max_px: DEFAULT_SVG_MAX_PX,
-            ctb_path: None,
-            layers: None,
-            font_path: None,
-            shx_dir: None,
+        match self.with_xref_scope(|| {
+            export_svg_to_vec(&SvgExportMemOpts {
+                path: file,
+                layout,
+                auto_rotate: PAGE_AUTO_ROTATE,
+                theme,
+                bbox_override: None,
+                max_px: DEFAULT_SVG_MAX_PX,
+                ctb_path: None,
+                layers: None,
+                font_path: None,
+                shx_dir: None,
+            })
         }) {
             Ok((outcome, svg_bytes)) => Ok(WebDrawingSvg {
                 layout: outcome.layout,
@@ -1183,17 +1212,19 @@ impl WebCadBackend for NativeWebBackend {
     ) -> Result<Option<WebDrawingSvg>, CadError> {
         ensure_not_cancelled()?;
         let file = path_str(doc_path)?;
-        match crate::draw_binary::export_draw_binary_to_vec(&SvgExportMemOpts {
-            path: file,
-            layout,
-            auto_rotate: PAGE_AUTO_ROTATE,
-            theme,
-            bbox_override: None,
-            max_px: DEFAULT_SVG_MAX_PX,
-            ctb_path: None,
-            layers: None,
-            font_path: None,
-            shx_dir: None,
+        match self.with_xref_scope(|| {
+            crate::draw_binary::export_draw_binary_to_vec(&SvgExportMemOpts {
+                path: file,
+                layout,
+                auto_rotate: PAGE_AUTO_ROTATE,
+                theme,
+                bbox_override: None,
+                max_px: DEFAULT_SVG_MAX_PX,
+                ctb_path: None,
+                layers: None,
+                font_path: None,
+                shx_dir: None,
+            })
         }) {
             Ok(Some((outcome, bytes))) => Ok(Some(WebDrawingSvg {
                 layout: outcome.layout,
@@ -1218,26 +1249,30 @@ impl WebCadBackend for NativeWebBackend {
         ensure_not_cancelled()?;
         let before_str = path_str(before)?;
         let after_str = path_str(after)?;
-        let (_res, val) = command_dispatch::execute_diff(DiffRequest {
-            file_a: before_str,
-            file_b: after_str,
-            layout,
-            auto_rotate: PAGE_AUTO_ROTATE,
-            tol: None,
-            auto_align: false,
-            with_axes: false,
-            out: None,
-            pdf: None,
-            jpg: None,
-            theme: "color",
-            ctx: ContextOpts::default(),
+        let (_res, val) = self.with_xref_scope(|| {
+            command_dispatch::execute_diff(DiffRequest {
+                file_a: before_str,
+                file_b: after_str,
+                layout,
+                auto_rotate: PAGE_AUTO_ROTATE,
+                tol: None,
+                auto_align: false,
+                with_axes: false,
+                out: None,
+                pdf: None,
+                jpg: None,
+                theme: "color",
+                ctx: ContextOpts::default(),
+            })
         })?;
         Ok(val)
     }
 
     fn export(&self, doc_path: &Path, req: &WebExportRequest) -> Result<WebBinaryFile, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, &req.layout, || export_binary_file(doc_path, req))
+        self.with_xref_scope(|| {
+            with_request_layout_snapshot(file, &req.layout, || export_binary_file(doc_path, req))
+        })
     }
 
     fn export_redline_pdf(
@@ -1255,20 +1290,22 @@ impl WebCadBackend for NativeWebBackend {
             .map_err(|e| CadError::runtime(format!("Failed creating redline tempdir: {e}")))?;
         let pdf_path = tmp_dir.path().join("redline.pdf");
         let pdf_str = path_str(&pdf_path)?;
-        with_request_layout_snapshot(after_str, layout, || -> Result<(), CadError> {
-            topology::diff_impl_opts_with_theme(
-                before_str,
-                after_str,
-                layout,
-                true,
-                None,
-                Some(pdf_str),
-                None,
-                false,
-                "color",
-            )
-            .map_err(CadError::from)?;
-            Ok(())
+        self.with_xref_scope(|| {
+            with_request_layout_snapshot(after_str, layout, || -> Result<(), CadError> {
+                topology::diff_impl_opts_with_theme(
+                    before_str,
+                    after_str,
+                    layout,
+                    true,
+                    None,
+                    Some(pdf_str),
+                    None,
+                    false,
+                    "color",
+                )
+                .map_err(CadError::from)?;
+                Ok(())
+            })
         })?;
         let data = fs::read(&pdf_path)
             .map_err(|e| CadError::io(format!("Failed reading redline PDF: {e}"), &e))?;
@@ -1381,6 +1418,7 @@ pub struct WebCliOptions {
     pub samples_dir: Option<String>,
     pub dev_proxy: bool,
     pub json: bool,
+    pub allow_external_xrefs: bool,
 }
 
 fn resolve_bind_addr(opts: &WebCliOptions, runtime: &RuntimeConfig) -> Result<SocketAddr, CadError> {
@@ -1647,13 +1685,45 @@ fn emit_startup_banner(handle: &WebServerHandle, ui_source: &str, opts: &WebCliO
 /// `SIGTERM`, `SIGHUP` (the launcher terminal window closed) or a Windows console close /
 /// logoff / shutdown, so a desktop launcher that keeps the viewer in a visible terminal leaves
 /// nothing running or on disk once that window is closed.
-pub fn run_web_cli(opts: WebCliOptions) -> Result<(), CadError> {
+///
+/// `prepare` is the process setup the server needs first (the CLI's worker pool); it runs inside
+/// the startup span, so its records and failure belong to that startup.
+pub fn run_web_cli(
+    opts: WebCliOptions,
+    prepare: impl FnOnce() -> Result<(), CadError>,
+) -> Result<(), CadError> {
     STOP_REQUESTED.store(false, Ordering::Release);
     SHUTDOWN_COMPLETE.store(false, Ordering::Release);
     install_stop_signal_handlers();
 
+    // The server outlives its requests, so startup is its own span and closes before serving:
+    // a bad host, a taken port or a failed preload ends it as failed with its error code.
+    let handle = {
+        let _startup = crate::cad_trace::IdentityTrace::begin("web", "startup");
+        let started = prepare().and_then(|()| start_web_server(&opts));
+        if let Err(err) = &started {
+            crate::cad_trace::mark_outcome(false, err.code().as_str());
+        }
+        started?
+    };
+
+    if opts.open && !opts.no_open && !opts.json {
+        open_url_in_browser(&handle.launch_url());
+    }
+
+    let watch_done = handle.shutdown_trigger().map(spawn_signal_watcher);
+    handle.wait();
+    SHUTDOWN_COMPLETE.store(true, Ordering::Release);
+    if let Some(done) = watch_done {
+        done.store(true, Ordering::Release);
+    }
+    Ok(())
+}
+
+/// Bind, preload and announce the server: everything `web` does before it serves.
+fn start_web_server(opts: &WebCliOptions) -> Result<WebServerHandle, CadError> {
     let runtime = RuntimeConfig::from_env();
-    let bind_addr = resolve_bind_addr(&opts, &runtime)?;
+    let bind_addr = resolve_bind_addr(opts, &runtime)?;
     let mut config = WebServerConfig::from_runtime_config(bind_addr, &runtime);
     if let Some(ref ui_dir) = opts.ui_dir {
         config.ui_dir = Some(PathBuf::from(ui_dir));
@@ -1676,21 +1746,10 @@ pub fn run_web_cli(opts: WebCliOptions) -> Result<(), CadError> {
         "none"
     };
 
-    let backend = NativeWebBackend::new_shared();
+    let backend = NativeWebBackend::with_allow_external_xrefs(opts.allow_external_xrefs);
     let handle = start_server(config, backend)?;
-    emit_startup_banner(&handle, ui_source, &opts)?;
-
-    if opts.open && !opts.no_open && !opts.json {
-        open_url_in_browser(&handle.launch_url());
-    }
-
-    let watch_done = handle.shutdown_trigger().map(spawn_signal_watcher);
-    handle.wait();
-    SHUTDOWN_COMPLETE.store(true, Ordering::Release);
-    if let Some(done) = watch_done {
-        done.store(true, Ordering::Release);
-    }
-    Ok(())
+    emit_startup_banner(&handle, ui_source, opts)?;
+    Ok(handle)
 }
 
 #[cfg(test)]
