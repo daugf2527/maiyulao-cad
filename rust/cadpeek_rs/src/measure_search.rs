@@ -115,6 +115,24 @@ pub struct MeasureOnlyOutput {
     pub detail: MeasureOnlyDetail,
 }
 
+impl MeasureOnlyOutput {
+    /// Metres per CAD unit this projection calibrated from *drawing evidence*, if any.
+    ///
+    /// Only `--only lengths` resolves a scale, and only when it came from the drawing — a
+    /// `DIMLFAC` corroborated by a unit note, an area label or a graphic scale bar. A manual
+    /// `--unit`/`--scale` override (`explicit_override`) or an uncalibrated sheet is not the
+    /// drawing's own base unit, so neither answers the `base_unit` question.
+    pub fn calibrated_m_per_unit(&self) -> Option<f64> {
+        let MeasureOnlyDetail::Lengths { meters_per_scaled_unit, scale_source, .. } = &self.detail
+        else {
+            return None;
+        };
+        meters_per_scaled_unit
+            .filter(|m| m.is_finite() && *m > 0.0)
+            .filter(|_| scale_source != "explicit_override")
+    }
+}
+
 pub fn stats_impl(
     path_str: &str,
     layout_arg: &str,

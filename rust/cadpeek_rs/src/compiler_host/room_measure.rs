@@ -91,6 +91,7 @@ pub(super) fn measure(
             file: path,
             active_layout: Some(&body.active_layout),
             unit_name: None,
+            calibrated_m_per_unit: None,
             region_bbox: bbox,
             skip_block_enrichments: true,
             insert_handles: None,

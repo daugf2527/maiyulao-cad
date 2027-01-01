@@ -262,7 +262,21 @@ impl<'a> MeasureRequest<'a> {
             // Block enrichments ride only on the projection that counts blocks; `lengths` and
             // `layer-areas` count none, so they carry no variants or duplicate count either.
             let skip = !crate::measure_search::only_counts_blocks(mode);
-            let (a, b) = finish(&result.active_layout, Some(&result.units.name), skip, false)?;
+            // Only `lengths` resolves a scale from drawing evidence (`DIMLFAC` corroborated by a
+            // unit note, area label or scale bar). Feed it back so a calibrated `$INSUNITS = 0`
+            // drawing is not asked for its base unit (#1320); `blocks`/`layer-areas` resolve none.
+            let inserts = (!skip).then(|| self.insert_handles(&result.active_layout, bbox, false)).transpose()?;
+            let finalize = MeasureFinalizeOpts {
+                calibrated_m_per_unit: result.calibrated_m_per_unit(),
+                ..self.finalize
+            };
+            let (a, b) = finalize.finish(
+                Some(&result.active_layout),
+                Some(&result.units.name),
+                arr,
+                skip,
+                inserts.as_deref(),
+            )?;
             let doc_id = id();
             return output.write(
                 "measure_only result",

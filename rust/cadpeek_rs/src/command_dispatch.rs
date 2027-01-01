@@ -925,6 +925,9 @@ pub struct MeasureFinalizeOpts<'a> {
     pub file: &'a str,
     pub active_layout: Option<&'a str>,
     pub unit_name: Option<&'a str>,
+    /// Metres per CAD unit this measure calibrated from *drawing evidence*; a `$INSUNITS = 0`
+    /// drawing with one is not asked for its base unit. Never a `--unit`/`--scale` override.
+    pub calibrated_m_per_unit: Option<f64>,
     pub region_bbox: Option<[f64; 4]>,
     pub skip_block_enrichments: bool,
     /// Host INSERT placements the response counted (see
@@ -980,6 +983,7 @@ pub fn finalize_measure_enrichments(
         Some(Path::new(opts.file)),
         opts.active_layout,
         opts.unit_name,
+        opts.calibrated_m_per_unit,
     );
     let envelope = elicitation_eval::finalize_context_and_envelope(
         Some(VerbKind::Measure),
@@ -1525,6 +1529,7 @@ fn pyo3_stats_in_request(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), Ca
         file: opts.path,
         active_layout: Some(&res.active_layout),
         unit_name: Some(&res.units.name),
+        calibrated_m_per_unit: None,
         region_bbox: opts.region_bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
         skip_block_enrichments: false,
         insert_handles: Some(&inserts),

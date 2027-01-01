@@ -2978,7 +2978,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             let (eff_unit, eff_scale, unit_from_context) =
                 rule_pack_ctx::resolve_measure_priors(unit.as_deref(), scale, &pack);
             let finalize = MeasureFinalizeOpts {
-                file: &file, active_layout: Some("all"), unit_name: None, region_bbox: None,
+                file: &file, active_layout: Some("all"), unit_name: None, calibrated_m_per_unit: None, region_bbox: None,
                 skip_block_enrichments: false, insert_handles: None, unit_from_context,
                 source_file: source_file.as_deref(), pack: &pack, save_context,
             };
