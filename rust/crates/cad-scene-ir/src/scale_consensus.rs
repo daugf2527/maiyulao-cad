@@ -1417,14 +1417,21 @@ mod tests {
         let (m, _, _, rsn, _) = with_manual_scale(calibrated(), 2.0, mm, None, &vote);
         assert!(m.is_none());
         assert_eq!(rsn.as_deref(), Some("manual_scale_requires_explicit_unit"));
-        // A drawing with no other evidence multiplies its declared header.
+        // An identity factor adds zero unit evidence; a non-identity factor scales
+        // against the declared header without pretending the header is verified.
         let bare = |reason: &str| -> crate::scale_metrics::ScaleResolution {
             (None, None, "uncalibrated".to_string(), Some(reason.to_string()), false)
         };
-        for factor in [1.0, 2.0] {
-            let (m, _, src, rsn, _) = with_manual_scale(bare("no_calibrating_dimensions"), factor, mm, None, &vote);
-            assert_eq!((m, src.as_str(), rsn), (mm, "explicit_override", None));
-        }
+        let (m, _, src, rsn, _) =
+            with_manual_scale(bare("no_calibrating_dimensions"), 1.0, mm, None, &vote);
+        assert_eq!((m, src.as_str(), rsn.as_deref()), (None, "uncalibrated", Some("no_calibrating_dimensions")));
+        let (m, _, src, rsn, _) =
+            with_manual_scale(bare("no_calibrating_dimensions"), 2.0, mm, None, &vote);
+        assert_eq!((m, src.as_str(), rsn), (mm, crate::scale_metrics::SCALE_SOURCE_MANUAL_HEADER_UNVERIFIED, None));
+        assert_eq!(
+            crate::scale_metrics::area_m2_confidence_for_source(Some(10.0), None, &src),
+            "header_declared_unverified"
+        );
         let (m, _, _, rsn, _) = with_manual_scale(bare("no_calibrating_dimensions"), 2.0, None, None, &vote);
         assert!(m.is_none());
         assert_eq!(rsn.as_deref(), Some("unitless_header_requires_explicit_unit"));
