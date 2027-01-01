@@ -646,16 +646,15 @@ pub(super) fn apply_dynamic_params(
     if br.flags.is_external || crate::fidelity_ext::is_xref_block(br) {
         return Err(invalid("external reference blocks do not support dynamic_params"));
     }
-    let def_h = doc
-        .dynamic_block_definition(br.handle)
-        .or_else(|| doc.is_dynamic_block(br.handle).then_some(br.handle))
-        .ok_or_else(|| invalid(format!("block '{blk_name}' is not a dynamic block")))?;
+    // The definition inspect reads this INSERT's parameters from, so a block inspect
+    // lists as dynamic (an owner-only graph included) is editable here too.
     let def_record = doc
-        .block_records
-        .iter()
-        .find(|r| r.handle == def_h)
+        .get_entity(insert_h)
+        .and_then(cad_kernel::as_insert)
+        .and_then(|ins| cad_kernel::resolve_dynamic_definition(doc, ins, None))
         .cloned()
-        .ok_or_else(|| invalid("missing canonical dynamic block definition"))?;
+        .ok_or_else(|| invalid(format!("block '{blk_name}' is not a dynamic block")))?;
+    let def_h = def_record.handle;
     let graph = find_block_graph(doc, def_h).ok_or_else(|| invalid("missing dynamic evaluation graph"))?;
     let props = doc
         .dynamic_block_properties(def_h, Some(insert_h))

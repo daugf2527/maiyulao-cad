@@ -19,6 +19,9 @@ mod hatch_loop;
 mod document;
 mod draw_order;
 mod dyn_block_eval;
+#[cfg(test)]
+#[path = "dynamic_gates/tests.rs"]
+mod dynamic_gate_tests;
 pub(crate) mod edit_lossy;
 mod entities;
 #[cfg(feature = "agent-compiler")]
@@ -57,13 +60,26 @@ pub use suggestions::suggest_links;
 pub use lineage::area::{export_net_drawing, replay_areas, pdf::export_evidence_pdf};
 pub use dependencies::dependencies;
 pub(crate) use curves::accepts_hatch_boundary;
+pub(crate) use entities::accepts_table_grid;
 pub(crate) use properties::accepts_hatch_style;
 pub(crate) use parameters::APP as PARAM_APP;
 pub use transaction::{create_blank_web_drawing, edit, edit_and_warm_cache_typed};
 
+/// Whether block record `block` is a dynamic block definition or an evaluated
+/// representation of one. Every edit gate that refuses dynamic blocks asks this, so a
+/// DWG definition whose evaluation graph is reachable only through its owner (which
+/// `CadDocument::is_dynamic_block` misses, while inspect lists its parameters) is
+/// refused too.
+pub(crate) fn is_dynamic_block_record(doc: &acadrust::CadDocument, block: acadrust::Handle) -> bool {
+    cad_kernel::block_record_dynamic_definition(doc, block, None).is_some()
+}
+
 /// Shared cap on model + operation + block-definition entities when creating or exporting a drawing.
 /// Nested block expansion remains independently bounded by `Batch::budget` (500,000) and `MAX_BLOCK_DEPTH`.
 pub(crate) const MAX_DRAWING_ENTITIES: usize = 120_000;
+
+/// Maximum number of cells accepted by a single drawing table.
+pub(crate) const MAX_TABLE_CELLS: usize = 4096;
 
 pub fn create_from_file(input: &str, out: &str) -> Result<Value, String> {
     create_from_file_with_version_typed(input, out, None).map_err(String::from)

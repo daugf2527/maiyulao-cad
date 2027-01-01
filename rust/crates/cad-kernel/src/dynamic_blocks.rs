@@ -83,6 +83,24 @@ pub fn owner_extension_dictionary(
     }
 }
 
+/// The dynamic definition block record `block` is or stands for, or None for a
+/// static record. Decided by [`dynamic_evaluation_graph`] (so a DWG definition whose
+/// `ACAD_ENHANCEDBLOCK` dictionary is found only by its owner counts), then the
+/// record's own `AcDbBlockRepBTag`, then the native link: the same answer INSERT
+/// resolution, inspect and the block-definition export give. Use it, not
+/// `CadDocument::is_dynamic_block`, wherever a block record is asked whether it is
+/// dynamic.
+pub fn block_record_dynamic_definition(
+    doc: &CadDocument,
+    block: Handle,
+    index: Option<&DynamicBlockIndex>,
+) -> Option<Handle> {
+    if block.is_null() {
+        return None;
+    }
+    linked_definition(doc, block, index)
+}
+
 fn linked_definition(
     doc: &CadDocument,
     block: Handle,
