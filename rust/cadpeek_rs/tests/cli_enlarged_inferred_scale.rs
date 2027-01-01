@@ -4,9 +4,6 @@
 #[path = "support/bounded_cli.rs"]
 mod bounded_cli;
 
-use _rust_core::scale_consensus::{
-    cluster_scale_ratios, snap_dimension_scale_ratio, DIMENSION_SCALE_CLUSTER_TOL,
-};
 use acadrust::{
     entities::{Dimension, DimensionLinear, LwPolyline},
     types::{Vector2, Vector3},
@@ -17,33 +14,6 @@ use serde_json::Value;
 
 /// Every fixture dimension spans 500 CAD units, so a label's raw scale vote is `label / 500`.
 const SPAN: f64 = 500.0;
-
-/// The #1626 fixtures below pin literal expectations, so their premises are checked here against
-/// main's shared `scale_consensus` (no local clusterer, no local tolerance): none of the labels
-/// snaps to a standard scale, `60`/`61.22` falls inside `DIMENSION_SCALE_CLUSTER_TOL` and
-/// `60`/`61.5` outside it. If the shared snap table or tolerance moves, this fails first and
-/// names the premise instead of leaving a silently mis-aimed CLI case.
-#[test]
-fn enlarged_1626_fixture_premises_follow_shared_scale_consensus() {
-    for label in [60.0_f64, 61.22, 61.5] {
-        let raw = label / SPAN;
-        let snapped = snap_dimension_scale_ratio(raw).expect("finite positive ratio");
-        assert!(
-            (snapped - raw).abs() <= 1e-12,
-            "{label}/{SPAN} = {raw} must stay unsnapped, got {snapped}"
-        );
-    }
-    let (a, near, far) = (60.0 / SPAN, 61.22 / SPAN, 61.5 / SPAN);
-    assert!((near - a) / near < DIMENSION_SCALE_CLUSTER_TOL);
-    assert!((far - a) / far > DIMENSION_SCALE_CLUSTER_TOL);
-    let grouped = cluster_scale_ratios(&[near, a]);
-    assert_eq!(grouped.len(), 1, "60/61.22 must group: {grouped:?}");
-    assert_eq!(grouped[0].1, 2);
-    assert!((grouped[0].0 - a).abs() <= 1e-12, "{grouped:?}");
-    let split = cluster_scale_ratios(&[far, a]);
-    assert_eq!(split.len(), 2, "60/61.5 must stay apart: {split:?}");
-    assert!((split[0].0 - a).abs() <= 1e-12, "tie goes to the smaller scale: {split:?}");
-}
 
 /// One closed frame with one 500-unit horizontal dimension per label, stacked so the
 /// first label is the topmost dimension. All spans stay at 500 so each label's ratio is
@@ -91,7 +61,9 @@ fn inspect_and_split_frames_preserve_enlarged_inferred_scale() {
         // #1626 through the CLI, each in both dimension orders. The shared `cluster_scale_ratios`
         // sorts snapped votes ascending, groups with the symmetric `max(|a|, |b|)` denominator
         // and breaks vote ties by the smaller scale, so the order never changes the answer.
-        // Premises checked in `enlarged_1626_fixture_premises_follow_shared_scale_consensus`.
+        // The clustering premises (60/500 and 61.22/500 group, 60/500 and 61.5/500 split with
+        // the tie going to 0.12) are unit-tested without the `cli` feature by
+        // `cad_scene_ir::scale_consensus::tests::cluster_scale_ratios_is_order_independent_1626`.
         // 0.12 vs 0.12244: 0.00244 / 0.12244 = 0.0199 <= DIMENSION_SCALE_CLUSTER_TOL, grouped,
         // so 2 votes beat one 1:1.
         ("near", &["500", "60", "61.22"], 0.12),
