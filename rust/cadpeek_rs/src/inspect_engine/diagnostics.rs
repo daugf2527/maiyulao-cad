@@ -127,7 +127,7 @@ pub(crate) fn build_other_layout_hints(
         .map(|l| OtherLayoutHint {
             name: l.name.clone(),
             entities: l.entities,
-            texts: l.annotations,
+            texts: l.direct_texts,
             direct_native_tables: l.direct_native_tables,
             drawing_title: paper_titles.get(l.name.as_str()).copied().cloned(),
             hint: format!("Re-run with --layout \"{}\"", l.name),
