@@ -1551,7 +1551,16 @@ fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
             .filter(|&s| relative_error(s) <= 0.025)
             .min_by(|&a, &b| relative_error(a).total_cmp(&relative_error(b)))
             .unwrap_or_else(|| cad_kernel::round_sig12(r));
-        if let Some(entry) = counts.iter_mut().find(|(s, _)| (snapped - *s).abs() / s.max(1e-6) <= 0.02) {
+        if let Some(entry) = counts.iter_mut().find(|(s, _)| {
+            let gap = (snapped - *s).abs();
+            if snapped < 1.0 && *s < 1.0 {
+                // Compare enlargement votes against the same denominator in either order.
+                // Allow for roundoff at the inclusive 2% boundary.
+                gap / s.max(snapped) <= 0.02 + f64::EPSILON
+            } else {
+                gap / *s <= 0.02
+            }
+        }) {
             entry.1 += 1;
         } else {
             counts.push((snapped, 1));
