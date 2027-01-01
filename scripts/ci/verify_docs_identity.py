@@ -7,13 +7,15 @@
 
 本门禁给每份活跃文档一张固定格式的“身份证”，并保证新增文档不能再缺：
 
-身份证格式（文档前 ``HEADER_WINDOW`` 行内、单独一行的引用块，GitHub 上对读者可见）::
+身份证格式（文档前 ``HEADER_WINDOW`` 行内、顶格（无缩进）单独一行的引用块，GitHub 上对读者
+可见；围栏代码块里的示例模板不算）::
 
     > **Status:** active · **Owner:** @daugf2527 · **Last verified:** 2026-12-30 · **Applies to:** v13.5.0
 
 * ``Status``：``active``（现行）/ ``draft``（草案）/ ``archived``（已归档）；
 * ``Owner``：一个或多个 GitHub 账号或团队（``@user``、``@org/team``，逗号分隔）；
-* ``Last verified``：ISO 日期 ``YYYY-MM-DD``，不得晚于今天；
+* ``Last verified``：ISO 日期 ``YYYY-MM-DD``，不得晚于“今天”（默认按 UTC 取日期，并容忍
+  ``FUTURE_TOLERANCE_DAYS`` = 1 天，覆盖 UTC+8 等东时区维护者在 UTC 日期翻页前填当天日期）；
 * ``Applies to``：``vMAJOR.MINOR.PATCH``，不得高于 ``package.json`` 的当前版本。
 
 规则：
@@ -21,7 +23,10 @@
 1. ``git ls-files '*.md'`` 中除 ``EXEMPT_PREFIXES``/``EXEMPT_FILES`` 外的每份文档都必须带合法
    身份证；身份证一旦出现，格式错误一律报错（失败关闭，不做“看不懂就放过”）。
 2. 存量缺证文档登记在 ``docs_identity_baseline.txt``，是只减不增的棘轮：登记项补上身份证、
-   被删除、或落入豁免范围时，必须同步从基线删掉；基线不得重复登记。新文档不能进基线。
+   被删除、或落入豁免范围时，必须同步从基线删掉；基线不得重复登记。新文档不能进基线：
+   传 ``--base-ref REF``（CI 在 ``pull_request`` 上传 ``origin/$BASE_REF``）时，与 ``REF`` 上的
+   基线做集合比较，出现 ``REF`` 上没有的条目即报 ``[DOC-ID-BASELINE]``；``REF`` 解析不到时
+   失败关闭，``REF`` 上还没有基线文件（门禁首次上线）时只提示、不比较。
 3. ``archived`` 只能出现在 ``archive/`` 目录下；``archive/`` 下的文档靠目录即可表明已归档，
    不强制带证，但若带证则状态必须是 ``archived``。
 4. ``Last verified`` 超过 ``--max-age-days``（默认 180 天）只报告、不拦截——按 #1209 的落地
@@ -30,7 +35,7 @@
 只依赖标准库。用法::
 
     python3 scripts/ci/verify_docs_identity.py [--repo DIR] [--today YYYY-MM-DD]
-        [--max-age-days N] [--strict-staleness]
+        [--base-ref REF] [--max-age-days N] [--strict-staleness]
 """
 from __future__ import annotations
 
@@ -48,6 +53,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 BASELINE_REL = "scripts/ci/docs_identity_baseline.txt"
 HEADER_WINDOW = 20
 DEFAULT_MAX_AGE_DAYS = 180
+# ``Last verified`` 允许比 ``today`` 晚的天数：CI 的 ``today`` 是 UTC 日期，而东时区（最远 UTC+14）
+# 的本地日期最多比 UTC 早一天翻页，因此容忍 1 天即可覆盖所有时区的“当天”，又不放过真正的未来日期。
+FUTURE_TOLERANCE_DAYS = 1
 
 STATUSES = ("active", "draft", "archived")
 FIELDS = ("Status", "Owner", "Last verified", "Applies to")
@@ -66,7 +74,10 @@ EXEMPT_PREFIXES = (
 )
 ARCHIVE_SEGMENT = "archive"
 
-_HEADER_LINE = re.compile(r"^\s*>\s*\*\*Status:\*\*")
+# 必须顶格：缩进 4 格是缩进代码块，缩进的模板示例不能被当成真身份证。
+_HEADER_LINE = re.compile(r"^>\s*\*\*Status:\*\*")
+# CommonMark 围栏：最多 3 格缩进，3 个以上 ` 或 ~；闭合围栏须同字符且不短于开启围栏。
+_FENCE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})")
 _FIELD = re.compile(r"^\*\*(?P<key>[^*]+?):\*\*\s*(?P<value>.*?)\s*$")
 _OWNER = re.compile(r"^@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:/[A-Za-z0-9][A-Za-z0-9._-]*)?$")
 _VERSION = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
@@ -106,12 +117,25 @@ def _parse_version(text: str) -> tuple[int, int, int] | None:
 
 
 def find_header(text: str) -> tuple[int, str] | None:
-    """返回 (1 起始行号, 行文本)；前 HEADER_WINDOW 行内出现多张身份证视为错误。"""
-    hits = [
-        (i, line)
-        for i, line in enumerate(text.splitlines()[:HEADER_WINDOW], start=1)
-        if _HEADER_LINE.match(line)
-    ]
+    """返回 (1 起始行号, 行文本)；前 HEADER_WINDOW 行内出现多张身份证视为错误。
+
+    围栏代码块内的行（例如展示身份证模板的示例）不参与匹配。
+    """
+    hits = []
+    fence: str | None = None
+    for i, line in enumerate(text.splitlines()[:HEADER_WINDOW], start=1):
+        m = _FENCE.match(line)
+        if fence is None:
+            if m:
+                fence = m["fence"]
+                continue
+        else:
+            if m and m["fence"][0] == fence[0] and len(m["fence"]) >= len(fence) \
+                    and not line.strip().lstrip(fence[0]):
+                fence = None
+            continue
+        if _HEADER_LINE.match(line):
+            hits.append((i, line))
     if len(hits) > 1:
         raise HeaderError(f"第 {hits[0][0]} 与 {hits[1][0]} 行出现多张身份证，只允许一张")
     return hits[0] if hits else None
@@ -152,8 +176,12 @@ def parse_header(line: str, *, today: dt.date, current_version: tuple[int, int, 
         verified = dt.date.fromisoformat(raw_date)
     except ValueError:
         raise HeaderError(f"Last verified={raw_date!r} 不是合法的 YYYY-MM-DD 日期") from None
-    if verified > today:
-        raise HeaderError(f"Last verified={raw_date} 晚于今天 {today.isoformat()}")
+    latest = today + dt.timedelta(days=FUTURE_TOLERANCE_DAYS)
+    if verified > latest:
+        raise HeaderError(
+            f"Last verified={raw_date} 晚于今天 {today.isoformat()}（按 UTC 计，"
+            f"已容忍 +{FUTURE_TOLERANCE_DAYS} 天时区差，最晚 {latest.isoformat()}）"
+        )
 
     version = _parse_version(values["Applies to"])
     if version is None:
@@ -179,6 +207,7 @@ def check(
     read: Callable[[str], str],
     baseline: list[str],
     *,
+    base_baseline: list[str] | None = None,
     today: dt.date,
     current_version: tuple[int, int, int],
     max_age_days: int = DEFAULT_MAX_AGE_DAYS,
@@ -194,6 +223,14 @@ def check(
             report.errors.append(f"[DOC-ID-BASELINE] {entry} 在基线中重复登记")
         seen.add(entry)
     baseline_set = seen
+
+    # 棘轮只减不增：与基准分支的基线做集合比较，新增登记一律拒绝（None 表示不比较）。
+    if base_baseline is not None:
+        for entry in sorted(baseline_set - set(base_baseline)):
+            report.errors.append(
+                f"[DOC-ID-BASELINE] {entry} 是相对基准分支新增的基线登记；新文档不能进基线，"
+                f"请从 {BASELINE_REL} 删掉该行并给文档加上身份证：{TEMPLATE}"
+            )
 
     for entry in sorted(baseline_set):
         if entry not in tracked_set:
@@ -246,6 +283,20 @@ def _tracked_markdown(repo: Path) -> list[str]:
     return [p for p in out.split("\0") if p]
 
 
+def _base_baseline(repo: Path, ref: str) -> list[str] | None:
+    """读取 ``ref`` 上的基线；ref 解析不到时失败关闭，ref 上没有基线文件时返回 None。"""
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False)
+
+    if git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode != 0:
+        raise SystemExit(f"::error::[DOC-ID-BASELINE] --base-ref {ref!r} 无法解析为提交，请先 git fetch 基准分支")
+    shown = git("show", f"{ref}:{BASELINE_REL}")
+    if shown.returncode != 0:
+        print(f"::notice::{ref} 上还没有 {BASELINE_REL}（门禁首次上线），跳过基线新增条目比较")
+        return None
+    return parse_baseline(shown.stdout)
+
+
 def _current_version(repo: Path) -> tuple[int, int, int]:
     raw = json.loads((repo / "package.json").read_text(encoding="utf-8"))["version"]
     version = _parse_version("v" + raw)
@@ -257,18 +308,27 @@ def _current_version(repo: Path) -> tuple[int, int, int]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--repo", type=Path, default=REPO_ROOT)
-    ap.add_argument("--today", type=dt.date.fromisoformat, default=dt.date.today())
+    ap.add_argument(
+        "--today", type=dt.date.fromisoformat, default=None,
+        help="按哪天校验 Last verified（默认取当前 UTC 日期）",
+    )
+    ap.add_argument(
+        "--base-ref", default=None,
+        help="基准分支的 git ref（如 origin/main）；给出时拒绝相对它新增的基线登记",
+    )
     ap.add_argument("--max-age-days", type=int, default=DEFAULT_MAX_AGE_DAYS)
     ap.add_argument("--strict-staleness", action="store_true")
     args = ap.parse_args(argv)
 
     repo: Path = args.repo.resolve()
+    today: dt.date = args.today or dt.datetime.now(dt.timezone.utc).date()
     baseline = parse_baseline((repo / BASELINE_REL).read_text(encoding="utf-8"))
     report = check(
         _tracked_markdown(repo),
         lambda rel: (repo / rel).read_text(encoding="utf-8"),
         baseline,
-        today=args.today,
+        base_baseline=_base_baseline(repo, args.base_ref) if args.base_ref else None,
+        today=today,
         current_version=_current_version(repo),
         max_age_days=args.max_age_days,
         strict_staleness=args.strict_staleness,

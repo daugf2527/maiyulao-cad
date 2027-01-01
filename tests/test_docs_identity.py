@@ -61,6 +61,28 @@ class ParseHeaderTests(unittest.TestCase):
         # 等于今天、等于当前版本都是合法边界
         _parse(GOOD)
 
+    def test_future_date_tolerates_one_day_for_east_timezones(self):
+        # UTC+8 维护者早上 8 点前填本地当天，CI 的 UTC 日期还是前一天：+1 天必须放行。
+        ident = _parse(GOOD.replace("2026-12-30", "2026-12-31"))
+        self.assertEqual(ident.last_verified, dt.date(2026, 12, 31))
+        with self.assertRaisesRegex(gate.HeaderError, "按 UTC 计.*最晚 2026-12-31"):
+            _parse(GOOD.replace("2026-12-30", "2027-01-01"))
+
+    def test_default_today_is_utc_date(self):
+        # 默认 today 取 UTC 日期；容忍 1 天后，“UTC 明天”的身份证总能通过，后天一定失败。
+        utc_today = dt.datetime.now(dt.timezone.utc).date()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _git_repo(Path(tmp), {"docs/a.md": _doc(GOOD.replace(
+                "2026-12-30", (utc_today + dt.timedelta(days=1)).isoformat()))})
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(gate.main(["--repo", str(root)]), 0)
+            (root / "docs" / "a.md").write_text(_doc(GOOD.replace(
+                "2026-12-30", (utc_today + dt.timedelta(days=2)).isoformat())), encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(gate.main(["--repo", str(root)]), 1)
+            self.assertIn("[DOC-ID-INVALID] docs/a.md", buf.getvalue())
+
     def test_rejections(self):
         cases = {
             "未知状态": GOOD.replace("active", "current"),
@@ -68,7 +90,7 @@ class ParseHeaderTests(unittest.TestCase):
             "账号含空格": GOOD.replace("@daugf2527", "@dau gf"),
             "日期格式": GOOD.replace("2026-12-30", "2026/12/30"),
             "不存在的日期": GOOD.replace("2026-12-30", "2026-02-30"),
-            "未来日期": GOOD.replace("2026-12-30", "2026-12-31"),
+            "超出时区容忍的未来日期": GOOD.replace("2026-12-30", "2027-01-01"),
             "版本缺 v": GOOD.replace("v13.5.0", "13.5.0"),
             "版本两段": GOOD.replace("v13.5.0", "v13.5"),
             "高于当前版本": GOOD.replace("v13.5.0", "v13.5.1"),
@@ -98,6 +120,29 @@ class CheckTests(unittest.TestCase):
         text = "\n" * gate.HEADER_WINDOW + GOOD + "\n"
         report = _run({"docs/new.md": text})
         self.assertIn("[DOC-ID-MISSING]", report.errors[0])
+
+    def test_indented_header_is_not_an_identity(self):
+        # 缩进 4 格是缩进代码块（展示模板用），不能当成真身份证；缩进 1 格也不认，要求顶格。
+        for indent in ("    ", " "):
+            with self.subTest(indent=len(indent)):
+                report = _run({"docs/new.md": _doc(indent + GOOD)})
+                self.assertIn("[DOC-ID-MISSING] docs/new.md", report.errors[0])
+        # 正文已有真身份证时，缩进示例不会被算作“第二张”
+        text = _doc(GOOD) + "\n    " + GOOD.replace("active", "current") + "\n"
+        self.assertEqual(_run({"docs/a.md": text}).errors, [])
+
+    def test_fenced_code_block_template_is_ignored(self):
+        bad = GOOD.replace("active", "current")
+        for fence in ("```", "~~~~", "```markdown"):
+            with self.subTest(fence=fence):
+                opener, closer = fence, fence[:3] if fence[0] == "`" else fence
+                example = f"# T\n\n{opener}\n{bad}\n{closer}\n\n{GOOD}\n"
+                self.assertEqual(_run({"docs/a.md": example}).errors, [])
+                only_example = f"# T\n\n{opener}\n{GOOD}\n{closer}\n"
+                self.assertIn("[DOC-ID-MISSING]", _run({"docs/a.md": only_example}).errors[0])
+        # 闭合围栏比开启围栏短、或换了字符，都不算闭合：后面的行仍在代码块内
+        unclosed = f"# T\n\n````\n```\n~~~~\n{GOOD}\n````\n"
+        self.assertIn("[DOC-ID-MISSING]", _run({"docs/a.md": unclosed}).errors[0])
 
     def test_two_headers_rejected(self):
         report = _run({"docs/a.md": _doc(GOOD + "\n" + GOOD)})
@@ -172,8 +217,42 @@ class CheckTests(unittest.TestCase):
         report = _run({"docs/archive/a.md": _doc(old_archived)}, strict_staleness=True)
         self.assertEqual((report.errors, report.warnings), ([], []))
 
+    def test_new_baseline_entry_relative_to_base_rejected(self):
+        # 复核反例：新建缺证文档并顺手往基线加一行，不能绕过门禁。
+        docs = {"docs/old.md": _doc(None), "docs/zz_new.md": _doc(None)}
+        baseline = ["docs/old.md", "docs/zz_new.md"]
+        self.assertEqual(_run(docs, baseline=baseline).errors, [])  # 不比较时无法识别
+        errors = _run(docs, baseline=baseline, base_baseline=["docs/old.md"]).errors
+        self.assertEqual(len(errors), 1)
+        self.assertIn("[DOC-ID-BASELINE] docs/zz_new.md 是相对基准分支新增的基线登记", errors[0])
+
+    def test_baseline_shrinking_relative_to_base_passes(self):
+        docs = {"docs/old.md": _doc(None), "docs/fixed.md": _doc(GOOD)}
+        report = _run(docs, baseline=["docs/old.md"], base_baseline=["docs/old.md", "docs/fixed.md"])
+        self.assertEqual(report.errors, [])
+
     def test_baseline_comments_and_blank_lines(self):
         self.assertEqual(gate.parse_baseline("# 注释\n\nREADME.md  # 行尾注释\n docs/a.md \n"), ["README.md", "docs/a.md"])
+
+
+def _git_repo(root: Path, docs: dict[str, str], baseline: str = "") -> Path:
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    (root / "package.json").write_text('{"version": "13.5.0"}', encoding="utf-8")
+    (root / "scripts" / "ci").mkdir(parents=True)
+    (root / gate.BASELINE_REL).write_text(baseline, encoding="utf-8")
+    for rel, text in docs.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text, encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+    return root
+
+
+def _commit(root: Path, msg: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+         "commit", "-q", "--no-gpg-sign", "-m", msg],
+        check=True,
+    )
 
 
 class RepositoryTests(unittest.TestCase):
@@ -232,11 +311,61 @@ class RepositoryTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(gate.main(["--repo", str(root), "--today", "2026-12-30"]), 0)
 
+    @unittest.skipUnless(shutil.which("git"), "需要 git")
+    def test_base_ref_rejects_new_baseline_entry_in_real_git_repo(self):
+        # 复核实测场景：base 上基线只有 docs/old.md，PR 新建缺证 docs/zz_new.md 并往基线追加一行。
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _git_repo(Path(tmp), {"docs/old.md": "# Old\n"}, baseline="docs/old.md\n")
+            _commit(root, "base")
+            subprocess.run(["git", "-C", str(root), "tag", "base"], check=True)
+            (root / "docs" / "zz_new.md").write_text("# New\n", encoding="utf-8")
+            (root / gate.BASELINE_REL).write_text("docs/old.md\ndocs/zz_new.md\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            args = ["--repo", str(root), "--today", "2026-12-30"]
+
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(gate.main(args), 0)  # 不给 base 时只能做自洽校验
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(gate.main(args + ["--base-ref", "base"]), 1)
+            self.assertIn("[DOC-ID-BASELINE] docs/zz_new.md 是相对基准分支新增的基线登记", buf.getvalue())
+            self.assertNotIn("docs/old.md", buf.getvalue())
+
+            # 正确做法：基线不动、新文档带证
+            (root / gate.BASELINE_REL).write_text("docs/old.md\n", encoding="utf-8")
+            (root / "docs" / "zz_new.md").write_text(_doc(GOOD), encoding="utf-8")
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(gate.main(args + ["--base-ref", "base"]), 0)
+
+            # base 解析不到：失败关闭
+            with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                gate.main(args + ["--base-ref", "no-such-ref"])
+            self.assertIn("无法解析", str(cm.exception.code))
+
+    @unittest.skipUnless(shutil.which("git"), "需要 git")
+    def test_base_ref_without_baseline_file_skips_comparison(self):
+        # 门禁首次上线的 PR：base 上还没有基线文件，只提示不比较。
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / "seed.txt").write_text("x\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            _commit(root, "base")
+            subprocess.run(["git", "-C", str(root), "tag", "base"], check=True)
+            _git_repo(root, {"docs/old.md": "# Old\n"}, baseline="docs/old.md\n")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = gate.main(["--repo", str(root), "--today", "2026-12-30", "--base-ref", "base"])
+            self.assertEqual(rc, 0, buf.getvalue())
+            self.assertIn("::notice::", buf.getvalue())
+
     def test_static_gates_job_runs_gate_and_its_tests(self):
         # 防止合并 ci.yml 冲突时丢掉本门禁或相邻门禁（如 API 稳定性门禁）。
         ci = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         for needle in (
             "python3 scripts/ci/verify_docs_identity.py",
+            'docs_id_args=(--base-ref "origin/${BASE_REF}")',
+            'verify_docs_identity.py "${docs_id_args[@]}"',
             "python3 -m unittest tests/test_docs_identity.py",
             "python3 scripts/ci/verify_api_stability.py",
         ):
