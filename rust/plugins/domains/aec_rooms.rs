@@ -1162,6 +1162,25 @@ struct TarchIngestSink<'a> {
     opening_hints: &'a mut Vec<OpeningHint>,
     tarch_spaces: &'a mut Vec<DecodedTarchSpace>,
     sheet_table_bboxes: &'a mut Vec<[f64; 4]>,
+    /// Extents of TArch window openings, for door-opening pruning (#1342, #1359 review).
+    window_spans: &'a mut Vec<[f64; 4]>,
+}
+
+/// A TArch opening is a window when its class says so (`TCH_WINDOW`, corner windows), or when
+/// the class is generic (`TCH_OPENING`) and its schedule code says so (`C1515`, `TC1518`). The
+/// layer is never read: TArch puts doors on `WINDOW` layers too. The code is re-read without a
+/// telemetry hit, since it makes no opening decision here.
+fn tarch_opening_is_window(te: &TarchDecodedEntity) -> bool {
+    let class = te.dxf_class.to_ascii_uppercase();
+    match (class.contains("WINDOW"), class.contains("DOOR")) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => te
+            .label
+            .as_deref()
+            .and_then(read_opening_name)
+            .is_some_and(|(k, _)| k == OpeningNameKind::Window),
+    }
 }
 
 struct TarchReconcileCtx<'a> {
@@ -1365,6 +1384,9 @@ fn collect_tarch_entities(
                         (p, [p[0] - hw, p[1] - hw, p[0] + hw, p[1] + hw], None)
                     }
                 };
+                if tarch_opening_is_window(te) {
+                    sink.window_spans.push(bbox);
+                }
                 sink.opening_hints.push(OpeningHint {
                     bbox,
                     center,
@@ -1798,6 +1820,29 @@ fn cluster_opening_bridges(bridges: &[([f64; 2], [f64; 2])], wall_max: f64) -> V
     groups.into_values().collect()
 }
 
+/// Window spans indexed for [`spans_bridge`] lookups. `spans_bridge` reads a span through its
+/// extent in the bridge's own frame, which for a slanted bridge reaches past the span itself: a
+/// span that passes lies within its own diagonal of the bridge's reach box. Each span is stored
+/// grown by its diagonal, so an envelope query on the bridge's reach box misses none of them.
+fn window_span_tree(spans: &[[f64; 4]]) -> RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> {
+    RTree::bulk_load(
+        spans
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.iter().all(|v| v.is_finite()))
+            .map(|(i, s)| {
+                let lo = [s[0].min(s[2]), s[1].min(s[3])];
+                let hi = [s[0].max(s[2]), s[1].max(s[3])];
+                let d = (hi[0] - lo[0]).hypot(hi[1] - lo[1]);
+                GeomWithData::new(
+                    Rectangle::from_corners([lo[0] - d, lo[1] - d], [hi[0] + d, hi[1] + d]),
+                    i,
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
 fn collect_door_openings(
     door_arcs: &[DoorArc],
     virtual_bridges: &[([f64; 2], [f64; 2])],
@@ -1824,10 +1869,22 @@ fn collect_door_openings(
                 .collect::<Vec<_>>(),
         );
         let mut bridge_openings: Vec<DoorOpeningItem> = Vec::new();
+        // A bridge narrower than the narrowest door is never a door's clear width. Drop it
+        // before clustering, so it cannot join a door-wide bridge and then veto the whole hole
+        // as its narrowest member (#1359 review).
+        let door_bridges: Vec<([f64; 2], [f64; 2])> = virtual_bridges
+            .iter()
+            .copied()
+            .filter(|&(a, b)| {
+                (b[0] - a[0]).hypot(b[1] - a[1]) * ctx.unit_to_mm >= ctx.door_min_mm
+            })
+            .collect();
+        let virtual_bridges = door_bridges.as_slice();
         let bridge_len = |i: usize| {
             let (a, b) = virtual_bridges[i];
             (b[0] - a[0]).hypot(b[1] - a[1])
         };
+        let window_tree = window_span_tree(&ctx.window_spans);
         for members in cluster_opening_bridges(virtual_bridges, ctx.wall_max) {
             let near_arc = members.iter().any(|&i| {
                 let (a, b) = virtual_bridges[i];
@@ -1848,7 +1905,12 @@ fn collect_door_openings(
             let in_window = !near_arc
                 && members.iter().any(|&i| {
                     let (a, b) = virtual_bridges[i];
-                    ctx.window_spans.iter().any(|s| {
+                    let env = AABB::from_corners(
+                        [a[0].min(b[0]) - ctx.wall_max, a[1].min(b[1]) - ctx.wall_max],
+                        [a[0].max(b[0]) + ctx.wall_max, a[1].max(b[1]) + ctx.wall_max],
+                    );
+                    window_tree.locate_in_envelope_intersecting(env).any(|nb| {
+                        let s = ctx.window_spans[nb.data];
                         let corners = [[s[0], s[1]], [s[2], s[1]], [s[2], s[3]], [s[0], s[3]]];
                         spans_bridge(a, b, &corners, ctx.wall_max)
                     })
@@ -2208,6 +2270,10 @@ fn index_block_inserts(
             // The block name says door or window; the insert layer decides only a generic name.
             if reading.kind == Some(OpeningNameKind::Window) {
                 idx.window.insert(Arc::clone(&bi.insert_handle_path));
+                // Kept before the `on_layer` check on purpose: a window insert off the
+                // `--layers` selection still marks its hole as a window, so a selected wall
+                // layer never reports that hole as a door. Loose window frames have no such
+                // reach, since only selected layers are read at all (#1359 review).
                 if bi.bbox.iter().all(|v| v.is_finite()) && max_side > 0.0 {
                     idx.window_spans.push(bi.bbox);
                 }
@@ -2635,6 +2701,7 @@ fn extract_rooms_on_layers_with_budget(
             opening_hints: &mut opening_hints,
             tarch_spaces: &mut tarch_spaces,
             sheet_table_bboxes: &mut sheet_table_bboxes,
+            window_spans: &mut window_spans,
         },
     );
     }
@@ -5990,6 +6057,62 @@ mod tests {
         assert!((rep.virtual_rooms_total_area_m2.unwrap() - 22.0).abs() < 0.01);
     }
 
+    fn tarch_test_ctx(selected: &HashSet<String>) -> TarchIngestCtx<'_> {
+        TarchIngestCtx {
+            selected,
+            do_rot: false,
+            cos_a: 1.0,
+            sin_a: 0.0,
+            w_min: 60.0,
+            unit_to_mm: 1.0,
+            area_to_m2: 1e-6,
+            unit_inferred: false,
+        }
+    }
+
+    #[test]
+    fn tarch_window_openings_mark_their_holes_as_windows() {
+        // #1359 review: the class or the schedule code says window, never the layer.
+        let opening = |h: &str, class: &str, layer: &str, label: Option<&str>, x: f64| {
+            let mut op = make_tarch_entity(h, class, TarchEntityKind::Opening, layer);
+            op.center = Some([x, 0.0]);
+            op.width = Some(1500.0);
+            op.rotation_deg = Some(0.0);
+            op.label = label.map(str::to_owned);
+            op
+        };
+        let tarch = make_tarch_report(vec![
+            opening("W1", "TCH_WINDOW", "WALL", None, 0.0),
+            opening("W2", "TCH_OPENING", "DOOR", Some("C1515"), 10000.0),
+            opening("W3", "TCH_OPENING", "A-OPEN", Some("TC1518"), 20000.0),
+            opening("D1", "TCH_OPENING", "WINDOW", Some("M1021"), 30000.0),
+            opening("D2", "TCH_DOOR", "WINDOW", Some("C1515"), 40000.0),
+            opening("G1", "TCH_OPENING", "WINDOW", None, 50000.0),
+        ]);
+        let empty = HashSet::new();
+        let (mut all_segs, mut hints, mut spaces, mut sheets, mut windows) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        collect_tarch_entities(
+            &tarch,
+            &tarch_test_ctx(&empty),
+            &mut TarchIngestSink {
+                all_segs: &mut all_segs,
+                opening_hints: &mut hints,
+                tarch_spaces: &mut spaces,
+                sheet_table_bboxes: &mut sheets,
+                window_spans: &mut windows,
+            },
+        );
+        assert_eq!(hints.len(), 6, "every opening still cuts its wall");
+        let xs: Vec<f64> = windows.iter().map(|s: &[f64; 4]| 0.5 * (s[0] + s[2])).collect();
+        assert_eq!(xs, [0.0, 10000.0, 20000.0]);
+        assert_eq!(windows[0], [-750.0, 0.0, 750.0, 0.0]);
+
+        // End to end: the window's bridges no longer come back as a door.
+        let bridges = [([-750.0, 0.0], [750.0, 0.0]), ([750.0, 200.0], [-750.0, 200.0])];
+        assert!(collect_door_openings(&[], &bridges, &door_ctx_mm(windows)).is_empty());
+    }
+
     #[test]
     fn test_curved_tarch_wall_points_ingested_opening_seg_and_sheet_bbox() {
         let mut cw = make_tarch_entity("CW1", "TCH_WALL", TarchEntityKind::Wall, "WALL");
@@ -6015,25 +6138,19 @@ mod tests {
         let mut opening_hints = Vec::new();
         let mut tarch_spaces = Vec::new();
         let mut sheet_table_bboxes = Vec::new();
+        let mut window_spans = Vec::new();
         collect_tarch_entities(
             &tarch,
-            &TarchIngestCtx {
-                selected: &empty,
-                do_rot: false,
-                cos_a: 1.0,
-                sin_a: 0.0,
-                w_min: 60.0,
-                unit_to_mm: 1.0,
-                area_to_m2: 1e-6,
-                unit_inferred: false,
-            },
+            &tarch_test_ctx(&empty),
             &mut TarchIngestSink {
                 all_segs: &mut all_segs,
                 opening_hints: &mut opening_hints,
                 tarch_spaces: &mut tarch_spaces,
                 sheet_table_bboxes: &mut sheet_table_bboxes,
+                window_spans: &mut window_spans,
             },
         );
+        assert!(window_spans.is_empty(), "an unlabelled TCH_OPENING is no window");
         assert_eq!(all_segs.len(), 6, "curved TCH_WALL must ingest all 6 closed edges");
         assert!(all_segs.iter().all(|s| s.curved_wall && s.is_wall_layer));
         assert_eq!(opening_hints.len(), 1);
@@ -7071,5 +7188,43 @@ mod tests {
         // Merging never widens the reported clear width: the narrowest face wins.
         let splayed = [([1000.0, 0.0], [1900.0, 0.0]), ([980.0, 200.0], [1920.0, 200.0])];
         assert_eq!(widths(&splayed, Vec::new()), [900.0]);
+    }
+
+    #[test]
+    fn door_openings_ignore_bridges_narrower_than_any_door() {
+        let widths = |b: &[([f64; 2], [f64; 2])]| {
+            collect_door_openings(&[], b, &door_ctx_mm(Vec::new()))
+                .iter()
+                .map(|o| o.clear_width_mm)
+                .collect::<Vec<_>>()
+        };
+        // #1359 review: a 450 bridge covers exactly half of the 900 one beside it. It must not
+        // join that hole and veto it as the narrowest face (door_min is 500).
+        let door = ([1000.0, 0.0], [1900.0, 0.0]);
+        assert_eq!(widths(&[door, ([1000.0, 200.0], [1450.0, 200.0])]), [900.0]);
+        assert!(widths(&[([1000.0, 200.0], [1450.0, 200.0])]).is_empty());
+        // door_min itself is a door width, and stays the narrowest face.
+        assert_eq!(widths(&[door, ([1000.0, 200.0], [1500.0, 200.0])]), [500.0]);
+        assert_eq!(widths(&[door, ([1000.0, 200.0], [1499.999, 200.0])]), [900.0]);
+    }
+
+    #[test]
+    fn door_openings_find_windows_on_slanted_walls_through_the_index() {
+        // A 900 hole in a 45-degree wall. The window's box is far wider than the bridge's own
+        // box, and a distant window must not be picked up.
+        let h = 900.0 / std::f64::consts::SQRT_2;
+        let bridges = [([0.0, 0.0], [h, h]), ([-100.0, 100.0], [h - 100.0, h + 100.0])];
+        let found = |w: Vec<[f64; 4]>| collect_door_openings(&[], &bridges, &door_ctx_mm(w)).len();
+        assert_eq!(found(Vec::new()), 1);
+        assert_eq!(found(vec![[-150.0, -50.0, h + 50.0, h + 150.0]]), 0);
+        assert_eq!(found(vec![[50000.0, 50000.0, 50000.0 + h, 50000.0 + h]]), 1);
+        // The grown index agrees with a linear scan over every span.
+        let spans = vec![[-150.0, -50.0, h + 50.0, h + 150.0], [3000.0, 0.0, 3600.0, 200.0]];
+        let tree = window_span_tree(&spans);
+        let (a, b) = bridges[0];
+        let env = AABB::from_corners([a[0] - 500.0, a[1] - 500.0], [b[0] + 500.0, b[1] + 500.0]);
+        let mut hits: Vec<usize> = tree.locate_in_envelope_intersecting(env).map(|n| n.data).collect();
+        hits.sort_unstable();
+        assert_eq!(hits, [0]);
     }
 }
