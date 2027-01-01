@@ -2207,6 +2207,19 @@ fn extract_room_spaces(
     spaces::extract(doc, scene_ref, ctx, budget).map_err(String::from)
 }
 
+/// Close the sampled outline of a closed curve. A sampled full conic already ends on
+/// its start point, but a closed SPLINE row keeps its closing chord implicit (like a
+/// closed polyline): without it the ring stays open and bounds no face.
+fn close_curve_ring(mut points: Vec<[f64; 2]>, closed: bool) -> Vec<[f64; 2]> {
+    if closed && points.len() >= 3 {
+        let (first, last) = (points[0], points[points.len() - 1]);
+        if (last[0] - first[0]).hypot(last[1] - first[1]) > 1e-6 {
+            points.push(first);
+        }
+    }
+    points
+}
+
 fn extract_rooms_on_layers_with_budget(
     doc: &CadDocument,
     scene_ref: &NormalizedScene,
@@ -2447,6 +2460,7 @@ fn extract_rooms_on_layers_with_budget(
                     }
                     None => e.points.clone(),
                 };
+                let sampled = close_curve_ring(sampled, e.closed);
                 for pair in sampled.windows(2) {
                     if (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]) > 1e-6 {
                         all_segs.push(RawSeg {
@@ -6393,7 +6407,8 @@ mod tests {
         enum Shape {
             Circle,
             Ellipse { sweep: f64, chord: bool },
-            ClosedSpline,
+            // `repeat_start` draws the closing chord as a last span back to the start.
+            ClosedSpline { repeat_start: bool },
         }
         const SIDES: u32 = 32;
         let spline_m2 = 0.5 * f64::from(SIDES) * 4. * (TAU / f64::from(SIDES)).sin();
@@ -6404,10 +6419,11 @@ mod tests {
             // and closes a room together with a straight wall.
             (Shape::Ellipse { sweep: PI, chord: false }, "A-WALL", None),
             (Shape::Ellipse { sweep: PI, chord: true }, "A-WALL", Some(PI)),
-            (Shape::ClosedSpline, "A-WALL", Some(spline_m2)),
+            (Shape::ClosedSpline { repeat_start: false }, "A-WALL", Some(spline_m2)),
+            (Shape::ClosedSpline { repeat_start: true }, "A-WALL", Some(spline_m2)),
             (Shape::Circle, "A-COLS", None),
             (Shape::Circle, "A-FURN", None),
-            (Shape::ClosedSpline, "A-FURN", None),
+            (Shape::ClosedSpline { repeat_start: false }, "A-FURN", None),
         ] {
             let mut doc = CadDocument::new();
             doc.header.insertion_units = 4;
@@ -6431,8 +6447,8 @@ mod tests {
                     el.end_parameter = sweep;
                     EntityType::Ellipse(el)
                 }
-                Shape::ClosedSpline => {
-                    let points = (0..SIDES)
+                Shape::ClosedSpline { repeat_start } => {
+                    let points = (0..SIDES + u32::from(repeat_start))
                         .map(|k| {
                             let t = TAU * f64::from(k) / f64::from(SIDES);
                             Vector3::new(2000. * t.cos(), 2000. * t.sin(), 0.)
@@ -6458,6 +6474,18 @@ mod tests {
                 assert!(report.door_openings.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn close_curve_ring_adds_only_a_missing_closing_chord() {
+        let tri = vec![[0., 0.], [10., 0.], [0., 10.]];
+        assert_eq!(close_curve_ring(tri.clone(), true), [[0., 0.], [10., 0.], [0., 10.], [0., 0.]]);
+        // Open curves, degenerate rows and already closed samples stay as they are.
+        assert_eq!(close_curve_ring(tri.clone(), false), tri);
+        assert_eq!(close_curve_ring(vec![[0., 0.], [10., 0.]], true), [[0., 0.], [10., 0.]]);
+        let ended = vec![[0., 0.], [10., 0.], [0., 10.], [0., 1e-9]];
+        assert_eq!(close_curve_ring(ended.clone(), true), ended);
+        assert!(close_curve_ring(Vec::new(), true).is_empty());
     }
 
     #[test]
