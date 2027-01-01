@@ -679,22 +679,18 @@ pub(crate) fn filter_overhanging_gridlines(
     kept
 }
 
-/// Insert doorway bridges across free endpoints of single-line architectural walls
-/// (arbitrary orientation end-to-end facing pairs + corner ray-cast).
-pub(crate) fn single_line_door_bridges(
-    cand_segs: &[RawSeg],
-    sl_indices: &[usize],
-    snap_tol: f64,
-    g_min: f64,
-    g_max: f64,
-    cos_face: f64,
-    out_bridges: &mut Vec<([f64; 2], [f64; 2])>,
-) {
-    if sl_indices.len() < 2 {
-        return;
-    }
-    let sl_snap = snap_tol.max(1e-9);
-    let sl_tree = RTree::bulk_load(
+/// Single-line doorways are bridged from `SL_DOOR_GAP_MIN_FACTOR * g_min`: a drafted opening
+/// may be a little narrower than the narrowest door leaf.
+pub(crate) const SL_DOOR_GAP_MIN_FACTOR: f64 = 0.85;
+
+/// A corner ray-cast only lands on a wall that is not (nearly) parallel to the ray.
+pub(crate) const SL_RAY_MAX_COS_PAR: f64 = 0.7;
+
+/// R-tree over the bounding boxes of single-line wall candidates, keyed by segment index.
+pub(crate) type SlSegTree = RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>;
+
+pub(crate) fn sl_seg_tree(cand_segs: &[RawSeg], sl_indices: &[usize]) -> SlSegTree {
+    RTree::bulk_load(
         sl_indices
             .iter()
             .map(|&si| {
@@ -708,10 +704,18 @@ pub(crate) fn single_line_door_bridges(
                 )
             })
             .collect::<Vec<_>>(),
-    );
+    )
+}
 
-    // Collect degree-1 free endpoints (not touching any other wall segment within `sl_snap`).
-    let mut free_ends: Vec<(usize, [f64; 2], [f64; 2])> = Vec::new();
+/// Degree-1 free endpoints of single-line walls (touching no other candidate in `sl_tree`
+/// within `sl_snap`), each with its outward direction.
+pub(crate) fn sl_free_ends(
+    cand_segs: &[RawSeg],
+    sl_indices: &[usize],
+    sl_tree: &SlSegTree,
+    sl_snap: f64,
+) -> Vec<(usize, [f64; 2], [f64; 2])> {
+    let mut free_ends = Vec::new();
     for &si in sl_indices {
         let s = &cand_segs[si];
         let dx = s.b[0] - s.a[0];
@@ -740,6 +744,113 @@ pub(crate) fn single_line_door_bridges(
             }
         }
     }
+    free_ends
+}
+
+/// Whether the bridge `p0 -> p1` crosses the interior of a candidate wall other than the
+/// ones `skip` names.
+pub(crate) fn sl_bridge_crosses_wall(
+    cand_segs: &[RawSeg],
+    sl_tree: &SlSegTree,
+    sl_snap: f64,
+    p0: [f64; 2],
+    p1: [f64; 2],
+    skip: impl Fn(usize) -> bool,
+) -> bool {
+    let env = AABB::from_corners(
+        [p0[0].min(p1[0]) - sl_snap, p0[1].min(p1[1]) - sl_snap],
+        [p0[0].max(p1[0]) + sl_snap, p0[1].max(p1[1]) + sl_snap],
+    );
+    let d = [p1[0] - p0[0], p1[1] - p0[1]];
+    sl_tree.locate_in_envelope_intersecting(env).any(|nb| {
+        let oi = nb.data;
+        if skip(oi) {
+            return false;
+        }
+        let os = &cand_segs[oi];
+        let s = [os.b[0] - os.a[0], os.b[1] - os.a[1]];
+        let denom = d[0] * s[1] - d[1] * s[0];
+        if denom.abs() < 1e-8 {
+            return false;
+        }
+        let qp = [os.a[0] - p0[0], os.a[1] - p0[1]];
+        let t = (qp[0] * s[1] - qp[1] * s[0]) / denom;
+        let u = (qp[0] * d[1] - qp[1] * d[0]) / denom;
+        t > 0.05 && t < 0.95 && (-0.02..=1.02).contains(&u)
+    })
+}
+
+/// Pass-1 facing test: free ends `pa` (outward `da`) and `pb` (outward `db`) face each other
+/// across a doorway width in `[sl_g_min, g_max]` within the `cos_face` cone. Returns the width.
+pub(crate) fn sl_ends_face(
+    pa: [f64; 2],
+    da: [f64; 2],
+    pb: [f64; 2],
+    db: [f64; 2],
+    sl_g_min: f64,
+    g_max: f64,
+    cos_face: f64,
+) -> Option<f64> {
+    let vx = pb[0] - pa[0];
+    let vy = pb[1] - pa[1];
+    let dist = vx.hypot(vy);
+    if dist < sl_g_min || dist > g_max {
+        return None;
+    }
+    let inv_d = 1.0 / dist;
+    let ux = vx * inv_d;
+    let uy = vy * inv_d;
+    (da[0] * ux + da[1] * uy >= cos_face && -(db[0] * ux + db[1] * uy) >= cos_face).then_some(dist)
+}
+
+/// Pass-2 corner ray-cast test: the ray from free end `pa` along `da` lands on wall `os` at a
+/// distance in `[sl_g_min, g_max]`. Returns the distance and the landing point.
+pub(crate) fn sl_ray_hit(
+    pa: [f64; 2],
+    da: [f64; 2],
+    os: &RawSeg,
+    sl_g_min: f64,
+    g_max: f64,
+) -> Option<(f64, [f64; 2])> {
+    let s = [os.b[0] - os.a[0], os.b[1] - os.a[1]];
+    let slen = s[0].hypot(s[1]);
+    if slen <= 1e-6 {
+        return None;
+    }
+    let cos_par = (da[0] * s[0] + da[1] * s[1]).abs() / slen;
+    if cos_par > SL_RAY_MAX_COS_PAR {
+        return None;
+    }
+    let denom = da[0] * s[1] - da[1] * s[0];
+    if denom.abs() < 1e-8 {
+        return None;
+    }
+    let qp = [os.a[0] - pa[0], os.a[1] - pa[1]];
+    let t = (qp[0] * s[1] - qp[1] * s[0]) / denom;
+    let u = (qp[0] * da[1] - qp[1] * da[0]) / denom;
+    (t >= sl_g_min && t <= g_max && (-0.02..=1.02).contains(&u))
+        .then(|| (t, [pa[0] + da[0] * t, pa[1] + da[1] * t]))
+}
+
+/// Insert doorway bridges across free endpoints of single-line architectural walls
+/// (arbitrary orientation end-to-end facing pairs + corner ray-cast).
+pub(crate) fn single_line_door_bridges(
+    cand_segs: &[RawSeg],
+    sl_indices: &[usize],
+    snap_tol: f64,
+    g_min: f64,
+    g_max: f64,
+    cos_face: f64,
+    out_bridges: &mut Vec<([f64; 2], [f64; 2])>,
+) {
+    if sl_indices.len() < 2 {
+        return;
+    }
+    let sl_snap = snap_tol.max(1e-9);
+    let sl_tree = sl_seg_tree(cand_segs, sl_indices);
+
+    // Collect degree-1 free endpoints (not touching any other wall segment within `sl_snap`).
+    let mut free_ends = sl_free_ends(cand_segs, sl_indices, &sl_tree, sl_snap);
     if free_ends.is_empty() {
         return;
     }
@@ -752,32 +863,11 @@ pub(crate) fn single_line_door_bridges(
             .then_with(|| a.2[1].total_cmp(&b.2[1]))
     });
 
-    let sl_g_min = g_min * 0.85;
+    let sl_g_min = g_min * SL_DOOR_GAP_MIN_FACTOR;
 
-    let seg_crosses_open_interior =
-        |p0: [f64; 2], p1: [f64; 2], skip_a: usize, skip_b: usize| -> bool {
-            let env = AABB::from_corners(
-                [p0[0].min(p1[0]) - sl_snap, p0[1].min(p1[1]) - sl_snap],
-                [p0[0].max(p1[0]) + sl_snap, p0[1].max(p1[1]) + sl_snap],
-            );
-            let d = [p1[0] - p0[0], p1[1] - p0[1]];
-            sl_tree.locate_in_envelope_intersecting(env).any(|nb| {
-                let oi = nb.data;
-                if oi == skip_a || oi == skip_b {
-                    return false;
-                }
-                let os = &cand_segs[oi];
-                let s = [os.b[0] - os.a[0], os.b[1] - os.a[1]];
-                let denom = d[0] * s[1] - d[1] * s[0];
-                if denom.abs() < 1e-8 {
-                    return false;
-                }
-                let qp = [os.a[0] - p0[0], os.a[1] - p0[1]];
-                let t = (qp[0] * s[1] - qp[1] * s[0]) / denom;
-                let u = (qp[0] * d[1] - qp[1] * d[0]) / denom;
-                t > 0.05 && t < 0.95 && (-0.02..=1.02).contains(&u)
-            })
-        };
+    let seg_crosses_open_interior = |p0: [f64; 2], p1: [f64; 2], skip_a: usize, skip_b: usize| -> bool {
+        sl_bridge_crosses_wall(cand_segs, &sl_tree, sl_snap, p0, p1, |oi| oi == skip_a || oi == skip_b)
+    };
 
     // Pass 1: Facing free wall ends (arbitrary angle within `cos_face`).
     // Use an L1-cache-friendly direct scan for small rooms (`<= 64` free ends) and switch to an
@@ -790,20 +880,10 @@ pub(crate) fn single_line_door_bridges(
         if sa == sb {
             return;
         }
-        let vx = pb[0] - pa[0];
-        let vy = pb[1] - pa[1];
-        let dist = vx.hypot(vy);
-        if dist < sl_g_min || dist > g_max {
-            return;
-        }
-        let inv_d = 1.0 / dist;
-        let ux = vx * inv_d;
-        let uy = vy * inv_d;
-        if da[0] * ux + da[1] * uy >= cos_face
-            && -(db[0] * ux + db[1] * uy) >= cos_face
-            && !seg_crosses_open_interior(pa, pb, sa, sb)
-        {
-            pairs.push((dist, i, j));
+        if let Some(dist) = sl_ends_face(pa, da, pb, db, sl_g_min, g_max, cos_face) {
+            if !seg_crosses_open_interior(pa, pb, sa, sb) {
+                pairs.push((dist, i, j));
+            }
         }
     };
     if free_ends.len() <= FREE_END_RTREE_THRESHOLD {
@@ -866,25 +946,7 @@ pub(crate) fn single_line_door_bridges(
             if oi == sa {
                 continue;
             }
-            let os = &cand_segs[oi];
-            let s = [os.b[0] - os.a[0], os.b[1] - os.a[1]];
-            let slen = s[0].hypot(s[1]);
-            if slen <= 1e-6 {
-                continue;
-            }
-            let cos_par = (da[0] * s[0] + da[1] * s[1]).abs() / slen;
-            if cos_par > 0.7 {
-                continue;
-            }
-            let denom = da[0] * s[1] - da[1] * s[0];
-            if denom.abs() < 1e-8 {
-                continue;
-            }
-            let qp = [os.a[0] - pa[0], os.a[1] - pa[1]];
-            let t = (qp[0] * s[1] - qp[1] * s[0]) / denom;
-            let u = (qp[0] * da[1] - qp[1] * da[0]) / denom;
-            if t >= sl_g_min && t <= g_max && (-0.02..=1.02).contains(&u) {
-                let hit = [pa[0] + da[0] * t, pa[1] + da[1] * t];
+            if let Some((t, hit)) = sl_ray_hit(pa, da, &cand_segs[oi], sl_g_min, g_max) {
                 if best.map(|b| t < b.0).unwrap_or(true) {
                     best = Some((t, oi, hit));
                 }

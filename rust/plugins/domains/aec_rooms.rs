@@ -943,6 +943,11 @@ mod obstacles;
 mod spaces;
 mod wall_evidence;
 
+/// Step 2 bridges a sub-doorway collinear pocket that both wall faces share (a parallel
+/// match) up to this multiple of `drafting_gap_max`; wall evidence joins strips across the
+/// same pocket (#1316).
+const PARALLEL_POCKET_FACTOR: f64 = 1.7;
+
 /// Optional context for [`extract_rooms_on_layers_with_context`].
 pub(crate) struct RoomExtractContext<'a> {
     pub scene: Option<&'a NormalizedScene>,
@@ -3016,8 +3021,13 @@ fn extract_rooms_on_layers_with_budget(
     let mut virtual_bridges: Vec<([f64; 2], [f64; 2])> = Vec::new();
     let mut single_line_mode = false;
 
-    // Pairs that show no double-line plan must not switch a single-line plan to pair closure (#1316).
-    if wall_pairs_detected > 0 && !step1_budget_hit && !wall_evidence::double_line_plan_evidence(&cand_segs, &accepted_pairs, snap_tol) {
+    let col_reach = w_min.max(100.0 * mm_to_unit); // Step 2's `col_near` reach
+    // Pairs that show no double-line plan must not switch a single-line plan to pair closure (#1316);
+    // strips join with Step 2's tolerances and through columns, so framed plans keep pair closure.
+    let join = wall_evidence::StripJoin::step2(snap_tol, drafting_gap_max, col_reach, (min_island_area_cad, max_island_area_cad));
+    let rings: Vec<&[[f64; 2]]> = island_polys.iter().map(|(pts, _)| pts.as_slice()).collect();
+    let cols = wall_evidence::ColumnMedia { col_segs: &col_segs, islands: &rings };
+    if wall_pairs_detected > 0 && !step1_budget_hit && !wall_evidence::double_line_plan_evidence(&cand_segs, &accepted_pairs, join, cols) {
         crate::cad_trace!("rooms.pairs_not_plan_evidence", "pairs" => wall_pairs_detected);
         confirmed_wall.iter_mut().for_each(|c| *c = false);
         wall_strips.clear();
@@ -3443,8 +3453,7 @@ fn extract_rooms_on_layers_with_budget(
             .collect::<Vec<_>>(),
     );
     let col_near = |p0: [f64; 2], p1: [f64; 2]| -> bool {
-        let tol = w_min.max(100.0 * mm_to_unit);
-        has_col_seg_near(&col_segs, &col_seg_tree, p0, p1, tol, tol + w_max)
+        has_col_seg_near(&col_segs, &col_seg_tree, p0, p1, col_reach, col_reach + w_max)
     };
 
     let door_arc_tree = RTree::bulk_load(
@@ -3583,7 +3592,7 @@ fn extract_rooms_on_layers_with_budget(
         } else {
             // Sub-doorway colinear pocket (e.g. structural column interrupting a straight wall)
             (parallel_match.is_some()
-                && (gap.span <= drafting_gap_max * 1.7 || col_near(gap.p0, gap.p1)))
+                && (gap.span <= drafting_gap_max * PARALLEL_POCKET_FACTOR || col_near(gap.p0, gap.p1)))
                 || (gap.span <= col_pocket_max * 0.4 && col_near(gap.p0, gap.p1))
                 || (has_jamb_at(gap.p0) && has_jamb_at(gap.p1) && gap.span <= col_pocket_max * 0.5)
         };

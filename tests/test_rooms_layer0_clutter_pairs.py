@@ -159,6 +159,69 @@ def test_layer0_double_line_plan_still_pairs_its_walls(tmp_path: Path) -> None:
         assert area == pytest.approx(side * side, abs=0.01), got
 
 
+def _framed_plan(tmp_path: Path, name: str, column: float, column_layer: str) -> Path:
+    """Two 6 m bays of 240 mm infill walls on layer 0, broken at every column.
+
+    Every wall run stops at the column faces, so no two wall strips touch: they only meet
+    through the columns (on `column_layer`).
+    """
+    bay, t, h = 6000.0, 240.0, column / 2
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
+    m = doc.modelspace()
+    for i in range(3):
+        for j in range(2):
+            m.add_lwpolyline(
+                [(i * bay - h, j * bay - h), (i * bay + h, j * bay - h), (i * bay + h, j * bay + h), (i * bay - h, j * bay + h)],
+                close=True,
+                dxfattribs={"layer": column_layer},
+            )
+    for j in range(2):
+        for i in range(2):
+            for dy in (-t / 2, t / 2):
+                m.add_line((i * bay + h, j * bay + dy), ((i + 1) * bay - h, j * bay + dy), dxfattribs={"layer": "0"})
+    for i in range(3):
+        for dx in (-t / 2, t / 2):
+            m.add_line((i * bay + dx, h), (i * bay + dx, bay - h), dxfattribs={"layer": "0"})
+    for i, label in enumerate(("办公室", "会议室")):
+        m.add_text(label, dxfattribs={"layer": "0", "height": 250}).set_placement((i * bay + 2500, 2900))
+    path = tmp_path / f"{name}.dxf"
+    doc.saveas(path)
+    return path
+
+
+def test_layer0_infill_walls_broken_at_column_layer_columns_keep_pair_closure(tmp_path: Path) -> None:
+    """Counter-case: wall strips that only meet through columns are still a double-line plan.
+
+    Each bay keeps its 5.76 m square minus the four 80 mm column corners, as before #1316.
+    """
+    out = _measure(_framed_plan(tmp_path, "framed_column_layer", 400.0, "COLUMN"))
+    assert out["rooms_meta"]["wall_pairs_detected"] == 7, out["rooms_meta"]
+    got = sorted((r.get("name"), r["area_m2"]) for r in out["rooms"])
+    assert [n for n, _ in got] == ["会议室", "办公室"], got
+    clear = (6000 - 240) ** 2 - 4 * (200 - 120) ** 2
+    for _, area in got:
+        assert area == pytest.approx(clear / 1e6, abs=0.01), got
+
+
+@pytest.mark.parametrize(
+    "column, column_layer, no_lexicons",
+    [
+        (400.0, "COLUMN", True),  # column layer not recognised: its outlines are candidates
+        (600.0, "0", False),  # layer-0 columns wider than any wall: their sides never pair
+        (800.0, "0", True),
+    ],
+)
+def test_layer0_infill_walls_broken_at_unpaired_columns_keep_their_pairs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, column: float, column_layer: str, no_lexicons: bool
+) -> None:
+    """Counter-case: without a column layer the wall pairs must not be cleared either."""
+    if no_lexicons:
+        monkeypatch.setenv("MAIYULAO_DISABLE_DOMAIN_LEXICONS", "1")
+    out = _measure(_framed_plan(tmp_path, f"framed_{int(column)}_{column_layer}", column, column_layer))
+    assert out["rooms_meta"]["wall_pairs_detected"] == 7, out["rooms_meta"]
+
+
 INDUSTRIAL_RULES = "[takeoff.room_closure]\ndoor_min_mm = 2500.0\ndoor_max_mm = 6000.0\n"
 
 
