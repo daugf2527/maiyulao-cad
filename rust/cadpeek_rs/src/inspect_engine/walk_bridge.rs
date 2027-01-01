@@ -243,66 +243,22 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
         }
     }
 
-    /// Frames the members of a top-level INSERT on an OFF (unfrozen) layer. The kernel walker
-    /// still expands it (only FROZEN blocks the container) and the renderer draws its members on
-    /// visible layers, so the frame must hold them. Layer-"0" members inherit OFF and stay out,
-    /// which the cached block box (built for a visible parent) cannot tell apart, so the box is
-    /// the union of the visible members of every cell, cut to the INSERT's XCLIP box. The INSERT
-    /// itself still does not count as a visible entity.
+    /// Frames the members of a top-level INSERT on an OFF (unfrozen) layer, through the same
+    /// [`crate::geometry_core::OffInsertFrame`] the render `PreparedLayout` frame uses, so
+    /// inspect and every renderer frame it alike. The INSERT itself still does not count as a
+    /// visible entity.
     fn record_off_insert_members(&mut self, visit: &InsertVisit<'doc, '_>) {
-        let doc = self.ctx.doc;
         let Rotation2D { do_rot, cos_a, sin_a, .. } = self.ctx.rotation;
-        let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
-        let leaf = crate::geometry_core::BlockLeafBounds { decode: &decode, shown: None };
-        let mut members = Vec::new();
-        crate::geometry_core::expand_insert_boxes_rec(
-            doc,
-            &leaf,
-            visit.insert,
+        let frame = crate::geometry_core::OffInsertFrame::new(
+            self.ctx.doc,
             &self.ctx.layer_states,
-            "",
-            visit.anno_mat,
-            cos_a,
-            sin_a,
-            do_rot,
-            0,
-            &mut Vec::new(),
-            &mut members,
-        );
-        let Some(mut frame) = members.into_iter().reduce(|a, b| {
-            (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
-        }) else {
-            return;
-        };
-        if let Some((x0, y0, x1, y1)) = crate::geometry_core::insert_xclip_box_wcs(
-            doc,
             Some(&self.ctx.xclip_index),
-            visit.insert,
-        ) {
-            let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| {
-                let (wx, wy) = visit.anno_mat.apply(x, y);
-                if do_rot {
-                    crate::rot_xy(wx, wy, cos_a, sin_a)
-                } else {
-                    (wx, wy)
-                }
-            });
-            let clip = corners.iter().fold(
-                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
-                |b, &(x, y)| (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y)),
-            );
-            frame = (
-                frame.0.max(clip.0),
-                frame.1.max(clip.1),
-                frame.2.min(clip.2),
-                frame.3.min(clip.3),
-            );
-            if frame.0 > frame.2 || frame.1 > frame.3 {
-                return;
-            }
+            (cos_a, sin_a, do_rot),
+        );
+        if let Some(frame) = frame.of_insert(visit.insert, visit.anno_mat) {
+            self.accum.boxes.push(frame);
+            self.accum.box_is_text.push(false);
         }
-        self.accum.boxes.push(frame);
-        self.accum.box_is_text.push(false);
     }
 }
 

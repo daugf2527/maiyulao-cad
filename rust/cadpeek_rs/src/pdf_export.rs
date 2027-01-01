@@ -1735,13 +1735,20 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
     }
 }
 
+/// Kernel layer rule: an INSERT shows unless it is invisible or FROZEN (an OFF one still draws
+/// its members on visible layers); any other entity shows when its layer does.
+fn entity_can_show(e: &acadrust::EntityType, states: &HashMap<String, crate::LayerState>) -> bool {
+    if cad_kernel::as_insert(e).is_some() {
+        !entity_blocks_container(e, states)
+    } else {
+        entity_is_visible(e, states)
+    }
+}
+
 /// An unused sheet still has its own viewport. An INSERT on an OFF layer can show its children.
 fn shows_only_viewports(ents: &[&acadrust::EntityType], states: &HashMap<String, crate::LayerState>) -> bool {
-    ents.iter().all(|e| match e {
-        acadrust::EntityType::Viewport(_) => true,
-        _ if cad_kernel::as_insert(e).is_some() => entity_blocks_container(e, states),
-        _ => !entity_is_visible(e, states),
-    })
+    ents.iter()
+        .all(|e| matches!(e, acadrust::EntityType::Viewport(_)) || !entity_can_show(e, states))
 }
 
 fn hide_unplottable(states: &mut HashMap<String, crate::LayerState>) {
@@ -2294,7 +2301,7 @@ fn render_all_layouts_into_pdf(
             skipped_layouts.push(decoded);
             continue;
         }
-        if !ents.iter().any(|e| entity_is_visible(e, &layer_states)) {
+        if !ents.iter().any(|e| entity_can_show(e, &layer_states)) {
             skipped_layouts.push(decoded);
             continue;
         }
@@ -2310,7 +2317,8 @@ fn render_all_layouts_into_pdf(
             true,
         )?;
         // Other objects without bounds, such as an XLINE, stay an error: they would be lost.
-        if unused && prepared.smart_bbox.is_none() {
+        // An OFF INSERT whose members all inherit OFF shows nothing either.
+        if (unused || prepared.visible_entities == 0) && prepared.smart_bbox.is_none() {
             skipped_layouts.push(decoded);
             continue;
         }

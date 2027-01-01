@@ -226,6 +226,44 @@ fn dimension_symbols_follow_insert_layer_rules_in_both_bounds_and_strokes() {
     }
 }
 
+/// Every renderer frames a model-space OFF INSERT as inspect does: its members on ON layers are
+/// in the frame (Layer-"0" members inherit OFF and stay out), a FROZEN one adds nothing.
+#[test]
+fn off_insert_members_frame_every_renderer_like_inspect() {
+    let dir = hermetic_tempdir();
+    for (layer, xmax) in [("OFF", 710.), ("FROZEN", 130.)] {
+        let dxf = dir.path().join(format!("frame-{layer}.dxf"));
+        DxfWriter::new(&dimension_layers(layer, false, false))
+            .write_to_file(&dxf)
+            .expect("DXF");
+        let inspect = hermetic_cmd()
+            .arg("inspect")
+            .arg(&dxf)
+            .arg("--json")
+            .output()
+            .expect("inspect");
+        assert!(inspect.status.success(), "{inspect:?}");
+        let data: Value = serde_json::from_slice(&inspect.stdout).expect("inspect JSON");
+        let bbox = &data["inspect"]["bbox"];
+        assert_eq!(bbox["xmax"], xmax, "{layer} inspect");
+        let frame = serde_json::json!(["xmin", "ymin", "xmax", "ymax"].map(|field| &bbox[field]));
+        for ext in ["svg", "png", "pdf"] {
+            let out = dxf.with_extension(ext);
+            let render = hermetic_cmd()
+                .arg("render")
+                .arg(&dxf)
+                .arg("-o")
+                .arg(&out)
+                .arg("--json")
+                .output()
+                .expect(ext);
+            assert!(render.status.success(), "{layer} {ext}: {render:?}");
+            let report: Value = serde_json::from_slice(&render.stdout).expect("render JSON");
+            assert_eq!(report["bbox"], frame, "{layer} {ext}");
+        }
+    }
+}
+
 /// One budget, one outcome: when the arrow array overruns the expansion budget, the
 /// bounds and every renderer refuse the drawing instead of framing or drawing a prefix.
 #[test]

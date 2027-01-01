@@ -2001,6 +2001,87 @@ pub fn insert_xclip_box_wcs(
     Some((arr[0], arr[1], arr[2], arr[3]))
 }
 
+/// Frames a top-level INSERT on an OFF (unfrozen) layer. The kernel `SceneWalker` still expands
+/// it (only FROZEN blocks the container) and the renderer draws its members on visible layers,
+/// so every frame (inspect and the render `PreparedLayout`) must hold them. Layer-"0" members
+/// inherit OFF and stay out, which a cached block box (built for a visible parent) cannot tell
+/// apart, so the box is the union of the visible members of every MINSERT cell, cut to the
+/// INSERT's XCLIP box. The INSERT itself is not a visible entity.
+pub struct OffInsertFrame<'a> {
+    doc: &'a CadDocument,
+    layer_states: &'a HashMap<String, LayerState>,
+    xclip_index: Option<&'a crate::scene_ir::XClipIndex>,
+    /// `(cos_a, sin_a, do_rot)` of the layout's UCS rotation.
+    rotation: (f64, f64, bool),
+}
+
+impl<'a> OffInsertFrame<'a> {
+    pub fn new(
+        doc: &'a CadDocument,
+        layer_states: &'a HashMap<String, LayerState>,
+        xclip_index: Option<&'a crate::scene_ir::XClipIndex>,
+        rotation: (f64, f64, bool),
+    ) -> Self {
+        Self { doc, layer_states, xclip_index, rotation }
+    }
+
+    /// The frame of `e` when it is an INSERT that is hidden as a leaf (OFF) but does not block
+    /// its container (not FROZEN, not invisible), at the active annotation scale; `None` for
+    /// anything else or when none of its members shows.
+    pub fn of_entity(&self, e: &EntityType, anno_scale: &str) -> Option<(f64, f64, f64, f64)> {
+        if entity_is_visible(e, self.layer_states)
+            || crate::doc_loader::entity_blocks_container(e, self.layer_states)
+        {
+            return None;
+        }
+        let ins = cad_kernel::as_insert(e)?;
+        let anno = crate::scene_ir::evaluate_entity_annotative_mat2d(self.doc, e, anno_scale)?;
+        self.of_insert(ins, anno)
+    }
+
+    /// The frame of the members of `ins` placed through `anno_mat`; `None` when none shows.
+    pub fn of_insert(
+        &self,
+        ins: &acadrust::entities::Insert,
+        anno_mat: cad_kernel::KernelMat2D,
+    ) -> Option<(f64, f64, f64, f64)> {
+        let (cos_a, sin_a, do_rot) = self.rotation;
+        let decode = crate::decode_ctx::DocDecodeCtx::from_doc(self.doc, None);
+        let leaf = BlockLeafBounds { decode: &decode, shown: None };
+        let mut members = Vec::new();
+        expand_insert_boxes_rec(
+            self.doc,
+            &leaf,
+            ins,
+            self.layer_states,
+            "",
+            anno_mat,
+            cos_a,
+            sin_a,
+            do_rot,
+            0,
+            &mut Vec::new(),
+            &mut members,
+        );
+        let frame = members
+            .into_iter()
+            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))?;
+        let Some((x0, y0, x1, y1)) = insert_xclip_box_wcs(self.doc, self.xclip_index, ins) else {
+            return Some(frame);
+        };
+        let clip = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].iter().fold(
+            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            |b, &(x, y)| {
+                let (wx, wy) = anno_mat.apply(x, y);
+                let (x, y) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y))
+            },
+        );
+        let cut = (frame.0.max(clip.0), frame.1.max(clip.1), frame.2.min(clip.2), frame.3.min(clip.3));
+        (cut.0 <= cut.2 && cut.1 <= cut.3).then_some(cut)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn expand_insert_boxes_rec(
     doc: &CadDocument,
