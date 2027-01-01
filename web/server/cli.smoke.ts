@@ -356,10 +356,12 @@ d.line(0, 0, 1, 1, { layer: 'No such layer' })`
   assert.deepEqual(numbers, [1, 2, 3, 4, 5, 6, 7])
   assert.ok((await bytes(doc.id)).equals(original), 'the version before it is still the original')
   const { entities } = await get<{ entities: Entity[] }>(`/docs/${kept!.id}/at?layout=Model&bbox=1000,200,1200,400&many=1`)
-  // The text of the style in use is an eighth of an inch high, so the dimension brings one of its own.
+  // The text of the style in use is an eighth of an inch high, so the dimension brings one of its own. The drawing has no
+  // text, so its height is a round share of the framed size: 480 x 615, because the dimensional constraints on
+  // *LayerNameForDynamicConstraint are never plotted and so never framed (#1329).
   const stylesOf = async (id: string) => (await get<Properties>(`/docs/${id}/properties`)).dimStyles
   const styles = await stylesOf(doc.id)
-  assert.deepEqual((await stylesOf(kept!.id)).toSorted((a, b) => a.name.localeCompare(b.name)), [...styles, { name: 'DIM_10', height: 10, decimals: 0, comma: false, isLevel: true }].toSorted((a, b) => a.name.localeCompare(b.name)))
+  assert.deepEqual((await stylesOf(kept!.id)).toSorted((a, b) => a.name.localeCompare(b.name)), [...styles, { name: 'DIM_8', height: 8, decimals: 0, comma: false, isLevel: true }].toSorted((a, b) => a.name.localeCompare(b.name)))
   assert.equal(entities.find(({ etype }) => etype === 'DIMENSION')?.text, '132')
   assert.deepEqual(entities.map(({ etype }) => etype).sort(), ['ARC', 'CIRCLE', 'DIMENSION', 'HATCH', 'LINE', 'LWPOLYLINE', 'TEXT'])
   assert.deepEqual(entities.filter(({ layer }) => layer === 'Wall').map(({ etype }) => etype).sort(), ['LINE', 'LWPOLYLINE'])
