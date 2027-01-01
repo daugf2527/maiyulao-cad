@@ -798,7 +798,8 @@ pub(crate) fn audit_doc_filtered_with_source(
                                 override_text: ov,
                                 measured_cad: r2(meas),
                                 parsed_shown: parsed,
-                                // Raw: the valid-scale match needs full precision (enlargements).
+                                // Raw: the valid-scale match needs full precision (enlargements),
+                                // and the emitted ratio keeps 12 significant digits, not 2 decimals.
                                 ratio,
                                 is_explicit_override: is_explicit,
                             });
@@ -923,7 +924,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                     override_text: pd.override_text,
                     measured_cad: pd.measured_cad,
                     parsed_shown: pd.parsed_shown,
-                    ratio: pd.ratio.map(r2),
+                    ratio: pd.ratio.map(crate::round_sig12),
                     kind: "descriptive_or_range_note".to_string(),
                     severity: "info",
                     anomaly_class: "schematic_or_range_note",
@@ -950,7 +951,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                 override_text: pd.override_text,
                 measured_cad: pd.measured_cad,
                 parsed_shown: pd.parsed_shown,
-                ratio: pd.ratio.map(r2),
+                ratio: pd.ratio.map(crate::round_sig12),
                 kind,
                 severity: sev,
                 anomaly_class: aclass,
@@ -5634,6 +5635,9 @@ mod tests {
         );
         assert_eq!(enlarged.inferred_scale, Some(0.01));
         assert_eq!(shown_flagged(&enlarged), vec!["1.45".to_string()]);
+        // The emitted ratio keeps its significant digits: 2 decimals printed the mismatch as 0.01,
+        // i.e. exactly the valid scale it was reported against.
+        assert_eq!(enlarged.dim_anomalies[0].ratio, Some(0.0145));
 
         // Scale 0.001: every ratio near it used to round to 0.0 and always mismatch.
         let tiny = audit(
@@ -5642,6 +5646,7 @@ mod tests {
         );
         assert_eq!(tiny.inferred_scale, Some(0.001));
         assert_eq!(shown_flagged(&tiny), vec!["0.2".to_string()]);
+        assert_eq!(tiny.dim_anomalies[0].ratio, Some(0.002));
     }
 
     #[test]
