@@ -143,6 +143,14 @@ pub struct CustomEntityRawView {
     /// Bit offset of the entity's handle stream inside `raw_bytes`, used for DWG record framing.
     #[serde(default)]
     pub dwg_handle_bits: i64,
+    /// Drawing units per millimetre of the host document, derived from its `$INSUNITS`
+    /// (`1.0` for millimetre drawings, `0.001` for metre drawings; see
+    /// [`crate::rule_pack::mm_to_drawing_units_from_insunits`]). Decoders whose length windows
+    /// are written in millimetres convert them with this factor. `None` when the host does not
+    /// know the units (unknown or unitless `$INSUNITS`): decoders then keep the millimetre
+    /// assumption, exactly as the document-level report path does for such drawings.
+    #[serde(default)]
+    pub unit_scale: Option<f64>,
 }
 
 /// Standardized domain-agnostic key in [`EnablerOutput::semantic_props`] used by

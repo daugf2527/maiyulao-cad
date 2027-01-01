@@ -1012,6 +1012,8 @@ pub fn decode_document_custom_entities_with_registry(
         od_tables.iter().map(|(h, t)| (*h, t)).collect();
 
     let mut raw_views: Vec<CustomEntityRawView> = Vec::new();
+    let doc_unit_scale =
+        cad_plugin_api::rule_pack::mm_to_drawing_units_from_insunits(doc.header.insertion_units);
     let mut sources: Vec<&'static str> = Vec::new();
     let mut map3d_sidecars: Vec<Option<Value>> = Vec::new();
     let mut overflow = OverflowEnablerCounts::default();
@@ -1242,6 +1244,7 @@ pub fn decode_document_custom_entities_with_registry(
                         dxf_codes: p.dxf_data.clone(),
                         dim_scale: Some(doc.header.dim_scale),
                         entity_mode: ent.common().entity_mode,
+                        unit_scale: doc_unit_scale,
                         ..Default::default()
                     });
                     sources.push("extended_proxy");
@@ -1303,6 +1306,7 @@ pub fn decode_document_custom_entities_with_registry(
                     entity_mode: u.common.entity_mode,
                     dwg_source_version: u.dwg_source_version.map(|v| v.as_str().to_string()),
                     dwg_handle_bits: u.dwg_handle_bits,
+                    unit_scale: doc_unit_scale,
                 });
                 sources.push("unknown_entity");
                 map3d_sidecars.push(attached_od);

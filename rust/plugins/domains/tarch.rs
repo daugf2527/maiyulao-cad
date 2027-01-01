@@ -238,8 +238,7 @@ pub struct TarchDecodeReport {
 }
 
 fn mm_to_doc_scale(doc: &CadDocument) -> f64 {
-    cad_plugin_api::rule_pack::unit_conversion_from_insunits(doc.header.insertion_units)
-        .map(|u| 0.001 / u.len_to_m)
+    cad_plugin_api::rule_pack::mm_to_drawing_units_from_insunits(doc.header.insertion_units)
         .unwrap_or(1.0)
 }
 
@@ -254,9 +253,18 @@ struct DocScales {
 
 impl DocScales {
     /// `$DIMSCALE` alone, in millimetre drawing units: the assumption every entry point that
-    /// has no `$INSUNITS` (raw plugin views, the standalone field decoders) already makes.
+    /// has no `$INSUNITS` (the standalone field decoders) already makes.
     fn mm(dim_scale: f64) -> Self {
         Self { dim_scale, unit_scale: 1.0 }
+    }
+
+    /// Scales of a plugin raw view: its `$DIMSCALE` plus the host's millimetre-to-drawing-unit
+    /// factor ([`cad_plugin_api::CustomEntityRawView::unit_scale`]), the same factor
+    /// [`decode_tarch_entities`] derives from `$INSUNITS`, so render and report agree. A missing,
+    /// non-finite or non-positive factor keeps millimetres, like an unknown `$INSUNITS` does there.
+    fn of_raw_view(raw: &cad_plugin_api::CustomEntityRawView, dim_scale: f64) -> Self {
+        let unit_scale = raw.unit_scale.filter(|u| u.is_finite() && *u > 0.0).unwrap_or(1.0);
+        Self { dim_scale, unit_scale }
     }
 }
 
@@ -790,8 +798,10 @@ fn decode_binary_tarch_entity_with_scales(
 const DIMENSION2_LABEL_PAPER_HEIGHT_MM: f64 = 3.0;
 
 /// Build a TCH_DIMENSION2 entity from the 2007+ trailing-stream generation.
-/// Measurements come only from `extract_dimension2_run_stream`; there is no
-/// fallback geometry when it fails. The offset and label height are scaled by
+/// Measurements come only from `extract_dimension2_run_stream`, or — for TZArch
+/// V7.0 objects (datamap GUID) whose strict reading is `NotFound` — from
+/// `extract_dimension2_run_t7`; an `Ambiguous` strict reading is never retried,
+/// and there is no fallback geometry when both fail. The offset and label height are scaled by
 /// the object's own scale field only — never by the host `$DIMSCALE` — and
 /// stay `None` when that scale is unresolved.
 ///
@@ -811,9 +821,21 @@ fn dimension2_stream_entity(
         text_items: payload.text_items.clone(),
         ..empty_tarch_entity(dxf_name, kind, "tch_binary_stream_dimension2")
     };
-    match crate::domains::tarch_binary::extract_dimension2_run_stream(raw, stream_start_bit)
-        .or_else(|_| crate::domains::tarch_binary::extract_dimension2_run_t7(raw, stream_start_bit))
-    {
+    use crate::domains::tarch_binary::{
+        extract_dimension2_run_stream, extract_dimension2_run_t7, Dimension2StreamFailure,
+    };
+    // The T7.0 reading is consulted only when the strict reading found no candidate at all
+    // AND the object carries the TZArch V7.0 datamap GUID. An `Ambiguous` strict result
+    // (two runs, or a tie) is final: T7 reads a superset of the strict layout and must never
+    // pick one of several strict runs. Pre-T7 objects keep the strict path untouched.
+    let strict = extract_dimension2_run_stream(raw, stream_start_bit);
+    let run = match strict {
+        Err(Dimension2StreamFailure::NotFound) if has_t7_datamap_guid(payload) => {
+            extract_dimension2_run_t7(raw, stream_start_bit)
+        }
+        other => other,
+    };
+    match run {
         Ok(run) => {
             entity.start = Some(run.anchor);
             entity.center = Some(run.anchor);
@@ -2578,7 +2600,7 @@ fn decode_raw_view_binary(
         raw.dwg_handle_bits,
         version,
         raw.entity_mode,
-        DocScales::mm(dim_scale),
+        DocScales::of_raw_view(raw, dim_scale),
     )
 }
 
@@ -3543,6 +3565,138 @@ mod tests {
             assert!(got.is_finite());
             assert!((got - want).abs() <= 1e-9, "bbox {bbox:?} vs measured extent");
         }
+    }
+
+    const T7_DATAMAP_GUID: &str = "{209943AA-4212-4AFA-BB0C-AB88470D5E81}";
+
+    /// Two complete strict runs (the second after a zero gap) in one trailing-stream payload.
+    fn dimension2_two_runs_payload(stream: &[&str]) -> Vec<u8> {
+        let mut raw = TestBitWriter::new();
+        for _ in 0..255 {
+            raw.bit(true);
+        }
+        for (anchor, segments) in [(DIM2_ANCHOR, [1200.0, 2400.0]), ([55555.5, 44444.25], [900.0, 1800.0])] {
+            raw.bit_double(anchor[0]);
+            raw.bit_double(anchor[1]);
+            raw.bit_double(0.0);
+            raw.bit_double(std::f64::consts::FRAC_PI_6);
+            raw.bit_double(6.0);
+            raw.bits(0b01, 2);
+            raw.bits(segments.len() as u64, 8);
+            for seg in segments {
+                raw.bit_double(seg);
+            }
+            raw.bits(0, 12);
+        }
+        append_tarch_string_stream(&mut raw, stream);
+        raw.bytes
+    }
+
+    #[test]
+    fn test_dimension2_stream_entity_two_runs_stay_ambiguous() {
+        // With or without the T7 datamap GUID, an Ambiguous strict reading is final: the
+        // entity carries no measurements instead of a silently chosen run.
+        for stream in [dim2_stream(&[]), dim2_stream(&[T7_DATAMAP_GUID])] {
+            let decoded = decode_dimension2(&dimension2_two_runs_payload(&stream));
+            assert_eq!(decoded.decoded_from, "tch_binary_stream_dimension2");
+            assert!(decoded.measurements.is_empty(), "stream {stream:?}: {:?}", decoded.measurements);
+            assert_eq!(decoded.start, None);
+            assert_eq!(decoded.dimension_run_unavailable_reason, Some("ambiguous".to_string()));
+        }
+    }
+
+    #[test]
+    fn test_dimension2_stream_entity_t7_fallback_requires_datamap_guid() {
+        // Raw residue direction: the strict reading is NotFound. Only a TZArch V7.0 object
+        // (datamap GUID) may be read by the T7 reader; pre-T7 objects stay NotFound.
+        let residue = 1.5522909482759894e-12;
+        let with_guid = dimension2_stream_payload(
+            None,
+            DIM2_ANCHOR,
+            residue,
+            6.0,
+            &[1200.0, 2400.0],
+            &dim2_stream(&[T7_DATAMAP_GUID]),
+        );
+        let decoded = decode_dimension2(&with_guid);
+        assert_eq!(decoded.measurements, vec![1200.0, 2400.0]);
+        assert_eq!(decoded.direction_rad, Some(0.0));
+        assert_eq!(decoded.start, Some(DIM2_ANCHOR));
+        assert_eq!(decoded.dimension_run_unavailable_reason, None);
+
+        let without_guid = dimension2_stream_payload(
+            None,
+            DIM2_ANCHOR,
+            residue,
+            6.0,
+            &[1200.0, 2400.0],
+            &dim2_stream(&[]),
+        );
+        let decoded = decode_dimension2(&without_guid);
+        assert!(decoded.measurements.is_empty());
+        assert_eq!(decoded.dimension_run_unavailable_reason, Some("not_found".to_string()));
+    }
+
+    /// TCH_PATH_ARRAY T7.0 payload: xyz vertex triples, then the datamap stream with the GUID.
+    fn t7_path_array_payload(vertices: &[[f64; 2]]) -> Vec<u8> {
+        let mut raw = TestBitWriter::new();
+        raw.bits(0, 32);
+        for v in vertices {
+            raw.bit_double(v[0]);
+            raw.bit_double(v[1]);
+            raw.bit_double(0.0);
+            raw.bits(0, 20);
+        }
+        append_tarch_string_stream(
+            &mut raw,
+            &["TDBXDATAMAP_BLOCK_BEGIN_", "TDBXDATAMAP_BLOCK_END_", T7_DATAMAP_GUID],
+        );
+        raw.bytes
+    }
+
+    #[test]
+    fn test_raw_view_t7_links_follow_host_units() {
+        use cad_plugin_api::CustomEntityRawView;
+        // Metre drawing: three vertices 1 m apart plus a stray 5 km away. The host passes
+        // `unit_scale = 0.001` (drawing units per mm), so the 10 m link is 10 units and the
+        // stray drops on the render (raw-view) path exactly as on the report path.
+        let verts = [[1000.5, 2000.25], [1001.5, 2000.25], [1002.5, 2000.25], [6000.5, 2000.25]];
+        let bytes = t7_path_array_payload(&verts);
+        let view = |unit_scale: Option<f64>| CustomEntityRawView {
+            handle: 0x2A,
+            dxf_name: "TCH_PATH_ARRAY".to_string(),
+            layer: "0".to_string(),
+            raw_bytes: bytes.clone(),
+            dim_scale: Some(1.0),
+            unit_scale,
+            ..Default::default()
+        };
+        let metre = decode_tarch_raw_view(&view(Some(0.001)), 1.0).expect("metre raw view decodes");
+        // The report path (`decode_tarch_entities`) feeds the same binary scan with the
+        // `$INSUNITS` factor it derives itself.
+        let report = decode_dwg_tarch_single_scan(
+            "TCH_PATH_ARRAY",
+            &bytes,
+            0,
+            None,
+            None,
+            DocScales { dim_scale: 1.0, unit_scale: 0.001 },
+        )
+        .expect("metre report path decodes");
+        assert_eq!(metre.points, report.points, "render and report must agree in metre drawings");
+        assert!(!metre.points.is_empty());
+        assert!(
+            metre.points.iter().all(|p| (p[0] - 6000.5).abs() > 1.0),
+            "5 km stray kept in a metre drawing: {:?}",
+            metre.points
+        );
+        // Unknown units (no factor, or an invalid one) keep the millimetre assumption.
+        let mm = decode_tarch_raw_view(&view(None), 1.0).expect("mm raw view decodes");
+        for bad in [Some(0.0), Some(-0.001), Some(f64::NAN), Some(f64::INFINITY)] {
+            let got = decode_tarch_raw_view(&view(bad), 1.0).expect("invalid factor decodes as mm");
+            assert_eq!(got.points, mm.points, "unit_scale {bad:?}");
+        }
+        assert!(mm.points.len() > metre.points.len(), "mm {:?} vs m {:?}", mm.points, metre.points);
     }
 
     #[test]

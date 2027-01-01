@@ -1825,8 +1825,9 @@ impl TchDimension2StreamRun {
     }
 }
 
-/// Why [`extract_dimension2_run_stream`] produced no run. There is no fallback
-/// reading in either case.
+/// Why [`extract_dimension2_run_stream`] (or [`extract_dimension2_run_t7`])
+/// produced no run. `Ambiguous` is final; only a `NotFound` strict reading of a
+/// TZArch V7.0 object is retried with the T7 reader by the entity decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dimension2StreamFailure {
     /// No bit position satisfies the structural predicate.
@@ -2058,109 +2059,109 @@ pub fn extract_dimension2_run_stream(data: &[u8], stream_start_bit: i64) -> Resu
     })
 }
 
+/// Smallest magnitude of the raw T7.0 horizontal-direction residue. The measured
+/// TZArch V7.0 sample stores 1.5522909482759894e-12 (an angle computed from
+/// ~4e5 mm coordinates, whose ulp is ~6e-11); the window keeps three decades on
+/// each side of it. Exact 0.0 (a canonical writer compresses it, so a raw 0.0 is
+/// a misaligned window over zero bits) and subnormals sit below this floor.
+const T7_DIRECTION_RESIDUE_MIN: f64 = 1e-15;
+/// Largest magnitude of the raw T7.0 horizontal-direction residue (see
+/// [`T7_DIRECTION_RESIDUE_MIN`]). Raw directions in
+/// `[T7_DIRECTION_RESIDUE_MAX, DIMENSION2_RAW_MIN_ABS)` are neither a genuine
+/// angle nor floating-point residue and are rejected.
+const T7_DIRECTION_RESIDUE_MAX: f64 = 1e-9;
+
+/// T7.0 direction gate. Compressed 0.0/1.0 and in-range raw angles pass as in
+/// [`dimension2_stream_direction`]; additionally a raw, normal (not subnormal),
+/// non-zero residue with `T7_DIRECTION_RESIDUE_MIN <= |d| <= T7_DIRECTION_RESIDUE_MAX`
+/// normalizes to exact 0.0 (horizontal). Everything else rejects.
+fn t7_dimension2_direction((value, selector): (f64, u8)) -> Option<f64> {
+    if selector == 0
+        && value.is_normal()
+        && (T7_DIRECTION_RESIDUE_MIN..=T7_DIRECTION_RESIDUE_MAX).contains(&value.abs())
+    {
+        return Some(0.0);
+    }
+    dimension2_stream_direction((value, selector))
+}
+
+/// One T7.0 candidate window at `anchor_bit`, or `None` when the predicate fails.
+fn read_dimension2_t7_fields(data: &[u8], anchor_bit: i64, stream_start_bit: i64) -> Option<TchDimension2StreamRun> {
+    let mut reader = TchBitReader::new(data, anchor_bit);
+    let x = dimension2_stream_coord(reader.read_bit_double_strict()?)?;
+    let y = dimension2_stream_coord(reader.read_bit_double_strict()?)?;
+    let (_, z_selector) = reader.read_bit_double_strict()?;
+    if z_selector != 2 {
+        return None;
+    }
+    let direction = t7_dimension2_direction(reader.read_bit_double_strict()?)?;
+    let (offset, _) = reader.read_bit_double_strict()?;
+    if !offset.is_finite() || offset.abs() >= DIMENSION2_COORD_MAX_ABS {
+        return None;
+    }
+    // Compressed BitLong: selector `01` followed by an 8-bit count.
+    if peek_bits(data, reader.position, 2)? != 1 {
+        return None;
+    }
+    let count = peek_bits(data, reader.position + 2, 8)? as usize;
+    if !(1..=DIMENSION2_MAX_SEGMENTS).contains(&count) {
+        return None;
+    }
+    reader.position += 10;
+    let mut segments = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (seg, sel) = reader.read_bit_double_strict()?;
+        if sel != 0 || !seg.is_finite() || !(DIMENSION2_RAW_MIN_ABS..DIMENSION2_SEGMENT_MAX).contains(&seg) {
+            return None;
+        }
+        segments.push(seg);
+    }
+    if reader.position > stream_start_bit {
+        return None;
+    }
+    let scale = resolve_dimension2_object_scale(data, anchor_bit);
+    Some(TchDimension2StreamRun {
+        anchor_bit,
+        end_bit: reader.position,
+        anchor: [x, y],
+        direction,
+        dimline_offset_paper: offset,
+        segments,
+        object_scale: scale.map(|(v, _)| v),
+        object_scale_source: scale.map(|(_, s)| s),
+    })
+}
+
 /// Tianzheng T7.0 (`AC1032`) dimension variant observed in native TZArch V7.0
 /// drawings. Unlike the earlier stream generation, a horizontal dimension
 /// stores its direction as a raw `BitDouble` carrying floating-point residue
 /// around zero (e.g. 1.5e-12, rejected by the earlier raw-floor direction
-/// guard), and the segment count is a compressed `BitLong` (`01` selector +
-/// 8-bit count) followed by `count` raw `BitDouble` segments. All other fields
-/// keep the same `[x, y, z=0, direction, offset, count, segments]` order, so the
-/// run is self-delimiting under the same strict readers.
+/// guard; accepted here only inside the bounded residue window of
+/// [`t7_dimension2_direction`]), and the segment count is a compressed
+/// `BitLong` (`01` selector + 8-bit count) followed by `count` raw `BitDouble`
+/// segments. All other fields keep the same
+/// `[x, y, z=0, direction, offset, count, segments]` order, so the run is
+/// self-delimiting under the same strict readers.
+///
+/// Selection among candidate windows is the strict reader's
+/// [`select_dimension2_span`]: two or more overlap clusters, or a tie on the
+/// greatest end bit, is `Ambiguous`; no candidate is `NotFound`.
 pub fn extract_dimension2_run_t7(
     data: &[u8],
     stream_start_bit: i64,
 ) -> Result<TchDimension2StreamRun, Dimension2StreamFailure> {
-    let mut spans: Vec<TchDimension2StreamRun> = Vec::new();
+    let mut runs: Vec<TchDimension2StreamRun> = Vec::new();
     for anchor_bit in 0..stream_start_bit.max(0) {
-        let mut reader = TchBitReader::new(data, anchor_bit);
-        let (Some((x, xs)), Some((y, ys)), Some((_, zs))) = (
-            reader.read_bit_double_strict(),
-            reader.read_bit_double_strict(),
-            reader.read_bit_double_strict(),
-        ) else {
-            continue;
-        };
-        if dimension2_stream_coord((x, xs)).is_none()
-            || dimension2_stream_coord((y, ys)).is_none()
-            || zs != 2
-        {
-            continue;
+        if let Some(run) = read_dimension2_t7_fields(data, anchor_bit, stream_start_bit) {
+            runs.push(run);
         }
-        let (Some((mut direction, ds)), Some((offset, _))) = (
-            reader.read_bit_double_strict(),
-            reader.read_bit_double_strict(),
-        ) else {
-            continue;
-        };
-        let direction_ok = match ds {
-            0 => {
-                if direction.abs() < DIMENSION2_RAW_MIN_ABS {
-                    // T7.0 horizontal dimension: raw direction carries floating-point
-                    // residue around zero; normalize to exact 0.0 (horizontal).
-                    direction = 0.0;
-                    true
-                } else {
-                    (DIMENSION2_RAW_MIN_ABS..=4.0 * std::f64::consts::TAU)
-                        .contains(&direction.abs())
-                }
-            }
-            1 | 2 => true,
-            _ => false,
-        };
-        if !direction_ok || !offset.is_finite() || offset.abs() >= DIMENSION2_COORD_MAX_ABS {
-            continue;
-        }
-        // Compressed BitLong: selector `01` followed by an 8-bit count.
-        if peek_bits(data, reader.position, 2) != Some(1) {
-            continue;
-        }
-        let count = peek_bits(data, reader.position + 2, 8).unwrap_or(0) as usize;
-        if !(1..=DIMENSION2_MAX_SEGMENTS).contains(&count) {
-            continue;
-        }
-        reader.position += 10;
-        let mut segments = Vec::with_capacity(count);
-        let mut ok = true;
-        for _ in 0..count {
-            let Some((seg, sel)) = reader.read_bit_double_strict() else {
-                ok = false;
-                break;
-            };
-            if sel != 0
-                || !seg.is_finite()
-                || !(DIMENSION2_RAW_MIN_ABS..DIMENSION2_SEGMENT_MAX).contains(&seg)
-            {
-                ok = false;
-                break;
-            }
-            segments.push(seg);
-        }
-        if !ok || reader.position > stream_start_bit {
-            continue;
-        }
-        let scale = resolve_dimension2_object_scale(data, anchor_bit);
-        spans.push(TchDimension2StreamRun {
-            anchor_bit,
-            end_bit: reader.position,
-            anchor: [x, y],
-            direction,
-            dimline_offset_paper: offset,
-            segments,
-            object_scale: scale.map(|(v, _)| v),
-            object_scale_source: scale.map(|(_, s)| s),
-        });
     }
-    spans.sort_by_key(|s| (s.segments.len(), s.end_bit));
-    match spans.pop() {
-        Some(best)
-            if !spans
-                .iter()
-                .any(|s| s.segments.len() == best.segments.len() && s.end_bit == best.end_bit) =>
-        {
-            Ok(best)
-        }
-        _ => Err(Dimension2StreamFailure::NotFound),
-    }
+    // Candidates are already in anchor order, as `select_dimension2_span` requires.
+    let spans: Vec<(i64, i64)> = runs.iter().map(|r| (r.anchor_bit, r.end_bit)).collect();
+    let (anchor_bit, _) = select_dimension2_span(&spans)?;
+    runs.into_iter()
+        .find(|r| r.anchor_bit == anchor_bit)
+        .ok_or(Dimension2StreamFailure::NotFound)
 }
 
 #[cfg(test)]
@@ -3192,6 +3193,81 @@ mod tests {
         assert!(run.segments.iter().all(|s| (s - 300.0).abs() < 1e-5));
     }
 
+    /// One T7.0 chain `[x, y, z=0, raw direction, offset, 01+count, raw segments]`.
+    fn write_t7_chain(w: &mut BitWriter, anchor: [f64; 2], direction_raw: f64, segments: &[f64]) {
+        w.bit_double_raw(anchor[0]);
+        w.bit_double_raw(anchor[1]);
+        w.bit_double_zero();
+        w.bit_double_raw(direction_raw);
+        w.bit_double_raw(10.0);
+        w.bit_long8(segments.len() as u8);
+        for seg in segments {
+            w.bit_double_raw(*seg);
+        }
+    }
+
+    fn t7_single_chain_payload(direction_raw: f64) -> (Vec<u8>, i64) {
+        let mut w = BitWriter::new();
+        for _ in 0..263 {
+            w.bit(false);
+        }
+        write_t7_chain(&mut w, [429847.09233744635, 198343.54028467505], direction_raw, &[300.0; 4]);
+        let stream_start_bit = append_dimension2_stream_tail(&mut w);
+        (w.bytes, stream_start_bit)
+    }
+
+    #[test]
+    fn test_dimension2_stream_t7_direction_residue_window() {
+        // Inside the bounded residue window (either sign): normalized to exact 0.0.
+        for residue in [1.5522909482759894e-12, -1.5522909482759894e-12, 1e-15, 1e-9] {
+            let (data, stream_start_bit) = t7_single_chain_payload(residue);
+            let run = extract_dimension2_run_t7(&data, stream_start_bit)
+                .unwrap_or_else(|e| panic!("residue {residue:e} must decode: {e:?}"));
+            assert_eq!(run.anchor_bit, 263, "residue {residue:e}");
+            assert_eq!(run.direction, 0.0);
+            assert_eq!(run.segments.len(), 4);
+        }
+        // Raw exact zero, signed zero and subnormals come from misaligned windows over zero
+        // bits; magnitudes between the residue window and the strict raw floor are neither a
+        // residue nor an angle. None of them may yield the genuine window as a run.
+        for bad in [0.0, -0.0, 1e-310, -4.9e-324, f64::MIN_POSITIVE / 2.0, 1e-16, 1e-8, 5e-7] {
+            let (data, stream_start_bit) = t7_single_chain_payload(bad);
+            let result = extract_dimension2_run_t7(&data, stream_start_bit);
+            assert!(
+                !matches!(&result, Ok(run) if run.anchor_bit == 263),
+                "raw direction {bad:e} must not be read as a T7 residue: {result:?}"
+            );
+        }
+        // A genuine raw angle above the strict floor still decodes unchanged.
+        let (data, stream_start_bit) = t7_single_chain_payload(std::f64::consts::FRAC_PI_2);
+        let run = extract_dimension2_run_t7(&data, stream_start_bit).expect("raw right angle");
+        assert_eq!(run.direction, std::f64::consts::FRAC_PI_2);
+    }
+
+    #[test]
+    fn test_dimension2_stream_t7_two_chains_ambiguous() {
+        // Two disjoint T7 chains: T7 shares the strict reader's cluster selection, so it
+        // reports Ambiguous instead of silently picking the longer or later chain.
+        let mut w = BitWriter::new();
+        for _ in 0..263 {
+            w.bit(false);
+        }
+        write_t7_chain(&mut w, [429847.09233744635, 198343.54028467505], 1.5522909482759894e-12, &[300.0; 4]);
+        for _ in 0..12 {
+            w.bit(false);
+        }
+        write_t7_chain(&mut w, [55555.5, 44444.25], 1.5522909482759894e-12, &[1200.0; 6]);
+        for _ in 0..12 {
+            w.bit(false);
+        }
+        let stream_start_bit = append_dimension2_stream_tail(&mut w);
+        assert!(extract_dimension2_run_stream(&w.bytes, stream_start_bit).is_err());
+        assert_eq!(
+            extract_dimension2_run_t7(&w.bytes, stream_start_bit),
+            Err(Dimension2StreamFailure::Ambiguous)
+        );
+    }
+
     #[test]
     fn test_dimension2_stream_compressed_unit_segment() {
         let spec = Dim2StreamSpec {
@@ -3368,6 +3444,7 @@ mod tests {
         // structural candidate.
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         let (mut ok_count, mut ambiguous_count, mut not_found_count) = (0usize, 0usize, 0usize);
+        let (mut t7_ok, mut t7_ambiguous, mut t7_not_found) = (0usize, 0usize, 0usize);
         for _ in 0..10_000 {
             let mut w = BitWriter::new();
             for _ in 0..12 {
@@ -3381,12 +3458,21 @@ mod tests {
                 Err(Dimension2StreamFailure::Ambiguous) => ambiguous_count += 1,
                 Err(Dimension2StreamFailure::NotFound) => not_found_count += 1,
             }
+            match extract_dimension2_run_t7(&w.bytes, stream_start_bit) {
+                Ok(_) => t7_ok += 1,
+                Err(Dimension2StreamFailure::Ambiguous) => t7_ambiguous += 1,
+                Err(Dimension2StreamFailure::NotFound) => t7_not_found += 1,
+            }
         }
         println!(
             "random payloads: ok={ok_count} ambiguous={ambiguous_count} not_found={not_found_count}"
         );
+        println!("random payloads (T7): ok={t7_ok} ambiguous={t7_ambiguous} not_found={t7_not_found}");
         assert_eq!(ok_count + ambiguous_count + not_found_count, 10_000);
         assert!(ok_count * 100 <= 10_000, "false-positive Ok rate too high: {ok_count}/10000");
+        // The same pre-registered bound holds for the relaxed T7.0 reader.
+        assert_eq!(t7_ok + t7_ambiguous + t7_not_found, 10_000);
+        assert!(t7_ok * 100 <= 10_000, "T7 false-positive Ok rate too high: {t7_ok}/10000");
     }
 
     #[test]

@@ -444,8 +444,7 @@ pub(crate) fn extract_block_proxy_or_tarch(
     placement: &EntityPlacement<'_>,
     target: &mut TextExtractTarget<'_>,
 ) {
-    let decoded_tarch =
-        crate::protocol::decode_single_custom_dxf_entity_scaled(be, ctx.doc.header.dim_scale);
+    let decoded_tarch = crate::protocol::decode_single_custom_dxf_entity_in_doc(be, ctx.doc);
     let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(be, &ctx.decode_ctx);
     // Render and scene IR admit proxy texts by this same rule.
     let annotations = pf
@@ -570,8 +569,7 @@ pub(crate) fn extract_top_proxy_or_tarch(
             EntityType::Extended(ext)
                 if matches!(ext.data, acadrust::entities::ExtendedEntityData::Proxy(_))
         );
-    let decoded_tarch =
-        crate::protocol::decode_single_custom_dxf_entity_scaled(e, ctx.doc.header.dim_scale);
+    let decoded_tarch = crate::protocol::decode_single_custom_dxf_entity_in_doc(e, ctx.doc);
     let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &ctx.decode_ctx);
     // Render and scene IR admit proxy texts by this same rule.
     let annotations = pf

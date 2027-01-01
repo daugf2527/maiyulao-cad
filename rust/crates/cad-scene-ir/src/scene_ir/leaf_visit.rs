@@ -985,8 +985,7 @@ impl<'a> BuildCtx<'a> {
         skip_strokes: bool,
         skip_texts: bool,
     ) -> Option<[f64; 4]> {
-        let dec =
-            crate::protocol::decode_single_custom_dxf_entity_scaled(e, self.doc.header.dim_scale)?;
+        let dec = crate::protocol::decode_single_custom_dxf_entity_in_doc(e, self.doc)?;
         let is_paper = !self.leaf_in_model_space(leaf);
         let mut renderable = dec.renderable(self.doc.header.dim_scale, is_paper);
         if renderable.strokes.is_empty() && renderable.texts.is_empty() {

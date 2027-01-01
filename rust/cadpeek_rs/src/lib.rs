@@ -248,6 +248,23 @@ pub mod protocol {
     ) -> Option<cad_scene_ir::protocol::DecodedCustomEntity> {
         decode_single_custom_dxf_entity_scaled(ent, dim_scale)
     }
+
+    pub fn decode_single_custom_dxf_entity_in_doc(
+        ent: &acadrust::EntityType,
+        doc: &acadrust::CadDocument,
+    ) -> Option<cad_scene_ir::protocol::DecodedCustomEntity> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::protocol::decode_single_custom_dxf_entity_in_doc(ent, doc)
+    }
+
+    pub fn decode_single_custom_dxf_entity_with_units(
+        ent: &acadrust::EntityType,
+        dim_scale: f64,
+        unit_scale: Option<f64>,
+    ) -> Option<cad_scene_ir::protocol::DecodedCustomEntity> {
+        crate::ensure_domain_hooks_registered();
+        cad_scene_ir::protocol::decode_single_custom_dxf_entity_with_units(ent, dim_scale, unit_scale)
+    }
 }
 
 /// Document loader facade preserving lazy domain-hook registration for direct callers.

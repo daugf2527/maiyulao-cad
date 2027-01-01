@@ -1024,10 +1024,15 @@ fn leaf_exploded_acis_bbox(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
 
 fn leaf_custom_or_proxy_bbox(
     e: &EntityType,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    source: TextSource<'_>,
     dim_scale: f64,
 ) -> Option<(f64, f64, f64, f64)> {
-    if let Some(dec) = crate::protocol::decode_single_tarch_dxf_entity_scaled(e, dim_scale) {
+    let decode_ctx = source.decode;
+    let unit_scale =
+        cad_plugin_api::rule_pack::mm_to_drawing_units_from_insunits(source.doc.header.insertion_units);
+    if let Some(dec) =
+        crate::protocol::decode_single_custom_dxf_entity_with_units(e, dim_scale, unit_scale)
+    {
         if let Some(b) = dec.bbox_2d() {
             return Some(b);
         }
@@ -1224,7 +1229,7 @@ pub fn leaf_entity_bbox_mat4_scaled(
         | EntityType::Body(_)
         | EntityType::MLine(_) => leaf_exploded_acis_bbox(e).and_then(transform_raw_box),
         EntityType::Unknown(_) | EntityType::Extended(_) => {
-            leaf_custom_or_proxy_bbox(e, decode_ctx, dim_scale).and_then(transform_raw_box)
+            leaf_custom_or_proxy_bbox(e, source, dim_scale).and_then(transform_raw_box)
         }
         // Its own bounds leave out the text. Without text, the text point can be an unused zero.
         EntityType::MultiLeader(ml) if ml.text().is_some_and(|text| !text.is_empty()) => {

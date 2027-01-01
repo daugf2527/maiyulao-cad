@@ -95,6 +95,13 @@ pub fn insertion_unit(code: i16) -> Option<(&'static str, &'static str, f64)> {
     })
 }
 
+/// Drawing units per millimetre for a DXF `$INSUNITS` code: `1.0` for millimetres, `0.001`
+/// for metres, `1 / 25.4` for inches. `None` for unknown and unitless drawings, which carry no
+/// implicit physical scale.
+pub fn mm_to_drawing_units_from_insunits(insunits: i16) -> Option<f64> {
+    insertion_unit(insunits).map(|(_, _, len_to_m)| 0.001 / len_to_m)
+}
+
 pub fn unit_conversion_from_insunits(insunits: i16) -> Option<UnitConversion> {
     let (_, unit, len_to_m) = insertion_unit(insunits)?;
     Some(UnitConversion {
