@@ -342,7 +342,9 @@ impl EmitCtx {
         }
         match finite_parameter(m.line_spacing_factor) {
             Some(f) if f == 1.0 => {}
-            Some(f) if (0.25..=4.0).contains(&f) => opt += &format!(", line_spacing: {}", fmt_num(f)),
+            Some(f) if cad_kernel::is_valid_mtext_line_spacing_factor(f) => {
+                opt += &format!(", line_spacing: {}", fmt_num(f))
+            }
             _ => self.skip("MTEXT_LAYOUT"),
         }
         opt
@@ -2192,7 +2194,9 @@ fn emit_insert_or_skip(
         {
             attrs_valid = false;
         }
-        attrs.insert(a.tag.clone(), a.value.clone());
+        // Same first-wins rule as `cad_kernel::fold_insert_attribs`; a repeated tag already
+        // cleared `attrs_valid`, so replay refuses it and reports the loss.
+        attrs.entry(a.tag.clone()).or_insert_with(|| a.value.clone());
     }
     if *is_top_level {
         if let Some(list) = target.entities_json.as_mut() {

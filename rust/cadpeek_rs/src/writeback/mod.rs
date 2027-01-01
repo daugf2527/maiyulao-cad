@@ -15,6 +15,7 @@ pub(crate) mod r12;
 mod r12_handles;
 pub(crate) mod references;
 pub mod spec_audit;
+mod table_fields;
 mod table_roundtrip;
 
 pub(crate) use conservation::{
@@ -326,6 +327,15 @@ impl<'a> WritebackTransaction<'a> {
             None
         };
         let encoded = native.as_ref().map_or(encoded, |n| &n.doc);
+        // A DXF links the FIELD of a table cell from a DWG before R2010 in
+        // group 344, which the pinned acadrust writes from the cell content
+        // only, never from the cell's value handle (#1323).
+        let linked = if is_dwg {
+            None
+        } else {
+            table_fields::prepare(encoded)?
+        };
+        let encoded = linked.as_ref().map_or(encoded, |l| &l.doc);
         let policy = StagePolicy {
             is_dwg,
             allowed_invalid,
@@ -340,7 +350,7 @@ impl<'a> WritebackTransaction<'a> {
                     DwgWriter::write_to_writer(writer, encoded)
                         .map_err(|e| crate::CadError::runtime(format!("DWG writer: {e}")))
                 } else {
-                    DxfWriter::new(doc)
+                    DxfWriter::new(encoded)
                         .write_to_writer(writer)
                         .map_err(|e| crate::CadError::runtime(format!("DXF writer: {e}")))
                 }
@@ -350,6 +360,9 @@ impl<'a> WritebackTransaction<'a> {
                 crate::drawing::lineage::verify(doc, read)?;
                 if is_dwg && doc.dwg_source_version == Some(doc.version) {
                     dwg::verify(doc, read)?;
+                }
+                if !is_dwg {
+                    table_fields::verify(doc, read)?;
                 }
                 verify(read)
             },

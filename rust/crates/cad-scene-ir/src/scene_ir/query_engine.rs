@@ -606,7 +606,7 @@ pub fn query_layouts_paged_typed(
             bbox,
             ..opts.filter
         };
-        let page = QueryPage::load_with_opts(
+        let page = QueryPage::load_exact_with_opts(
             path,
             layout,
             opts.auto_rotate,
@@ -836,6 +836,7 @@ pub fn block_instance_page<'a, Row>(
         .collect();
     let mut instances = Vec::new();
     let mut total = 0;
+    let mut duplicate_attrib_inserts = 0usize;
     let mut visit = |inst: &'a BlockInstanceRow| {
         if let Some(pat) = &blk_pat {
             if !inst.block_name.to_ascii_lowercase().contains(pat)
@@ -848,6 +849,7 @@ pub fn block_instance_page<'a, Row>(
             return;
         }
         observe(inst);
+        duplicate_attrib_inserts += usize::from(inst.has_duplicate_attrib_tags());
         if total >= offset && (limit == 0 || instances.len() < limit) {
             instances.push(project(inst));
         }
@@ -871,7 +873,14 @@ pub fn block_instance_page<'a, Row>(
     let slice_start = offset.min(total);
     let returned = instances.len();
     let has_more = slice_start + returned < total;
-    let degraded_reasons = scene.placement_reasons();
+    let mut degraded_reasons = scene.placement_reasons();
+    if duplicate_attrib_inserts > 0 {
+        // `attribs` keeps one value per tag; the full list rides in each row's `attrib_entries`.
+        degraded_reasons.push(format!(
+            "{}({duplicate_attrib_inserts})",
+            cad_kernel::DUPLICATE_ATTRIB_TAGS_REASON
+        ));
+    }
     BlockInstancesResult {
         snapshot_version: scene.doc_id().map(str::to_owned),
         ok: true,
