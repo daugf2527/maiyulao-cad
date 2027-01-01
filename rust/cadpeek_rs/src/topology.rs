@@ -2893,12 +2893,62 @@ fn hash_polygon_canonical_dn(pts: &[[f64; 2]], q: &impl Fn(f64) -> i64) -> (usiz
     hash_polyline_canonical_dn(&qpts, true)
 }
 
+/// Each vertex owns the bulge and widths of its outgoing edge. Keep the last
+/// vertex of a run of duplicates, before projection or fingerprint rounding:
+/// even a real arc can have coincident projected endpoints on a tilted plane.
+///
+/// `widths` is read from the entity ([`diff_widths`]) apart from `spec`, so it is
+/// aligned to the vertices here, before both are compacted in lockstep: an absent
+/// entry is a zero width, the default [`hash_directed_polyline`] already reads.
+/// The result always holds exactly one width per kept vertex, the invariant the
+/// [`DiffGeom::Polyline`] comparisons index by.
+fn compact_diff_polyline(
+    spec: &mut cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
+    widths: &mut Vec<[f64; 2]>,
+) {
+    let vertices = &mut spec.raw_vertices;
+    let n = vertices.len();
+    debug_assert!(
+        widths.is_empty() || widths.len() == n,
+        "per-vertex widths ({}) out of step with polyline vertices ({n})",
+        widths.len(),
+    );
+    widths.resize(n, [0.; 2]);
+    if n == 0 {
+        return;
+    }
+    let first = vertices[0].0;
+    let mut kept = 0;
+    for i in 0..n {
+        if i + 1 < n || spec.closed {
+            let ((x, y), _) = vertices[i];
+            let (u, v) = if i + 1 < n { vertices[i + 1].0 } else { first };
+            if (x - u).hypot(y - v) <= cad_kernel::ScaleContext::segment_zero_eps([x, y], [u, v]) {
+                continue;
+            }
+        }
+        vertices[kept] = vertices[i];
+        widths[kept] = widths[i];
+        kept += 1;
+    }
+    // Preserve the position of a collapsed closed path. Neither that point
+    // nor the end of an open path has a drawn outgoing edge.
+    if kept == 0 || !spec.closed {
+        kept = kept.max(1);
+        vertices[kept - 1].1 = 0.;
+        widths[kept - 1] = [0.; 2];
+    }
+    vertices.truncate(kept);
+    widths.truncate(kept);
+}
+
 fn extract_diff_planar_polyline(
-    spec: cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
-    widths: Vec<[f64; 2]>,
+    mut spec: cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
+    mut widths: Vec<[f64; 2]>,
     q: &impl Fn(f64) -> i64,
     tag: &'static str,
 ) -> (DiffGeom, String) {
+    compact_diff_polyline(&mut spec, &mut widths);
     let [a, b, c, d, _, _] = spec.plane.to_affine2d();
     let mirrored = (a * d - b * c) < 0.0;
     let mut cpts = Vec::with_capacity(spec.raw_vertices.len());
@@ -3168,10 +3218,6 @@ fn hash_entity_local_content(
     if let Some(key) = crate::presentation::digest(doc, e, 1., q_step) {
         hash_bytes(&mut h, &key.to_le_bytes());
     }
-    let poly_hash = |pts: &[(i64, i64, i64)], closed| {
-        let widths: Vec<_> = diff_widths(e, 1.).into_iter().map(|w| w.map(q)).collect();
-        hash_directed_polyline(pts, closed, &widths).1
-    };
     match e {
         EntityType::Line(ln) => {
             if let Some(ex) =
@@ -3228,9 +3274,12 @@ fn hash_entity_local_content(
                 ),
                 _ => None,
             };
-            if let Some(spec) = spec {
+            if let Some(mut spec) = spec {
+                let mut widths = diff_widths(e, 1.);
+                compact_diff_polyline(&mut spec, &mut widths);
                 let qpts = hash_planar_polyline_spec(&spec, &q);
-                let ph = poly_hash(&qpts, spec.closed);
+                let widths: Vec<_> = widths.into_iter().map(|w| w.map(q)).collect();
+                let ph = hash_directed_polyline(&qpts, spec.closed, &widths).1;
                 hash_bytes(&mut h, &ph.to_le_bytes());
             }
         }
@@ -4682,6 +4731,8 @@ pub fn diff_impl_opts_with_theme(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod redundant_vertices;
 
     #[test]
     fn att_offset_quantizer_maps_offsets_like_apply_r_without_translation() {

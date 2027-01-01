@@ -1547,6 +1547,34 @@ impl Default for LoopExtractOpts<'_> {
     }
 }
 
+fn finalize_paperspace_loop_rows(
+    scene: &NormalizedScene,
+    mut loops: Vec<ClosedLoopRow>,
+    min_area: f64,
+    limit: usize,
+    s_mult: f64,
+    include_vertices: bool,
+) -> (Vec<ClosedLoopRow>, usize, usize, usize) {
+    loops.retain(|lp| lp.area >= min_area);
+    let (clustered, holes) = loop_evidence_counts(&loops);
+    let total = loops.len();
+    if limit != 0 {
+        loops.truncate(limit);
+    }
+    let area_scale = s_mult * s_mult;
+    for row in &mut loops {
+        row.measurement = Some(row.measure_row(scene, s_mult));
+        row.touching_hole_candidate = row.origins.hole_detail(scene);
+        row.area = cad_kernel::round_sig12(row.area * area_scale);
+        row.perimeter = cad_kernel::round_sig12(row.perimeter * s_mult);
+        row.area_m2 = None;
+        if !include_vertices {
+            row.vertices = Vec::new();
+        }
+    }
+    (loops, total, clustered, holes)
+}
+
 /// Extract closed loops with structured options (`LoopExtractOpts`).
 pub fn extract_closed_loops_with_opts(
     path: &str,
@@ -1596,24 +1624,8 @@ pub fn extract_closed_loops_with_opts(
                 gap_tol,
             },
         )?;
-        let mut loops = bd.paper_rows;
-        loops.retain(|lp| lp.area >= min_area);
-        let (clustered, holes) = loop_evidence_counts(&loops);
-        let total = loops.len();
-        if limit != 0 {
-            loops.truncate(limit);
-        }
-        let area_scale = s_mult * s_mult;
-        for row in &mut loops {
-            row.measurement = Some(row.measure_row(&scene, s_mult));
-            row.touching_hole_candidate = row.origins.hole_detail(&scene);
-            row.area = cad_kernel::round_sig12(row.area * area_scale);
-            row.perimeter = cad_kernel::round_sig12(row.perimeter * s_mult);
-            row.area_m2 = None;
-            if !include_vertices {
-                row.vertices = Vec::new();
-            }
-        }
+        let (loops, total, clustered, holes) =
+            finalize_paperspace_loop_rows(&scene, bd.paper_rows, min_area, limit, s_mult, include_vertices);
         ClosedLoopsResult {
             ok: true,
             active_layout: scene.active_layout.clone(),
@@ -1639,6 +1651,7 @@ pub fn extract_closed_loops_with_opts(
             hatch_area: bd.paper.hatch_area,
             total_net_area_m2: None,
             total_net_area_m2_declared: None,
+            total_area_scope: (min_area > 0.0).then(|| "unfiltered_geometry".to_owned()),
             calibrated_scale: None,
             measure_scale: scale_arg,
             scale_source: bd.paper.units_source.clone(),

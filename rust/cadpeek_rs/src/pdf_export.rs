@@ -209,6 +209,21 @@ impl PdfViewport {
         }
     }
 
+    /// Whether conservative text run bounds reach the page and the visible part of the
+    /// text's own clip chain. A clip only hides text; viewers would still search and
+    /// extract it, so text outside is never written (#1426).
+    fn keeps_text_run(
+        &self,
+        clip: &crate::render::ClipChainCuller<'_, PdfViewport>,
+        run: Option<tiny_skia::Rect>,
+        clip_id: Option<u32>,
+    ) -> bool {
+        let Some(page) = tiny_skia::Rect::from_xywh(0., 0., self.width_pt, self.height_pt) else {
+            return false;
+        };
+        run.and_then(|r| r.intersect(&page)).is_some_and(|r| clip.keeps_run(r, clip_id))
+    }
+
     #[inline]
     fn world_to_pt_f64(&self, wx: f64, wy: f64) -> (f64, f64) {
         let (rx, ry) = if self.do_rot {
@@ -326,6 +341,21 @@ enum PdfGraphicKey {
     RepeatedShape(u128),
 }
 
+/// PDF page space: points, y down, from the same mapping that places every primitive.
+impl crate::render::ClipSpace for PdfViewport {
+    #[inline]
+    fn project(&self, wx: f64, wy: f64) -> (f64, f64) {
+        self.world_to_pt_f64(wx, wy)
+    }
+
+    /// Half a default user-space unit (1/144 in, ISO 32000-1 8.3.2.3), the PDF counterpart
+    /// of the raster half-pixel rule, so the text layer and `--labels-json` agree.
+    #[inline]
+    fn min_visible_extent(&self) -> f64 {
+        0.5
+    }
+}
+
 struct PdfEmitter<'a, 'b> {
     pens: Option<Vec<((u8, u8, u8), f32)>>,
     ir: &'a RichSceneIR,
@@ -341,6 +371,7 @@ struct PdfEmitter<'a, 'b> {
     pending_links: Vec<(Rect, usize, String)>,
     base_lw: f32,
     clip_paths: Vec<Option<(krilla::geom::Path, FillRule)>>,
+    text_clip: crate::render::ClipChainCuller<'a, PdfViewport>,
     /// Pre-counted primitive occurrence frequencies (mitigates krilla #496:
     /// `ZlibEncoder::new` allocates 300KB per Form XObject stream, so we ONLY
     /// promote symbols occurring >= 3 times into a shared `krilla::Graphic`).
@@ -566,6 +597,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         Self {
             pens, ir, lut, vp, surface, font, font_metrics, fallback_fonts, shx_reg, sheet_targets, current_page_idx,
             pending_links: Vec::new(), base_lw, clip_paths, graphic_freq, graphic_cache: HashMap::new(),
+            text_clip: crate::render::ClipChainCuller::new(vp, &ir.clips),
             drawn: 0, text_drawn: 0, lossy_closed_shapes: 0, layers, current_ocg: None,
             clip_run: ClipRun::default(),
         }
@@ -924,6 +956,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         &mut self,
         placement: &TextPlacement<'_>,
         rgb_col: (u8, u8, u8),
+        clip_id: Option<u32>,
     ) {
         let TextPlacement {
             text,
@@ -962,8 +995,13 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 rgb_col,
                 stroke_w_pt,
                 opacity,
+                text_clip: &self.text_clip,
+                clip_id,
             };
-            if shx_text::try_emit_pdfshx2(self.surface, placement, cleaned, &ctx) {
+            if let Some(drawn) = shx_text::try_emit_pdfshx2(self.surface, placement, cleaned, &ctx) {
+                if !drawn {
+                    return;
+                }
                 let font_pt = (height_world.abs()
                     * self.vp.scale
                     * chain.em_per_cap_height()) as f32;
@@ -995,13 +1033,11 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         let needs_rot = deg_y_down.abs() > 0.5;
         let needs_scale = (wf - 1.0).abs() > f32::EPSILON;
         let lw_est = chain.line_width_pt(cleaned, font_pt);
-        let Some(page) = tiny_skia::Rect::from_xywh(0., 0., self.vp.width_pt, self.vp.height_pt) else {
-            return;
-        };
-        if crate::rich_ir::text_layout::run_bounds(
+        let run = crate::rich_ir::text_layout::run_bounds(
             (x, y), lw_est * wf, font_pt, (h_align, v_align),
             if needs_rot { deg_y_down } else { 0. }, font_pt * wf.max(1.),
-        ).and_then(|r| r.intersect(&page)).is_none() {
+        );
+        if !self.vp.keeps_text_run(&self.text_clip, run, clip_id) {
             return;
         }
         if needs_rot {
@@ -1650,7 +1686,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 }
                 RichPrimitive::PositionedText(pt_data) => {
                     let placement = TextPlacement::from_rich(pt_data.as_ref(), style.alpha);
-                    self.draw_text_line(&placement, rgb_col);
+                    self.draw_text_line(&placement, rgb_col, pt_data.clip_id);
                 }
             }
         }

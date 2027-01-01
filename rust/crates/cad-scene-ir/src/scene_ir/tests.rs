@@ -510,12 +510,39 @@ fn test_minsert_3x4_instances_and_attribs() {
     let mut att = AttributeEntity::default();
     att.tag = "CODE".to_string();
     att.value = "C-01".to_string();
+    att.height = 1.0;
+    att.insertion_point = Vector3::new(12.0, 21.0, 0.0);
     ins.attributes.push(att);
     doc.add_entity(EntityType::Insert(ins)).unwrap();
 
     let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
     assert_eq!(scene.block_instances.len(), 12);
     assert!(!scene.truncated);
+    // #1371: every cell that reports the ATTRIB also shows it, moved by (10 c, 5 r).
+    let attribs: Vec<_> = scene
+        .entities
+        .iter()
+        .filter(|e| e.etype == "ATTRIB" && e.text.as_deref() == Some("C-01"))
+        .collect();
+    assert_eq!(attribs.len(), 12, "one ATTRIB row per MINSERT cell");
+    let attrib_of = |path: &std::sync::Arc<[String]>| {
+        attribs.iter().find(|e| &e.insert_handle_path == path).copied()
+    };
+    let origin = scene
+        .block_instances
+        .iter()
+        .find(|b| (b.minsert_row, b.minsert_col) == (0, 0))
+        .and_then(|b| attrib_of(&b.insert_handle_path))
+        .expect("cell (0, 0) ATTRIB");
+    let mut seen = std::collections::HashSet::new();
+    for b in &scene.block_instances {
+        let row = attrib_of(&b.insert_handle_path)
+            .unwrap_or_else(|| panic!("cell ({}, {}) lost its ATTRIB", b.minsert_row, b.minsert_col));
+        let (dx, dy) = (10.0 * f64::from(b.minsert_col), 5.0 * f64::from(b.minsert_row));
+        assert!((row.bbox[0] - origin.bbox[0] - dx).abs() < 1e-9, "x offset of {:?}", row.insert_handle_path);
+        assert!((row.bbox[1] - origin.bbox[1] - dy).abs() < 1e-9, "y offset of {:?}", row.insert_handle_path);
+        assert!(seen.insert((b.minsert_row, b.minsert_col)));
+    }
 
     let r2c3 = scene
         .block_instances

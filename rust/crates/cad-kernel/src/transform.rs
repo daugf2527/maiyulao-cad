@@ -197,6 +197,48 @@ impl Mat4 {
         ))
     }
 
+    /// Parent-space translation carrying `MINSERT` cell `(0, 0)` onto cell `(row, col)`:
+    ///
+    /// `T_cell(r, c) = M_OCS(N_ins) * R_z(theta_ins) * (c * d_col, r * d_row, 0)`
+    ///
+    /// This is exactly `M_local(r, c) * M_local(0, 0)^-1` of [`Self::from_insert_cell`]: row and
+    /// column spacing live in the rotated INSERT OCS and are not scaled, so the offset does not
+    /// depend on the block base point, XREF `$INSBASE` or the X/Y/Z scale factors. Attached
+    /// `ATTRIB`s are stored once in parent space for cell `(0, 0)`; AutoCAD (and ezdxf
+    /// `Insert.multi_insert`) shows them in every cell moved by this offset, insertion and
+    /// alignment points alike. Cell `(0, 0)` returns `IDENTITY` exactly.
+    #[inline]
+    pub fn minsert_cell_offset(ins: &Insert, row_idx: u16, col_idx: u16) -> Self {
+        if row_idx == 0 && col_idx == 0 {
+            return Self::IDENTITY;
+        }
+        let ox = f64::from(col_idx) * ins.column_spacing;
+        let oy = f64::from(row_idx) * ins.row_spacing;
+        let (s, c) = if ins.rotation == 0.0 {
+            (0.0, 1.0)
+        } else {
+            ins.rotation.sin_cos()
+        };
+        let local = Vector3::new(c * ox - s * oy, s * ox + c * oy, 0.0);
+        let n = normalize_ocs_normal(ins.normal);
+        let v = if n.x.abs() < 1e-12 && n.y.abs() < 1e-12 && n.z > 0.0 {
+            local
+        } else {
+            Self::from_ocs_arbitrary_axis(n).transform_point(local)
+        };
+        Self::translation(v.x, v.y, v.z)
+    }
+
+    /// Parent-space matrix of the attached `ATTRIB`s shown in `MINSERT` cell `(row, col)`:
+    /// `self * T_cell(r, c)` (see [`Self::minsert_cell_offset`]); `self` unchanged for `(0, 0)`.
+    #[inline]
+    pub fn minsert_cell_attrib_matrix(&self, ins: &Insert, row_idx: u16, col_idx: u16) -> Self {
+        if row_idx == 0 && col_idx == 0 {
+            return *self;
+        }
+        self.mul(&Self::minsert_cell_offset(ins, row_idx, col_idx))
+    }
+
     /// Transform for `INSERT.attributes` (which per DXF spec are stored in parent space OCS).
     #[inline]
     pub fn attrib_ocs_matrix(&self, att_normal: Vector3) -> Self {
@@ -811,6 +853,57 @@ mod tests {
             Vector3::new(0.0, f64::INFINITY, -1.0),
         ] {
             assert_eq!(Mat4::from_ocs_arbitrary_axis(deg), Mat4::IDENTITY);
+        }
+    }
+
+    /// #1371: `T_cell(r, c)` is exactly `M_local(r, c) * M_local(0, 0)^-1` for any rotation,
+    /// mirror/scale, base point, XREF `$INSBASE` and OCS normal, and `IDENTITY` for cell (0, 0).
+    #[test]
+    fn test_minsert_cell_offset_matches_cell_matrix_delta() {
+        let normals = [
+            Vector3::new(0.0, 0.0, 1.0),
+            Vector3::new(0.0, 0.0, -1.0),
+            Vector3::new(0.3, -0.4, 0.866),
+        ];
+        for normal in normals {
+            let mut ins = Insert::new("GRID", Vector3::new(100.0, -50.0, 7.0));
+            ins.normal = normal;
+            ins.rotation = 0.7;
+            ins.set_x_scale(-2.5);
+            ins.set_y_scale(0.4);
+            ins.set_z_scale(3.0);
+            ins.row_count = 4;
+            ins.column_count = 5;
+            ins.row_spacing = -12.0;
+            ins.column_spacing = 30.0;
+            let base = Vector3::new(11.0, -3.0, 2.0);
+            let insbase = Some(Vector3::new(-4.0, 9.0, 0.5));
+            assert_eq!(Mat4::minsert_cell_offset(&ins, 0, 0), Mat4::IDENTITY);
+            let first = Mat4::from_insert_cell(&ins, base, 0, 0, insbase);
+            assert_eq!(first.minsert_cell_attrib_matrix(&ins, 0, 0), first);
+            for (r, c) in [(0u16, 1u16), (3, 0), (3, 4), (2, 3)] {
+                let cell = Mat4::from_insert_cell(&ins, base, r, c, insbase);
+                let moved = Mat4::minsert_cell_offset(&ins, r, c).mul(&first);
+                for k in 0..16 {
+                    assert!(
+                        (cell.0[k] - moved.0[k]).abs() < 1e-9,
+                        "normal={normal:?} cell=({r},{c}) k={k}: {} != {}",
+                        cell.0[k],
+                        moved.0[k]
+                    );
+                }
+                let t = Mat4::minsert_cell_offset(&ins, r, c);
+                let (s, co) = ins.rotation.sin_cos();
+                let (ox, oy) = (f64::from(c) * 30.0, f64::from(r) * -12.0);
+                assert!(
+                    (t.0[3].hypot(t.0[7]).hypot(t.0[11]) - ox.hypot(oy)).abs() < 1e-9,
+                    "offset length is the unscaled spacing distance"
+                );
+                if normal.z == 1.0 {
+                    assert!((t.0[3] - (co * ox - s * oy)).abs() < 1e-12);
+                    assert!((t.0[7] - (s * ox + co * oy)).abs() < 1e-12);
+                }
+            }
         }
     }
 
