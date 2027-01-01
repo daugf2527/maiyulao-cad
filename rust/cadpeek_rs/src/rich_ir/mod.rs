@@ -589,17 +589,28 @@ impl RichPrimitive {
     /// fill, so only it is measured as the region its painters fill under its own rule; every
     /// other primitive keeps the kernel metrics, the `|signed area|` SceneIR gives a closed
     /// outline (#1156).
-    pub fn canonical_metrics(&self, geometry: &cad_kernel::CanonicalGeometry) -> (f64, f64) {
+    pub fn canonical_metrics_checked(
+        &self,
+        geometry: &cad_kernel::CanonicalGeometry,
+    ) -> (f64, f64, bool) {
         match self {
             Self::FilledContours { fill_rule, .. } => {
                 let rule = match fill_rule {
                     RichFillRule::EvenOdd => crate::scene_ir::PathFillRule::EvenOdd,
                     RichFillRule::Winding => crate::scene_ir::PathFillRule::NonZero,
                 };
-                crate::scene_ir::canonical_fill_metrics(geometry, rule)
+                crate::scene_ir::canonical_fill_metrics_checked(geometry, rule)
             }
-            _ => cad_kernel::canonical_geometry_metrics(geometry),
+            _ => {
+                let (length, area) = cad_kernel::canonical_geometry_metrics(geometry);
+                (length, area, false)
+            }
         }
+    }
+
+    pub fn canonical_metrics(&self, geometry: &cad_kernel::CanonicalGeometry) -> (f64, f64) {
+        let (length, area, _) = self.canonical_metrics_checked(geometry);
+        (length, area)
     }
 
     /// Compute the unrotated CAD WCS axis-aligned bounding box `[xmin, ymin, xmax, ymax]`.
@@ -790,16 +801,37 @@ pub struct RichSceneIR {
     pub(crate) hatch_limits: HatchLimits,
     pub depth_truncated_count: usize,
     pub cycle_refs_count: usize,
+    pub unresolved_block_refs: usize,
     pub hidden_layer_entity_count: usize,
     pub hidden_by_layer: BTreeMap<String, usize>,
     cached_canonical: CachedCanonicalCell,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BlockSkips {
+    pub cycles: usize,
+    pub depth: usize,
+    pub unresolved: usize,
+}
+
 impl RichSceneIR {
-    /// Never publish a partial drawing after a single MTEXT exceeded the layout budget.
-    pub(crate) fn check_text_layout(&self) -> Result<(), String> {
+    pub(crate) fn block_skips(&self) -> BlockSkips {
+        BlockSkips {
+            cycles: self.cycle_refs_count,
+            depth: self.depth_truncated_count,
+            unresolved: self.unresolved_block_refs,
+        }
+    }
+
+    /// Never publish a partial drawing after a single MTEXT exceeded the layout budget,
+    /// or after a DIMENSION's graphics exceeded the expansion budget its bounds enforce.
+    pub(crate) fn check_publish_limits(&self) -> Result<(), String> {
         if self.unsupported_kinds.contains(&"MTEXT_RUN_LIMIT") {
             return Err("ResourceLimit: MTEXT exceeds the styled text run limit".to_owned());
+        }
+        if self.unsupported_kinds.contains(&"DIMENSION_EXPANSION_LIMIT") {
+            let limit = crate::CadError::resource_limit(cad_scene_ir::DIMENSION_EXPANSION_LIMIT);
+            return Err(limit.to_string());
         }
         crate::cache_version::check_cancelled()
     }
@@ -809,15 +841,41 @@ impl RichSceneIR {
         self.cached_canonical.0.get_or_init(|| self.to_canonical_scene())
     }
 
+    fn canonical_warnings(
+        &self,
+        invalid_parents: usize,
+        invalid_clips: usize,
+        fill_overlay_fallbacks: usize,
+    ) -> Vec<String> {
+        let mut degraded_reasons = Vec::new();
+        if self.unresolved_block_refs > 0 {
+            degraded_reasons.push(crate::DegradedReasonKind::UnresolvedBlockRefs
+                .format_with_count(self.unresolved_block_refs));
+        }
+        self.hatch_limits.append_reason(&mut degraded_reasons);
+        if invalid_parents != 0 {
+            degraded_reasons.push(format!("canonical_invalid_clip_parent({invalid_parents})"));
+        }
+        self.wide_dash_fallbacks.append_reasons(&mut degraded_reasons);
+        if invalid_clips != 0 {
+            degraded_reasons.push(format!("canonical_unresolved_clip({invalid_clips})"));
+        }
+        if fill_overlay_fallbacks != 0 {
+            degraded_reasons.push(format!("canonical_fill_overlay_fallback({fill_overlay_fallbacks})"));
+        }
+        self.linetype_rep_limits.append_reason(&mut degraded_reasons);
+        degraded_reasons
+    }
+
     fn canonical_entity(
         &self,
         prim: &RichPrimitive,
         source: Option<(u64, usize, usize)>,
         paths: &mut rustc_hash::FxHashMap<usize, (Arc<[String]>, Arc<[String]>)>,
         clips_len: usize,
-    ) -> (Option<cad_kernel::CanonicalEntity>, bool) {
+    ) -> (Option<cad_kernel::CanonicalEntity>, bool, bool) {
         let Some(bbox) = prim.world_bbox() else {
-            return (None, false);
+            return (None, false, false);
         };
         let style_id = prim.style_id().0;
         let layer = self
@@ -838,10 +896,10 @@ impl RichSceneIR {
         let (block_path, insert_handle_path) =
             paths.entry(path_id).or_insert_with(|| self.origins.path(path_id)).clone();
         let geometry = prim.canonical_geometry();
-        let (length, area) = geometry
+        let (length, area, fill_overlay_fallback) = geometry
             .as_ref()
-            .map(|geometry| prim.canonical_metrics(geometry))
-            .unwrap_or((0.0, 0.0));
+            .map(|geometry| prim.canonical_metrics_checked(geometry))
+            .unwrap_or((0.0, 0.0, false));
         (
             Some(cad_kernel::CanonicalEntity {
                 source_document_id,
@@ -860,6 +918,7 @@ impl RichSceneIR {
                 flags,
             }),
             invalid_clip,
+            fill_overlay_fallback,
         )
     }
 
@@ -900,6 +959,7 @@ impl RichSceneIR {
             })
             .collect();
         let mut invalid_clips = 0usize;
+        let mut fill_overlay_fallbacks = 0usize;
         let mut entities = Vec::with_capacity(self.primitives.len());
         let mut ranges = self.origins.runs.0.iter().peekable();
         let mut paths = rustc_hash::FxHashMap::default();
@@ -908,22 +968,16 @@ impl RichSceneIR {
                 ranges.next();
             }
             let source = ranges.peek().filter(|r| r.0.contains(&index)).map(|(_, source)| *source);
-            let (entity, invalid) = self.canonical_entity(prim, source, &mut paths, clips.len());
+            let (entity, invalid, fill_fallback) =
+                self.canonical_entity(prim, source, &mut paths, clips.len());
             invalid_clips += usize::from(invalid);
+            fill_overlay_fallbacks += usize::from(fill_fallback);
             if let Some(entity) = entity {
                 entities.push(entity);
             }
         }
-        let mut degraded_reasons = Vec::new();
-        self.hatch_limits.append_reason(&mut degraded_reasons);
-        if invalid_parents != 0 {
-            degraded_reasons.push(format!("canonical_invalid_clip_parent({invalid_parents})"));
-        }
-        self.wide_dash_fallbacks.append_reasons(&mut degraded_reasons);
-        if invalid_clips != 0 {
-            degraded_reasons.push(format!("canonical_unresolved_clip({invalid_clips})"));
-        }
-        self.linetype_rep_limits.append_reason(&mut degraded_reasons);
+        let degraded_reasons =
+            self.canonical_warnings(invalid_parents, invalid_clips, fill_overlay_fallbacks);
         crate::scene_ir::build_canonical_scene_shared(
             crate::scene_ir::CanonicalProjectionSpec {
                 path: self.path.clone(),
@@ -1445,5 +1499,28 @@ mod tests {
             .primitives
             .iter()
             .any(|p| matches!(p, RichPrimitive::PositionedText(d) if d.text == "GAS")));
+    }
+
+    #[test]
+    fn canonical_scene_reports_fill_overlay_fallback() {
+        let m = 2e12_f64;
+        let doc = acadrust::CadDocument::new();
+        let mut rich = build_rich_scene_ir(&doc, Path::new(""), "Model", false, None).unwrap();
+        rich.primitives.clear();
+        rich.primitives.push(RichPrimitive::FilledContours {
+            contours: vec![vec![[m, m], [m + 10.0, m + 10.0], [m + 10.0, m], [m, m + 10.0]]],
+            fill_rule: RichFillRule::EvenOdd,
+            use_fill_palette: true,
+            alpha_override: None,
+            gradient: None,
+            style: StyleId(0),
+            clip_id: None,
+        });
+        let scene = rich.to_canonical_scene();
+        assert!(
+            scene.diagnostics.degraded_reasons.contains(&"canonical_fill_overlay_fallback(1)".to_string()),
+            "degraded_reasons={:?}",
+            scene.diagnostics.degraded_reasons
+        );
     }
 }

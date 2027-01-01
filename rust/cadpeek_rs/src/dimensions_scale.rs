@@ -440,6 +440,10 @@ pub struct TitleCandidate {
 #[derive(Serialize, Clone, Debug)]
 pub struct OtherLayoutHint {
     pub name: String,
+    /// Exact DXF tab name, present only when `name` (decoded) differs from it or `hint`
+    /// does not spell it out (selector-named tab or manual-quoting placeholder).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_name: Option<String>,
     pub entities: usize,
     pub texts: usize,
     pub direct_native_tables: usize,
@@ -665,16 +669,21 @@ pub(crate) fn find_table_title_rs(texts: &[TextItem], bbox: [f64; 4], row_h: f64
     best.map(|(_, s)| s)
 }
 
+/// An angular dimension shows an angle, not a length, so it never witnesses a
+/// length scale. The subtype is the protocol fact; the degree glyph covers rows
+/// whose subtype was not recovered.
+pub(crate) fn is_angular_dim(d: &DimItem) -> bool {
+    d.dim_type
+        .as_deref()
+        .is_some_and(|dt| dt.to_ascii_lowercase().contains("angular"))
+        || d.shown.contains('°')
+        || d.shown.to_ascii_lowercase().contains("%%d")
+}
+
 pub(crate) fn compute_calibrated_scale_from_dims(dims: &[DimItem]) -> Option<CalibratedScale> {
     let mut ratios = Vec::new();
     for d in dims {
-        if d.dim_type
-            .as_deref()
-            .is_some_and(|dt| dt.to_ascii_lowercase().contains("angular"))
-        {
-            continue;
-        }
-        if d.shown.contains('°') || d.shown.to_ascii_lowercase().contains("%%d") {
+        if is_angular_dim(d) {
             continue;
         }
         let ov = d.override_txt.trim();
@@ -700,8 +709,7 @@ pub(crate) fn append_render_doc_degraded_reasons(
     xref_status: &[fidelity_ext::XrefStatusItem],
     shx_dir: Option<&str>,
     drawing_path: Option<&std::path::Path>,
-    cycle_refs_count: usize,
-    depth_truncated_count: usize,
+    skipped: crate::rich_ir::BlockSkips,
 ) {
     append_doc_degraded_reasons(reasons, probe, xref_status);
     let mut push_unique = |tag: String| {
@@ -724,11 +732,14 @@ pub(crate) fn append_render_doc_degraded_reasons(
     if degen_dropped > 0 {
         push_unique(format!("degenerate_entities_dropped({degen_dropped})"));
     }
-    if cycle_refs_count > 0 {
-        push_unique(format!("block_cycle_refs({cycle_refs_count})"));
+    if skipped.cycles > 0 {
+        push_unique(format!("block_cycle_refs({})", skipped.cycles));
     }
-    if depth_truncated_count > 0 {
-        push_unique(format!("block_depth_truncated({depth_truncated_count})"));
+    if skipped.depth > 0 {
+        push_unique(format!("block_depth_truncated({})", skipped.depth));
+    }
+    if skipped.unresolved > 0 {
+        push_unique(crate::DegradedReasonKind::UnresolvedBlockRefs.format_with_count(skipped.unresolved));
     }
     let shx_reg = crate::render::cached_shx_registry_for_drawing(
         shx_dir.filter(|s| !s.trim().is_empty()).map(std::path::Path::new),
@@ -1000,6 +1011,10 @@ pub struct PaperLayoutSummary {
     pub native_table_titles: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub title_block_budget_capped: bool,
+    /// Paper block walked for this summary. Decoded `name`s can collide (`Tab%%065` decodes
+    /// to `TabA`), so joins back to a `LayoutSummary` use this handle, never `name`.
+    #[serde(skip)]
+    pub(crate) block_handle: Handle,
 }
 
 /// Compact R*Tree entity row: `(handle, dxftype, layer, aci, xmin, ymin, xmax, ymax)`.
@@ -1262,6 +1277,8 @@ pub struct StatsOutput {
     pub depth_truncated_count: usize,
     #[serde(default)]
     pub cycle_refs_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_block_names: Vec<String>,
     #[serde(default)]
     pub invalid_entities_skipped: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]

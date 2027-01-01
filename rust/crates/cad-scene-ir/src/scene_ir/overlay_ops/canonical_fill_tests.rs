@@ -178,3 +178,18 @@ fn non_zero_fills_with_alternating_nesting_keep_the_kernel_metrics_exactly() {
     assert_eq!(canonical_fill_metrics(&geometry, PathFillRule::NonZero), kernel);
     assert_eq!(canonical_fill_metrics(&geometry, PathFillRule::EvenOdd), kernel);
 }
+
+#[test]
+fn overlay_grid_failure_reports_fallback_for_self_crossing_fill() {
+    // Coordinates are finite so they pass ring filtering, yet exceed MAX_OVERLAY_ABS_COORD so
+    // `overlay_fill_rule_polygons` returns `None`. A self-crossing bow-tie must flag the fallback
+    // instead of silently presenting kernel signed area (0) as a verified painted area.
+    let m = 2e12_f64;
+    let bowtie = vec![[m, m], [m + 10., m + 10.], [m + 10., m], [m, m + 10.]];
+    let geometry = fill(&[bowtie]);
+    let kernel = canonical_geometry_metrics(&geometry);
+    let (length, area, overlay_fallback) =
+        canonical_fill_metrics_checked(&geometry, PathFillRule::EvenOdd);
+    assert!(overlay_fallback, "expected overlay_fallback=true when coords exceed overlay grid");
+    assert_eq!((length, area), kernel);
+}

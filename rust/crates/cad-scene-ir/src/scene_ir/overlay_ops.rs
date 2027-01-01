@@ -732,10 +732,13 @@ fn overlay_fill_rule_polygons(
 /// region, so the area is resolved by `i_overlay` under the painter's own `rule` over every
 /// drawable ring instead. Fills whose rings cannot be snapped onto the overlay grid keep the
 /// kernel metrics unchanged, and so does geometry that is not `Polygons`.
-pub fn canonical_fill_metrics(geometry: &cad_kernel::CanonicalGeometry, rule: PathFillRule) -> (f64, f64) {
+pub fn canonical_fill_metrics_checked(
+    geometry: &cad_kernel::CanonicalGeometry,
+    rule: PathFillRule,
+) -> (f64, f64, bool) {
     let (length, area) = cad_kernel::canonical_geometry_metrics(geometry);
     if !matches!(geometry, cad_kernel::CanonicalGeometry::Polygons { .. }) {
-        return (length, area);
+        return (length, area, false);
     }
     let rings: Vec<Vec<[f64; 2]>> = cad_kernel::canonical_fill_rings(geometry)
         .into_iter()
@@ -747,10 +750,17 @@ pub fn canonical_fill_metrics(geometry: &cad_kernel::CanonicalGeometry, rule: Pa
     let kernel_differs = rings.iter().any(|ring| ring_self_touches(ring))
         || fill_rule_resolution_required(&rings, rule);
     if !kernel_differs {
-        return (length, area);
+        return (length, area, false);
     }
-    let painted_area = overlay_fill_rule_polygons(&rings, rule).map(|(_, net)| net);
-    (length, painted_area.unwrap_or(area))
+    match overlay_fill_rule_polygons(&rings, rule) {
+        Some((_, net)) => (length, net, false),
+        None => (length, area, true),
+    }
+}
+
+pub fn canonical_fill_metrics(geometry: &cad_kernel::CanonicalGeometry, rule: PathFillRule) -> (f64, f64) {
+    let (length, area, _) = canonical_fill_metrics_checked(geometry, rule);
+    (length, area)
 }
 
 /// True when the even-odd parity reading of `rings` may differ from `rule`.
