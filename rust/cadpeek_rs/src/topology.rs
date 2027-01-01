@@ -827,29 +827,8 @@ pub(crate) fn audit_doc_filtered_with_source(
         }
     }
 
-    // Multi-scale dimension clustering (detects dual-scale sheets like 9-8: 1:100 main + 1:20 detail)
-    let std_scales = [
-        0.001, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0,
-        1000.0,
-    ];
-    let snap_scale = |v: f64| -> f64 {
-        for &s in &std_scales {
-            if (v - s).abs() / s.max(1e-6) <= 0.025 {
-                return s;
-            }
-        }
-        (v * 100.0).round() / 100.0
-    };
-    let mut clusters: Vec<(f64, usize)> = Vec::new();
-    for &r in &dim_ratios {
-        let sn = snap_scale(r);
-        if let Some(c) = clusters.iter_mut().find(|(s, _)| (sn - *s).abs() / s.max(1e-6) <= 0.03) {
-            c.1 += 1;
-        } else {
-            clusters.push((sn, 1));
-        }
-    }
-    clusters.sort_by(|a, b| b.1.cmp(&a.1));
+    // Multi-scale dimension clustering (shared deterministic consensus, fixes #1626 & precision).
+    let clusters = crate::scale_consensus::cluster_scale_ratios(&dim_ratios, 0.03);
     let inferred_scale = clusters.first().map(|c| c.0);
     let inferred_scale_unavailable_reason = if inferred_scale.is_some() {
         None

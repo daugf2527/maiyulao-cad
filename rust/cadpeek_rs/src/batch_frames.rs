@@ -1507,10 +1507,7 @@ fn is_subview_title_text(
 }
 
 fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
-    // Keep enlargement factors below one. For reductions, use the same
-    // preferred metric and architectural denominators as scale consensus.
-    let enlargements = [0.001, 0.01, 0.1, 0.5];
-    let mut counts: Vec<(f64, usize)> = Vec::new();
+    let mut ratios: Vec<f64> = Vec::with_capacity(sub_dims.len());
     for d in sub_dims {
         // An angle is not a length. Its degrees over its measurement would
         // still vote as a scale, so skip it as `calibrated_scale` does.
@@ -1539,26 +1536,13 @@ fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
             continue;
         }
         let r = cap / eff_m;
-        if !(1e-4..=1e5).contains(&r) {
-            continue;
-        }
-        // Adjacent choices (e.g. 48 and 50) can both be in tolerance.
-        let relative_error = |s: f64| (r - s).abs() / s;
-        let snapped = enlargements
-            .iter()
-            .chain(crate::scale_consensus::PREFERRED_SCALE_DENOMS)
-            .copied()
-            .filter(|&s| relative_error(s) <= 0.025)
-            .min_by(|&a, &b| relative_error(a).total_cmp(&relative_error(b)))
-            .unwrap_or_else(|| cad_kernel::round_sig12(r));
-        if let Some(entry) = counts.iter_mut().find(|(s, _)| (snapped - *s).abs() / s.max(1e-6) <= 0.02) {
-            entry.1 += 1;
-        } else {
-            counts.push((snapped, 1));
+        if (1e-4..=1e5).contains(&r) {
+            ratios.push(r);
         }
     }
-    counts.sort_by(|a, b| b.1.cmp(&a.1));
-    counts.first().map(|(s, _)| *s)
+    crate::scale_consensus::cluster_scale_ratios(&ratios, 0.02)
+        .first()
+        .map(|(s, _)| *s)
 }
 
 struct SubViewExtractionResult {

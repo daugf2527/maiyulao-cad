@@ -37,12 +37,56 @@ const DOOR_MAX_M: f64 = 1.35;
 /// Above this implied door leaf width (m) under a suspect `$INSUNITS` header, the header is suspect.
 const DOOR_IMPLAUSIBLE_HEADER_M: f64 = 2.5;
 
+/// Standard enlargement factors (`< 1`, e.g. `2:1` detail = `0.5`, `10:1` = `0.1`).
+pub const STANDARD_ENLARGEMENTS: &[f64] = &[0.001, 0.01, 0.1, 0.5];
+
 /// ISO 5455 preferred metric & common AEC/imperial scale denominators (`1:N`).
 pub const PREFERRED_SCALE_DENOMS: &[f64] = &[
     1.0, 2.0, 4.0, 5.0, 8.0, 10.0, 12.0, 16.0, 20.0, 24.0, 25.0, 48.0, 50.0, 64.0, 75.0, 96.0,
     100.0, 120.0, 128.0, 150.0, 192.0, 200.0, 240.0, 250.0, 300.0, 360.0, 400.0, 480.0, 500.0,
     600.0, 750.0, 1000.0, 1200.0, 1250.0, 1500.0, 2000.0, 2500.0, 5000.0,
 ];
+
+/// Snap a raw dimension ratio (`shown / measured_cad`) to the nearest standard enlargement or
+/// reduction scale within 2.5%; otherwise preserve precision with `round_sig12`.
+pub fn snap_dimension_scale_ratio(ratio: f64) -> f64 {
+    let rel_err = |s: f64| (ratio - s).abs() / s;
+    STANDARD_ENLARGEMENTS
+        .iter()
+        .chain(PREFERRED_SCALE_DENOMS)
+        .copied()
+        .filter(|&s| rel_err(s) <= 0.025)
+        .min_by(|&a, &b| rel_err(a).total_cmp(&rel_err(b)))
+        .unwrap_or_else(|| round_sig12(ratio))
+}
+
+/// Cluster raw dimension scale ratios deterministically (order-independent).
+///
+/// Snapped values are sorted ascending before grouping, and pairwise membership uses the
+/// symmetric denominator `a.max(b)` so swapping two dimensions can never change the cluster
+/// assignment or winning scale (#1626). Ties break by ascending representative scale.
+pub fn cluster_scale_ratios(ratios: &[f64], cluster_tol: f64) -> Vec<(f64, usize)> {
+    let mut snapped: Vec<f64> = ratios
+        .iter()
+        .copied()
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .map(snap_dimension_scale_ratio)
+        .collect();
+    snapped.sort_by(f64::total_cmp);
+    let mut clusters: Vec<(f64, usize)> = Vec::new();
+    for sn in snapped {
+        if let Some(entry) = clusters.iter_mut().find(|(rep, _)| {
+            let denom = sn.abs().max(rep.abs()).max(1e-6);
+            (sn - *rep).abs() / denom <= cluster_tol
+        }) {
+            entry.1 += 1;
+        } else {
+            clusters.push((sn, 1));
+        }
+    }
+    clusters.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.total_cmp(&b.0)));
+    clusters
+}
 
 #[derive(Debug, Clone)]
 pub struct GraphicScaleBarVote {
@@ -1784,5 +1828,32 @@ mod tests {
         assert!(resolve_m_per_cad_with_scene_evidence(
             None, None, 0, None, None, &vote_mm, &[], None, &bad_paper,
         ).0.is_none());
+    }
+
+    #[test]
+    fn cluster_scale_ratios_is_order_independent_1626() {
+        // #1626: 500/500 = 1.0, 60/500 = 0.12, 61.22/500 = 0.12244.
+        // Symmetric diff = 0.00244 / 0.12244 = 0.01993 <= 0.02 -> grouped in every order.
+        let perms = [
+            [1.0, 0.12, 0.12244],
+            [1.0, 0.12244, 0.12],
+            [0.12, 1.0, 0.12244],
+            [0.12, 0.12244, 1.0],
+            [0.12244, 1.0, 0.12],
+            [0.12244, 0.12, 1.0],
+        ];
+        for p in perms {
+            let clusters = cluster_scale_ratios(&p, 0.02);
+            assert_eq!(clusters.first(), Some(&(0.12, 2)), "perm={p:?} got={clusters:?}");
+        }
+        // Control 1: 60 and 61 group together.
+        assert_eq!(cluster_scale_ratios(&[60.0 / 500.0, 61.0 / 500.0], 0.02), vec![(0.12, 2)]);
+        // Control 2: 60 and 61.5 stay separate (0.003 / 0.123 = 0.0244 > 0.02), deterministic tie-break.
+        assert_eq!(
+            cluster_scale_ratios(&[61.5 / 500.0, 60.0 / 500.0], 0.02),
+            vec![(0.12, 1), (0.123, 1)]
+        );
+        // Enlargements preserve precision instead of rounding to 0.0.
+        assert_eq!(snap_dimension_scale_ratio(0.002), 0.002);
     }
 }
