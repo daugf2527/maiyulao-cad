@@ -319,6 +319,8 @@ struct LabelMeasurer<'a> {
     vp: &'a SvgViewport,
     shx_registry: Arc<crate::shx_font::ShxFontRegistry>,
     font: Option<Arc<Font>>,
+    /// TTF fallbacks for SHX-missing chars, loaded on the first SHX run like the raster's.
+    fallback_fonts: Option<Vec<Arc<Font>>>,
     glyph_metrics_cache: HashMap<(char, u16), Metrics>,
 }
 
@@ -343,72 +345,35 @@ impl<'a> LabelMeasurer<'a> {
             return None;
         }
         let h_abs = height_world.abs();
+        let greeked = crate::render::raster_greeks_text(
+            crate::rich_ir::text_layout::screen_em_px(h_abs, self.vp.scale),
+        );
         if !primary_font.is_empty() || !big_font.is_empty() {
-            let expanded_shx: String = crate::render::expand_single_line_tabs(text, 512)
-                .into_iter()
-                .collect();
-            if let Some((polylines, total_w)) = self.shx_registry.layout_shx_text(
-                &expanded_shx,
-                primary_font,
-                big_font,
-                h_abs,
-                width_factor,
+            // Same layout (tab expansion, TTF/fallback advances for SHX-missing chars) the
+            // PNG's `draw_text_with_shx` strokes, so run width, alignment shift and the
+            // greeking bar agree; `None` falls through to the TTF path exactly like the PNG.
+            let fallbacks = self
+                .fallback_fonts
+                .get_or_insert_with(|| crate::render::load_fallback_fonts(None));
+            if let Some(hybrid) = crate::render::layout_shx_for_raster(
+                &self.shx_registry,
+                placement,
+                self.font.as_deref(),
+                fallbacks,
             ) {
-                if h_abs * self.vp.scale < 1.5 {
-                    return None;
+                if greeked {
+                    return self.greeking_bar_screen_bbox(placement, hybrid.total_width);
                 }
-                let dx = -total_w * (align_x as f64);
-                let dy = -h_abs * (align_y as f64);
-                let cr = rot_rad.cos();
-                let sr = rot_rad.sin();
-                let mut sx0 = f64::INFINITY;
-                let mut sy0 = f64::INFINITY;
-                let mut sx1 = f64::NEG_INFINITY;
-                let mut sy1 = f64::NEG_INFINITY;
-                for poly in &polylines {
-                    for &(lx, ly) in poly {
-                        let rx = lx + dx;
-                        let ry = ly + dy;
-                        let (px, py) =
-                            self.vp.to_svg_px(wx + rx * cr - ry * sr, wy + rx * sr + ry * cr);
-                        if px.is_finite() && py.is_finite() {
-                            sx0 = sx0.min(px);
-                            sy0 = sy0.min(py);
-                            sx1 = sx1.max(px);
-                            sy1 = sy1.max(py);
-                        }
-                    }
-                }
-                if !sx0.is_finite() && total_w > 0.0 {
-                    for (lx, ly) in [
-                        (dx, dy),
-                        (dx + total_w, dy),
-                        (dx + total_w, dy + h_abs),
-                        (dx, dy + h_abs),
-                    ] {
-                        let (px, py) =
-                            self.vp.to_svg_px(wx + lx * cr - ly * sr, wy + lx * sr + ly * cr);
-                        if px.is_finite() && py.is_finite() {
-                            sx0 = sx0.min(px);
-                            sy0 = sy0.min(py);
-                            sx1 = sx1.max(px);
-                            sy1 = sy1.max(py);
-                        }
-                    }
-                }
-                if sx0.is_finite() && sy0.is_finite() {
-                    return Some((sx0 - 1.0, sy0 - 1.0, sx1 + 1.0, sy1 + 1.0));
-                }
-                return None;
+                return self.shx_layout_screen_bbox(placement, &hybrid);
             }
         }
 
         let font = Arc::clone(self.font.as_ref()?);
-        let px_h = (h_abs * self.vp.scale * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
-        if px_h < 1.5 {
-            return None;
+        if greeked {
+            let total_w = crate::render::greeking_ttf_width_world(&font, text, h_abs, width_factor);
+            return self.greeking_bar_screen_bbox(placement, total_w);
         }
-        let px_h = px_h.clamp(3.0, 112.0);
+        let px_h = (crate::rich_ir::text_layout::screen_em_px(h_abs, self.vp.scale) as f32).clamp(3.0, 112.0);
         let quant_h = (px_h.round() as u16).clamp(3, 112);
         let wf = crate::rich_ir::text_layout::horizontal_scale(width_factor);
         let (base_x_f64, base_y_f64) = self.vp.to_svg_px(wx, wy);
@@ -501,6 +466,99 @@ impl<'a> LabelMeasurer<'a> {
         Some((sx0, sy0, sx1, sy1))
     }
 
+    /// Screen box of a legible SHX run laid out by [`crate::render::layout_shx_for_raster`]:
+    /// its strokes plus the TTF spans the PNG draws for SHX-missing chars.
+    fn shx_layout_screen_bbox(
+        &mut self,
+        placement: &TextPlacement<'_>,
+        hybrid: &crate::shx_font::ShxHybridLayout,
+    ) -> Option<(f64, f64, f64, f64)> {
+        let TextPlacement { anchor_world: [wx, wy], height_world, rot_rad, align_x, align_y, .. } = *placement;
+        let h_abs = height_world.abs();
+        let total_w = hybrid.total_width;
+        let dx = -total_w * (align_x as f64);
+        let dy = -h_abs * (align_y as f64);
+        let cr = rot_rad.cos();
+        let sr = rot_rad.sin();
+        let mut sx0 = f64::INFINITY;
+        let mut sy0 = f64::INFINITY;
+        let mut sx1 = f64::NEG_INFINITY;
+        let mut sy1 = f64::NEG_INFINITY;
+        for poly in &hybrid.polylines {
+            for &(lx, ly) in poly {
+                let rx = lx + dx;
+                let ry = ly + dy;
+                let (px, py) =
+                    self.vp.to_svg_px(wx + rx * cr - ry * sr, wy + rx * sr + ry * cr);
+                if px.is_finite() && py.is_finite() {
+                    sx0 = sx0.min(px);
+                    sy0 = sy0.min(py);
+                    sx1 = sx1.max(px);
+                    sy1 = sy1.max(py);
+                }
+            }
+        }
+        if !sx0.is_finite() && total_w > 0.0 {
+            for (lx, ly) in [
+                (dx, dy),
+                (dx + total_w, dy),
+                (dx + total_w, dy + h_abs),
+                (dx, dy + h_abs),
+            ] {
+                let (px, py) =
+                    self.vp.to_svg_px(wx + lx * cr - ly * sr, wy + lx * sr + ly * cr);
+                if px.is_finite() && py.is_finite() {
+                    sx0 = sx0.min(px);
+                    sy0 = sy0.min(py);
+                    sx1 = sx1.max(px);
+                    sy1 = sy1.max(py);
+                }
+            }
+        }
+        let mut out = (sx0.is_finite() && sy0.is_finite())
+            .then(|| (sx0 - 1.0, sy0 - 1.0, sx1 + 1.0, sy1 + 1.0));
+        // The PNG draws SHX-missing runs as TTF spans at their layout offsets.
+        for span in &hybrid.fallback_spans {
+            let rx = dx + span.x_offset;
+            let span_pl = TextPlacement {
+                text: &span.text,
+                anchor_world: [wx + rx * cr - dy * sr, wy + rx * sr + dy * cr],
+                align_x: 0.0,
+                align_y: 0.0,
+                primary_font: "",
+                big_font: "",
+                underlined: false,
+                ..*placement
+            };
+            if let Some(b) = self.measure_line_screen_bbox(&span_pl) {
+                out = Some(match out {
+                    Some(a) => (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)),
+                    None => b,
+                });
+            }
+        }
+        out
+    }
+
+    /// Box of the greeking bar the raster strokes for a sub-legibility run, or `None`
+    /// when the raster draws nothing for it (cap < 0.15 px, run < 1 px wide, alpha 0),
+    /// so a label exists exactly when the PNG has ink for it (#1366).
+    fn greeking_bar_screen_bbox(
+        &self,
+        placement: &TextPlacement<'_>,
+        total_w_world: f64,
+    ) -> Option<(f64, f64, f64, f64)> {
+        let (p0, p1, bar_w_px, _) =
+            crate::render::compute_text_greeking_bar(placement, total_w_world, self.vp.scale)?;
+        let (x0, y0) = self.vp.to_svg_px(p0[0], p0[1]);
+        let (x1, y1) = self.vp.to_svg_px(p1[0], p1[1]);
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            return None;
+        }
+        let pad = f64::from(bar_w_px);
+        Some((x0.min(x1) - pad, y0.min(y1) - pad, x0.max(x1) + pad, y0.max(y1) + pad))
+    }
+
     fn build_item(
         &self,
         cand: LabelCandidate<'_>,
@@ -543,7 +601,9 @@ impl<'a> LabelMeasurer<'a> {
         }
         let r2 = |v: f64| (v * 100.0).round() / 100.0;
         let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
-        let h_px = (height_world.abs() * self.vp.scale * crate::rich_ir::text_layout::EM_PER_HEIGHT).clamp(3.0, 112.0);
+        // Glyph runs are rasterised at no less than 3 px; greeked runs keep their true em height.
+        let em_px = crate::rich_ir::text_layout::screen_em_px(height_world, self.vp.scale);
+        let h_px = if crate::render::raster_greeks_text(em_px) { em_px } else { em_px.clamp(3.0, 112.0) };
         Some(PixelLabelItem {
             text,
             etype: etype.to_string(),
@@ -715,7 +775,9 @@ pub fn export_labels_json(label_opts: &SvgLabelOpts<'_>) -> Result<LabelsExportO
 
     let path = Path::new(path_str);
     let (doc, _probe, _doc_hit) = load_cached_doc(path)?;
-    let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_override.is_none())?;
+    let prepared = PreparedLayout::prepare_render(&doc, path, layout_arg, crate::rich_ir::normalize::RenderFrame {
+        auto_rotate, need_bbox: bbox_override.is_none(), shx_dir,
+    })?;
     let target_bbox = prepared.framed_bbox(bbox_override).ok_or_else(|| {
         "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
     })?;
@@ -790,6 +852,7 @@ pub(crate) fn export_labels_from_scene_opts(
         vp: &vp,
         shx_registry,
         font,
+        fallback_fonts: None,
         glyph_metrics_cache: HashMap::with_capacity(256),
     };
 
@@ -858,6 +921,12 @@ pub(crate) fn export_labels_from_scene_opts(
             flush_group(active_group.take(), &measurer, &mut raw_items);
         }
 
+        // Same size cull as the vector emitters. The raster greeks small runs instead of
+        // dropping them, so the sidecar never applies the subpixel cull (#1366).
+        let px_h = crate::rich_ir::text_layout::screen_em_px(*height_world, vp.scale);
+        if crate::rich_ir::text_layout::text_run_culled(etype, px_h, false) {
+            continue;
+        }
         let resolved = ir.styles.get(*style);
         let placement = TextPlacement::from_rich(pt_data.as_ref(), resolved.map_or(255, |s| s.alpha));
         let Some(sb) = measurer.measure_line_screen_bbox(&placement) else {
@@ -1557,14 +1626,8 @@ impl<'a> SvgEmitter<'a> {
         if text.is_empty() {
             return;
         }
-        let px_h = height_world.abs() * self.vp.scale * crate::rich_ir::text_layout::EM_PER_HEIGHT;
-        if etype == "LINETYPE" && px_h < 1.5 {
-            return;
-        }
-        if px_h < 0.35 && (self.mega_guard || self.subpixel_cull) {
-            return;
-        }
-        if px_h <= 0.0 || !px_h.is_finite() {
+        let px_h = crate::rich_ir::text_layout::screen_em_px(height_world, self.vp.scale);
+        if crate::rich_ir::text_layout::text_run_culled(etype, px_h, self.mega_guard || self.subpixel_cull) {
             return;
         }
         let (bx, by) = self.vp.to_svg_px(anchor_world[0], anchor_world[1]);
@@ -2110,13 +2173,11 @@ pub(crate) fn prepare_rich_ir_for_svg_opts(
     let (doc, mut probe, _doc_hit) = load_cached_doc(path)?;
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
-    let prepared = PreparedLayout::prepare(
-        &doc,
-        path,
-        svg_opts.layout,
-        svg_opts.auto_rotate,
-        svg_opts.bbox_override.is_none(),
-    )?;
+    let prepared = PreparedLayout::prepare_render(&doc, path, svg_opts.layout, crate::rich_ir::normalize::RenderFrame {
+        auto_rotate: svg_opts.auto_rotate,
+        need_bbox: svg_opts.bbox_override.is_none(),
+        shx_dir: svg_opts.shx_dir,
+    })?;
     // Project onto the sheet actually drawn, so an all-pages cache entry reports its scale.
     probe.project_layout(&prepared.raw_layout);
     let scene_bbox = if let Some(b) = svg_opts.bbox_override {
@@ -2516,6 +2577,184 @@ mod tests {
         assert_eq!(mem_outcome.elements_written, outcome.elements_written);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_labels_keep_sub_1_5px_text_like_the_renderers() {
+        // #1366: 400 units at 1200 px -> 2.85 px/unit; 0.3 -> 1.09 px, 0.1 -> 0.36 px em height.
+        let dir = std::env::temp_dir().join(format!("cadpeek_labels_small_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dxf_path = dir.join("small.dxf");
+        let json_path = dir.join("small.json");
+        let mut doc = CadDocument::new();
+        let mut frame = Line::default();
+        frame.start = Vector3::new(0.0, 0.0, 0.0);
+        frame.end = Vector3::new(400.0, 200.0, 0.0);
+        doc.add_entity(EntityType::Line(frame)).unwrap();
+        // Negatives: 0.04 -> 0.12 px cap (< 0.15 px) and a lone "1" at 0.2 (0.77 px em, < 1 px wide)
+        // get no greeking bar in the PNG, so they must get no label either.
+        for (value, y, h) in [
+            ("EL+12.30", 150.0, 0.3),
+            ("EQUIP-TAG-P-01", 100.0, 0.1),
+            ("BIG", 50.0, 10.0),
+            ("NOINK", 120.0, 0.04),
+            ("1", 80.0, 0.2),
+        ] {
+            let mut t = Text::default();
+            t.value = value.to_string();
+            t.insertion_point = Vector3::new(20.0, y, 0.0);
+            t.height = h;
+            doc.add_entity(EntityType::Text(t)).unwrap();
+        }
+        DxfWriter::new(&doc).write_to_file(&dxf_path).unwrap();
+        let bbox = [0.0, 0.0, 400.0, 200.0];
+        let out = export_labels_json(&SvgLabelOpts {
+            path: dxf_path.to_str().unwrap(),
+            out_json_path: json_path.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: false,
+            bbox_override: Some((0.0, 0.0, 400.0, 200.0)),
+            rendered_width: 1200,
+            rendered_height: 600,
+            rendered_bbox: bbox,
+            layers: None,
+            font_path: None,
+            shx_dir: None,
+        })
+        .unwrap();
+        let get = |want: &str| {
+            let l = out.labels.iter().find(|l| l.text == want);
+            l.unwrap_or_else(|| panic!("{want} missing from labels")).clone()
+        };
+        assert!(get("BIG").height_px >= 3.0);
+        let vp = SvgViewport::new((0.0, 0.0, 400.0, 200.0), 1200, 0.0);
+        for (want, y, h) in [("EL+12.30", 150.0, 0.3), ("EQUIP-TAG-P-01", 100.0, 0.1)] {
+            let l = get(want);
+            // Greeked runs report their true em height, not the 3 px glyph floor.
+            let em = crate::rich_ir::text_layout::screen_em_px(h, vp.scale);
+            assert!((l.height_px - em).abs() < 0.01, "{want} height_px {}", l.height_px);
+            // The box is the PNG's greeking bar (anchor -> run end at mid cap height)
+            // padded by the bar width, not a 3 px glyph measurement.
+            let [x0, y0, x1, y1] = l.pixel_bbox;
+            let bar_w = f64::from((h * vp.scale).clamp(0.55, 1.5) as f32);
+            let (ax, ay) = vp.to_svg_px(20.0, y + 0.5 * h);
+            assert!((x0 - (ax - bar_w)).abs() < 0.02, "{want} x0 {x0} vs {}", ax - bar_w);
+            assert!((y0 - (ay - bar_w)).abs() < 0.02 && (y1 - (ay + bar_w)).abs() < 0.02, "{want} bbox {:?}", l.pixel_bbox);
+            assert!(x1 > ax + bar_w + 1.0, "{want} bbox {:?}", l.pixel_bbox);
+        }
+        for absent in ["NOINK", "1"] {
+            assert!(out.labels.iter().all(|l| l.text != absent), "{absent} has no ink but got a label");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn shx_test_measurer(vp: &SvgViewport) -> LabelMeasurer<'_> {
+        let mut reg = crate::shx_font::ShxFontRegistry::default();
+        reg.register_font(
+            crate::shx_font::ShxFont::parse("simplex", &acadrust::render::acadrust_shx()[..])
+                .expect("parse bundled simplex.shx"),
+        );
+        LabelMeasurer {
+            vp,
+            shx_registry: Arc::new(reg),
+            font: crate::render::load_font(None),
+            fallback_fonts: None,
+            glyph_metrics_cache: HashMap::new(),
+        }
+    }
+
+    fn shx_placement(text: &str, h: f64) -> TextPlacement<'_> {
+        TextPlacement {
+            text,
+            anchor_world: [20.0, 100.0],
+            height_world: h,
+            rot_rad: 0.0,
+            width_factor: 1.0,
+            align_x: 0.0,
+            align_y: 0.0,
+            underlined: false,
+            primary_font: "simplex.shx",
+            big_font: "",
+            alpha: 255,
+        }
+    }
+
+    #[test]
+    fn test_shx_labels_share_the_raster_hybrid_layout() {
+        // #1366 review: an SHX run with no bigfont and CJK. The PNG advances SHX-missing chars
+        // by the TTF/fallback chain (`layout_shx_hybrid`), not the SHX engine's fixed 1.0·h, so
+        // the label's greeking bar, alignment shift and `w_px < 1` gate must use that width too.
+        let vp = SvgViewport::new((0.0, 0.0, 400.0, 200.0), 1200, 0.0);
+        let mut m = shx_test_measurer(&vp);
+        let reg = Arc::clone(&m.shx_registry);
+        let font = m.font.clone();
+        let fallbacks = crate::render::load_fallback_fonts(None);
+        let shx_has = |ch: char, h: f64| {
+            reg.get("simplex")
+                .and_then(|f| f.encode_char(ch).and_then(|c| f.decode_glyph(c, h, 1.0)))
+                .is_some()
+        };
+
+        for text in ["AB中文", "X\t中", "中A"] {
+            let h = 0.3; // 0.3 * 3 px/unit * EM_PER_HEIGHT < 1.5 px -> greeked
+            let pl = shx_placement(text, h);
+            let hybrid = crate::render::layout_shx_for_raster(&reg, &pl, font.as_deref(), &fallbacks)
+                .unwrap_or_else(|| panic!("{text:?}: ASCII strokes expected from simplex"));
+            // Width from first principles: the SHX engine's run with each SHX-missing char's
+            // fixed advance swapped for the raster's TTF/fallback advance.
+            let expanded: String = crate::render::expand_single_line_tabs(text, 512).into_iter().collect();
+            let (_, legacy_w) = reg.layout_shx_text(&expanded, "simplex.shx", "", h, 1.0).unwrap();
+            let swap: f64 = expanded
+                .chars()
+                .filter(|&ch| ch != ' ' && !shx_has(ch, h))
+                .map(|ch| {
+                    let fixed = if ch.is_ascii() { 0.6 * h } else { h };
+                    crate::render::shx_missing_char_advance(font.as_deref(), &fallbacks, ch, h, 1.0) - fixed
+                })
+                .sum();
+            assert!(
+                (hybrid.total_width - (legacy_w + swap)).abs() < 1e-9,
+                "{text:?}: hybrid {} vs legacy {legacy_w} + {swap}",
+                hybrid.total_width
+            );
+            let label = m.measure_line_screen_bbox(&pl);
+            assert_eq!(label, m.greeking_bar_screen_bbox(&pl, hybrid.total_width), "{text:?}");
+            assert!(label.is_some(), "{text:?}: PNG strokes a greeking bar, so a label is expected");
+            if swap.abs() > 0.01 * h {
+                assert_ne!(label, m.greeking_bar_screen_bbox(&pl, legacy_w), "{text:?}");
+            }
+        }
+
+        // Whitespace-only SHX run: no strokes, so the PNG (and now the label) take the TTF path.
+        let blank = shx_placement("   ", 0.3);
+        assert!(crate::render::layout_shx_for_raster(&reg, &blank, font.as_deref(), &fallbacks).is_none());
+        let expect_blank = font.as_deref().and_then(|f| {
+            let w = crate::render::greeking_ttf_width_world(f, "   ", 0.3, 1.0);
+            m.greeking_bar_screen_bbox(&blank, w)
+        });
+        assert_eq!(m.measure_line_screen_bbox(&blank), expect_blank);
+
+        // Legible run: the box covers the SHX strokes and every TTF fallback span the PNG draws,
+        // placed at the hybrid layout's offsets.
+        let pl = shx_placement("AB中文", 10.0);
+        let hybrid = crate::render::layout_shx_for_raster(&reg, &pl, font.as_deref(), &fallbacks).unwrap();
+        let [x0, y0, x1, y1] = {
+            let b = m.measure_line_screen_bbox(&pl).expect("legible SHX run must get a box");
+            [b.0, b.1, b.2, b.3]
+        };
+        for span in &hybrid.fallback_spans {
+            let span_pl = TextPlacement {
+                text: &span.text,
+                anchor_world: [20.0 + span.x_offset, 100.0],
+                primary_font: "",
+                ..pl
+            };
+            if let Some(s) = m.measure_line_screen_bbox(&span_pl) {
+                assert!(s.0 >= x0 - 1e-9 && s.1 >= y0 - 1e-9 && s.2 <= x1 + 1e-9 && s.3 <= y1 + 1e-9,
+                    "span {:?} box {s:?} outside label [{x0}, {y0}, {x1}, {y1}]", span.text);
+            }
+        }
     }
 
     #[test]

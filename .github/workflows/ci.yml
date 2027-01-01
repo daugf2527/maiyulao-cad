@@ -719,7 +719,7 @@ jobs:
       - run: npm test
       - run: npm run build
       - name: Verify embedded web-ui.pack matches web/dist
-        run: python3 ../scripts/ci/pack_web_ui.py --check
+        run: python3 ../scripts/ci/pack_web_ui.py --check --require-dist
 
   web-cli:
     name: Web UI Smoke Test (real CLI, Node ${{ matrix.node }})

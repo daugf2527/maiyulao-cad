@@ -591,6 +591,7 @@ fn collect_paper_layouts_summary(
                 .filter_map(|t| t.table_title.clone())
                 .collect(),
             title_block_budget_capped: ps_pslg_capped,
+            block_handle: ls_sum.block_handle,
         });
         if !hybrid {
             continue;
@@ -701,6 +702,7 @@ fn inspect_with_rows_inner(
     let bbox_details = rich_ir::normalize::compute_smart_bbox_details_for_inspect(
         doc,
         path,
+        &ctx.decode_ctx,
         &raw_layout,
         &ents,
         &ctx.layer_states,
@@ -1609,7 +1611,10 @@ pub(crate) fn request_cached_inspect(
 }
 
 /// Record a computed `InspectOutput` in the active `with_request_snapshot` scope under both
-/// the requested layout string and its resolved `active_layout` name.
+/// the requested layout string and the exact DXF name of the tab it resolved to.
+///
+/// The alias uses `raw_layout`, not the decoded `active_layout`: `--layout` prefers an exact
+/// DXF name, so a later `TabA` request must not reuse the result for raw `Tab%%065`.
 pub(crate) fn record_request_inspect(
     path_str: &str,
     layout: &str,
@@ -1624,7 +1629,7 @@ pub(crate) fn record_request_inspect(
             auto_rotate,
             include_occluded,
         },
-        &inspect.active_layout,
+        &inspect.raw_layout,
         inspect,
     );
 }
@@ -1815,6 +1820,188 @@ mod tests {
         assert_eq!(other[0].name, "Sheet1");
         assert_eq!(other[0].texts, 3);
         assert_eq!(other[0].hint, "Re-run with --layout \"Sheet1\"");
+    }
+
+    fn hint_layout(name: &str, raw: &str, handle: u64) -> LayoutSummary {
+        LayoutSummary {
+            name: name.to_string(),
+            raw_name: raw.to_string(),
+            entities: 3,
+            annotations: 0,
+            direct_texts: 3,
+            direct_native_tables: 0,
+            block_handle: Handle::new(handle),
+        }
+    }
+
+    fn titled_paper(name: &str, handle: u64, title: &str) -> PaperLayoutSummary {
+        PaperLayoutSummary {
+            name: name.to_string(),
+            title_block: Some(TitleBlockInfo {
+                attribute_bbox: None,
+                source: "grid_table",
+                bbox: [0.0, 0.0, 180.0, 60.0],
+                company: None,
+                project: None,
+                drawing_title: Some(title.to_string()),
+                drawing_title_candidate: None,
+                drawing_no: None,
+                scale: None,
+                date: None,
+                author: None,
+                fields: BTreeMap::new(),
+                fields_rejected: vec![],
+                raw_rows: vec![],
+                title_block_raw_cells: vec![],
+                grid: vec![],
+            }),
+            design_notes_count: 0,
+            grid_tables_count: 0,
+            native_tables_count: 0,
+            native_table_titles: vec![],
+            title_block_budget_capped: false,
+            block_handle: Handle::new(handle),
+        }
+    }
+
+    #[test]
+    fn other_layout_titles_follow_the_exact_tab_not_the_decoded_alias() {
+        let layouts = vec![
+            hint_layout("Model", "Model", 0x1F),
+            hint_layout("TabA", "TabA", 0x20),
+            hint_layout("TabA", "Tab%%065", 0x30),
+            hint_layout("Untitled", "Untitled", 0x40),
+        ];
+        // Same decoded name on both summaries, listed out of tab order: only the block handle
+        // can pair each title with the sheet its hint reopens.
+        let papers = vec![
+            titled_paper("TabA", 0x30, "SECOND SHEET"),
+            titled_paper("TabA", 0x20, "FIRST SHEET"),
+        ];
+        let (_, other) = build_other_layout_hints(&layouts, "Model", &papers);
+        let got: Vec<_> = other
+            .iter()
+            .map(|o| (o.name.as_str(), o.hint.as_str(), o.drawing_title.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("TabA", "Re-run with --layout \"TabA\"", Some("FIRST SHEET")),
+                ("TabA", "Re-run with --layout \"Tab%%065\"", Some("SECOND SHEET")),
+                ("Untitled", "Re-run with --layout \"Untitled\"", None),
+            ]
+        );
+        // The raw name rides along only where it differs from the decoded one.
+        let raw: Vec<_> = other.iter().map(|o| o.raw_name.as_deref()).collect();
+        assert_eq!(raw, [None, Some("Tab%%065"), None]);
+    }
+
+    #[test]
+    fn other_layout_placeholders_keep_the_exact_name_after_layouts_are_pruned() {
+        // Both decode to `TabA`, and the placeholder hint names neither. `raw_name` is the only
+        // thing that tells them apart once budget pruning drops `layouts[]`.
+        let layouts = vec![
+            hint_layout("Model", "Model", 0x1F),
+            hint_layout("TabA", "Tab\u{200B}A", 0x20),
+            hint_layout("TabA", "Tab%%065", 0x30),
+            hint_layout("auto", "auto", 0x40),
+        ];
+        let (_, other) = build_other_layout_hints(&layouts, "Model", &[]);
+        let got: Vec<_> = other
+            .iter()
+            .map(|o| (o.name.as_str(), o.raw_name.as_deref(), o.hint.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "TabA",
+                    Some("Tab\u{200B}A"),
+                    "Re-run with --layout \"REPLACE WITH EXACT LAYOUT NAME\"",
+                ),
+                ("TabA", Some("Tab%%065"), "Re-run with --layout \"Tab%%065\""),
+                ("auto", Some("auto"), "Re-run with --layout all"),
+            ]
+        );
+        let json = serde_json::to_value(&other).unwrap();
+        assert_eq!(json[0]["raw_name"], "Tab\u{200B}A");
+        let plain = build_other_layout_hints(&[hint_layout("Sheet", "Sheet", 0x50)], "Model", &[]);
+        let plain = serde_json::to_value(&plain.1).unwrap();
+        assert!(plain[0].get("raw_name").is_none(), "{plain}");
+    }
+
+    #[test]
+    fn other_layout_hints_cover_selector_and_shell_sensitive_names() {
+        const ALL: &str = "Re-run with --layout all";
+        const MANUAL: &str = "Re-run with --layout \"REPLACE WITH EXACT LAYOUT NAME\"";
+        const MANUAL_EQ: &str = "Re-run with --layout=\"REPLACE WITH EXACT LAYOUT NAME\"";
+        let cases = [
+            // Literal tabs named like selectors are only reachable through enumeration.
+            ("auto", ALL),
+            ("AUTO", ALL),
+            ("All", ALL),
+            ("", ALL),
+            // Near misses are ordinary names.
+            ("autos", "Re-run with --layout \"autos\""),
+            ("-all", "Re-run with --layout=\"-all\""),
+            // Shell-sensitive inside double quotes, or unprintable: leave quoting to the user.
+            ("Cost$1", MANUAL),
+            ("Tab`x`", MANUAL),
+            ("Hi!", MANUAL),
+            ("Say \"A\"", MANUAL),
+            ("Tab\tB", MANUAL),
+            ("Tab\u{7f}", MANUAL),
+            ("-$x", MANUAL_EQ),
+            // No backslash escape survives POSIX, PowerShell and cmd alike.
+            ("A\\B", MANUAL),
+            ("End\\", MANUAL),
+            ("-C\\D", MANUAL_EQ),
+            // PowerShell treats typographic double quotes as quotes.
+            ("Say \u{201C}A\u{201D}", MANUAL),
+            ("Low\u{201E}", MANUAL),
+            // A `%` outside a DXF `%%` pair could open a cmd.exe `%VAR%` expansion.
+            ("A%PATH%B", MANUAL),
+            ("50%", MANUAL),
+            ("Tab%%%065", MANUAL),
+            // Invisible format characters (Cf) would print unseen or reorder the hint.
+            ("Tab\u{200B}A", MANUAL),
+            ("Join\u{200D}", MANUAL),
+            ("RTL\u{202E}fdp", MANUAL),
+            ("\u{FEFF}Sheet", MANUAL),
+            ("Soft\u{AD}Hyphen", MANUAL),
+            ("Tag\u{E0041}", MANUAL),
+            ("-\u{2066}x", MANUAL_EQ),
+            // Characters that are literal inside double quotes in every shell stay as they are,
+            // including the `%%` control codes that tell a raw tab from its decoded alias.
+            ("Room's 1", "Re-run with --layout \"Room's 1\""),
+            ("图纸%%0651", "Re-run with --layout \"图纸%%0651\""),
+            ("%%%%d", "Re-run with --layout \"%%%%d\""),
+            ("R&D #2 (A+B)", "Re-run with --layout \"R&D #2 (A+B)\""),
+            ("-%%065", "Re-run with --layout=\"-%%065\""),
+            // Visible spaces outside ASCII (Zs) are not format characters.
+            ("No\u{A0}Break", "Re-run with --layout \"No\u{A0}Break\""),
+            ("图纸\u{3000}一", "Re-run with --layout \"图纸\u{3000}一\""),
+        ];
+        for (i, (raw, want)) in cases.into_iter().enumerate() {
+            let layouts = vec![
+                hint_layout("Model", "Model", 0x1F),
+                hint_layout("decoded", raw, 0x100 + i as u64),
+            ];
+            let (_, other) = build_other_layout_hints(&layouts, "Model", &[]);
+            assert_eq!(other.len(), 1, "{raw:?}");
+            assert_eq!(other[0].name, "decoded", "{raw:?}");
+            assert_eq!(other[0].hint, want, "{raw:?}");
+            assert_eq!(other[0].drawing_title, None, "{raw:?}");
+            // `decoded` never equals the raw name here, so the exact name always rides along.
+            assert_eq!(other[0].raw_name.as_deref(), Some(raw), "{raw:?}");
+
+            // Under its own name, `raw_name` appears only when the hint cannot spell it out.
+            let same = vec![hint_layout("Model", "Model", 0x1F), hint_layout(raw, raw, 0x200)];
+            let (_, same) = build_other_layout_hints(&same, "Model", &[]);
+            let spelled = !raw.is_empty() && want.ends_with(&format!("\"{raw}\""));
+            assert_eq!(same[0].hint, want, "{raw:?}");
+            assert_eq!(same[0].raw_name.as_deref(), (!spelled).then_some(raw), "{raw:?}");
+        }
     }
 }
 

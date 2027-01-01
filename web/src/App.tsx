@@ -37,6 +37,8 @@ export default function App() {
   const [dropping, setDropping] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
   const role = useRef<Role>('main')
+  /** What the AI drew is lost with the drawing, so the person decides about it first. */
+  const mayLeave = useRef<() => boolean>(null)
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -77,6 +79,12 @@ export default function App() {
         setWaiting(source)
         return
       }
+      // The AI can also have begun to draw in the meantime.
+      if (as === 'main' && !(mayLeave.current?.() ?? true)) {
+        void client.cancelQueries({ queryKey: ['first-picture', next.id] })
+        if (!('preloaded' in source)) api.forget(next.id)
+        return
+      }
       changeBefore(as === 'before' ? next : null)
       if (as === 'main') edits.open(next)
     },
@@ -106,16 +114,19 @@ export default function App() {
     onSuccess: () => openWaiting(),
     onError: (error) => notify(errorText(error, t), { bad: true }),
   })
+  const canOpen = (as: Role) => as === 'before' || (mayLeave.current?.() ?? true)
   const openNext = (source: Source, as: Role = 'main') => {
+    if (!canOpen(as)) return
     if (as === 'main' && edits.unsaved) setWaiting(source)
     else open.mutate({ source, as })
   }
   const onNew = (units: NewUnits) => openNext({ units })
   const openWaiting = () => {
-    if (waiting) open.mutate({ source: waiting, as: 'main' })
+    if (waiting && canOpen('main')) open.mutate({ source: waiting, as: 'main' })
     setWaiting(null)
   }
   const choose = (as: Role) => {
+    if (!canOpen(as)) return
     role.current = as
     fileInput.current?.click()
   }
@@ -164,6 +175,7 @@ export default function App() {
             before={before}
             theme={theme}
             opening={open.isPending}
+            mayLeave={mayLeave}
             signIn={signIn}
             notify={notify}
             toast={toast && <Toast key={toast.id} {...toast} onClose={() => setToast(null)} />}

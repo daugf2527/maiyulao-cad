@@ -1859,6 +1859,16 @@ pub fn map_member_box_to_anchor(
 // Push-Based SceneWalker Sink & PaperSpace Viewport Finalizer for `scene_ir`
 // ===========================================================================
 
+/// Only the shared ModelSpace walk needs per-path counts. The paper walks have
+/// already applied their own VPLAYER masks (including cached viewport replays).
+#[derive(Default)]
+pub(super) struct ViewInputGates {
+    pub(super) missing: cad_kernel::expander::UnresolvedBlocks,
+    pub(super) cycles: cad_kernel::expander::UnresolvedBlocks,
+    pub(super) depth: cad_kernel::expander::UnresolvedBlocks,
+    pub(super) budget_truncated: bool,
+}
+
 struct ActiveInsertFrame {
     definition: Arc<InsertFields>,
     attribs_map: Arc<BTreeMap<String, String>>,
@@ -1899,6 +1909,10 @@ pub(super) struct SceneIrWalkSink<'a, 'b> {
     clip_depth: &'b std::cell::Cell<usize>,
     clips: Vec<ActiveClip>,
     root_block_path: Arc<[String]>,
+    /// One index per drawing of the build (the host and each XREF), shared by every sink
+    /// of that build, by `source_document_id`.
+    dynamic_blocks: &'b std::cell::RefCell<HashMap<usize, cad_kernel::DynamicBlockIndex>>,
+    pub(super) view_inputs: Option<&'b mut ViewInputGates>,
     insert_frames: Vec<ActiveInsertFrame>,
     cell_frames: Vec<ActiveCellFrame>,
     xref_stack: Vec<SavedXrefCtx<'a>>,
@@ -1912,6 +1926,7 @@ impl<'a, 'b> SceneIrWalkSink<'a, 'b> {
         xref_by_id: &'b [Option<&'a PreparedSceneXref<'a>>],
         active_prep: &'b std::cell::Cell<usize>,
         clip_depth: &'b std::cell::Cell<usize>,
+        dynamic_blocks: &'b std::cell::RefCell<HashMap<usize, cad_kernel::DynamicBlockIndex>>,
         active_space_is_native: bool,
         suppress_viewport_entity: bool,
     ) -> Self {
@@ -1922,12 +1937,32 @@ impl<'a, 'b> SceneIrWalkSink<'a, 'b> {
             clip_depth,
             clips: Vec::new(),
             root_block_path: Arc::default(),
+            dynamic_blocks,
+            view_inputs: None,
             insert_frames: Vec::new(),
             cell_frames: Vec::new(),
             xref_stack: Vec::new(),
             active_space_is_native,
             suppress_viewport_entity,
         }
+    }
+
+    // Build keys only for failed INSERTs. Each resolved XREF adds its name to
+    // the host-visible layer prefix of its descendants, never to its own gate.
+    fn gate_path(frames: &[ActiveInsertFrame], child: Option<&str>) -> Vec<String> {
+        let mut prefix = String::new();
+        let mut layers = Vec::with_capacity(frames.len() + usize::from(child.is_some()));
+        for frame in frames {
+            layers.push(format!("{prefix}{}", frame.definition.layer));
+            if frame.referenced_document_id.is_some() {
+                prefix.push_str(&frame.definition.raw_block_name);
+                prefix.push('|');
+            }
+        }
+        if let Some(layer) = child {
+            layers.push(format!("{prefix}{layer}"));
+        }
+        layers
     }
 
     #[inline]
@@ -2074,6 +2109,14 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
                         .xref_failures
                         .and_then(|f| f.reason(&name))
                         .unwrap_or("unknown");
+                    if let Some(inputs) = &mut self.view_inputs {
+                        // Before aggregation: the same name may occur on different paths.
+                        let path = Self::gate_path(&self.insert_frames, Some(eff_layer));
+                        inputs.missing.record(&name, path.iter().map(String::as_str));
+                        if reason == "cycle" {
+                            inputs.cycles.record(&name, path.iter().map(String::as_str));
+                        }
+                    }
                     if let Some(issue) = self.ctx.xref_issues.iter_mut().find(|i| {
                         i.source_document_id == self.ctx.source_document_id
                             && i.block_name == name
@@ -2124,13 +2167,16 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             Arc::from(entries)
         };
         let handle = ins.common.handle.value();
-        let (block_name, is_dynamic_block) =
-            crate::resolve_effective_block_name_rs(visit.doc, ins);
+        // Handles are local to each drawing, including when entering an XREF.
+        let (block_name, is_dynamic_block) = {
+            let mut indexes = self.dynamic_blocks.borrow_mut();
+            let index = indexes.entry(self.ctx.source_document_id).or_default();
+            crate::text_decode::resolve_effective_block_name_in(visit.doc, ins, Some(index))
+        };
         let definition = Arc::new(InsertFields {
             handle,
             handle_hex: format!("{handle:X}"),
-            canonical_block: (is_dynamic_block || block_name != ins.block_name)
-                .then(|| block_name.clone()),
+            canonical_block: is_dynamic_block.then(|| block_name.clone()),
             block_name,
             raw_block_name: ins.block_name.clone(),
             is_dynamic_block,
@@ -2400,6 +2446,9 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
 
     fn on_minsert_truncated(&mut self, insert: &'a Insert, _depth: usize) {
         self.ctx.truncated = true;
+        if let Some(inputs) = &mut self.view_inputs {
+            inputs.budget_truncated = true;
+        }
         self.ctx
             .skipped(insert.common.handle.value(), "INSERT", "", "array_limit");
     }
@@ -2453,6 +2502,11 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             WalkSkipReason::BlockDepthExceeded => {
                 self.ctx.truncated = true;
                 self.ctx.depth_truncated_count += 1;
+                // on_skip precedes on_insert_leave, so the failed INSERT is still present.
+                if let (Some(inputs), Some(ins)) = (&mut self.view_inputs, as_insert(entity)) {
+                    let path = Self::gate_path(&self.insert_frames, None);
+                    inputs.depth.record(&ins.block_name, path.iter().map(String::as_str));
+                }
                 "block_depth"
             }
             WalkSkipReason::BlockCycleDetected => {
@@ -2466,6 +2520,9 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             | WalkSkipReason::VisitBudgetExhausted
             | WalkSkipReason::EntityBudgetExhausted => {
                 self.ctx.truncated = true;
+                if let Some(inputs) = &mut self.view_inputs {
+                    inputs.budget_truncated = true;
+                }
                 "budget_exhausted"
             }
         };

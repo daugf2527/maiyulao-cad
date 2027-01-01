@@ -39,7 +39,7 @@ test('knows whether the version on screen was saved', () => {
 })
 
 test('knows what was drawn and what changed since a version', () => {
-  const add = (id: string) => ({ ...doc(id), added: { op: 'add' as const, layer: id, shapes: [] } })
+  const add = (id: string) => ({ ...doc(id), added: [{ op: 'add' as const, layer: id, shapes: [] }] })
   const drawn = ['b', 'c'].reduce((h, id) => pushVersion(h, add(id)).history, startHistory(doc('a')))
   const moved = pushVersion(drawn, { ...doc('d'), gone: ['1F'] }).history
   assert.deepEqual(changedSince(moved, 'a')?.added.map(({ layer }) => layer), ['b', 'c'])
