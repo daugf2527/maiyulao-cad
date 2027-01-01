@@ -152,3 +152,27 @@ return {
         assert!(!ws.path().join(name).exists(), "{name} was written");
     }
 }
+
+#[test]
+fn inspect_refuses_max_kb_in_scripts() {
+    let ws = drawing();
+    let got = eval(
+        ws.path(),
+        r#"
+const attempt = (fn) => {
+  try { fn(); return "ok"; } catch (e) { return String(e.message || e); }
+};
+const doc = cad.open("plan.dxf");
+return {
+  zero: attempt(() => cad.inspect("plan.dxf", { max_kb: 0 })),
+  doc_zero: attempt(() => doc.inspect({ max_kb: 0 })),
+  dir_zero: attempt(() => cad.inspect(".", { max_kb: 0 })),
+  unset: attempt(() => cad.inspect("plan.dxf", { max_kb: null })),
+};
+"#,
+    );
+    for name in ["zero", "doc_zero", "dir_zero"] {
+        assert!(got[name].as_str().is_some_and(|m| m.contains("max_kb")), "{name}: {got}");
+    }
+    assert_eq!(got["unset"], "ok", "{got}");
+}

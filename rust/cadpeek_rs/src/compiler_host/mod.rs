@@ -1188,7 +1188,17 @@ pub(super) fn call_inspect_in_process(
     // Checked before the path picks a branch, as the JS wrapper does: a bad count is
     // an error even where this kind of path does not use it.
     let max_files = count_option(opts, "max_files")?;
+    let max_kb = count_option(opts, "max_kb")?;
     let p = Path::new(path);
+    let non_jpeg_output = if crate::project_audit::is_dst_path(p) {
+        "a .dst sheet set inspect"
+    } else if p.is_dir() {
+        "a directory inspect"
+    } else {
+        "inspect without preview"
+    };
+    crate::command_dispatch::refuse_unused_max_kb(max_kb.is_some(), Some(non_jpeg_output))
+        .map_err(String::from)?;
     if crate::project_audit::is_dst_path(p) {
         return crate::project_audit::inspect_dst_path(p).map_err(|e| e.message().to_owned());
     }
