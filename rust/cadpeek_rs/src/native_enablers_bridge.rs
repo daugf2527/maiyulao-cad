@@ -16,8 +16,8 @@ use cad_enablers::{
     group_dynamic_bom_variants_from_placements, inspect_vertical_classes, list_document_scales,
     run_db_integrity_audit, run_smart_block_count, run_smart_block_count_in_area,
     AnnotativeScaleInfo, DbAuditFinding, DocumentEnablersReport, DocumentUpstreamMetadata,
-    DuplicateBlockAnomaly, DynamicBlockInstanceInfo, DynamicBomVariant, EvaluatedFieldEntry,
-    UnderlaysAndGisReport, VbaProjectAuditSummary, VerticalClassesReport,
+    DuplicateBlockAnomaly, DynamicBlockInstanceInfo, DynamicBomVariant, DynamicInsertMemo,
+    EvaluatedFieldEntry, UnderlaysAndGisReport, VbaProjectAuditSummary, VerticalClassesReport,
 };
 use cad_sidecar::{detect_exploded_stroke_text, ExplodedStrokeDiagnosis, StrokeOcrConfig};
 use cad_standards::{
@@ -43,16 +43,17 @@ fn dynamic_placements(
     doc: &CadDocument,
     handles: impl IntoIterator<Item = u64>,
 ) -> Vec<(DynamicBlockInstanceInfo, usize)> {
-    // One index for every selected INSERT: each unindexed one without an extension
-    // dictionary of its own walked every object of the drawing.
-    dynamic_placements_in(doc, handles, &cad_kernel::DynamicBlockIndex::default())
+    // One memo for every selected INSERT: each one without an extension dictionary of
+    // its own walked every object of the drawing, once per parameter node of its
+    // definition, and direct references of one definition share its answers.
+    dynamic_placements_in(doc, handles, &DynamicInsertMemo::new())
 }
 
-/// [`dynamic_placements`] through `index`, the one index of `doc` every INSERT asks.
-fn dynamic_placements_in(
-    doc: &CadDocument,
+/// [`dynamic_placements`] through `memo`, the one memo of `doc` every INSERT asks.
+fn dynamic_placements_in<'a>(
+    doc: &'a CadDocument,
     handles: impl IntoIterator<Item = u64>,
-    index: &cad_kernel::DynamicBlockIndex,
+    memo: &DynamicInsertMemo<'a>,
 ) -> Vec<(DynamicBlockInstanceInfo, usize)> {
     let mut order = Vec::new();
     let mut counts: HashMap<u64, usize> = HashMap::new();
@@ -69,7 +70,7 @@ fn dynamic_placements_in(
             let insert = doc
                 .get_entity(acadrust::Handle::new(handle))
                 .and_then(cad_kernel::as_insert)?;
-            let info = extract_dynamic_block_instance_in(doc, insert, index)?;
+            let info = extract_dynamic_block_instance_in(doc, insert, memo)?;
             Some((info, counts[&handle]))
         })
         .collect()
@@ -569,7 +570,7 @@ mod tests {
         assert!(dynamic_blocks_for_handles(&doc, [plain, plain, 0xDEAD_BEEF]).is_empty());
     }
 
-    /// The selected INSERTs are decided by one shared index, not one walk each.
+    /// The selected INSERTs are decided by one shared memo and its index, not one walk each.
     #[test]
     fn dynamic_placements_ask_one_shared_index() {
         use acadrust::objects::{
@@ -614,17 +615,22 @@ mod tests {
         // Positive: the dynamic INSERT is found once, standing for both its placements,
         // through the public entry and through an index built from this drawing.
         assert_eq!(counted(dynamic_placements(&doc, selected)), [2]);
-        let full = cad_kernel::DynamicBlockIndex::with_owned_dictionaries(doc.owned_dictionaries());
+        let owned = doc.owned_dictionaries();
+        let full = DynamicInsertMemo::with_index(
+            cad_kernel::DynamicBlockIndex::with_owned_dictionaries(owned),
+        );
         assert_eq!(counted(dynamic_placements_in(&doc, selected, &full)), [2]);
         assert_eq!(dynamic_blocks_for_handles(&doc, selected).len(), 1);
         // The static INSERT alone, and an empty selection, are no dynamic placements.
         assert!(dynamic_placements_in(&doc, [fixed], &full).is_empty());
         assert!(dynamic_placements_in(&doc, std::iter::empty(), &full).is_empty());
 
-        // Negative: an index whose owner table lacks Parent proves every selected
+        // Negative: a memo whose index's owner table lacks Parent proves every selected
         // INSERT asks only that index; a per-INSERT walk over every object would
         // still find the graph.
-        let blind = cad_kernel::DynamicBlockIndex::with_owned_dictionaries(Default::default());
+        let blind = DynamicInsertMemo::with_index(
+            cad_kernel::DynamicBlockIndex::with_owned_dictionaries(Default::default()),
+        );
         assert!(dynamic_placements_in(&doc, selected, &blind).is_empty());
     }
 

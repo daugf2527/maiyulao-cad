@@ -79,7 +79,11 @@ impl<'a> InsertDefinition<'a> {
 /// object once per parameter node. The memo answers those lookups from the
 /// [`DynamicBlockIndex`] (one walk per drawing) and shares the answers that depend
 /// only on the definition.
-struct InsertMemo<'a> {
+///
+/// Like the index it holds, it belongs to one drawing: build one per document, pass it
+/// to [`extract_dynamic_block_instance_in`] for every `INSERT` of that document, and
+/// only while that document is unchanged.
+pub struct DynamicInsertMemo<'a> {
     index: DynamicBlockIndex,
     /// `dynamic_block_properties` of `INSERT`s that own no extension dictionary, keyed
     /// by the definition and the stored `INSERT`'s absolute scale factors, the only
@@ -91,10 +95,23 @@ struct InsertMemo<'a> {
     visibility: RefCell<HashMap<Handle, Option<&'a BlockVisibilityParameter>>>,
 }
 
-impl<'a> InsertMemo<'a> {
-    fn new() -> Self {
+impl Default for DynamicInsertMemo<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<'a> DynamicInsertMemo<'a> {
+    /// A memo whose index is filled from the first document that asks it.
+    pub fn new() -> Self {
+        Self::with_index(DynamicBlockIndex::default())
+    }
+
+    /// A memo answering every extension-dictionary and definition lookup through
+    /// `index`, an index of the same document.
+    pub fn with_index(index: DynamicBlockIndex) -> Self {
         Self {
-            index: DynamicBlockIndex::default(),
+            index,
             plain_properties: RefCell::default(),
             visibility: RefCell::default(),
         }
@@ -156,7 +173,7 @@ fn upstream_properties(
     doc: &CadDocument,
     definition: Handle,
     insert: Handle,
-    memo: Option<&InsertMemo<'_>>,
+    memo: Option<&DynamicInsertMemo<'_>>,
 ) -> Vec<DynamicBlockProperty> {
     match memo {
         Some(memo) => memo.properties(doc, definition, insert),
@@ -169,7 +186,7 @@ fn upstream_properties(
 fn side_visibility<'a>(
     doc: &'a CadDocument,
     insert: Handle,
-    memo: Option<&InsertMemo<'a>>,
+    memo: Option<&DynamicInsertMemo<'a>>,
 ) -> Option<(Handle, &'a BlockVisibilityParameter)> {
     match memo {
         Some(memo) => memo.visibility_for_insert(doc, insert),
@@ -276,19 +293,21 @@ pub fn extract_dynamic_block_instance(
     insert: &Insert,
 ) -> DynamicBlockInstanceInfo {
     let definition = InsertDefinition::of(doc, insert, None);
-    extract_defined_instance(doc, insert, &definition, None, None)
+    extract_defined_instance(doc, insert, &definition, None)
 }
 
 fn extract_defined_instance<'a>(
     doc: &'a CadDocument,
     insert: &Insert,
     definition: &InsertDefinition<'_>,
-    index: Option<&DynamicBlockIndex>,
-    memo: Option<&InsertMemo<'a>>,
+    memo: Option<&DynamicInsertMemo<'a>>,
 ) -> DynamicBlockInstanceInfo {
+    let index = memo.map(|memo| &memo.index);
     let insert_handle_hex = format!("{:X}", insert.common.handle.value());
     let def_handle = definition.handle;
-    let canonical_block_name = definition.dynamic.map_or_else(|| insert.block_name.clone(), |r| r.name.clone());
+    let canonical_block_name = definition
+        .dynamic
+        .map_or_else(|| insert.block_name.clone(), |r| r.name.clone());
 
     let mut parameters: BTreeMap<String, DynamicParamValue> = BTreeMap::new();
     let mut node_values: HashMap<i32, DynamicParamValue> = HashMap::new();
@@ -301,7 +320,9 @@ fn extract_defined_instance<'a>(
     //    User, and Constraint parameters with uniform scale multiplication).
     //    An owner-only DWG graph is missed there (acadrust d38da920 `block_graph`),
     //    so such an INSERT lists no graph-read parameters here.
-    let upstream_props = def_handle.map(|def_h| upstream_properties(doc, def_h, insert.common.handle, memo)).unwrap_or_default();
+    let upstream_props = def_handle
+        .map(|def_h| upstream_properties(doc, def_h, insert.common.handle, memo))
+        .unwrap_or_default();
 
     // 1. Collect minimal graph metadata needed for Flip labels, Visibility handle/states,
     //    uncached BlockLookupAction evaluation (#1134), and BlockPropertiesTable matching.
@@ -477,39 +498,35 @@ fn point_grip_names(
 /// entity iterator (supports both ModelSpace and PaperSpace layout entities; excludes
 /// ordinary static blocks so `dynamic_blocks` never false-positives on static drawings).
 ///
-/// One [`DynamicBlockIndex`] serves every `INSERT`, and a static `INSERT` stops at
+/// One [`DynamicInsertMemo`] serves every `INSERT`, and a static `INSERT` stops at
 /// the facts that make it static, so a drawing of many static `INSERT`s costs
 /// one walk of its objects rather than one per `INSERT`.
 pub fn extract_dynamic_blocks_from_entities<'a>(
     doc: &CadDocument,
     entities: impl IntoIterator<Item = &'a EntityType>,
 ) -> Vec<DynamicBlockInstanceInfo> {
-    let memo = InsertMemo::new();
+    let memo = DynamicInsertMemo::new();
     entities
         .into_iter()
         .filter_map(cad_kernel::as_insert)
-        .filter_map(|insert| {
-            let definition = InsertDefinition::of(doc, insert, Some(&memo.index));
-            definition
-                .is_dynamic()
-                .then(|| extract_defined_instance(doc, insert, &definition, Some(&memo.index), Some(&memo)))
-        })
+        .filter_map(|insert| extract_dynamic_block_instance_in(doc, insert, &memo))
         .collect()
 }
 
 /// [`extract_dynamic_block_instance`] for a caller asking about many `INSERT`s of
-/// `doc`, through its one `index`; None for a static `INSERT`, which stops at the
-/// facts that make it static. Without a shared index, each `INSERT` that has no
-/// extension dictionary of its own walks every object of the drawing.
-pub fn extract_dynamic_block_instance_in(
-    doc: &CadDocument,
+/// `doc`, through its one `memo`; None for a static `INSERT`, which stops at the
+/// facts that make it static. Without a shared memo, each `INSERT` that has no
+/// extension dictionary of its own walks every object of the drawing, once per
+/// parameter node of its definition.
+pub fn extract_dynamic_block_instance_in<'a>(
+    doc: &'a CadDocument,
     insert: &Insert,
-    index: &DynamicBlockIndex,
+    memo: &DynamicInsertMemo<'a>,
 ) -> Option<DynamicBlockInstanceInfo> {
-    let definition = InsertDefinition::of(doc, insert, Some(index));
+    let definition = InsertDefinition::of(doc, insert, Some(&memo.index));
     definition
         .is_dynamic()
-        .then(|| extract_defined_instance(doc, insert, &definition, Some(index), None))
+        .then(|| extract_defined_instance(doc, insert, &definition, Some(memo)))
 }
 
 /// Extract dynamic block info for every `INSERT` entity in model space.
@@ -1590,7 +1607,12 @@ mod memo_tests {
         parameter.parameter.definition_end_point = Vector3::new(900.0, 0.0, 0.0);
         parameter.distance_name = "Width".into();
         let object = |handle, owner, data| {
-            ObjectType::DynamicBlock(DynamicBlockObject { handle, owner, data, ..Default::default() })
+            ObjectType::DynamicBlock(DynamicBlockObject {
+                handle,
+                owner,
+                data,
+                ..Default::default()
+            })
         };
         doc.objects.insert(
             linear,
@@ -1624,14 +1646,14 @@ mod memo_tests {
             let insert = Insert::new("DYN", Vector3::new(i as f64, 0.0, 0.0)).with_scale(s, s, s);
             doc.add_entity(EntityType::Insert(insert)).unwrap();
         }
-        let memo = InsertMemo::new();
+        let memo = DynamicInsertMemo::new();
         let infos: Vec<_> = doc
             .entities()
             .filter_map(cad_kernel::as_insert)
             .map(|insert| {
                 let definition = InsertDefinition::of(&doc, insert, Some(&memo.index));
                 assert!(definition.is_dynamic());
-                extract_defined_instance(&doc, insert, &definition, Some(&memo.index), Some(&memo))
+                extract_defined_instance(&doc, insert, &definition, Some(&memo))
             })
             .collect();
         // Unit and mirrored references share the unit answer; |2| shares one scaled answer.
@@ -1644,6 +1666,37 @@ mod memo_tests {
         assert_eq!(widths, [unit, unit, unit, twice, twice, twice]);
         // Each definition's visibility parameter is looked up once (this one has none).
         assert_eq!(memo.visibility.borrow().get(&definition).copied(), Some(None));
+    }
+
+    #[test]
+    fn nonuniform_references_read_no_properties_under_their_own_key() {
+        let mut doc = CadDocument::new();
+        let definition = dynamic_definition(&mut doc);
+        // x and y scaled alike with z apart (nonuniform, mirrored or not), then uniform.
+        for (i, (xy, z)) in [(2.0, 1.0), (2.0, 2.0), (-2.0, 1.0)].into_iter().enumerate() {
+            let at = Vector3::new(i as f64, 0.0, 0.0);
+            let insert = Insert::new("DYN", at).with_scale(xy, xy, z);
+            doc.add_entity(EntityType::Insert(insert)).unwrap();
+        }
+        let memo = DynamicInsertMemo::new();
+        let infos: Vec<_> = doc
+            .entities()
+            .filter_map(cad_kernel::as_insert)
+            .filter_map(|insert| extract_dynamic_block_instance_in(&doc, insert, &memo))
+            .collect();
+        // acadrust lists no property of a nonuniform reference; the definition stays dynamic.
+        assert!(infos.iter().all(|info| info.is_dynamic));
+        let widths: Vec<_> = infos.iter().map(width).collect();
+        assert_eq!(widths, [None, Some(&DynamicParamValue::Real(1800.0)), None]);
+        // The nonuniform answer never shares the key of the uniform one.
+        let key = |factors: [f64; 3]| (definition, Some(factors.map(f64::to_bits)));
+        let keys: HashSet<_> = memo.plain_properties.borrow().keys().copied().collect();
+        assert_eq!(keys, HashSet::from([key([2.0, 2.0, 1.0]), key([2.0; 3])]));
+        for insert in doc.entities().filter_map(cad_kernel::as_insert) {
+            let handle = insert.common.handle;
+            let upstream = doc.dynamic_block_properties(definition, Some(handle)).unwrap();
+            assert_eq!(memo.properties(&doc, definition, handle), upstream);
+        }
     }
 
     #[test]
@@ -1681,7 +1734,7 @@ mod memo_tests {
             dictionary.add_entry(key, child);
             doc.objects.insert(handle, ObjectType::Dictionary(dictionary));
         }
-        let memo = InsertMemo::new();
+        let memo = DynamicInsertMemo::new();
         // The saved INSERT is found by its owned dictionary alone, as acadrust's walk finds it.
         assert_eq!(memo.index.extension_dictionary(&doc, saved), Some(xdict));
         assert_eq!(memo.index.extension_dictionary(&doc, plain), None);
