@@ -123,6 +123,8 @@ pub(super) struct PurgeReport {
     pub manifest_too_large: bool,
     /// A file at the manifest name could not be read as a tile manifest; nothing was purged.
     pub manifest_unreadable: bool,
+    /// Output root was missing, non-directory, or a symlink during purge.
+    pub out_root_unsafe: bool,
     /// The previous manifest listed more tiles than an export can write; the excess was left in place.
     pub tiles_over_cap: usize,
 }
@@ -131,6 +133,9 @@ impl PurgeReport {
     /// Degradation reasons, one per cause, when stale outputs may still be served.
     pub(super) fn degraded_reasons(&self) -> Vec<String> {
         let mut reasons = Vec::new();
+        if self.out_root_unsafe {
+            reasons.push("stale_tile_outputs_not_purged(out_root_unsafe)".to_string());
+        }
         if self.failed_files > 0 {
             reasons.push(format!("stale_tile_outputs_not_purged({})", self.failed_files));
         }
@@ -225,6 +230,19 @@ impl PriorExport {
         }
     }
 
+    fn superseded_count(&self, next: &NewExport<'_>) -> usize {
+        let tiles = match self.tile_ext {
+            Some(ext) if next.tile_ext == Some(ext) => {
+                self.tiles.iter().filter(|t| !next.tiles.contains(t)).count()
+            }
+            Some(_) => self.tiles.len(),
+            None => 0,
+        };
+        tiles
+            + usize::from(self.geojson && !next.writes_geojson)
+            + usize::from(self.index_html && !next.writes_index_html)
+    }
+
     /// Remove every previously listed output the new export does not rewrite.
     pub(super) fn purge_superseded(&self, out_root: &Path, next: &NewExport<'_>) -> PurgeReport {
         let mut report = PurgeReport {
@@ -234,7 +252,8 @@ impl PriorExport {
             ..PurgeReport::default()
         };
         if !is_real_dir(out_root) {
-            report.failed_files += usize::from(!self.tiles.is_empty() || self.geojson || self.index_html);
+            report.out_root_unsafe = true;
+            report.failed_files = self.superseded_count(next);
             return report;
         }
         let mut touched_dirs: HashSet<(u32, u32)> = HashSet::new();
@@ -287,6 +306,22 @@ fn check_real_dir(path: &Path) -> DirState {
 
 fn is_real_dir(path: &Path) -> bool {
     matches!(check_real_dir(path), DirState::Real)
+}
+
+/// Unified directory contract shared by `PriorExport::read`, `purge_superseded`, and atomic
+/// `tilemap.json` publication: rejects missing, non-directory, and symlinked export roots.
+pub(super) fn require_real_dir(out_root: &Path) -> Result<(), crate::CadError> {
+    match check_real_dir(out_root) {
+        DirState::Real => Ok(()),
+        DirState::Missing => Err(crate::CadError::runtime(format!(
+            "tile output directory missing: {}",
+            out_root.display()
+        ))),
+        DirState::Unsafe => Err(crate::CadError::runtime(format!(
+            "tile output directory must be a real directory (not a symlink): {}",
+            out_root.display()
+        ))),
+    }
 }
 
 fn remove_owned_file(path: &Path, report: &mut PurgeReport) {
@@ -631,6 +666,11 @@ mod tests {
         let linked_root = root.join("linked_out");
         std::os::unix::fs::symlink(&out_root, &linked_root).expect("symlink out_root");
         assert!(PriorExport::read(&linked_root).manifest_unreadable, "symlinked out_root must report unreadable");
+        assert!(require_real_dir(&linked_root).is_err(), "symlinked out_root must fail dir contract");
+        let unsafe_report = prior.purge_superseded(&linked_root, &next);
+        assert!(unsafe_report.out_root_unsafe);
+        assert_eq!(unsafe_report.failed_files, 3, "must count every superseded output, not cap at 1");
+        assert!(unsafe_report.degraded_reasons().contains(&"stale_tile_outputs_not_purged(out_root_unsafe)".to_string()));
         fs::remove_dir_all(&root).expect("cleanup");
         fs::remove_dir_all(&outside).expect("cleanup");
     }
