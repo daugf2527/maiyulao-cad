@@ -13,7 +13,7 @@ use acadrust::entities::{EntityType, LineSpacingStyle, MText};
 use acadrust::types::Handle;
 use acadrust::xdata::XDataValue;
 use acadrust::{CadDocument, Color};
-use cad_kernel::{cad_char_em_advance, is_cjk_break_char};
+use cad_kernel::{cad_char_em_advance, clamp_mtext_line_spacing_factor, is_cjk_break_char};
 use std::collections::HashMap;
 
 /// Font em size per unit of CAD text height.
@@ -751,11 +751,7 @@ pub fn layout_mtext<'a>(
         },
         vertical: m.drawing_direction == DrawingDirection::TopToBottom,
         ax,
-        factor: if m.line_spacing_factor.is_finite() && m.line_spacing_factor > 0.0 {
-            m.line_spacing_factor
-        } else {
-            1.0
-        },
+        factor: clamp_mtext_line_spacing_factor(m.line_spacing_factor),
         line_spacing_style: m.line_spacing_style,
     };
     let mut runs = Vec::<Run<'a>>::new();
@@ -947,6 +943,33 @@ mod tests {
         assert!((stack[3] - 3.0).abs() < 1e-9 && (stack[1] + 13.0).abs() < 1e-9, "{stack:?}");
         let finite = lines(&mtext("ABC def", 10.0, 0.0), None);
         assert_eq!(lines(&mtext("ABC def", 10.0, f64::INFINITY), None), finite);
+    }
+
+    #[test]
+    fn line_spacing_factor_out_of_autocad_range_lays_out_at_the_nearest_valid_one() {
+        let mut m = mtext(r"one\Ptwo\Pthree", 10.0, 0.0);
+        let mut at = |factor: f64| {
+            m.line_spacing_factor = factor;
+            lines(&m, None)
+        };
+        let (top, low, one) = (at(4.0), at(0.25), at(1.0));
+        assert_eq!(top.0, ["one", "two", "three"]);
+        // A wider valid factor still spreads the lines further apart.
+        assert!(top.1[1] < one.1[1] && one.1[1] < low.1[1], "{top:?} {one:?} {low:?}");
+        // A damaged file's huge factor lays out as 4, with a finite box, not an inf one.
+        for huge in [4.5, 1e6, 1e300, f64::MAX] {
+            let out = at(huge);
+            assert_eq!(out, top, "{huge}");
+            assert!(out.1.iter().all(|v| v.is_finite()), "{huge}");
+        }
+        // A tiny positive factor lays out as 0.25, so lines never fall onto each other.
+        for tiny in [f64::MIN_POSITIVE, 1e-300, 0.1] {
+            assert_eq!(at(tiny), low, "{tiny}");
+        }
+        // No finite positive number: the default 1, not a refusal.
+        for bad in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(at(bad), one, "{bad}");
+        }
     }
 
     fn layout_of(m: &MText, font_em: Option<f64>) -> (MTextDocument, Layout<'static>) {
