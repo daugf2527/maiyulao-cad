@@ -34,6 +34,25 @@ export function zoomAt(view: View, at: Point, factor: number, limits: [number, n
   return { k, x: fixed.x - at.x / k, y: fixed.y - at.y / k }
 }
 
+/**
+ * The closest two touches are taken to be when zooming, in screen pixels. Touches that come nearer than this
+ * (a pen and a finger can) would otherwise turn a tiny distance into a huge zoom in one frame.
+ */
+export const MIN_PINCH_GAP = 0.5
+
+/** Two fingers moved: the place between them stays between them, and the picture grows with their distance. */
+export function pinchView(view: View, from: readonly [Point, Point], to: readonly [Point, Point], limits: [number, number]): View {
+  const gap = ([a, b]: readonly [Point, Point]) => Math.hypot(a.x - b.x, a.y - b.y)
+  const middle = ([a, b]: readonly [Point, Point]): Point => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 })
+  const [start, end] = [middle(from), middle(to)]
+  // Both distances share one floor, with no exception for touches that start in one place, so the zoom changes
+  // smoothly with the distances, the frames of a pinch still multiply to its first and last distance even when
+  // the touches nearly meet on the way, and no single frame zooms by more than its distance allows.
+  const floored = (distance: number) => Math.max(distance, MIN_PINCH_GAP)
+  const zoomed = zoomAt(view, start, floored(gap(to)) / floored(gap(from)), limits)
+  return { ...zoomed, x: zoomed.x - (end.x - start.x) / zoomed.k, y: zoomed.y - (end.y - start.y) / zoomed.k }
+}
+
 export function fitRect(rect: { x: number; y: number; width: number; height: number }, screen: Size, pad: number): View {
   const k = Math.min(
     Math.max(1, screen.width - pad * 2) / Math.max(rect.width, 1e-6),

@@ -83,6 +83,7 @@ JSON_TOP_VERSION_MANIFESTS = [
     "package.json",
     "server.json",
     "gemini-extension.json",
+    "lhm.plugin.json",
     ".claude-plugin/plugin.json",
     ".codex-plugin/plugin.json",
     ".cursor-plugin/plugin.json",
@@ -451,13 +452,24 @@ def sync_release_sha256(sums_path: Path, ver: str) -> int:
     if ver != "11.2.1":
         rb_text = rb_text.replace('      version "11.1.0"\n', "")
     rb_text = re.sub(r'^(\s*version\s+)"[^"]+"', rf'\1"{ver}"', rb_text, count=1, flags=re.M)
+    unrendered: list[str] = []
     for tgt, ext in release_targets(ver, BREW_TARGETS):
         asset = f"maiyulao-cad-v{ver}-{tgt}.{ext}"
-        rb_text = re.sub(
-            rf'(url\s+"https://github\.com/daugf2527/maiyulao-cad/releases/download/)v[^/]+/maiyulao-cad-v[^-]+-{re.escape(tgt)}\.{re.escape(ext)}("\s*\n\s*sha256\s+)"[0-9a-f]{{64}}"',
+        rb_text, n = re.subn(
+            # The version segments must accept SemVer prerelease/build suffixes
+            # (v14.1.0-rc.1): `[^-]+` stopped at the first `-`, so a Formula
+            # that main last synced to an rc was never re-rendered for the
+            # following stable tag (URLs and sha256 kept pointing at the rc).
+            rf'(url\s+"https://github\.com/daugf2527/maiyulao-cad/releases/download/)v[^/"\s]+/maiyulao-cad-v[^/"\s]+-{re.escape(tgt)}\.{re.escape(ext)}("\s*\n\s*sha256\s+)"[0-9a-f]{{64}}"',
             rf'\1v{ver}/{asset}\2"{sums[asset]}"',
             rb_text,
         )
+        if n != 1:
+            unrendered.append(f"{tgt} ({n} url/sha256 blocks matched)")
+    if unrendered:
+        # Never write a Formula whose `version` moved but whose URLs did not.
+        print(f"Formula/maiyulao-cad.rb: could not render {ver} for {unrendered}", file=sys.stderr)
+        return 1
     rb_p.write_text(rb_text, encoding="utf-8")
 
     # 2. Update install.sh

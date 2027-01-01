@@ -318,18 +318,26 @@ pub fn read_opening_name(name: &str) -> Option<(OpeningNameKind, &'static str)> 
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|t| !t.is_empty())
         {
+            let is_prefix_digits = |prefix: &str| {
+                tok.strip_prefix(prefix)
+                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            };
+            let is_tarch_lib = |prefix: &str| {
+                tok.strip_prefix(prefix)
+                    .is_some_and(|rest| matches!(rest, "" | "2D" | "3D"))
+            };
             let word = match tok {
                 "DOOR" | "DOORS" | "MEN" | "GATE" => Some(OpeningNameKind::Door),
                 "WIN" | "WINDOW" | "WINDOWS" | "CHUANG" => Some(OpeningNameKind::Window),
                 "OPENING" | "OPENINGS" | "SHUTTER" => Some(OpeningNameKind::Generic),
-                _ if tok.starts_with("DOOR") => Some(OpeningNameKind::Door),
-                _ if tok.starts_with("WINDOW") => Some(OpeningNameKind::Window),
+                _ if is_prefix_digits("DOOR") => Some(OpeningNameKind::Door),
+                _ if is_prefix_digits("WINDOW") => Some(OpeningNameKind::Window),
                 // TArch door/window library blocks (`$DorLib2D$00000001`, `$WinLib2D$…`):
                 // exported TArch doors sit on the `WINDOW` layer, so the block name has to
                 // say door before the layer is read (#1359 review).
-                _ if tok.starts_with("DORLIB") => Some(OpeningNameKind::Door),
-                _ if tok.starts_with("WINLIB") => Some(OpeningNameKind::Window),
-                _ if tok.starts_with("OPENING") => Some(OpeningNameKind::Generic),
+                _ if is_tarch_lib("DORLIB") => Some(OpeningNameKind::Door),
+                _ if is_tarch_lib("WINLIB") => Some(OpeningNameKind::Window),
+                _ if is_prefix_digits("OPENING") => Some(OpeningNameKind::Generic),
                 _ => None,
             };
             let (kind, label) = match word {
@@ -657,6 +665,16 @@ block_regex = "^TUR_.*"
             ("$DorLib2D$00000001", Some(Door)),
             ("$WinLib2D$00000003", Some(Window)),
             ("$DorLib2D$_WINDOW", Some(Generic)),
+            ("DOOR900", Some(Door)),
+            ("WINDOW12", Some(Window)),
+            ("OPENING2", Some(Generic)),
+            ("DOORWAY", None),
+            ("DOORBELL", None),
+            ("WINDOWLESS", None),
+            ("WINDOWSILL", None),
+            ("OPENINGLY", None),
+            ("$DorLibFOO$0001", None),
+            ("$WinLibBAR$0001", None),
             ("APARTMENT_PLAN", None),
             ("MC12", None),
             ("C", None),

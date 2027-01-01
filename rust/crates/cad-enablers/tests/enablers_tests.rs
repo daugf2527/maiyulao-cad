@@ -24,8 +24,9 @@ use cad_enablers::{
     evaluate_document_fields, extract_dynamic_block_instance,
     extract_dynamic_blocks_from_entities, extract_underlays_and_gis, group_dynamic_bom_variants,
     group_dynamic_bom_variants_from_entities, group_dynamic_bom_variants_from_instances,
-    inspect_vertical_classes, merge_legacy_multiline_attribs, run_db_integrity_audit,
-    run_smart_block_count, DynamicParamValue, EnablerFieldContext,
+    group_dynamic_bom_variants_from_placements, inspect_vertical_classes,
+    merge_legacy_multiline_attribs, run_db_integrity_audit, run_smart_block_count,
+    DynamicParamValue, EnablerFieldContext,
 };
 
 /// Build a dynamic block definition (`DOOR_DYN`) with:
@@ -500,6 +501,43 @@ fn dynamic_block_lookup_evaluates_uncached_rows_and_bom_variants_split_by_dimens
     let counts: Vec<usize> = variants.iter().map(|v| v.count).collect();
     assert!(counts.contains(&2));
     assert!(counts.contains(&1));
+}
+
+/// `measure` counts placements, and a nested or MINSERT placement repeats one INSERT (#1423).
+#[test]
+fn bom_variants_count_placement_multiplicity_and_skip_empty_or_static_rows() {
+    let (doc, h_door_1, h_door_2, h_door_3) = build_dynamic_door_doc();
+    let info = |h: Handle| {
+        let EntityType::Insert(ins) = doc.get_entity(h).unwrap() else {
+            panic!("expected insert");
+        };
+        extract_dynamic_block_instance(&doc, ins)
+    };
+
+    // 900 mm door placed 3 + 2 times; the 1500 mm door was not counted at all.
+    let variants = group_dynamic_bom_variants_from_placements([
+        (info(h_door_1), 3),
+        (info(h_door_2), 2),
+        (info(h_door_3), 0),
+    ]);
+    assert_eq!(variants.len(), 1);
+    assert_eq!(variants[0].count, 5);
+    assert_eq!(variants[0].insert_handles.len(), 2);
+
+    // A static row never becomes a variant, whatever its multiplicity.
+    let mut static_row = info(h_door_3);
+    static_row.is_dynamic = false;
+    assert!(group_dynamic_bom_variants_from_placements([(static_row, 4)]).is_empty());
+
+    // One placement per INSERT reproduces the entity-based grouping exactly.
+    let key = |v: &cad_enablers::DynamicBomVariant| (v.variant_signature.clone(), v.count);
+    let from_placements = group_dynamic_bom_variants_from_placements(
+        [h_door_1, h_door_2, h_door_3].map(|h| (info(h), 1)),
+    );
+    assert_eq!(
+        group_dynamic_bom_variants(&doc).iter().map(key).collect::<Vec<_>>(),
+        from_placements.iter().map(key).collect::<Vec<_>>()
+    );
 }
 
 #[test]

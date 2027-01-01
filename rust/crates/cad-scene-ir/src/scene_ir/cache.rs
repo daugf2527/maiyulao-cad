@@ -41,6 +41,15 @@ pub(super) fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
         + scene.path.capacity() + scene.active_layout.capacity()
         + scene.doc_id().map_or(0, str::len)
         + strings(&scene.doc_reasons) + strings(&scene.missing_xref_blocks)
+        + [
+            &scene.unresolved_blocks,
+            &scene.view_inputs.missing,
+            &scene.view_inputs.cycles,
+            &scene.view_inputs.depth,
+        ].iter().map(|refs| {
+            strings(&refs.names) + refs.gate_layers.keys()
+                .map(|gates| strings(gates) + 4 * std::mem::size_of::<usize>()).sum::<usize>()
+        }).sum::<usize>()
         + storage(&scene.xref_issues) + scene.xref_issues.iter()
             .map(|i| i.block_name.capacity() + strings(&i.first_insert_handle_path)).sum::<usize>()
         + storage(&scene.entities) + storage(&scene.block_instances) + storage(&scene.viewport_rows)

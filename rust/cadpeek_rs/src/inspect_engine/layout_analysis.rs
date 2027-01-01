@@ -13,10 +13,10 @@ use crate::dimensions_scale::{
     rotate_text_item_copy, CalloutClusterItem, DesignNoteBlock, GridTableItem, NativeTableItem,
     TextRowItem, TitleBlockInfo, VerticalLabelItem,
 };
-use crate::doc_loader::entity_is_visible;
+use crate::doc_loader::entity_can_show;
 use crate::fidelity_ext;
 use crate::geometry_core::{
-    compute_smart_bbox_rs, entity_bbox_rotated_indexed, is_finite_box, BBoxDict, TextItem,
+    compute_smart_bbox_rs, entity_bbox_rotated_indexed_with_layers, is_finite_box, BBoxDict, TextItem,
 };
 use crate::rot_xy;
 use crate::scene_ir;
@@ -658,18 +658,10 @@ pub(crate) fn analyze_layout_semantics(
         let mut canon_boxes: Vec<(f64, f64, f64, f64)> =
             Vec::with_capacity(input.visible_entities.min(65536));
         for &e in input.ents {
-            if !entity_is_visible(e, &ctx.layer_states) {
+            if !entity_can_show(e, &ctx.layer_states) {
                 continue;
             }
-            if let Some(eb) = entity_bbox_rotated_indexed(
-                ctx.doc,
-                e,
-                &ctx.blk_bboxes,
-                Some(&ctx.xclip_index),
-                comb_rot.cos_a,
-                comb_rot.sin_a,
-                true,
-            ) {
+            if let Some(eb) = entity_bbox_rotated_indexed_with_layers(ctx.doc, e, &ctx.blk_bboxes, Some(&ctx.layer_states), Some(&ctx.xclip_index), comb_rot.cos_a, comb_rot.sin_a, true) {
                 canon_boxes.push(eb);
             }
         }

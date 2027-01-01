@@ -174,6 +174,10 @@ fn is_zero_usize(v: &usize) -> bool {
 pub struct VirtualRoomsReport {
     pub unit_to_mm: f64,
     pub unit_inferred: bool,
+    /// Scale source from `scale_consensus` (or `"insunits"` / `"inferred"`), kept off the wire
+    /// so `measure --rooms` can exclude `explicit_override` from `base_unit` elicitation.
+    #[serde(skip)]
+    pub scale_source: String,
     pub area_m2_unavailable_reason: Option<&'static str>,
     pub wall_pairs_detected: usize,
     pub virtual_bridges_inserted: usize,
@@ -219,9 +223,18 @@ struct DoorArc {
 #[derive(Clone)]
 struct RoomText {
     text: String,
-    name_end: usize,
+    name_line: Option<Box<str>>,
     name_score: i32,
     xy: [f64; 2],
+}
+
+// `inside` is sorted best first. Compare whole annotations, not the line chosen
+// as a name: BEDROOM / HRWD FLOOR and BEDROOM / CARPET name the same kind of
+// room, but they are two annotations competing for one face.
+fn has_competing_annotation(inside: &[(&RoomText, i32, f64)]) -> bool {
+    inside.first().is_some_and(|best| {
+        inside.iter().any(|other| other.1 == best.1 && other.0.text.trim() != best.0.text.trim())
+    })
 }
 
 fn ensure_ccw(mut pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
@@ -295,17 +308,215 @@ fn is_room_name_candidate(s: &str) -> i32 {
 
 const EXPLICIT_NAME_SCORE: i32 = 100;
 
+#[derive(Clone, Copy)]
 enum LabelUse<'a> {
     Name(Option<&'a cad_plugin_api::RoomLabelRules>),
     PlanEvidence,
 }
 
+const ROOM_ATTRIBUTE_SUFFIXES: &[&str] = &[
+    "净高度", "净高", "面积", "做法", "层高", "编号", "名称", "高度", "体积",
+    "备注", "说明", "统计", "合计", "小计", "净空", "数量", "序号", "类别",
+    "等级", "系数", "限值", "指标",
+];
+
+const EN_ROOM_WORDS: &[&str] = &[
+    "BEDROOM", "LIVING", "KITCHEN", "BATH", "TOILET", "WC", "OFFICE", "MEETING", "CONF",
+    "CORRIDOR", "HALL", "LOBBY", "BALCONY", "STUDY", "DINING", "STORAGE", "CLOSET",
+    "ROOM", "STAIR", "ELEV", "MECH", "GARAGE", "FOYER", "LOUNGE", "SHOP",
+    // Whole words behind the abbreviations above. A single annotation line is
+    // matched word by word, so CONF must not stand in for CONFERENCE (and ELEV
+    // must not admit ELEVATION) the way a substring would.
+    "CONFERENCE", "MECHANICAL", "ELEVATOR", "BATHROOM",
+];
+
+fn is_room_word(token: &str) -> bool {
+    let singular = token.strip_suffix(['S', 's']).filter(|stem| !stem.is_empty());
+    EN_ROOM_WORDS.iter().any(|word| {
+        token.eq_ignore_ascii_case(word) || singular.is_some_and(|stem| stem.eq_ignore_ascii_case(word))
+    })
+}
+
+// ROOM alone completes the name on the line before it: CONFERENCE / ROOM is
+// one wrapped name, not a room called ROOM.
+fn is_room_head_line(line: &str) -> bool {
+    let mut words = line.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+    words.next().is_some_and(|word| {
+        word.eq_ignore_ascii_case("ROOM") || word.eq_ignore_ascii_case("ROOMS")
+    }) && words.next().is_none()
+}
+
+// Words that make a line an instruction or a location note rather than a name:
+// PROVIDE GRAB BARS AT EVERY TOILET ends in a room word but names no room.
+const NOTE_WORDS: &[&str] = &[
+    "AT", "ON", "IN", "TO", "BY", "FOR", "FROM", "WITH", "ALL", "EVERY", "EACH", "ANY",
+    "PROVIDE", "PROVIDED", "INSTALL", "INSTALLED", "REQUIRED", "VERIFY", "SHALL", "MUST",
+    "TYP", "NOTE", "NOTES",
+];
+
+// Whitespace words with surrounding punctuation removed, so WALK-IN stays one
+// word and TYP. reads as TYP.
+fn reads_as_note(line: &str) -> bool {
+    line.split_whitespace()
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+        .any(|word| NOTE_WORDS.iter().any(|note| word.eq_ignore_ascii_case(note)))
+}
+
+// A line wrapped above a room word that only qualifies it, such as MASTER or
+// WALK-IN: it has letters, is neither a name by itself nor a number, an area,
+// an attribute or a note.
+fn is_name_qualifier(line: &str, usage: LabelUse<'_>) -> bool {
+    line.chars().any(char::is_alphabetic)
+        && line.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '&' | '/'))
+        && !reads_as_note(line)
+        && (1..EXPLICIT_NAME_SCORE).contains(&score_room_text(line, usage, true))
+}
+
+// Names keep the 24-character limit of single-line labels; CR is not counted.
+fn fits_room_name(name: &str) -> bool {
+    name.chars().filter(|&c| c != '\r').count() <= 24
+}
+
+// The lines are trimmed slices of `text`; return the text that spans both.
+fn span_lines<'a>(text: &'a str, first: &str, last: &str) -> &'a str {
+    let start = first.as_ptr() as usize - text.as_ptr() as usize;
+    let end = last.as_ptr() as usize - text.as_ptr() as usize + last.len();
+    &text[start..end]
+}
+
+// Drawing references can wrap across MTEXT lines. Ignore the reference and
+// its continuation, but keep a room name that preceded it.
+fn starts_room_reference(line: &str) -> bool {
+    let mut words = line
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty());
+    let Some(first) = words.next() else {
+        return false;
+    };
+    first.eq_ignore_ascii_case("SEE")
+        || (first.eq_ignore_ascii_case("REFER")
+            && words.clone().next().is_none_or(|word| word.eq_ignore_ascii_case("TO")))
+        || words
+            .next_back()
+            .unwrap_or(first)
+            .eq_ignore_ascii_case("SCHEDULE")
+}
+
+// Keep the decoded entity in labels. A strong line can name the room without
+// admitting arbitrary fragments of a long note via the short-label fallback.
+fn room_label_candidate<'a>(s: &'a str, usage: LabelUse<'_>) -> (&'a str, i32) {
+    let text = s.trim();
+    if text.contains('\n') {
+        if let LabelUse::Name(Some(rules)) = usage {
+            match rules.name_preference(text) {
+                Some(false) => return (text, -5),
+                Some(true) if text.chars().count() <= 24 => return (text, EXPLICIT_NAME_SCORE),
+                _ => {}
+            }
+        }
+        // First match wins ties. Project choices take precedence over built-in words.
+        let mut first = None;
+        let mut excluded = false;
+        let use_lexicon = !crate::domain_lexicons_disabled();
+        // A schedule title can wrap before the word that identifies it.
+        let mut heading = text.split_whitespace();
+        let mut in_reference = use_lexicon
+            && ["ROOM", "FINISH", "SCHEDULE"].iter().all(|word| {
+                heading.next().is_some_and(|token| token.eq_ignore_ascii_case(word))
+            });
+        let lines: Vec<&str> = text.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+        // The kept line just before the current one, which a bare ROOM completes.
+        let mut previous: Option<&str> = None;
+        for (index, &line) in lines.iter().enumerate() {
+            let preference = match usage {
+                LabelUse::Name(Some(rules)) => rules.name_preference(line),
+                _ => None,
+            };
+            if use_lexicon && !in_reference && starts_room_reference(line) {
+                in_reference = true;
+            }
+            if preference == Some(false) || (in_reference && preference.is_none()) {
+                excluded = true;
+                previous = None;
+                continue;
+            }
+            let score = score_room_text(line, usage, true);
+            if score == EXPLICIT_NAME_SCORE {
+                if preference == Some(true) {
+                    return (line, score);
+                }
+                if first.is_none() {
+                    let (mut start, mut end) = (line, line);
+                    if use_lexicon {
+                        // CONFERENCE / ROOM: a name takes the bare ROOM wrapped below it.
+                        if !is_room_head_line(line) {
+                            if let Some(&after) = lines.get(index + 1).filter(|l| is_room_head_line(l)) {
+                                end = after;
+                            }
+                        }
+                        // MASTER / BEDROOM and GUEST / BEDROOM are two rooms, not two
+                        // called BEDROOM, and STAFF / ROOM is not a room called ROOM: keep
+                        // the qualifier wrapped onto the line above. A bare ROOM takes the
+                        // same qualifier, never a note, a number, an area or an attribute,
+                        // and never past the label length.
+                        if let Some(before) = previous.filter(|l| is_name_qualifier(l, usage)) {
+                            if fits_room_name(span_lines(text, before, end)) {
+                                start = before;
+                            }
+                        }
+                    }
+                    first = Some((span_lines(text, start, end), score));
+                }
+            }
+            previous = Some(line);
+        }
+        // Wrapping a column header must not turn its first line into a room name.
+        // A numeric area or a finish description is not a standalone attribute.
+        if !crate::domain_lexicons_disabled()
+            && text.lines().next_back().is_some_and(|last| ROOM_ATTRIBUTE_SUFFIXES.contains(&last.trim()))
+        {
+            return (text, -5);
+        }
+        if let Some(candidate) = first {
+            return candidate;
+        }
+        if excluded {
+            return (text, -5);
+        }
+    }
+    (text, room_label_score(text, usage))
+}
+
 // A level or finish can support single-line room detection without
-// becoming the name of the room. Keep the original geometric gate.
+// becoming the name of the room. Evidence never consults project rules.
 fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
+    score_room_text(s, usage, false)
+}
+
+fn score_room_text(s: &str, usage: LabelUse<'_>, split_line: bool) -> i32 {
     let t = s.trim();
-    if t.is_empty() || t.chars().count() > 24 {
+    if t.is_empty() {
         return -10;
+    }
+    if t.chars().count() > 24 {
+        // Only a short noun phrase ending in a complete room word may name a room,
+        // never a substring such as ROOM in MUSHROOM or a keyword in a sentence:
+        // SEE ENLARGED PLAN FOR TOILET and PROVIDE GRAB BARS AT EVERY TOILET are notes.
+        // Long text is never wall evidence, so the geometric gate stays as it was.
+        let mut words = t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+        let terminal = words.next_back().unwrap_or_default();
+        let word_count = t.split_whitespace().filter(|w| w.chars().any(char::is_alphabetic)).count();
+        let cites_reference = || {
+            starts_room_reference(t)
+                || t.split(|c: char| !c.is_alphanumeric())
+                    .any(|w| w.eq_ignore_ascii_case("SEE") || w.eq_ignore_ascii_case("REFER"))
+        };
+        if t.contains('\n') || crate::domain_lexicons_disabled()
+            || matches!(usage, LabelUse::PlanEvidence)
+            || word_count > 5 || !is_room_word(terminal) || reads_as_note(t) || cites_reference()
+        {
+            return -10;
+        }
     }
     // Project rules are explicit, so they run before the built-in shape heuristics
     // below: a declared name such as `WC`, `B1` or `101` must not be dropped by them.
@@ -330,12 +541,12 @@ fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
     }
     // Ablatable architectural room keyword boost (Tier 4)
     if !crate::domain_lexicons_disabled() {
-        let attr_suffixes = [
-            "净高度", "净高", "面积", "做法", "层高", "编号", "名称", "高度", "体积",
-            "备注", "说明", "统计", "合计", "小计", "净空", "数量", "序号", "类别",
-            "等级", "系数", "限值", "指标",
-        ];
-        if attr_suffixes.iter().any(|sf| t.ends_with(sf)) {
+        if ROOM_ATTRIBUTE_SUFFIXES.iter().any(|sf| t.ends_with(sf)) {
+            return -5;
+        }
+        // A line taken out of a longer annotation must not be a sentence fragment
+        // such as GRAB BARS AT / EVERY TOILET.
+        if split_line && reads_as_note(t) {
             return -5;
         }
         let cn_specific = [
@@ -366,12 +577,9 @@ fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
             crate::rule_telemetry::record_hit("aec_rooms.room_name_keyword");
             return EXPLICIT_NAME_SCORE;
         }
-        let en_keys = [
-            "BEDROOM", "LIVING", "KITCHEN", "BATH", "TOILET", "WC", "OFFICE", "MEETING", "CONF",
-            "CORRIDOR", "HALL", "LOBBY", "BALCONY", "STUDY", "DINING", "STORAGE", "CLOSET",
-            "ROOM", "STAIR", "ELEV", "MECH", "GARAGE", "FOYER", "LOUNGE", "SHOP",
-        ];
-        if en_keys.iter().any(|k| up.contains(k)) {
+        // Match whole English room words in both single-line and multi-line labels so
+        // substrings such as SHALLOW/BROOM/MUSHROOM/SHOPPING never score as room keywords.
+        if t.split(|c: char| !c.is_alphanumeric()).any(is_room_word) {
             crate::rule_telemetry::record_hit("aec_rooms.room_name_keyword");
             return EXPLICIT_NAME_SCORE;
         }
@@ -476,6 +684,35 @@ fn island_outside_net_room(
     })
 }
 
+/// Only a child that already removes the *whole* island can own it. A column may
+/// cross the child's wall even when its interior point is well inside that child.
+fn covered_by_child(
+    children: &[&[[f64; 2]]],
+    ring: &[[f64; 2]],
+    sample: [f64; 2],
+    bounds: [f64; 4],
+) -> bool {
+    use geo::Contains;
+    children.iter().any(|&child| {
+        if !point_in_poly(sample, child) {
+            return false;
+        }
+        if !crate::scene_ir::polygon_edges_intersect_bbox(child, bounds) {
+            return true;
+        }
+        // Most crossings protrude past the child's box. For a concave child, or a
+        // column flush with the wall, check the ring including the intervening edges.
+        let [x0, y0, x1, y1] = poly_bbox(child);
+        if bounds[0] < x0 || bounds[1] < y0 || bounds[2] > x1 || bounds[3] > y1 {
+            return false;
+        }
+        let polygon = |pts: &[[f64; 2]]| geo::Polygon::new(
+            geo::LineString::from_iter(pts.iter().copied()), vec![],
+        );
+        polygon(child).contains(&polygon(ring))
+    })
+}
+
 /// Decide whether a column/shaft island that crosses room ring `face` (embedded in, straddling,
 /// or at the corner of a wall) is an interior obstacle of this room.
 ///
@@ -509,7 +746,7 @@ fn island_obstructs_room(
     let obstructs = child_polys.is_empty()
         || !inside.shapes.iter().all(|sh| {
             let pc = poly_interior_point(&sh[0]);
-            child_polys.iter().any(|cp| point_in_poly(pc, cp))
+            covered_by_child(child_polys, &sh[0], pc, poly_bbox(&sh[0]))
         });
     obstructs.then_some(inside.net_area)
 }
@@ -747,16 +984,19 @@ fn estimate_geometric_unit_to_mm(scene: &NormalizedScene, note_to_m: Option<f64>
 }
 
 /// Resolve authoritative room-takeoff scale via the single L2 scale consensus resolver
-/// (`crate::scale_consensus::resolve_m_per_cad_with_scene_evidence`), returning `(unit_to_mm, unit_inferred)`.
-/// A unit in `units` goes before the one in the drawing context; its scale is part of `unit_to_mm`.
+/// (`crate::scale_consensus::resolve_m_per_cad_with_scene_evidence`), returning `(unit_to_mm, unit_inferred, scale_source, context_conflict)`.
+/// A unit in `units` goes before the one saved in the drawing context (`units.context_to_m`,
+/// parsed like `--unit` when `units` was built); its scale is part of `unit_to_mm`.
+///
+/// The saved-unit check compares against the same whole-scene resolution this function
+/// applies: room extraction calibrates on the whole scene and windows rooms afterwards, so a
+/// region never changes which calibration the saved unit is measured against here.
 fn resolve_scene_unit_to_mm(
     scene: &NormalizedScene,
     pack: Option<&cad_plugin_api::RulePack>,
     units: MeasureUnits,
-) -> (f64, bool) {
-    let context_to_m = pack
-        .and_then(|p| crate::rule_pack_ctx::context_unit_to_mm(&p.context))
-        .map(|mm| mm / 1000.0);
+) -> (f64, bool, String, bool) {
+    let context_to_m = units.context_to_m;
     let raw_unit_mismatch = crate::detect_unit_mismatch_from_texts(
         scene.units.insunits_code,
         scene.unit_note_texts(false),
@@ -769,10 +1009,15 @@ fn resolve_scene_unit_to_mm(
     let scene_evidence =
         scene.host_scale_evidence(None, false)
             .with_rule_pack(pack);
-    let (resolved_to_m, _cal, _source, reason, emit_conflict) =
-        crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
-            units.to_m.or(context_to_m),
-            units.scale,
+    let (resolved, applied_scale, context_conflict) = crate::scene_ir::resolve_with_unit_context(
+        units.to_m,
+        context_to_m,
+        units.scale,
+        units.scale_from_context,
+        scene.is_model_space,
+        |unit, scale| crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
+            unit,
+            scale,
             scene.units.insunits_code,
             scene.units.to_meters,
             raw_unit_mismatch.as_ref(),
@@ -780,9 +1025,11 @@ fn resolve_scene_unit_to_mm(
             &local_dim_samples,
             scene.pdf_scale_provenance.as_ref(),
             &scene_evidence,
-        );
+        ),
+    );
+    let (resolved_to_m, _, source, reason, emit_conflict) = resolved;
     if let Some(m) = resolved_to_m.filter(|v| v.is_finite() && *v > 0.0) {
-        return (m * 1000.0 * units.scale.unwrap_or(1.0), false);
+        return (m * 1000.0 * applied_scale.unwrap_or(1.0), false, source, context_conflict);
     }
     // Synthetic / dimension-free drawings with an explicit non-zero `$INSUNITS` header and
     // zero unit-note conflicts remain calibrated via `$INSUNITS` (while drawings with conflicting
@@ -797,11 +1044,11 @@ fn resolve_scene_unit_to_mm(
         if let Some(hm) = scene.units.to_meters.filter(|v| v.is_finite() && *v > 0.0) {
             let note_conflicts = note_to_m.is_some_and(|nm| (nm - hm).abs() / hm > 0.02);
             if !note_conflicts {
-                return (hm * 1000.0, false);
+                return (hm * 1000.0, false, "insunits".to_string(), context_conflict);
             }
         }
     }
-    (estimate_geometric_unit_to_mm(scene, note_to_m), true)
+    (estimate_geometric_unit_to_mm(scene, note_to_m), true, "inferred".to_string(), context_conflict)
 }
 
 type RoomSegment<'a> = ([f64; 2], [f64; 2], bool, Option<usize>, Option<&'a RawSeg>);
@@ -1036,7 +1283,7 @@ pub fn extract_virtual_rooms_from_doc_with_pack(
             selected: &empty,
             predecoded_tarch: None,
             pack,
-            units: MeasureUnits::default(),
+            units: MeasureUnits::from_saved(pack)?,
         },
     )
 }
@@ -1769,7 +2016,9 @@ fn spans_bridge(a: [f64; 2], b: [f64; 2], pts: &[[f64; 2]], reach: f64) -> bool 
 }
 
 /// One opening cuts every face line of a double- or triple-line wall, and each cut gets its
-/// own virtual bridge. Group the parallel bridges of one opening (#1342).
+/// own virtual bridge. Group the parallel bridges of one opening (#1342) without transitive
+/// chaining: every grouped bridge must directly overlap its canonical representative in both
+/// directions so adjacent distinct openings (A-B, B-C matching while A-C do not) stay apart.
 fn cluster_opening_bridges(bridges: &[([f64; 2], [f64; 2])], wall_max: f64) -> Vec<Vec<usize>> {
     let par_cos = TRACK_PARALLEL_TOL_DEG.to_radians().cos();
     let tree = RTree::bulk_load(
@@ -1787,43 +2036,64 @@ fn cluster_opening_bridges(bridges: &[([f64; 2], [f64; 2])], wall_max: f64) -> V
             })
             .collect::<Vec<_>>(),
     );
-    let mut parent: Vec<usize> = (0..bridges.len()).collect();
-    fn root(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
-        }
-        i
+    let mut order: Vec<usize> = (0..bridges.len()).collect();
+    order.sort_by(|&i, &j| {
+        let key = |&(a, b): &([f64; 2], [f64; 2])| {
+            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let (p0, p1) = if (a[0], a[1]) <= (b[0], b[1]) { (a, b) } else { (b, a) };
+            (len, p0, p1)
+        };
+        let (li, pi0, pi1) = key(&bridges[i]);
+        let (lj, pj0, pj1) = key(&bridges[j]);
+        li.total_cmp(&lj)
+            .then_with(|| pi0[0].total_cmp(&pj0[0]))
+            .then_with(|| pi0[1].total_cmp(&pj0[1]))
+            .then_with(|| pi1[0].total_cmp(&pj1[0]))
+            .then_with(|| pi1[1].total_cmp(&pj1[1]))
+    });
+    let mut rank = vec![0usize; bridges.len()];
+    for (r, &i) in order.iter().enumerate() {
+        rank[i] = r;
     }
-    for (i, &(a, b)) in bridges.iter().enumerate() {
-        let Some((u, _)) = bridge_axis(a, b) else { continue };
+    let mut rep_group: Vec<Option<usize>> = vec![None; bridges.len()];
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for i in order {
+        let (a, b) = bridges[i];
+        let Some((u, _)) = bridge_axis(a, b) else {
+            let gi = groups.len();
+            rep_group[i] = Some(gi);
+            groups.push(vec![i]);
+            continue;
+        };
         let env = AABB::from_corners(
             [a[0].min(b[0]) - wall_max, a[1].min(b[1]) - wall_max],
             [a[0].max(b[0]) + wall_max, a[1].max(b[1]) + wall_max],
         );
+        let mut best: Option<(usize, usize)> = None;
         for nb in tree.locate_in_envelope_intersecting(env) {
             let j = nb.data;
-            if j <= i {
-                continue;
-            }
+            let Some(gi) = rep_group[j] else { continue };
             let (c, d) = bridges[j];
             let Some((v, _)) = bridge_axis(c, d) else { continue };
             if (u[0] * v[0] + u[1] * v[1]).abs() < par_cos {
                 continue;
             }
-            // Both ways, so a short bridge beside a long one is not absorbed by overlap alone.
             if spans_bridge(a, b, &[c, d], wall_max) && spans_bridge(c, d, &[a, b], wall_max) {
-                let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
-                parent[ri.max(rj)] = ri.min(rj);
+                let cand = (rank[j], gi);
+                if best.is_none_or(|b| cand.0 < b.0) {
+                    best = Some(cand);
+                }
             }
         }
+        if let Some((_, gi)) = best {
+            groups[gi].push(i);
+        } else {
+            let gi = groups.len();
+            rep_group[i] = Some(gi);
+            groups.push(vec![i]);
+        }
     }
-    let mut groups: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
-    for i in 0..bridges.len() {
-        let r = root(&mut parent, i);
-        groups.entry(r).or_default().push(i);
-    }
-    groups.into_values().collect()
+    groups
 }
 
 /// Window spans indexed for [`spans_bridge`] lookups. `spans_bridge` reads a span through its
@@ -2488,7 +2758,13 @@ fn extract_rooms_on_layers_with_budget(
                 };
                 if !is_segment_in_excluded_box(xy, xy, excluded_table_bboxes) {
                     let rules = pack.and_then(|p| p.takeoff.room_labels.as_ref());
-                    room_texts.push(RoomText::from_label(txt, e.etype == "MTEXT", rules, xy));
+                    room_texts.push(RoomText::from_label_with_raw(
+                        txt,
+                        e.raw_text.as_deref(),
+                        e.etype == "MTEXT",
+                        rules,
+                        xy,
+                    ));
                 }
             }
             continue;
@@ -2878,6 +3154,7 @@ fn extract_rooms_on_layers_with_budget(
         return Ok(VirtualRoomsReport {
             unit_to_mm,
             unit_inferred,
+            scale_source: String::new(),
             area_m2_unavailable_reason,
             wall_pairs_detected: 0,
             virtual_bridges_inserted: 0,
@@ -3374,7 +3651,7 @@ fn extract_rooms_on_layers_with_budget(
             let has_arch_signal = cand_explicit_wall_count >= 3
                 || room_texts
                     .iter()
-                    .any(|rt| room_label_score(&rt.text, LabelUse::PlanEvidence) > 0)
+                    .any(|rt| room_label_candidate(&rt.text, LabelUse::PlanEvidence).1 > 0)
                 || !door_arcs.is_empty()
                 || !opening_hints.is_empty()
                 || has_heavy_stroke;
@@ -3442,6 +3719,7 @@ fn extract_rooms_on_layers_with_budget(
             return Ok(VirtualRoomsReport {
                 unit_to_mm,
                 unit_inferred,
+                scale_source: String::new(),
                 area_m2_unavailable_reason,
                 wall_pairs_detected: 0,
                 virtual_bridges_inserted: 0,
@@ -4296,6 +4574,7 @@ fn extract_rooms_on_layers_with_budget(
         VirtualRoomsReport {
             unit_to_mm,
             unit_inferred,
+            scale_source: String::new(),
             area_m2_unavailable_reason: Some("incomplete_obstacle_graph"),
             wall_pairs_detected,
             virtual_bridges_inserted: virtual_bridges.len(),
@@ -4703,7 +4982,7 @@ fn extract_rooms_on_layers_with_budget(
                     q[0] > ibb[0] && q[0] < ibb[2] && q[1] > ibb[1] && q[1] < ibb[3]
                 });
             let in_room_area = if wholly_inside {
-                if child_polys.iter().any(|cp| point_in_poly(ic, cp)) {
+                if covered_by_child(&child_polys, ipoly, ic, ibb) {
                     continue;
                 }
                 isl.area
@@ -4881,11 +5160,10 @@ fn extract_rooms_on_layers_with_budget(
         }
         inside_texts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.total_cmp(&b.2)));
 
-        // Distance to a single component cannot resolve competing names for a compound face.
+        // Distance to a single centroid cannot resolve competing room names on either
+        // single-component or multi-component faces (e.g. merged open-plan rooms).
         let name = inside_texts.first().filter(|t| t.1 > 0).and_then(|best| {
-            if canonical_polygons.len() > 1 && inside_texts.iter()
-                .any(|other| other.1 == best.1 && other.0.name() != best.0.name())
-            {
+            if has_competing_annotation(&inside_texts) {
                 ambiguous_groups += 1;
                 crate::cad_trace!("rooms.ambiguous_name", "face" => kr.face_index,
                     "components" => kr.net.polygons.len(), "area" => kr.net_area);
@@ -5005,6 +5283,7 @@ fn extract_rooms_on_layers_with_budget(
     Ok(VirtualRoomsReport {
         unit_to_mm,
         unit_inferred,
+        scale_source: String::new(),
         area_m2_unavailable_reason,
         wall_pairs_detected,
         virtual_bridges_inserted: virtual_bridges.len(),
@@ -5470,6 +5749,133 @@ mod tests {
         assert_eq!(r.name.as_deref(), Some("斜角办公室"));
         assert!((r.area_m2.unwrap() - 28.0).abs() < 0.05, "room={:?}", r);
         assert_eq!(r.virtual_bridges_used, 1);
+    }
+
+    fn add_wall_lines(doc: &mut CadDocument, lines: &[((f64, f64), (f64, f64))]) {
+        for &((x0, y0), (x1, y1)) in lines {
+            let mut ln = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            ln.common.layer = "A-WALL".to_string();
+            doc.add_entity(EntityType::Line(ln)).unwrap();
+        }
+    }
+
+    /// #1374: a doorway jamb drawn twice (collinear overlap left by copy-paste without OVERKILL,
+    /// or a PDF double stroke) is still one wall end, so the doorway keeps its bridge and the
+    /// two rooms neither merge nor vanish.
+    #[test]
+    fn test_single_line_doubled_jamb_keeps_doorway_bridge() {
+        let cases: [&[((f64, f64), (f64, f64))]; 7] = [
+            &[],
+            &[((5000.0, 1000.0), (5000.0, 2000.0))],
+            &[((5000.0, 2000.0), (5000.0, 1000.0))],
+            &[((5000.0, 0.0), (5000.0, 2000.0))],
+            &[((5000.0, 2900.0), (5000.0, 4000.0))],
+            &[((5000.0, 1000.0), (5000.0, 2000.0)), ((5000.0, 2900.0), (5000.0, 5000.0))],
+            // Control: a short copy nested inside the jamb, away from both of its ends. Its own
+            // ends lie on the jamb's interior, so it adds no free end.
+            &[((5000.0, 500.0), (5000.0, 1500.0))],
+        ];
+        for extra in cases {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4; // mm
+            // 10m x 5m split by a single-line partition with a 900mm open doorway [2000..2900].
+            add_wall_lines(
+                &mut doc,
+                &[
+                    ((0.0, 0.0), (10000.0, 0.0)),
+                    ((10000.0, 0.0), (10000.0, 5000.0)),
+                    ((10000.0, 5000.0), (0.0, 5000.0)),
+                    ((0.0, 5000.0), (0.0, 0.0)),
+                    ((5000.0, 0.0), (5000.0, 2000.0)),
+                    ((5000.0, 2900.0), (5000.0, 5000.0)),
+                ],
+            );
+            add_wall_lines(&mut doc, extra);
+            for (name, x) in [("A室", 1000.0), ("B室", 7000.0)] {
+                doc.add_entity(EntityType::Text(
+                    Text::with_value(name.to_string(), Vector3::new(x, 1000.0, 0.0)).with_height(300.0),
+                ))
+                .unwrap();
+            }
+            let rep = extract_virtual_rooms_from_doc(&doc, "jamb.dxf", "Model", false, None).unwrap();
+            let mut got: Vec<(Option<String>, f64)> =
+                rep.virtual_rooms.iter().map(|r| (r.name.clone(), r.area_m2.unwrap_or(0.0))).collect();
+            got.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(got.len(), 2, "extra={extra:?} rooms={got:?}");
+            assert_eq!(got[0].0.as_deref(), Some("A室"), "extra={extra:?} rooms={got:?}");
+            assert_eq!(got[1].0.as_deref(), Some("B室"), "extra={extra:?} rooms={got:?}");
+            assert!(got.iter().all(|r| (r.1 - 25.0).abs() < 0.05), "extra={extra:?} rooms={got:?}");
+            assert_eq!(rep.virtual_bridges_inserted, 1, "extra={extra:?}");
+        }
+    }
+
+    /// #1374 on the 04 takeoff bench room: doubling the wall that ends at the doorway jamb must
+    /// not drop the room.
+    #[test]
+    fn test_single_line_chamfer_room_with_doubled_doorway_wall() {
+        for extra in [
+            [((0.0, 0.0), (2000.0, 0.0))],
+            [((6000.0, 0.0), (2900.0, 0.0))],
+        ] {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4; // mm
+            add_wall_lines(
+                &mut doc,
+                &[
+                    ((0.0, 0.0), (2000.0, 0.0)),
+                    ((2900.0, 0.0), (6000.0, 0.0)),
+                    ((6000.0, 0.0), (6000.0, 3000.0)),
+                    ((6000.0, 3000.0), (4000.0, 5000.0)),
+                    ((4000.0, 5000.0), (0.0, 5000.0)),
+                    ((0.0, 5000.0), (0.0, 0.0)),
+                ],
+            );
+            add_wall_lines(&mut doc, &extra);
+            doc.add_entity(EntityType::Text(
+                Text::with_value("斜角办公室".to_string(), Vector3::new(2200.0, 2600.0, 0.0))
+                    .with_height(250.0),
+            ))
+            .unwrap();
+            let rep = extract_virtual_rooms_from_doc(&doc, "chamfer.dxf", "Model", false, None).unwrap();
+            assert_eq!(rep.virtual_rooms.len(), 1, "extra={extra:?} rooms={:?}", rep.virtual_rooms);
+            let r = &rep.virtual_rooms[0];
+            assert_eq!(r.name.as_deref(), Some("斜角办公室"));
+            assert!((r.area_m2.unwrap() - 28.0).abs() < 0.05, "room={:?}", r);
+            assert_eq!(rep.virtual_bridges_inserted, 1, "extra={extra:?}");
+        }
+    }
+
+    #[test]
+    fn single_line_free_ends_ignore_collinear_backing_only() {
+        let rules = cad_plugin_api::RoomClosureRules::default();
+        let g_min = rules.door_min_mm;
+        let g_max = rules.door_max_mm;
+        let cos_face = rules.door_facing_angle_deg.to_radians().cos();
+        let run = |segs: Vec<RawSeg>| {
+            let idx: Vec<usize> = (0..segs.len()).collect();
+            let mut out = Vec::new();
+            single_line_door_bridges(&segs, &idx, 2.0, g_min, g_max, cos_face, &mut out);
+            out
+        };
+        let jambs = || vec![wall_line([0.0, 0.0], [0.0, 2000.0]), wall_line([0.0, 2900.0], [0.0, 5000.0])];
+
+        // Doubled jamb (behind the doorway end): exactly one bridge across the 900 mm doorway.
+        for dup in [wall_line([0.0, 1000.0], [0.0, 2000.0]), wall_line([0.0, 2000.0], [0.0, 0.0])] {
+            let mut segs = jambs();
+            segs.push(dup);
+            let out = run(segs);
+            assert_eq!(out.len(), 1, "bridges={out:?}");
+            let (p, q) = out[0];
+            let ys = (p[1].min(q[1]), p[1].max(q[1]));
+            assert!(p[0].abs() < 1e-9 && q[0].abs() < 1e-9 && ys == (2000.0, 2900.0), "bridges={out:?}");
+        }
+
+        // A collinear stroke that runs past the jamb end is a real continuation: the wall now ends
+        // at y=2500, 400 mm from the other jamb, so no doorway bridge may start at y=2000.
+        let mut segs = jambs();
+        segs.push(wall_line([0.0, 1000.0], [0.0, 2500.0]));
+        let out = run(segs);
+        assert!(out.is_empty(), "bridges={out:?}");
     }
 
     #[test]
@@ -5985,6 +6391,50 @@ mod tests {
     }
 
     #[test]
+    fn room_label_lines_keep_the_original_annotation_and_area() {
+        use acadrust::entities::MText;
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let rect = |l, b, r, t| [(l, b), (r, b), (r, t), (l, t)];
+        add_poly(&mut doc, &rect(0., 0., 6000., 5000.), true, "WALL");
+        add_poly(&mut doc, &rect(-200., -200., 6200., 5200.), true, "WALL");
+        let note = MText::with_value(
+            r"MASTER\PBEDROOM\PHRWD FLOOR", Vector3::new(2000., 3000., 0.),
+        ).with_height(250.);
+        doc.add_entity(EntityType::MText(Box::new(note))).unwrap();
+        let rooms = extract_virtual_rooms_from_doc_with_pack(
+            &doc, "labels.dxf", "Model", false, None, None,
+        ).unwrap().virtual_rooms;
+        assert_eq!(rooms.len(), 1);
+        assert_eq!(rooms[0].name.as_deref(), Some("MASTER\nBEDROOM"));
+        assert_eq!(rooms[0].labels, ["MASTER\nBEDROOM\nHRWD FLOOR"]);
+        assert_eq!(rooms[0].area_m2, Some(30.));
+    }
+
+    #[test]
+    fn wrapped_room_names_survive_line_selection() {
+        use acadrust::entities::MText;
+        for (value, name) in [
+            (r"CONFERENCE\PROOM", "CONFERENCE\nROOM"),
+            (r"MECHANICAL\PROOM\PHRWD FLOOR", "MECHANICAL\nROOM"),
+            (r"UTILITY\PROOM", "UTILITY\nROOM"),
+        ] {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            let rect = |l, b, r, t| [(l, b), (r, b), (r, t), (l, t)];
+            add_poly(&mut doc, &rect(0., 0., 6000., 5000.), true, "WALL");
+            add_poly(&mut doc, &rect(-200., -200., 6200., 5200.), true, "WALL");
+            let note = MText::with_value(value, Vector3::new(2000., 3000., 0.)).with_height(250.);
+            doc.add_entity(EntityType::MText(Box::new(note))).unwrap();
+            let rooms = extract_virtual_rooms_from_doc_with_pack(
+                &doc, "labels.dxf", "Model", false, None, None,
+            ).unwrap().virtual_rooms;
+            assert_eq!(rooms.len(), 1, "{value}");
+            assert_eq!(rooms[0].name.as_deref(), Some(name), "{value}");
+        }
+    }
+
+    #[test]
     fn multiline_mtext_room_name_preserves_evidence_and_area() {
         for (value, label) in [
             (r"{\fSimSun|b0|i0|c134;主卧室}\P24㎡", "主卧室\n24㎡"),
@@ -6013,6 +6463,84 @@ mod tests {
             assert_eq!(room.name.as_deref(), Some("主卧室"), "{value}");
             assert_eq!(room.area_m2, Some(24.), "{value}");
         }
+    }
+
+    #[test]
+    fn compound_faces_compare_annotations_not_selected_name_lines() {
+        let annotation = |text: &str, name_line: Option<&str>| RoomText {
+            text: text.to_owned(),
+            name_line: name_line.map(Box::from),
+            name_score: 100,
+            xy: [0., 0.],
+        };
+        let wood = annotation("BEDROOM\nHRWD FLOOR", Some("BEDROOM"));
+        let carpet = annotation("BEDROOM\nCARPET", Some("BEDROOM"));
+        let copy = annotation(" BEDROOM\nHRWD FLOOR ", Some("BEDROOM"));
+        let note = annotation("NOTE", None);
+        assert_eq!(wood.name(), carpet.name());
+        assert!(has_competing_annotation(&[(&wood, 100, 1.), (&carpet, 100, 2.)]));
+        assert!(!has_competing_annotation(&[(&wood, 100, 1.), (&copy, 100, 2.)]));
+        assert!(!has_competing_annotation(&[(&wood, 100, 1.), (&note, -5, 0.5)]));
+        assert!(!has_competing_annotation(&[]));
+    }
+
+    #[test]
+    fn wrapped_qualifiers_keep_neighbouring_rooms_apart() {
+        use acadrust::entities::MText;
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let rect = |x0, y0, x1, y1| [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        add_poly(&mut doc, &rect(-240., -240., 8240., 3240.), true, "WALL");
+        let names = [r"MASTER\PBEDROOM\PHRWD FLOOR", r"GUEST\PBEDROOM"];
+        for ((left, right), value) in [(0., 4000.), (4200., 8000.)].into_iter().zip(names) {
+            add_poly(&mut doc, &rect(left, 0., right, 3000.), true, "WALL");
+            let at = Vector3::new((left + right) / 2., 1500., 0.);
+            let note = MText::with_value(value, at).with_height(200.);
+            doc.add_entity(EntityType::MText(Box::new(note))).unwrap();
+        }
+        let rooms = extract_virtual_rooms_from_doc_with_pack(
+            &doc, "bedrooms.dxf", "Model", false, None, None,
+        ).unwrap().virtual_rooms;
+        assert_eq!(rooms.len(), 2, "rooms={rooms:?}");
+        let mut names: Vec<_> = rooms.iter().map(|room| room.name.as_deref()).collect();
+        names.sort();
+        assert_eq!(names, [Some("GUEST\nBEDROOM"), Some("MASTER\nBEDROOM")]);
+    }
+
+    #[test]
+    fn long_instructions_do_not_take_the_room_name() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let rect = |l, b, r, t| [(l, b), (r, b), (r, t), (l, t)];
+        add_poly(&mut doc, &rect(0., 0., 6000., 5000.), true, "WALL");
+        add_poly(&mut doc, &rect(-200., -200., 6200., 5200.), true, "WALL");
+        for (value, at) in [
+            ("OFFICE", Vector3::new(800., 800., 0.)),
+            ("PROVIDE GRAB BARS AT EVERY TOILET", Vector3::new(3000., 2500., 0.)),
+        ] {
+            let text = Text::with_value(value.to_owned(), at).with_height(200.);
+            doc.add_entity(EntityType::Text(text)).unwrap();
+        }
+        let rooms = extract_virtual_rooms_from_doc(&doc, "notes.dxf", "Model", false, None)
+            .unwrap().virtual_rooms;
+        assert_eq!(rooms.len(), 1, "rooms={rooms:?}");
+        assert_eq!(rooms[0].name.as_deref(), Some("OFFICE"));
+    }
+
+    #[test]
+    fn crlf_annotations_name_rooms_with_line_feeds() {
+        for (text, name) in [
+            ("MASTER\r\nBEDROOM", "MASTER\nBEDROOM"),
+            ("CONFERENCE\r\nROOM\r\nHRWD FLOOR", "CONFERENCE\nROOM"),
+            ("MASTER\r\nBEDROOM\r\n", "MASTER\nBEDROOM"),
+            ("OFFICE\r\n", "OFFICE"),
+        ] {
+            let room = RoomText::from_label(text, true, None, [0., 0.]);
+            assert_eq!(room.name(), name, "{text:?}");
+            assert_eq!(room.name_score, 100, "{text:?}");
+            assert_eq!(room.text, text.trim());
+        }
+        assert!(RoomText::from_label("OFFICE", true, None, [0., 0.]).name_line.is_none());
     }
 
     #[test]
@@ -7091,6 +7619,31 @@ mod tests {
     }
 
     #[test]
+    fn island_dedup_keeps_the_provenance_of_the_surviving_ring() {
+        // Tolerance dedupe drops a near-duplicate copy whole; the surviving ring must keep its
+        // own exact sources so area evidence can replay it, never borrow the dropped copy's.
+        let snap_tol = 9.0;
+        let ring = vec![[0.0, 0.0], [500.0, 0.0], [500.0, 500.0], [0.0, 500.0]];
+        let near: Vec<[f64; 2]> = ring.iter().map(|&[x, y]| [x + 1e-6, y - 1e-6]).collect();
+        let far: Vec<[f64; 2]> = ring.iter().map(|&[x, y]| [x + 2000.0, y]).collect();
+        let polys = [
+            (ring.clone(), RingSources::entity(7)),
+            (near, RingSources::entity(8)),
+            (far, RingSources::entity(9)),
+        ];
+        let kept = dedup_island_entries(
+            polys.iter().filter_map(|(p, s)| Some((p.first()?, p.as_slice(), Some(s)))),
+            20_000.0,
+            snap_tol,
+        );
+        let rows = |i: usize| kept[i].sources.unwrap().scene_rows.iter().copied().collect::<Vec<_>>();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].poly, ring.as_slice());
+        assert_eq!(rows(0), [7]);
+        assert_eq!(rows(1), [9]);
+    }
+
+    #[test]
     fn island_dedup_handles_half_grid_boundaries_and_preserves_distinct_shapes() {
         let snap_tol = 9.0;
         let min_area = 20_000.0;
@@ -7348,5 +7901,19 @@ mod tests {
         let mut hits: Vec<usize> = tree.locate_in_envelope_intersecting(env).map(|n| n.data).collect();
         hits.sort_unstable();
         assert_eq!(hits, [0]);
+    }
+
+    #[test]
+    fn door_openings_cluster_is_non_transitive_on_ab_bc_chain() {
+        // Three parallel 900 mm bridges shifted along x by 400 mm each across a 200 mm wall:
+        // A-B and B-C each overlap 500 mm (>= 450 mm), while A-C overlap only 100 mm (< 450 mm).
+        // Non-transitive clustering keeps A and C distinct instead of collapsing all three.
+        let a = ([1000.0, 0.0], [1900.0, 0.0]);
+        let b = ([1400.0, 200.0], [2300.0, 200.0]);
+        let c = ([1800.0, 400.0], [2700.0, 400.0]);
+        for seq in [[a, b, c], [c, b, a], [b, a, c]] {
+            let groups = cluster_opening_bridges(&seq, 500.0);
+            assert_eq!(groups.len(), 2, "seq={seq:?} groups={groups:?}");
+        }
     }
 }
