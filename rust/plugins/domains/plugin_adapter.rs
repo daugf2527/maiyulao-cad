@@ -202,14 +202,6 @@ fn page_after_window<T>(items: &mut Vec<T>, limit: usize) -> (usize, bool) {
     (total, truncated)
 }
 
-fn inherit_missing_shx_reason(reasons: &mut Vec<String>, missing_shx_fonts: &[String]) {
-    if !missing_shx_fonts.is_empty()
-        && !reasons.iter().any(|r| r.starts_with("missing_shx_fonts("))
-    {
-        reasons.push(format!("missing_shx_fonts({})", missing_shx_fonts.len()));
-    }
-}
-
 fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRoomsBody, CadError> {
     let units = crate::rule_pack_ctx::MeasureUnits::new(args.unit, args.scale)?;
     let cached = crate::load_cad_doc_cached(args.file)?;
@@ -311,9 +303,6 @@ fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRo
         room_reconciliation.as_ref(),
     );
     let mut degraded_reasons = vr.degradation.degraded_reasons.clone();
-    if let Some(ins) = cached_inspect.as_ref() {
-        inherit_missing_shx_reason(&mut degraded_reasons, &ins.missing_shx_fonts);
-    }
     // An all-pages cache entry serves this sheet too; report the sheet's own scale evidence.
     crate::dimensions_scale::append_pdf_degraded_reasons(
         &mut degraded_reasons,
