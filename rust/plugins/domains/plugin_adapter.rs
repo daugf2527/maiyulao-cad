@@ -333,6 +333,10 @@ fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRo
         truncated,
         rooms_count: total,
         rooms_total_area_m2: vr.virtual_rooms_total_area_m2,
+        calibrated_m_per_unit: crate::measure_search::drawing_calibrated_m_per_unit(
+            (!vr.unit_inferred).then_some(vr.unit_to_mm / 1000.0),
+            &vr.scale_source,
+        ),
         rooms_meta,
         rooms,
         door_openings_total,

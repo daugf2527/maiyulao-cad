@@ -24,10 +24,37 @@ struct Record {
     seq: Option<u64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TraceOutcome {
+    Ok,
+    Err,
+    /// `trace.end` arrived with `ok: null` (OTel `Unset`, e.g. HTTP 4xx client error).
+    Unset,
+}
+
+impl TraceOutcome {
+    fn from_json(value: &Value) -> Option<Self> {
+        if value.is_null() {
+            Some(Self::Unset)
+        } else {
+            value.as_bool().map(|ok| if ok { Self::Ok } else { Self::Err })
+        }
+    }
+
+    fn as_json(self) -> Value {
+        match self {
+            Self::Ok => json!(true),
+            Self::Err => json!(false),
+            Self::Unset => Value::Null,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Request {
     last_seq: u64,
-    outcome: Option<bool>,
+    /// `None` strictly means no `trace.end` has been seen yet (incomplete trace).
+    outcome: Option<TraceOutcome>,
     selected: bool,
     /// `trace.entity` events this request counted but did not write, by stage.
     suppressed: BTreeMap<String, u64>,
@@ -195,8 +222,8 @@ impl Replay {
                 ()
             }
             "trace.step" if d["stage"].is_string() => (),
-            "trace.end" if d["ok"].is_boolean() => {
-                request.outcome = d["ok"].as_bool();
+            "trace.end" if d.get("ok").is_some_and(|v| v.is_boolean() || v.is_null()) => {
+                request.outcome = d.get("ok").and_then(TraceOutcome::from_json);
                 if let Some(stages) = d["trace_entity_suppressed_by_stage"].as_object() {
                     for (stage, count) in stages {
                         let count = count
@@ -264,9 +291,10 @@ impl Replay {
                 .trace_id
                 .as_deref()
                 .and_then(|id| self.by_id.get(id))
-                .and_then(|r| r.outcome);
+                .and_then(|r| r.outcome)
+                .map_or(Value::Null, TraceOutcome::as_json);
             let mut value = serde_json::to_value(record)?;
-            value["outcome"] = json!(outcome);
+            value["outcome"] = outcome;
             events.push(value);
         }
         Ok(json!({
@@ -629,6 +657,38 @@ mod tests {
             let err = replay(file.path(), None, None, 0, 1).expect_err("invalid suffix");
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unset_trace_end_counts_as_complete_while_missing_end_is_incomplete() -> io::Result<()> {
+        let mut f = NamedTempFile::new()?;
+        let log = [
+            begin(A),
+            row(A, 2, "trace.end", json!({"ok": null, "error_code": "NOT_FOUND"})),
+            begin(B),
+        ]
+        .concat();
+        f.write_all(log.as_bytes())?;
+        let unset_only = replay(f.path(), Some(A), None, 0, 10)?;
+        assert_eq!(unset_only["complete"], true);
+        assert_eq!(unset_only["incomplete_traces"], 0);
+        assert!(unset_only["events"][1]["outcome"].is_null());
+
+        let all = replay(f.path(), None, None, 0, 10)?;
+        assert_eq!(all["complete"], false);
+        assert_eq!(all["incomplete_traces"], 1);
+
+        // Missing `ok` key must be rejected as malformed, never silently coerced to Unset.
+        let mut missing_ok = NamedTempFile::new()?;
+        write!(
+            missing_ok,
+            "{}{}",
+            begin(A),
+            row(A, 2, "trace.end", json!({"error_code": "RUNTIME_ERROR"}))
+        )?;
+        let err = replay(missing_ok.path(), None, None, 0, 10).expect_err("missing ok key");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         Ok(())
     }
 }

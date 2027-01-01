@@ -21,6 +21,8 @@ use crate::shx_font::{ShxFontRegistry, ShxTextFonts};
 use cad_kernel::{cad_char_em_advance, clamp_mtext_line_spacing_factor, is_cjk_break_char};
 use std::collections::HashMap;
 
+mod paragraph;
+
 /// Font em size per unit of CAD text height.
 pub const EM_PER_HEIGHT: f64 = 1.28;
 /// Width factor of text whose style does not set one.
@@ -301,6 +303,7 @@ struct LayoutParams<'a> {
 
 #[derive(Default)]
 struct LayoutCursor {
+    paragraph: paragraph::Paragraph,
     down: f64,
     bottom: f64,
     column: f64,
@@ -357,7 +360,7 @@ fn flatten_paragraph_units<'a>(params: &LayoutParams<'_>, para: &'a MTextParagra
 
 /// A non-breaking space only differs from a space in where the line may break.
 fn glyph(ch: char) -> char {
-    if ch == NBSP { ' ' } else { ch }
+    if ch == NBSP || ch == '\t' { ' ' } else { ch }
 }
 
 fn is_breaking_space(ch: char) -> bool {
@@ -473,6 +476,15 @@ fn stack_geometry(
     }
 }
 
+struct MeasuredStack<'a> {
+    num_drawn: String,
+    den_drawn: String,
+    geom: StackGeometry,
+    height: f64,
+    width: f64,
+    properties: &'a SpanProperties,
+}
+
 struct LineState<'a, 'b> {
     runs: &'b mut Vec<Run<'a>>,
     bars: &'b mut Vec<StackBar<'a>>,
@@ -511,7 +523,8 @@ impl<'a> LineState<'a, '_> {
         let h = if self.tallest > 0.0 { self.tallest } else { rules.blank_height };
         let spacing_h = if matches!(rules.spacing, MTextLineSpacing::Exact(_)) { params.base } else { h };
         let baseline = cur.down + rules.spacing.baseline_offset(spacing_h);
-        let origin = cur.column + (rules.align - params.ax) * params.wrap_width.max(0.0);
+        let origin = cur.column + (rules.align - params.ax) * params.wrap_width.max(0.0)
+            - rules.align * cur.paragraph.right;
         // Trailing spaces hang past the text and do not move it.
         let left = origin - rules.align * self.ink_end.pen;
         for run in &mut self.runs[self.line_begin..] {
@@ -605,22 +618,16 @@ impl<'a> LineState<'a, '_> {
         }
     }
 
-    fn push_stack(
-        &mut self,
-        params: &LayoutParams<'_>,
-        unit: &ParaUnit<'a>,
-        line_pitch: f64,
-        cur: &mut LayoutCursor,
-    ) -> bool {
+    fn measured_stack(params: &LayoutParams<'_>, unit: &ParaUnit<'a>) -> Option<MeasuredStack<'a>> {
         let ParaUnit::Stack { st, height, width, properties } = *unit else {
-            return true;
+            return None;
         };
         let num_drawn: String = st.numerator.chars().map(glyph).collect();
         let den_drawn: String = st.denominator.chars().map(glyph).collect();
         let has_num = !num_drawn.trim().is_empty();
         let has_den = !den_drawn.trim().is_empty();
         if !has_num && !has_den {
-            return true;
+            return None;
         }
         let sub_h = height * STACK_TEXT_SCALE;
         let shx = params.opts.span_shx(properties);
@@ -628,11 +635,27 @@ impl<'a> LineState<'a, '_> {
         let num = if has_num { advance_of(&num_drawn) } else { Advance::default() };
         let den = if has_den { advance_of(&den_drawn) } else { Advance::default() };
         let geom = stack_geometry(st.stacking_type, height, width, num, den);
+        Some(MeasuredStack { num_drawn, den_drawn, geom, height, width, properties })
+    }
+
+    fn push_stack(
+        &mut self,
+        params: &LayoutParams<'_>,
+        unit: &ParaUnit<'a>,
+        line_pitch: f64,
+        cur: &mut LayoutCursor,
+    ) -> bool {
+        let Some(MeasuredStack { num_drawn, den_drawn, geom, height, width, properties }) =
+            Self::measured_stack(params, unit)
+        else {
+            return true;
+        };
+        let sub_h = height * STACK_TEXT_SCALE;
         let x_base = if params.vertical { cur.column } else { self.pos.pen };
         let y_base = if params.vertical { -cur.down - height } else { 0.0 };
         for (visible, text, x_rel, off) in [
-            (has_num, num_drawn, geom.num_x, geom.num_off),
-            (has_den, den_drawn, geom.den_x, geom.den_off),
+            (!num_drawn.trim().is_empty(), num_drawn, geom.num_x, geom.num_off),
+            (!den_drawn.trim().is_empty(), den_drawn, geom.den_x, geom.den_off),
         ] {
             if !visible {
                 continue;
@@ -715,6 +738,11 @@ fn layout_paragraph<'a>(
     }
     let pp = &para.properties;
     let rules = paragraph_rules(params, para);
+    if !params.vertical {
+        cur.paragraph.update(para, params.base);
+    }
+    let mut start = cur.paragraph.first();
+    let right = params.wrap_width - cur.paragraph.right;
     cur.down += pp.spacing_before_distance(params.base).unwrap_or(0.0);
     let line_begin = runs.len();
     let bar_begin = bars.len();
@@ -723,7 +751,7 @@ fn layout_paragraph<'a>(
         bars,
         line_begin,
         bar_begin,
-        pos: Advance::default(),
+        pos: Advance { pen: start, metric: start },
         ink_start: None,
         ink_end: Advance::default(),
         tallest: 0.0,
@@ -734,17 +762,26 @@ fn layout_paragraph<'a>(
     let wraps = !params.vertical && params.wrap_width > 0.0;
     let mut i = 0usize;
     while i < units.len() {
+        if !params.vertical && matches!(units[i], ParaUnit::Char { ch: '\t', .. }) {
+            line.pos = cur.paragraph.tab(line.pos, &units[i + 1..], params);
+            line.prev_span = None;
+            i += 1;
+            continue;
+        }
         // A word stays whole. When it is wider than the box it extends beyond it.
         let word_len = units[i..].iter().take_while(|u| is_word_unit(u)).count();
         let token = &units[i..i + word_len.max(1)];
         i += token.len();
-        let fits = |start: f64, w: f64| start + w <= params.wrap_width;
+        let fits = |x: f64, w: f64| x + w <= right;
         let moves_down = token_width(token).is_some_and(|w| {
-            !fits(line.pos.metric, w) && (line.ink_start.is_some() || fits(0.0, w))
+            !fits(line.pos.metric, w)
+                && (line.ink_start.is_some() || (line.pos.metric > start && fits(cur.paragraph.left, w)))
         });
         if wraps && moves_down {
             line.trim_trailing_spaces();
             line.finish(params, &rules, cur);
+            start = cur.paragraph.left;
+            line.pos = Advance { pen: start, metric: start };
         }
         for unit in token {
             let placed = match *unit {
@@ -848,21 +885,28 @@ mod tests {
         m
     }
 
-    /// Lines from top to bottom, and the box, for a font of the given advance.
-    fn lines(m: &MText, font_em: Option<f64>) -> (Vec<String>, [f64; 4]) {
+    pub(super) fn positioned_runs(m: &MText, font_em: Option<f64>) -> (Vec<(String, f64, f64)>, [f64; 4]) {
         let doc = DocDecodeCtx::default_western().decode_mtext_spans(&m.value, "");
         let advance = |_| font_em.unwrap_or_default();
         let font_advance = font_em.is_some().then_some(&advance as &dyn Fn(char) -> f64);
         let opts = LayoutOpts { font_advance, linked_column_width: None, shx: None };
         let out = layout_mtext(m, &doc, m.height, 1.0, opts);
-        let mut rows: Vec<((f64, f64), String)> = Vec::new();
-        for run in &out.runs {
+        assert!(!out.incomplete);
+        let runs = out.runs.into_iter().map(|r| (r.text, r.x, r.y)).collect();
+        (runs, out.extent.expect("visible text"))
+    }
+
+    /// Lines from top to bottom, and the box, for a font of the given advance.
+    fn lines(m: &MText, font_em: Option<f64>) -> (Vec<String>, [f64; 4]) {
+        let (runs, bounds) = positioned_runs(m, font_em);
+        let mut rows: Vec<(f64, String)> = Vec::new();
+        for (text, _, y) in runs {
             match rows.last_mut() {
-                Some(((_, y), text)) if *y == run.y => text.push_str(&run.text),
-                _ => rows.push(((run.x, run.y), run.text.clone())),
+                Some((prev, row)) if *prev == y => row.push_str(&text),
+                _ => rows.push((y, text)),
             }
         }
-        (rows.into_iter().map(|(_, text)| text).collect(), out.extent.expect("visible text"))
+        (rows.into_iter().map(|(_, text)| text).collect(), bounds)
     }
 
     /// Text font whose glyphs advance 0.9 of the height and whose space advances 0.6: wider

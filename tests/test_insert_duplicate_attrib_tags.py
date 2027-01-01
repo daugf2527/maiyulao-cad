@@ -64,6 +64,9 @@ def test_instances_keep_first_value_list_every_entry_and_degrade(drawing, verb):
     assert "attrib_entries" not in plain
     assert res["degraded"] is True
     assert "duplicate_attrib_tags(1)" in res["degraded_reasons"]
+    hint = res["degraded_hints"][res["degraded_reasons"].index("duplicate_attrib_tags(1)")]
+    assert hint["reason_code"] == "duplicate_attrib_tags"
+    assert "unclassified" not in [h["reason_code"] for h in res["degraded_hints"]]
 
 
 def test_instances_without_repeated_tags_stay_undegraded(drawing):

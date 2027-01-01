@@ -74,19 +74,20 @@ fn python_pool_threads() -> usize {
 
 fn compute(
     py: Python<'_>,
+    verb: &'static str,
     run: impl FnOnce() -> Result<String, String> + Send,
 ) -> Result<String, String> {
     py.detach(move || {
         check_process()?;
-        let _pool = python_pool()?;
         let context = cad_kernel::request_ctx::RequestContext::capture();
         // Keep outer orchestration, blocking KeyLocks, and ScopedThreadSlot state on the
         // caller's OS thread; pure-CPU parallel phases enter `python_pool` via `cad_runtime::compute_pool`.
         context.run(move || {
-            let _trace = crate::cad_trace::IdentityTrace::begin("pyo3", "call");
-            let res = run();
+            let _trace = crate::cad_trace::IdentityTrace::begin("pyo3", verb);
+            let res = python_pool().and_then(|_| run());
             if let Err(ref e) = res {
-                crate::cad_trace::mark_outcome(false, e);
+                // Same classification Python sees via `map_err`, so the span carries a stable code.
+                crate::cad_trace::mark_outcome(false, CadError::from_message(e).code().as_str());
             }
             res
         })
@@ -95,15 +96,15 @@ fn compute(
 
 fn compute_typed(
     py: Python<'_>,
+    verb: &'static str,
     run: impl FnOnce() -> Result<String, CadError> + Send,
 ) -> Result<String, CadError> {
     py.detach(move || {
         check_process().map_err(CadError::runtime)?;
-        let _pool = python_pool().map_err(CadError::runtime)?;
         let context = cad_kernel::request_ctx::RequestContext::capture();
         context.run(move || {
-            let _trace = crate::cad_trace::IdentityTrace::begin("pyo3", "call");
-            let res = run();
+            let _trace = crate::cad_trace::IdentityTrace::begin("pyo3", verb);
+            let res = python_pool().map_err(CadError::runtime).and_then(|_| run());
             if let Err(ref e) = res {
                 crate::cad_trace::mark_outcome(false, e.code().as_str());
             }
@@ -128,6 +129,14 @@ fn map_err(e: String) -> PyErr {
     map_cad_err(CadError::from_message(&e))
 }
 
+/// Raise what every binding raises for the kernel error `message`, so the facade's `cad.*`
+/// script routes (`measure(rooms=True)`, `import_pdf`) fail with the same exception type as
+/// its direct routes (#1303).
+#[pyfunction]
+fn raise_cad_error(message: String) -> PyResult<()> {
+    Err(map_err(message))
+}
+
 // ---------------------------------------------------------------------------
 // PyO3 Module Exports (enabled only with `--features python`)
 // ---------------------------------------------------------------------------
@@ -148,7 +157,7 @@ fn build_src_hash() -> &'static str {
 
 #[pyfunction]
 fn probe_file(py: Python<'_>, path: String) -> PyResult<String> {
-    let out = compute_typed(py, || {
+    let out = compute_typed(py, "probe", || {
         let (_doc, probe) = doc_loader::load_cad_doc_typed(Path::new(&path))?;
         serde_json::to_string(&probe).map_err(|e| CadError::runtime(e.to_string()))
     });
@@ -165,7 +174,7 @@ fn inspect_file(
     include_occluded: bool,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
-    let out = compute_typed(py, || {
+    let out = compute_typed(py, "inspect", || {
         let (s, vis) =
             command_dispatch::pyo3_inspect_json(&path, &layout_owned, auto_rotate, include_occluded)?;
         maybe_trim_heap(vis);
@@ -195,7 +204,7 @@ fn stats_file(
         crate::error_classify::validate_region_bbox_typed(bb).map_err(map_cad_err)?;
     }
     let layout_owned = layout.to_string();
-    let out = compute_typed(py, || {
+    let out = compute_typed(py, "measure", || {
         let (s, vis) = command_dispatch::pyo3_stats_json(&command_dispatch::Pyo3StatsOpts {
             path: &path,
             layout: &layout_owned,
@@ -245,7 +254,7 @@ fn render_file(
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let theme_owned = theme.to_string();
-    let out = compute(py, || {
+    let out = compute(py, "render", || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             render::render_scene(&render::RenderSceneOpts {
                 path: &path,
@@ -300,7 +309,7 @@ fn export_pdf_file(
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let theme_owned = theme.to_string();
-    let out = compute(py, || {
+    let out = compute(py, "export_pdf", || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             let opts = pdf_export::PdfExportOpts {
                 path: &path,
@@ -348,7 +357,7 @@ fn frames_file(
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let theme_owned = theme.to_string();
-    let out = compute(py, || {
+    let out = compute(py, "frames", || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             topology::frames_impl(
                 &path,
@@ -382,7 +391,7 @@ fn audit_file(
     let py = path.py();
     let path = path.extract::<String>()?;
     let layout_owned = layout.to_string();
-    let out = compute_typed(py, || {
+    let out = compute_typed(py, "audit", || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             command_dispatch::pyo3_audit_json_with_spec(&path, &layout_owned, auto_rotate, gap_tol, spec)
         }));
@@ -411,7 +420,7 @@ fn diff_files(
     auto_align: bool,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
-    let out = compute_typed(py, || {
+    let out = compute_typed(py, "diff", || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             command_dispatch::execute_diff(command_dispatch::DiffRequest {
                 file_a: &path_a,
@@ -455,7 +464,7 @@ fn export_svg_json(
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let theme_owned = theme.to_string();
-    let out = compute(py, || {
+    let out = compute(py, "export_svg", || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             svg_labels::export_svg(&svg_labels::SvgExportOpts {
                 path: &path,
@@ -494,10 +503,12 @@ fn eval_cad_json(
     allow_external_xrefs: bool,
     max_instructions: Option<usize>,
 ) -> PyResult<String> {
-    if allow_external_xrefs {
-        crate::fidelity_ext::set_allow_external_xrefs(true);
-    }
-    let out = compute(py, move || {
+    // Reject a forked child before touching the lock-backed XREF slot.
+    check_process().map_err(map_err)?;
+    // Install both true and false before compute captures the request context.
+    // Dropping this guard restores the caller's policy, including on errors.
+    let _xrefs = crate::fidelity_ext::enter_allow_external_xrefs(allow_external_xrefs);
+    let out = compute(py, "eval", move || {
         let mut opts = crate::compiler_host::CompilerEvalOpts {
             workspace: workspace.map(std::path::PathBuf::from),
             filename: "<python-eval>.js".to_owned(),
@@ -506,9 +517,12 @@ fn eval_cad_json(
         if let Some(budget) = max_instructions {
             opts.max_instructions = budget;
         }
-        let val = match crate::compiler_host::eval_cad_script(&code, &opts) {
-            Ok(v) | Err(v) => v,
-        };
+        // Python receives a failed script as structured data, not an exception; the span must
+        // still close as failed with the same code the CLI records.
+        let val = crate::compiler_host::eval_cad_script(&code, &opts).unwrap_or_else(|err| {
+            crate::cad_trace::mark_outcome(false, crate::compiler_host::eval_error_code(&err));
+            err
+        });
         serde_json::to_string(&val).map_err(|e| e.to_string())
     });
     out.map_err(map_err)
@@ -516,7 +530,7 @@ fn eval_cad_json(
 
 #[pyfunction]
 fn edit_drawing_json(py: Python<'_>, file: &str, spec_json: &str, out_path: &str) -> PyResult<String> {
-    compute(py, || {
+    compute(py, "edit", || {
         let spec = serde_json::from_str(spec_json).map_err(|e| format!("InvalidArgs: {e}"))?;
         crate::drawing::edit_lossy::edit_extended_cli_compat(file, &spec, out_path, false)
             .map(|value| value.to_string())
@@ -526,7 +540,7 @@ fn edit_drawing_json(py: Python<'_>, file: &str, spec_json: &str, out_path: &str
 
 #[pyfunction]
 fn create_drawing_json(py: Python<'_>, spec_json: &str, out_path: &str) -> PyResult<String> {
-    compute(py, || {
+    compute(py, "create", || {
         let spec = serde_json::from_str(spec_json).map_err(|e| format!("InvalidArgs: {e}"))?;
         crate::drawing::create(&spec, out_path).map(|value| value.to_string())
     }).map_err(map_err)
@@ -555,7 +569,7 @@ fn annotate_review_dxf_json(
             .map_err(|e| PyValueError::new_err(format!("Invalid notes_json: {e}")))?
     };
     let layout_owned = layout.to_string();
-    let out = compute(py, || {
+    let out = compute(py, "annotate", || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             health_annotate::annotate_review_dxf_with_strict_opts(
                 &input_path,
@@ -571,7 +585,7 @@ fn annotate_review_dxf_json(
         }));
         match res {
             Err(_) => Err("Rust annotate_review_dxf panicked safely inside catch_unwind".to_string()),
-            Ok(Err(e)) => Err(e),
+            Ok(Err(e)) => Err(e.into()),
             Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
         }
     });
@@ -613,7 +627,7 @@ fn query_file(
     let bb = bbox.map(|b| [b.0, b.1, b.2, b.3]);
     let layer_vec = layers.unwrap_or_default();
     let type_vec = types.unwrap_or_default();
-    let out = compute_typed(py, || {
+    let out = compute_typed(py, "query", || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             command_dispatch::pyo3_query_json(&command_dispatch::Pyo3QueryOpts {
                 path: &path,
@@ -669,7 +683,7 @@ fn block_instances_file(
     }
     let layout_owned = layout.to_string();
     let bb = bbox.map(|b| [b.0, b.1, b.2, b.3]);
-    let out = compute_typed(py, || {
+    let out = compute_typed(py, "block_instances", || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             command_dispatch::pyo3_block_instances_json(&command_dispatch::Pyo3BlockInstancesOpts {
                 path: &path,
@@ -722,7 +736,7 @@ fn loops_file(
     let layer_vec = layers.unwrap_or_default();
     let bb = bbox.map(|b| [b.0, b.1, b.2, b.3]);
     let unit_owned = unit.clone();
-    let out = compute(py, || {
+    let out = compute(py, "loops", || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             scene_ir::extract_closed_loops_rs_with_all_opts(
                 &path,
@@ -756,6 +770,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(build_src_hash, m)?)?;
     m.add_function(wrap_pyfunction!(compiler_dts, m)?)?;
     m.add_function(wrap_pyfunction!(eval_cad_json, m)?)?;
+    m.add_function(wrap_pyfunction!(raise_cad_error, m)?)?;
     m.add_function(wrap_pyfunction!(clear_cache, m)?)?;
     m.add_function(wrap_pyfunction!(probe_file, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_file, m)?)?;
