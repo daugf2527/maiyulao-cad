@@ -52,9 +52,28 @@ pub const PREFERRED_SCALE_DENOMS: &[f64] = &[
     600.0, 750.0, 1000.0, 1200.0, 1250.0, 1500.0, 2000.0, 2500.0, 5000.0,
 ];
 
+/// Relative half-width of the standard scale snap band (2.5%, both endpoints inclusive).
+pub const STANDARD_SCALE_SNAP_TOL: f64 = 0.025;
+
+/// Whether a raw dimension ratio lies in the inclusive snap band around `scale`.
+///
+/// This is the single band shared by [`snap_dimension_scale_ratio`] and the audit's
+/// override-vs-valid-scale checks, so a ratio that snaps to `scale` is never also reported as
+/// mismatching it. `f64::EPSILON` absorbs the round-off of decimal endpoints such as
+/// `4.875 / 500` against `0.01` or `1.95` against `2` (relative error `0.025000000000000022`).
+/// Pass the raw ratio: rounding it first to absolute decimals breaks enlargements (`0.0145`
+/// rounds to `0.01`, and every ratio near `0.001` rounds to `0.0`). Non-finite inputs and a
+/// non-positive `scale` never match.
+pub fn within_standard_snap_band(ratio: f64, scale: f64) -> bool {
+    ratio.is_finite()
+        && scale.is_finite()
+        && scale > 0.0
+        && (ratio - scale).abs() / scale <= STANDARD_SCALE_SNAP_TOL + f64::EPSILON
+}
+
 /// Snap a finite positive dimension ratio (`shown / measured_cad`) to the nearest standard
-/// enlargement or reduction scale within 2.5%; otherwise preserve precision with `round_sig12`.
-/// Returns `None` for non-finite or non-positive inputs.
+/// enlargement or reduction scale within [`within_standard_snap_band`]; otherwise preserve
+/// precision with `round_sig12`. Returns `None` for non-finite or non-positive inputs.
 pub fn snap_dimension_scale_ratio(ratio: f64) -> Option<f64> {
     if !ratio.is_finite() || ratio <= 0.0 {
         return None;
@@ -64,8 +83,7 @@ pub fn snap_dimension_scale_ratio(ratio: f64) -> Option<f64> {
         .iter()
         .chain(PREFERRED_SCALE_DENOMS)
         .copied()
-        // Decimal endpoints such as 4.875 / 500 can round just outside the inclusive band.
-        .filter(|&s| rel_err(s) <= 0.025 + f64::EPSILON)
+        .filter(|&s| within_standard_snap_band(ratio, s))
         .min_by(|&a, &b| rel_err(a).total_cmp(&rel_err(b)))
         .unwrap_or_else(|| round_sig12(ratio));
     Some(snapped)
@@ -1841,6 +1859,65 @@ mod tests {
         assert!(resolve_m_per_cad_with_scene_evidence(
             None, None, 0, None, None, &vote_mm, &[], None, &bad_paper,
         ).0.is_none());
+    }
+
+    #[test]
+    fn standard_snap_band_is_inclusive_and_shared_with_snapping() {
+        // Both endpoints are inside, even where the decimal ratio rounds just past 2.5%.
+        assert!(within_standard_snap_band(1.95, 2.0)); // rel_err 0.025000000000000022
+        assert!(within_standard_snap_band(2.05, 2.0));
+        assert!(within_standard_snap_band(3.9, 4.0));
+        assert!(within_standard_snap_band(4.875 / 500.0, 0.01));
+        assert!(within_standard_snap_band(5.125 / 500.0, 0.01));
+        assert!(within_standard_snap_band(1.0, 1.0));
+        // Just outside either endpoint.
+        assert!(!within_standard_snap_band(1.9499, 2.0));
+        assert!(!within_standard_snap_band(2.0501, 2.0));
+        assert!(!within_standard_snap_band(4.874_999 / 500.0, 0.01));
+        assert!(!within_standard_snap_band(5.125_001 / 500.0, 0.01));
+        // Enlargements compare on the raw ratio, at any magnitude.
+        assert!(!within_standard_snap_band(0.0145, 0.01));
+        assert!(within_standard_snap_band(0.001, 0.001));
+        assert!(within_standard_snap_band(0.000_975, 0.001));
+        assert!(!within_standard_snap_band(0.0, 0.001));
+        assert!(!within_standard_snap_band(-0.001, 0.001));
+        assert!(!within_standard_snap_band(-0.0, 0.001));
+        // Degenerate inputs never match.
+        for (r, s) in [
+            (f64::NAN, 1.0),
+            (1.0, f64::NAN),
+            (f64::INFINITY, 1.0),
+            (1.0, f64::INFINITY),
+            (0.0, 0.0),
+            (-0.0, 0.0),
+            (1.0, -1.0),
+        ] {
+            assert!(!within_standard_snap_band(r, s), "r={r:?} s={s:?}");
+        }
+        // Wherever snapping lands on a standard scale, the shared band agrees with it, including
+        // at the band edges of every standard scale for typical spans.
+        let standards: Vec<f64> = STANDARD_ENLARGEMENTS
+            .iter()
+            .chain(PREFERRED_SCALE_DENOMS)
+            .copied()
+            .collect();
+        for &s in &standards {
+            for span in [10.0_f64, 100.0, 500.0, 1000.0] {
+                for k in [0.975_f64, 1.025, 0.974_9, 1.025_1, 1.0] {
+                    let r = (s * k * span) / span;
+                    let snapped = snap_dimension_scale_ratio(r).unwrap();
+                    if standards.contains(&snapped) {
+                        assert!(
+                            within_standard_snap_band(r, snapped),
+                            "r={r} snapped to {snapped} outside the shared band"
+                        );
+                    }
+                    if (k - 0.975).abs() < 1e-12 || (k - 1.025).abs() < 1e-12 {
+                        assert!(within_standard_snap_band(r, s), "edge r={r} s={s} span={span}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
