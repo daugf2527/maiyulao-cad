@@ -54,7 +54,8 @@ pub use mat2d::{
     KernelMat2D, ReadableTextBaseline,
 };
 pub use mtext::{
-    cad_char_em_advance, clamp_cad_width_factor, decode_mif_and_unicode_escapes,
+    cad_char_em_advance, clamp_cad_width_factor, clamp_mtext_line_spacing_factor,
+    decode_mif_and_unicode_escapes, is_valid_mtext_line_spacing_factor,
     estimate_cad_text_width, estimate_cad_text_width_with_metrics, format_stacking_text,
     is_cjk_break_char, map_unicode_subscript, map_unicode_superscript, mtext_rotation,
     mtext_rotation_deg, parse_mtext_keeping_carets,
@@ -65,7 +66,8 @@ pub use mtext::{
 pub use scale_context::{CadUnits, PhysicalMm, ScaleContext};
 pub use sort_order::{canonical_traversal, SortOrderIndex};
 pub use expander::{
-    as_insert, block_base_point, build_layer_states, check_block_expand, effective_child_layer,
+    as_insert, attrib_display_visible, block_base_point, build_layer_states, check_block_expand,
+    effective_child_layer,
     expand_insert_cells, expand_insert_cells_checked, expand_insert_cells_se3,
     expand_insert_cells_se3_capped, expand_insert_corner_cells_se3, is_insert, minsert_grid_dims,
     minsert_raw_cell_count, resolve_block_record, resolve_insert_block, BlockExpandGuard,

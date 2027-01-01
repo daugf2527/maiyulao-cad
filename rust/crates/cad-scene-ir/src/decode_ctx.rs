@@ -276,6 +276,16 @@ impl DocDecodeCtx {
         decoded
     }
 
+    /// GDT font runs have already been expanded. Decode the remaining cell
+    /// text using the drawing's code page and the GD&T diameter glyph.
+    pub(crate) fn decode_gdt_cell(&self, raw: &str) -> String {
+        let (text, undecodable) = decode_text_codes(raw, &self.code_page_name, self.legacy_encoding, '⌀');
+        if undecodable > 0 {
+            self.undecodable_percent_codes.fetch_add(undecodable, Ordering::Relaxed);
+        }
+        text
+    }
+
     /// Decode & strip AutoCAD MTEXT formatting with lossless pre-adaptation around `acadrust-0.6.9`
     /// edge cases (`\t`, `\C1;2400`, empty-denominator `\S+0.05;`, `\O/\o/\K/\k`, `\M+1..5`).
     pub fn strip_mtext(&self, raw: &str, font_name: &str) -> String {
@@ -507,10 +517,30 @@ pub fn decode_cad_text_with_registry(
         return (String::new(), 0, false);
     }
     let (s, rebar_inferred) = apply_private_pua_decoder(raw, font_name, shx_registry);
-    let (after_pct, undecodable) = crate::decode_dxf_percent_codepoints_cp(&s, code_page);
+    let (text, undecodable) = decode_text_codes(&s, code_page, legacy_encoding, 'Ø');
+    (text, undecodable, rebar_inferred)
+}
+
+fn decode_text_codes(
+    s: &str,
+    code_page: &str,
+    legacy_encoding: LegacyEncoding,
+    diameter: char,
+) -> (String, usize) {
+    let (after_pct, undecodable) = crate::text_decode::decode_percent_with_diameter(s, code_page, diameter);
     let after_esc = decode_mif_and_unicode_escapes(&after_pct, legacy_encoding);
-    let cleaned = crate::strip_control_chars_c0_c1(after_esc);
-    (cleaned, undecodable, rebar_inferred)
+    (crate::strip_control_chars_c0_c1(after_esc), undecodable)
+}
+
+/// Visible content of a decoded single-line `TEXT` value, or `None` when it draws nothing.
+///
+/// Whitespace decides only whether the entity is empty. Leading spaces, ASCII or the
+/// full-width `U+3000` of a CJK paragraph indent, advance the pen before the first glyph,
+/// so they stay in the reported text, its width and its anchoring. Only trailing
+/// whitespace is dropped, as on the DIMENSION text path.
+pub fn single_line_visible_text(decoded: &str) -> Option<&str> {
+    let visible = decoded.trim_end();
+    (!visible.is_empty()).then_some(visible)
 }
 
 /// Deterministic single-pass MTEXT pre-adapter delegated to `cad_kernel::mtext`.
@@ -608,5 +638,24 @@ mod host_text_syntax_tests {
         let mut att = AttributeEntity::new("FILE".into(), "####".into());
         att.common.xdictionary_handle = Some(path_xd);
         assert_eq!(c.extract_attrib_text(&doc, &att, ""), PATH);
+    }
+}
+#[cfg(test)]
+mod single_line_visible_text_tests {
+    use super::single_line_visible_text;
+
+    #[test]
+    fn keeps_leading_indent_and_drops_only_trailing_whitespace() {
+        assert_eq!(single_line_visible_text("\u{3000}\u{3000}1.标高"), Some("\u{3000}\u{3000}1.标高"));
+        assert_eq!(single_line_visible_text("    C30"), Some("    C30"));
+        assert_eq!(single_line_visible_text("\tA  B \u{3000}\t"), Some("\tA  B"));
+        assert_eq!(single_line_visible_text("A"), Some("A"));
+    }
+
+    #[test]
+    fn whitespace_only_text_draws_nothing() {
+        for blank in ["", " ", "\u{3000}", " \u{3000}\t "] {
+            assert_eq!(single_line_visible_text(blank), None, "{blank:?}");
+        }
     }
 }

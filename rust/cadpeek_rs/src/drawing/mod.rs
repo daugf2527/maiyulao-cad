@@ -21,6 +21,8 @@ mod draw_order;
 mod dyn_block_eval;
 pub(crate) mod edit_lossy;
 mod entities;
+#[cfg(feature = "agent-compiler")]
+pub(crate) use entities::escape_mtext_literal;
 pub(crate) use entities::{valid_name, MTEXT_ATTACH};
 mod erase;
 mod evidence;
@@ -55,6 +57,7 @@ pub use suggestions::suggest_links;
 pub use lineage::area::{export_net_drawing, replay_areas, pdf::export_evidence_pdf};
 pub use dependencies::dependencies;
 pub(crate) use curves::accepts_hatch_boundary;
+pub(crate) use entities::accepts_table_grid;
 pub(crate) use properties::accepts_hatch_style;
 pub(crate) use parameters::APP as PARAM_APP;
 pub use transaction::{create_blank_web_drawing, edit, edit_and_warm_cache_typed};
@@ -62,6 +65,9 @@ pub use transaction::{create_blank_web_drawing, edit, edit_and_warm_cache_typed}
 /// Shared cap on model + operation + block-definition entities when creating or exporting a drawing.
 /// Nested block expansion remains independently bounded by `Batch::budget` (500,000) and `MAX_BLOCK_DEPTH`.
 pub(crate) const MAX_DRAWING_ENTITIES: usize = 120_000;
+
+/// Maximum number of cells accepted by a single drawing table.
+pub(crate) const MAX_TABLE_CELLS: usize = 4096;
 
 pub fn create_from_file(input: &str, out: &str) -> Result<Value, String> {
     create_from_file_with_version_typed(input, out, None).map_err(String::from)

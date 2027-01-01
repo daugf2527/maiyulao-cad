@@ -303,16 +303,15 @@ fn collect_block_def_postorder(doc: &CadDocument, raw_name: &str, export: &mut B
                 });
             }
             EntityType::Polyline2D(p) => {
-                let points: Vec<[f64; 2]> = p
-                    .vertices
+                let curve = cad_kernel::entity_geom::polyline::polyline2d_curve(p);
+                let points: Vec<[f64; 2]> = curve
                     .iter()
                     .map(|v| [v.location.x, v.location.y])
                     .collect();
-                let bulges = p
-                    .vertices
+                let bulges = curve
                     .iter()
                     .any(|v| v.bulge.abs() > 1e-12)
-                    .then(|| p.vertices.iter().map(|v| v.bulge).collect());
+                    .then(|| curve.iter().map(|v| v.bulge).collect());
                 entities.push(BlockEntityOut::Polyline {
                     handle_hex,
                     layer,
