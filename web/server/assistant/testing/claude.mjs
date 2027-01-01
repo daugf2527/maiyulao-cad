@@ -158,13 +158,27 @@ if (question.includes('INTERVIEW')) {
   log({ replied: replied?.content[0].text })
   start()
 }
+let drawings = 0
 if (question.includes('AT ONCE')) {
   const codes = [...question.matchAll(/`(.*?)`/gs)].map(([, code]) => code)
   const all = await Promise.all(codes.map((code) => tools('tools/call', { name: 'ask', arguments: { code } })))
   for (const result of all) log({ tool: 'ask', result })
-} else for (const [, name, code] of question.matchAll(/USE (look|ask|show)(?: `(.*?)`)?/gs)) {
+} else for (const [, name, given] of question.matchAll(/USE (look|ask|show|draw)(?: `(.*?)`)?/gs)) {
+  // A longer input than fits in a question.
+  const file = /^FILE (.+)$/.exec(given)
+  const lines = /^LINES (\d+)$/.exec(given)
+  const code = lines ? JSON.stringify({ title: 'Many lines', code: `for (let y = 0; y < ${Number(lines[1])}; y++) d.line(0, y, 5, y, { layer: 'Wall' })` }) : file ? readFileSync(file[1], 'utf8') : given
+  if (name === 'draw') {
+    say({ type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'tool_use', id: `u${messages}`, name: 'mcp__drawing__draw', input: {} } } })
+    for (const piece of code.match(/.{1,40}/gs)) {
+      say({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json: piece } } })
+      await wait(Number(process.env.STAND_IN_DRAW_MS ?? 2))
+    }
+    // While it writes the second script.
+    if (question.includes('DIES') && ++drawings === 2) process.exit(1)
+  }
   say({ type: 'assistant', message: { id: `m${messages}`, content: [{ type: 'tool_use', name: `mcp__drawing__${name}`, input: {} }] } })
-  const result = await tools('tools/call', { name, arguments: name === 'show' ? JSON.parse(code) : code ? { code, ...(code.includes('TITLE') && { kind: 'count', title: ' Count\nthe doors ' }) } : {} })
+  const result = await tools('tools/call', { name, arguments: name === 'show' || name === 'draw' ? JSON.parse(code) : code ? { code, ...(code.includes('TITLE') && { kind: 'count', title: ' Count\nthe doors ' }) } : {} })
   log({ tool: name, result })
   start()
 }

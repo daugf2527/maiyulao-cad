@@ -40,6 +40,8 @@ export type Turn = {
   signal: AbortSignal
   /** The next words of the answer. The tools tell by themselves when they are used. */
   onText: (text: string) => void
+  /** The AI writes the input of one of our tools, piece by piece. `use` is the same for all pieces of one input. */
+  onInput?: (tool: AiTool, use: string, piece: string) => void
   /** The AI searches the web. Gives what to call when the search ends. */
   onSearch: (words: string) => (failed: boolean) => void
   /** Called as soon as the program names the copy, so a chat can also go on after an answer that was stopped. And again when it knows the cost. */

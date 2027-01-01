@@ -1,15 +1,17 @@
 import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
-import { ANTHROPIC, type AiStatus, type ChatEvent, type ChatProblem, type Question, type Reply, type SignIn } from '../../shared/chat.ts'
+import { ANTHROPIC, type AiStatus, type AiTool, type ChatEvent, type ChatProblem, type DraftResult, type Question, type Reply, type SignIn } from '../../shared/chat.ts'
 import { CliError } from '../cli/run.ts'
-import { createFolder, FORGOTTEN_MS, type Folder, type StoredDoc } from '../documents/store.ts'
+import { createFolder, FORGOTTEN_MS, hasDoc, removeDoc, summary, type Folder, type StoredDoc } from '../documents/store.ts'
 import { AiError, type Session } from './adapter.ts'
 import { CadProgram, cadProgramsGone, cadProgramsLeft, killCadPrograms } from './cadProgram.ts'
 import { claude } from './claude/run.ts'
 import { killPrograms, programsGone, programsLeft } from './claude/program.ts'
+import type { Draft } from './draw/draft.ts'
+import { drawingFor } from './draw/tool.ts'
 import { forgetUntil, lastBegun, type Memory } from './memory.ts'
 import { personFor, type Waiting } from './person.ts'
-import { INSTRUCTIONS, wordsFor } from './prompt.ts'
+import { instructionsFor, wordsFor } from './prompt.ts'
 import { scriptsOf } from './scripts.ts'
 import { openDoor } from './toolDoor.ts'
 import { shortTitle, toolsFor, type Begin } from './tools.ts'
@@ -29,6 +31,12 @@ type Chat = Waiting & {
   /** By the turn that the page made. Also those that the person went back from: the page brings them back when a new answer does not begin. */
   memories: Map<string, Memory>
   lastUsed: number
+  /** What the AI drew, until the person keeps it or not. */
+  draft?: Draft
+  /** What the person did with the last draft, for the next question. After Keep, `kept` tells it. */
+  decided?: 'undone'
+  /** The last Keep. Its answer may not reach the page, which then asks again. */
+  kept?: { draft: string; doc: string; last: number; done: Promise<{ doc: StoredDoc; steps: number[] }> }
   answer?: { stop: AbortController; ended: Promise<unknown> }
 }
 
@@ -61,15 +69,16 @@ const workOf = (chat: Chat) => path.join(chat.own.path, 'work')
 
 /**
  * Makes place for one more chat: ends the ones that nobody came back to, and the oldest ones when all places are taken.
- * A chat with a question is never ended for another one. Must take the places before it waits for anything, so two chats
+ * A chat with a question, or with a draft that somebody may still keep, is never ended for another one. Must take the places before it waits for anything, so two chats
  * that open at the same time do not count on the same place.
  */
 async function makeRoom() {
   const busy = new Set([...asked].map(({ chat }) => chat))
-  const idle = [...open].filter(({ id }) => chats.has(id) && !busy.has(id)).sort((a, b) => a.lastUsed - b.lastUsed)
+  const isForgotten = ({ lastUsed }: Chat) => lastUsed < Date.now() - FORGOTTEN_MS
+  const idle = [...open].filter((chat) => chats.has(chat.id) && !busy.has(chat.id) && (!chat.draft || isForgotten(chat))).sort((a, b) => a.lastUsed - b.lastUsed)
   const tooMany = chats.size + 1 - MAX_CHATS
-  if (tooMany > idle.length) throw new AiError('AI_TOO_MANY', `${MAX_CHATS} chats are answering now. Please wait until one is ready, or stop one.`)
-  for (const [i, { id, lastUsed }] of idle.entries()) if (i < tooMany || lastUsed < Date.now() - FORGOTTEN_MS) void endChat(id).catch(() => {})
+  if (tooMany > idle.length) throw new AiError('AI_TOO_MANY', `${MAX_CHATS} chats are answering now or have a draft. Please wait until one is ready, or decide about a draft.`)
+  for (const [i, chat] of idle.entries()) if (i < tooMany || isForgotten(chat)) void endChat(chat.id).catch(() => {})
   // Also those that the page ended. A folder that cannot be deleted now is no reason to refuse a new chat. It goes when the helper stops.
   await Promise.allSettled(ending)
 }
@@ -89,6 +98,7 @@ async function close(opened: Promise<Chat>) {
   open.delete(chat)
   chat.answer?.stop.abort()
   await chat.answer?.ended
+  await dropDraft(chat)
   await chat.program.stop()
   claude.forget(workOf(chat))
   await Promise.all([chat.drawing.remove(), chat.own.remove()])
@@ -113,11 +123,67 @@ export async function restChat(id: string) {
   if (chat && !chat.answer) await chat.program.stop()
 }
 
+async function dropDraft(chat: Chat) {
+  const { draft } = chat
+  chat.draft = undefined
+  await draft?.discard()
+}
+
+async function keepDraft(chat: Chat, draft: Draft, last: number) {
+  const kept = await draft.keep(last).catch(async (error: unknown) => {
+    // The person can try again, as long as nothing came in between.
+    if (open.has(chat) && !chat.answer && !chat.draft) chat.draft = draft
+    else await draft.discard()
+    throw error
+  })
+  if (open.has(chat)) return kept
+  await removeDoc(kept.doc.id)
+  throw gone()
+}
+const gone = () => new CliError('DRAFT_GONE', 'This draft is not there any more.')
+const old = () => new CliError('DRAFT_OLD', 'The drawing was changed after this draft began.')
+
+/** The person decided about a draft. Keeping it gives the new version of the drawing, which must still be the one it was made for. */
+export async function decide(id: string, draftId: string, keep?: { doc: string; last: number }): Promise<DraftResult> {
+  const chat = await chats.get(id)?.catch(() => null)
+  // The person may have stopped the answer just now, and the draft is only there when that is done.
+  await chat?.answer?.ended
+  if (!chat) throw gone()
+  const { draft } = chat
+  if (draft?.id === draftId) {
+    if (!keep) {
+      chat.decided = 'undone'
+      await dropDraft(chat)
+      return {}
+    }
+    if (draft.base.id !== keep.doc) throw old()
+    // The next question must not find it.
+    chat.draft = undefined
+    chat.kept = { draft: draftId, ...keep, done: keepDraft(chat, draft, keep.last) }
+  }
+  const { kept } = chat
+  // Without a draft, the answer to Keep did not reach the page, and the person decides again.
+  if (kept?.draft !== draftId) throw gone()
+  // Only the same Keep again gets its answer, and never that of one for another version or for fewer objects.
+  if (keep && (kept.doc !== keep.doc || kept.last !== keep.last)) throw old()
+  const { doc, steps } = await kept.done
+  if (!keep) {
+    // A version that somebody opened is their drawing now, and a late Undo must not take it away.
+    if (doc.isOpened) return {}
+    chat.kept = undefined
+    chat.decided = 'undone'
+    await removeDoc(doc.id)
+    return {}
+  }
+  if (!hasDoc(doc.id)) throw gone()
+  return { doc: summary(doc), steps }
+}
+
 /** The person replied to something that the AI asked. */
 export async function replyTo(id: string, asked: string, reply: Reply) {
   const chat = await chats.get(id)?.catch(() => null)
   const request = chat?.requests.get(asked)
-  if (!request || ('permission' in reply) !== (request.kind === 'search')) throw new CliError('BAD_REQUEST', 'Nothing waits for this reply.')
+  if (!request || ('permission' in reply) === (request.kind === 'questions')) throw new CliError('BAD_REQUEST', 'Nothing waits for this reply.')
   request.reply(reply)
 }
 
@@ -206,8 +272,10 @@ async function withModel(question: Question): Promise<Question> {
 
 const isLost = (error: unknown) => error instanceof AiError && error.code === 'AI_CHAT_LOST'
 
-async function makeAnswer(chat: Chat, doc: StoredDoc, { turn: id, after, question, layout, selected, service, model, effort, search = false, files = [] }: Question, signal: AbortSignal, send: (event: ChatEvent) => void, onCost: (cost: number) => void) {
+async function makeAnswer(chat: Chat, doc: StoredDoc, { turn: id, after, question, layout, selected, service, model, effort, search = false, draws = false, files = [] }: Question, signal: AbortSignal, send: (event: ChatEvent) => void, onCost: (cost: number) => void) {
   signal.throwIfAborted()
+  // Only a question that is asked again finds one: the page wants a decision before any other.
+  await dropDraft(chat)
   if (chat.copy?.of !== doc.id) chat.copy = { of: doc.id, name: await chat.drawing.keepCopy(doc) }
   const { name } = chat.copy
   // An old CLI must be found out before anything goes to the AI.
@@ -216,26 +284,35 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { turn: id, after, questio
   const begin: Begin = (about) => {
     const id = ++steps
     send({ type: 'step', step: { id, ...about } })
-    return (failed, shown) => send({ type: 'step-end', id, failed, ...(shown && { shown }) })
+    return (failed, shown, drawn) => send({ type: 'step-end', id, failed, ...(shown && { shown }), ...(drawn && { drawn }) })
   }
   const over = new AbortController()
   const person = personFor(chat, search, AbortSignal.any([signal, over.signal]), send)
   const scripts = scriptsOf(chat.program, chat.drawing, name, layout)
+  const drawing = drawingFor(doc, layout, begin, send, scripts.run, person.allowMore, signal)
   const tools = await openDoor(
-    toolsFor({ doc, layout, selected, signal, run: scripts.run }, begin, person).map((tool) => withoutPaths(tool, chat.drawing.path, path.dirname(chat.drawing.path))),
+    [...toolsFor({ doc, layout, selected, signal, run: scripts.run }, begin, person), ...(draws ? [drawing.tool] : [])].map((tool) => withoutPaths(tool, chat.drawing.path, path.dirname(chat.drawing.path))),
   )
   const seen = `${doc.id} ${layout}`
   const before = after.findLast((earlier) => chat.memories.has(earlier))
+  // After Keep, the person may have undone it, or gone back to a version before it.
+  const kept = await chat.kept?.done.catch(() => undefined)
+  const decided = kept ? (doc.line.includes(kept.doc.id) ? 'kept' : 'undone') : chat.decided
   const memory: Memory = { before: before === undefined ? undefined : chat.memories.get(before) }
   chat.memories.set(id, memory)
   const answerAfter = async (from: Memory | undefined): Promise<void> => {
     const turn = {
-      question: wordsFor(question, { changed: from !== undefined && from.seen !== seen, selected: selected.length, search, files: files.length }),
-      files, service, askedUntil: () => (chat.requests.size > 0 ? Date.now() : chat.askedUntil), instructions: INSTRUCTIONS, model, effort, search, session: from?.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
+      question: wordsFor(question, { changed: from !== undefined && from.seen !== seen, selected: selected.length, decided, search, files: files.length }),
+      files, service, askedUntil: () => (chat.requests.size > 0 ? Date.now() : chat.askedUntil), instructions: instructionsFor(draws), model, effort, search, session: from?.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
       onSearch: (words: string) => begin({ tool: 'search', title: shortTitle(words) }),
       onCost,
+      onInput: (tool: AiTool, use: string, piece: string) => tool === 'draw' && drawing.onPiece(use, piece),
       onText: (text: string) => send({ type: 'text', text }),
-      onSession: (session: Session) => (memory.session = session),
+      onSession: (session: Session) => {
+        memory.session = session
+        // A question refused before the session starts has not told the AI about Keep or Undo.
+        chat.kept = chat.decided = undefined
+      },
     }
     try {
       await claude.answer(turn)
@@ -260,6 +337,8 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { turn: id, after, questio
     // Also ends what still waits for the person. A program that died cannot hear the reply.
     over.abort()
     tools.close()
+    chat.draft = drawing.end()
+    if (chat.draft) send({ type: 'draft', draft: chat.draft.id, steps: chat.draft.size })
     await scripts.end()
   }
 }
