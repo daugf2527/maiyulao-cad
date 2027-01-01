@@ -5392,6 +5392,133 @@ mod tests {
         assert_eq!(r.virtual_bridges_used, 1);
     }
 
+    fn add_wall_lines(doc: &mut CadDocument, lines: &[((f64, f64), (f64, f64))]) {
+        for &((x0, y0), (x1, y1)) in lines {
+            let mut ln = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            ln.common.layer = "A-WALL".to_string();
+            doc.add_entity(EntityType::Line(ln)).unwrap();
+        }
+    }
+
+    /// #1374: a doorway jamb drawn twice (collinear overlap left by copy-paste without OVERKILL,
+    /// or a PDF double stroke) is still one wall end, so the doorway keeps its bridge and the
+    /// two rooms neither merge nor vanish.
+    #[test]
+    fn test_single_line_doubled_jamb_keeps_doorway_bridge() {
+        let cases: [&[((f64, f64), (f64, f64))]; 7] = [
+            &[],
+            &[((5000.0, 1000.0), (5000.0, 2000.0))],
+            &[((5000.0, 2000.0), (5000.0, 1000.0))],
+            &[((5000.0, 0.0), (5000.0, 2000.0))],
+            &[((5000.0, 2900.0), (5000.0, 4000.0))],
+            &[((5000.0, 1000.0), (5000.0, 2000.0)), ((5000.0, 2900.0), (5000.0, 5000.0))],
+            // Control: a short copy nested inside the jamb, away from both of its ends. Its own
+            // ends lie on the jamb's interior, so it adds no free end.
+            &[((5000.0, 500.0), (5000.0, 1500.0))],
+        ];
+        for extra in cases {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4; // mm
+            // 10m x 5m split by a single-line partition with a 900mm open doorway [2000..2900].
+            add_wall_lines(
+                &mut doc,
+                &[
+                    ((0.0, 0.0), (10000.0, 0.0)),
+                    ((10000.0, 0.0), (10000.0, 5000.0)),
+                    ((10000.0, 5000.0), (0.0, 5000.0)),
+                    ((0.0, 5000.0), (0.0, 0.0)),
+                    ((5000.0, 0.0), (5000.0, 2000.0)),
+                    ((5000.0, 2900.0), (5000.0, 5000.0)),
+                ],
+            );
+            add_wall_lines(&mut doc, extra);
+            for (name, x) in [("A室", 1000.0), ("B室", 7000.0)] {
+                doc.add_entity(EntityType::Text(
+                    Text::with_value(name.to_string(), Vector3::new(x, 1000.0, 0.0)).with_height(300.0),
+                ))
+                .unwrap();
+            }
+            let rep = extract_virtual_rooms_from_doc(&doc, "jamb.dxf", "Model", false, None).unwrap();
+            let mut got: Vec<(Option<String>, f64)> =
+                rep.virtual_rooms.iter().map(|r| (r.name.clone(), r.area_m2.unwrap_or(0.0))).collect();
+            got.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(got.len(), 2, "extra={extra:?} rooms={got:?}");
+            assert_eq!(got[0].0.as_deref(), Some("A室"), "extra={extra:?} rooms={got:?}");
+            assert_eq!(got[1].0.as_deref(), Some("B室"), "extra={extra:?} rooms={got:?}");
+            assert!(got.iter().all(|r| (r.1 - 25.0).abs() < 0.05), "extra={extra:?} rooms={got:?}");
+            assert_eq!(rep.virtual_bridges_inserted, 1, "extra={extra:?}");
+        }
+    }
+
+    /// #1374 on the 04 takeoff bench room: doubling the wall that ends at the doorway jamb must
+    /// not drop the room.
+    #[test]
+    fn test_single_line_chamfer_room_with_doubled_doorway_wall() {
+        for extra in [
+            [((0.0, 0.0), (2000.0, 0.0))],
+            [((6000.0, 0.0), (2900.0, 0.0))],
+        ] {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4; // mm
+            add_wall_lines(
+                &mut doc,
+                &[
+                    ((0.0, 0.0), (2000.0, 0.0)),
+                    ((2900.0, 0.0), (6000.0, 0.0)),
+                    ((6000.0, 0.0), (6000.0, 3000.0)),
+                    ((6000.0, 3000.0), (4000.0, 5000.0)),
+                    ((4000.0, 5000.0), (0.0, 5000.0)),
+                    ((0.0, 5000.0), (0.0, 0.0)),
+                ],
+            );
+            add_wall_lines(&mut doc, &extra);
+            doc.add_entity(EntityType::Text(
+                Text::with_value("斜角办公室".to_string(), Vector3::new(2200.0, 2600.0, 0.0))
+                    .with_height(250.0),
+            ))
+            .unwrap();
+            let rep = extract_virtual_rooms_from_doc(&doc, "chamfer.dxf", "Model", false, None).unwrap();
+            assert_eq!(rep.virtual_rooms.len(), 1, "extra={extra:?} rooms={:?}", rep.virtual_rooms);
+            let r = &rep.virtual_rooms[0];
+            assert_eq!(r.name.as_deref(), Some("斜角办公室"));
+            assert!((r.area_m2.unwrap() - 28.0).abs() < 0.05, "room={:?}", r);
+            assert_eq!(rep.virtual_bridges_inserted, 1, "extra={extra:?}");
+        }
+    }
+
+    #[test]
+    fn single_line_free_ends_ignore_collinear_backing_only() {
+        let rules = cad_plugin_api::RoomClosureRules::default();
+        let g_min = rules.door_min_mm;
+        let g_max = rules.door_max_mm;
+        let cos_face = rules.door_facing_angle_deg.to_radians().cos();
+        let run = |segs: Vec<RawSeg>| {
+            let idx: Vec<usize> = (0..segs.len()).collect();
+            let mut out = Vec::new();
+            single_line_door_bridges(&segs, &idx, 2.0, g_min, g_max, cos_face, &mut out);
+            out
+        };
+        let jambs = || vec![wall_line([0.0, 0.0], [0.0, 2000.0]), wall_line([0.0, 2900.0], [0.0, 5000.0])];
+
+        // Doubled jamb (behind the doorway end): exactly one bridge across the 900 mm doorway.
+        for dup in [wall_line([0.0, 1000.0], [0.0, 2000.0]), wall_line([0.0, 2000.0], [0.0, 0.0])] {
+            let mut segs = jambs();
+            segs.push(dup);
+            let out = run(segs);
+            assert_eq!(out.len(), 1, "bridges={out:?}");
+            let (p, q) = out[0];
+            let ys = (p[1].min(q[1]), p[1].max(q[1]));
+            assert!(p[0].abs() < 1e-9 && q[0].abs() < 1e-9 && ys == (2000.0, 2900.0), "bridges={out:?}");
+        }
+
+        // A collinear stroke that runs past the jamb end is a real continuation: the wall now ends
+        // at y=2500, 400 mm from the other jamb, so no doorway bridge may start at y=2000.
+        let mut segs = jambs();
+        segs.push(wall_line([0.0, 1000.0], [0.0, 2500.0]));
+        let out = run(segs);
+        assert!(out.is_empty(), "bridges={out:?}");
+    }
+
     #[test]
     fn test_single_line_axes_seam_and_table_excluded() {
         let mut doc = CadDocument::new();
@@ -7073,6 +7200,31 @@ mod tests {
             "{mr:?}"
         );
         assert_holes_conserve_area(mr);
+    }
+
+    #[test]
+    fn island_dedup_keeps_the_provenance_of_the_surviving_ring() {
+        // Tolerance dedupe drops a near-duplicate copy whole; the surviving ring must keep its
+        // own exact sources so area evidence can replay it, never borrow the dropped copy's.
+        let snap_tol = 9.0;
+        let ring = vec![[0.0, 0.0], [500.0, 0.0], [500.0, 500.0], [0.0, 500.0]];
+        let near: Vec<[f64; 2]> = ring.iter().map(|&[x, y]| [x + 1e-6, y - 1e-6]).collect();
+        let far: Vec<[f64; 2]> = ring.iter().map(|&[x, y]| [x + 2000.0, y]).collect();
+        let polys = [
+            (ring.clone(), RingSources::entity(7)),
+            (near, RingSources::entity(8)),
+            (far, RingSources::entity(9)),
+        ];
+        let kept = dedup_island_entries(
+            polys.iter().filter_map(|(p, s)| Some((p.first()?, p.as_slice(), Some(s)))),
+            20_000.0,
+            snap_tol,
+        );
+        let rows = |i: usize| kept[i].sources.unwrap().scene_rows.iter().copied().collect::<Vec<_>>();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].poly, ring.as_slice());
+        assert_eq!(rows(0), [7]);
+        assert_eq!(rows(1), [9]);
     }
 
     #[test]

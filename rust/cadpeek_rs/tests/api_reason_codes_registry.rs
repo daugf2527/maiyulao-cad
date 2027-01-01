@@ -18,7 +18,7 @@
 use cad_plugin_api::reason_codes::{
     classify, from_str, ReasonCode, ALL, FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6, FROZEN_V7,
     FROZEN_V8, FROZEN_V9, FROZEN_V10, FROZEN_V11, FROZEN_V12, FROZEN_V13, FROZEN_V14, FROZEN_V15,
-    FROZEN_V16, REASON_CODES_VERSION,
+    FROZEN_V16, FROZEN_V17, REASON_CODES_VERSION,
 };
 use std::collections::HashSet;
 use syn::visit::Visit;
@@ -26,9 +26,9 @@ use std::path::{Path, PathBuf};
 
 /// 冻结快照列表：第 n 项是 REASON_CODES_VERSION 为 n 时的完整码表。注册表每在 ALL 末尾追加一批码，就同时
 /// 递增 REASON_CODES_VERSION、新增 FROZEN_V{n}，并把它追加到这里
-const SNAPSHOTS: [&[&str]; 16] = [
+const SNAPSHOTS: [&[&str]; 17] = [
     FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6, FROZEN_V7, FROZEN_V8, FROZEN_V9, FROZEN_V10,
-    FROZEN_V11, FROZEN_V12, FROZEN_V13, FROZEN_V14, FROZEN_V15, FROZEN_V16,
+    FROZEN_V11, FROZEN_V12, FROZEN_V13, FROZEN_V14, FROZEN_V15, FROZEN_V16, FROZEN_V17,
 ];
 
 const RESERVED: [&str; 4] = [
@@ -299,6 +299,10 @@ fn version_matches_frozen_snapshots() {
         ]
     );
     assert_eq!(&FROZEN_V16[FROZEN_V15.len()..], &["unit_context_conflicts_with_calibration"]);
+    assert_eq!(
+        &FROZEN_V17[FROZEN_V16.len()..],
+        &["canonical_fill_fallback", "canonical_fill_overlay_fallback"]
+    );
     for (i, pair) in SNAPSHOTS.windows(2).enumerate() {
         let (older, newer) = (pair[0], pair[1]);
         assert!(newer.len() > older.len(), "snapshot {} appends no code to snapshot {}", i + 2, i + 1);
@@ -412,6 +416,8 @@ fn classify_known_templates() {
             "virtual_rooms_named_faces_below_min_part_area(count=1,min_room_area_m2=0.5)",
             "virtual_rooms_named_faces_below_min_part_area",
         ),
+        ("canonical_fill_fallback(3)", "canonical_fill_fallback"),
+        ("canonical_fill_overlay_fallback(2)", "canonical_fill_overlay_fallback"),
         ("dwg_version_upgrade(AC1015->AC1027)", "dwg_version_upgrade"),
         ("with_axes_layout_unavailable(Layout1: no grid)", "with_axes_layout_unavailable"),
         ("  unknown_entities(4)  ", "unknown_entities"),

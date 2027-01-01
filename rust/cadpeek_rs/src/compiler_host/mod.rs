@@ -26,7 +26,7 @@ use crate::scene_ir::PageCursor;
 use cad_vm::{CadVm, CadVmConfig, CadVmHost, HostReturn, VmError, VmPhaseTelemetry};
 use construction_ir::{ConstructionIr, IrNodeSpec};
 use count_options::{count_option, page_cursor};
-use doc_handle::{parse_bbox_opt, parse_string_list, resolve_relative, OpenDocHandle};
+use doc_handle::{parse_string_list, resolve_relative, OpenDocHandle, RegionOpts};
 use geometry_audit::verify_protected_geometry;
 use log_guard::{
     build_handle_trace, build_ir_handle_trace, build_module_trace, compress_console_logs,
@@ -527,18 +527,19 @@ impl CadCompilerHost {
             "query" => {
                 let raw = req_arg_str(args, 0, "query(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                query_file(&p, args.get(1).and_then(Value::as_object)).map(HostReturn::Json)
+                in_file_layout(&p, args.get(1).and_then(Value::as_object), call_query_in_process)
+                    .map(HostReturn::Json)
             }
             "measure" => {
                 let raw = req_arg_str(args, 0, "measure(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                call_measure_in_process(&p, args.get(1).and_then(Value::as_object))
+                in_file_layout(&p, args.get(1).and_then(Value::as_object), call_measure_in_process)
                     .map(HostReturn::Json)
             }
             "audit" => {
                 let raw = req_arg_str(args, 0, "audit(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                call_audit_in_process(&p, args.get(1).and_then(Value::as_object))
+                in_file_layout(&p, args.get(1).and_then(Value::as_object), call_audit_in_process)
                     .map(HostReturn::Json)
             }
             "diff" => {
@@ -1266,10 +1267,16 @@ pub(super) fn call_inspect_in_process(
     serde_json::to_value(out).map_err(|e| e.to_string())
 }
 
-/// `cad.query(path, opts)`: the rows and what is added to them come from one version of the file.
-fn query_file(path: &str, opts: Option<&Map<String, Value>>) -> Result<Value, String> {
+/// `cad.query` / `cad.measure` / `cad.audit(path, opts)`: the `norm` projection, the rows and
+/// what is added to them all come from one version of the file, read with the PDF page scope
+/// of the requested layout. `cad.open(...)` handles get the same scope from `dispatch_in_view`.
+fn in_file_layout<T>(
+    path: &str,
+    opts: Option<&Map<String, Value>>,
+    call: impl FnOnce(&str, Option<&Map<String, Value>>) -> T,
+) -> T {
     let layout = opts.and_then(|o| o.get("layout")).and_then(Value::as_str).unwrap_or("auto");
-    crate::with_request_layout_snapshot(path, layout, || call_query_in_process(path, opts))
+    crate::with_request_layout_snapshot(path, layout, || call(path, opts))
 }
 
 pub(super) fn call_query_in_process(
@@ -1289,7 +1296,7 @@ pub(super) fn call_query_in_process(
     let block = opts
         .and_then(|o| o.get("block").or_else(|| o.get("block_name")))
         .and_then(Value::as_str);
-    let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?;
+    let region = RegionOpts::parse(opts)?;
     let text = opts.and_then(|o| o.get("text")).and_then(Value::as_str);
     let regex = opts
         .and_then(|o| o.get("regex"))
@@ -1345,13 +1352,20 @@ pub(super) fn call_query_in_process(
         group_by: raw_group,
         offset,
         is_dir: Path::new(path).is_dir(),
-        has_spatial_filter: bbox.is_some(),
+        has_spatial_filter: region.is_some(),
         has_layer_filter: !layers.is_empty(),
         has_type_filter: !etypes.is_empty(),
     }
     .validate()?;
     // Reject incompatible query scopes before opening the path as a drawing.
     crate::verify_request_snapshot_version(Path::new(path), expected_snapshot)?;
+    // Pages over every layout resolve the region per layout, like `query --layout all --norm`.
+    let paged_all_layouts = layout.eq_ignore_ascii_case("all") && !count_only && group_by.is_none();
+    let bbox = if paged_all_layouts {
+        None
+    } else {
+        region.resolve(path, layout, auto_rotate)?
+    };
     let filter = crate::scene_ir::SceneQueryFilter {
         bbox,
         layers: &layers,
@@ -1375,7 +1389,7 @@ pub(super) fn call_query_in_process(
         .map_err(|e| e.to_string())?;
         return serde_json::to_value(out).map_err(|e| e.to_string());
     }
-    if layout.eq_ignore_ascii_case("all") {
+    if paged_all_layouts {
         let opts = crate::scene_ir::QueryExecOpts {
             auto_rotate,
             filter,
@@ -1384,8 +1398,9 @@ pub(super) fn call_query_in_process(
             include_raw_text: false,
             instances,
         };
-        let (_, page) =
-            crate::command_dispatch::query::query_all_layouts(path, &opts, |_| Ok(bbox))?;
+        let (_, page) = crate::command_dispatch::query::query_all_layouts(path, &opts, |lay| {
+            region.resolve(path, lay, auto_rotate)
+        })?;
         return Ok(page);
     }
     let page = crate::scene_ir::QueryPage::load_with_opts(
@@ -1433,6 +1448,7 @@ fn measure_all_layouts_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
     layers: &[String],
+    region: RegionOpts,
     PageCursor { offset, limit }: PageCursor,
     priors: (Option<&str>, Option<f64>, bool),
 ) -> Result<Value, crate::CadError> {
@@ -1448,13 +1464,21 @@ fn measure_all_layouts_in_process(
         .and_then(|o| o.get("instances"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox"))).map_err(crate::CadError::from)?;
+    // Each layout projects `norm` onto its own extent, like `measure --layout all --norm`.
+    let bounds = |lay: &str| region.resolve(path, lay, auto_rotate);
     let layout_names =
         crate::list_target_layouts_for_all_file(path).map_err(crate::CadError::from)?;
     if instances && !loops_mode {
         let block = opts
             .and_then(|o| o.get("block").or_else(|| o.get("block_filter")))
             .and_then(Value::as_str);
+        // Resolve each layout's region once so `query_layouts_paged` and `PlacementScope` share
+        // the exact same `(layout, bbox)` pairs (including `norm` regions).
+        let regions: Vec<(&str, Option<[f64; 4]>)> = layout_names
+            .iter()
+            .map(|name| Ok((name.as_str(), bounds(name)?)))
+            .collect::<Result<_, crate::CadError>>()?;
+        let by_layout: std::collections::HashMap<_, _> = regions.iter().copied().collect();
         let page = crate::scene_ir::query_layouts_paged(
             path,
             &layout_names,
@@ -1468,13 +1492,16 @@ fn measure_all_layouts_in_process(
             false,
             offset,
             limit,
-            |_| Ok(bbox),
+            |lay| {
+                by_layout
+                    .get(lay)
+                    .copied()
+                    .ok_or_else(|| format!("missing layout bounds: {lay}"))
+            },
         )
         .map_err(crate::CadError::from)?;
         // Same placements as the rows of every layout, exactly as the CLI and MCP
         // `measure --layout all --instances`.
-        let regions: Vec<(&str, Option<[f64; 4]>)> =
-            layout_names.iter().map(|name| (name.as_str(), bbox)).collect();
         let native = crate::command_dispatch::PlacementScope {
             layouts: &regions,
             auto_rotate,
@@ -1524,9 +1551,9 @@ fn measure_all_layouts_in_process(
         scale_from_context: scale_prior(opts, priors.1).from_context,
         skip_closed_loops: false,
     };
-    let bb_tuple = bbox.map(|[a, b, c, d]| (a, b, c, d));
     let mut layouts_data = Vec::with_capacity(layout_names.len());
     for lay in &layout_names {
+        let bb_tuple = bounds(lay)?.map(|[a, b, c, d]| (a, b, c, d));
         let res = agg.measure_layout(&req, lay, bb_tuple)?;
         layouts_data.push(
             serde_json::to_value(res).map_err(|e| crate::CadError::runtime(e.to_string()))?,
@@ -1564,7 +1591,7 @@ pub(super) fn call_measure_in_process(
         .unwrap_or("auto");
     let auto_rotate = !flag("no_rotate");
     let loops_mode = flag("loops");
-    let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?;
+    let region = RegionOpts::parse(opts)?;
     let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
     let (eff_unit, eff_scale, unit_from_context) =
         resolve_measure_priors_opt(path, opts).map_err(|e| e.to_string())?;
@@ -1573,11 +1600,13 @@ pub(super) fn call_measure_in_process(
             path,
             opts,
             &layers,
+            region,
             cursor,
             (eff_unit.as_deref(), eff_scale, unit_from_context),
         )
         .map_err(|e| e.to_string());
     }
+    let bbox = region.resolve_for_measure(path, layout, auto_rotate)?;
     let gap_tol = opts.and_then(|o| o.get("gap_tol")).and_then(Value::as_f64);
     let include_nonplot = flag("include_nonplot_layers");
     let include_occluded = flag("include_occluded");
@@ -1620,13 +1649,9 @@ pub(super) fn call_measure_in_process(
             serde_json::to_value(response)
                 .map_err(|e| crate::CadError::runtime(format!("Failed serializing measure instances: {e}")))
         };
-        // A caller that already projected a region may have pinned this file version.
-        return if crate::doc_loader::request_host_version(path).is_some() {
-            read_page()
-        } else {
-            crate::with_request_layout_snapshot(path, layout, read_page)
-        }
-        .map_err(String::from);
+        // Callers (`in_file_layout`, `dispatch_in_view`) already hold the request scope the
+        // region above was projected in; a nested scope here would read another file version.
+        return read_page().map_err(String::from);
     }
     let decision = crate::command_dispatch::unit_prior::UnitScope {
         file: path,
@@ -1718,7 +1743,7 @@ pub(super) fn call_audit_in_process(
         .and_then(|o| o.get("no_rotate"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?;
+    let bbox = RegionOpts::parse(opts)?.resolve_for_measure(path, layout, auto_rotate)?;
     let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
     let gap_tol = opts.and_then(|o| o.get("gap_tol")).and_then(Value::as_f64);
     let (audit, health) = crate::health_annotate::audit_with_health(

@@ -2,7 +2,7 @@ import type { AddAction, Doc } from '../../../shared/types.ts'
 import type { SetStep } from '../../lib/types.ts'
 
 /** `added`, `gone` and `set` say what is different from the version before it. An object that moved or changed shape is also gone. */
-export type Version = Doc & { added?: AddAction; gone?: string[]; set?: SetStep }
+export type Version = Doc & { added?: AddAction[]; gone?: string[]; set?: SetStep }
 /** Every version of the open drawing. The CLI makes a new file for each edit, so undo only steps back. */
 export type History = {
   versions: Version[]

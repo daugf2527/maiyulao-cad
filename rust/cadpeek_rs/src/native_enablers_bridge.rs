@@ -12,7 +12,7 @@ use acadrust::CadDocument;
 use cad_enablers::{
     decode_document_custom_entities_with_registry, document_anno_all_visible,
     document_annotation_scale, evaluate_document_fields, extract_document_upstream_metadata,
-    extract_dynamic_block_instance, extract_underlays_and_gis,
+    extract_dynamic_block_instance_in, extract_underlays_and_gis,
     group_dynamic_bom_variants_from_placements, inspect_vertical_classes, list_document_scales,
     run_db_integrity_audit, run_smart_block_count, run_smart_block_count_in_area,
     AnnotativeScaleInfo, DbAuditFinding, DocumentEnablersReport, DocumentUpstreamMetadata,
@@ -43,6 +43,17 @@ fn dynamic_placements(
     doc: &CadDocument,
     handles: impl IntoIterator<Item = u64>,
 ) -> Vec<(DynamicBlockInstanceInfo, usize)> {
+    // One index for every selected INSERT: each unindexed one without an extension
+    // dictionary of its own walked every object of the drawing.
+    dynamic_placements_in(doc, handles, &cad_kernel::DynamicBlockIndex::default())
+}
+
+/// [`dynamic_placements`] through `index`, the one index of `doc` every INSERT asks.
+fn dynamic_placements_in(
+    doc: &CadDocument,
+    handles: impl IntoIterator<Item = u64>,
+    index: &cad_kernel::DynamicBlockIndex,
+) -> Vec<(DynamicBlockInstanceInfo, usize)> {
     let mut order = Vec::new();
     let mut counts: HashMap<u64, usize> = HashMap::new();
     for handle in handles {
@@ -58,8 +69,8 @@ fn dynamic_placements(
             let insert = doc
                 .get_entity(acadrust::Handle::new(handle))
                 .and_then(cad_kernel::as_insert)?;
-            let info = extract_dynamic_block_instance(doc, insert);
-            info.is_dynamic.then(|| (info, counts[&handle]))
+            let info = extract_dynamic_block_instance_in(doc, insert, index)?;
+            Some((info, counts[&handle]))
         })
         .collect()
 }
@@ -556,6 +567,65 @@ mod tests {
         assert!(none.dynamic_bom_variants.is_none());
         // Static INSERTs and handles that are not in the drawing are never dynamic placements.
         assert!(dynamic_blocks_for_handles(&doc, [plain, plain, 0xDEAD_BEEF]).is_empty());
+    }
+
+    /// The selected INSERTs are decided by one shared index, not one walk each.
+    #[test]
+    fn dynamic_placements_ask_one_shared_index() {
+        use acadrust::objects::{
+            BlockEvaluationGraph, Dictionary, DynamicBlockData, DynamicBlockObject, ObjectType,
+        };
+        // A DWG definition whose graph is found only by its owner, and a static block.
+        let mut doc = CadDocument::new();
+        doc.dwg_source_version = Some(acadrust::types::DxfVersion::AC1032);
+        let mut records = Vec::new();
+        for name in ["Parent", "Bench"] {
+            let mut record = acadrust::tables::BlockRecord::new(name);
+            record.handle = doc.allocate_handle();
+            records.push(record.handle);
+            doc.block_records.add(record).unwrap();
+        }
+        let (root, node) = (doc.allocate_handle(), doc.allocate_handle());
+        let mut dict = Dictionary::new();
+        dict.handle = root;
+        dict.owner = records[0];
+        dict.add_entry("ACAD_ENHANCEDBLOCK", node);
+        doc.objects.insert(root, ObjectType::Dictionary(dict));
+        doc.objects.insert(
+            node,
+            ObjectType::DynamicBlock(DynamicBlockObject {
+                handle: node,
+                owner: root,
+                data: DynamicBlockData::EvaluationGraph(BlockEvaluationGraph::default()),
+                ..Default::default()
+            }),
+        );
+        let mut add = |name: &str| {
+            doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::ZERO)))
+                .unwrap()
+                .value()
+        };
+        let (dynamic, fixed) = (add("Parent"), add("Bench"));
+        let selected = [dynamic, fixed, dynamic];
+        let counted = |rows: Vec<(DynamicBlockInstanceInfo, usize)>| -> Vec<usize> {
+            rows.into_iter().map(|(_, n)| n).collect()
+        };
+
+        // Positive: the dynamic INSERT is found once, standing for both its placements,
+        // through the public entry and through an index built from this drawing.
+        assert_eq!(counted(dynamic_placements(&doc, selected)), [2]);
+        let full = cad_kernel::DynamicBlockIndex::with_owned_dictionaries(doc.owned_dictionaries());
+        assert_eq!(counted(dynamic_placements_in(&doc, selected, &full)), [2]);
+        assert_eq!(dynamic_blocks_for_handles(&doc, selected).len(), 1);
+        // The static INSERT alone, and an empty selection, are no dynamic placements.
+        assert!(dynamic_placements_in(&doc, [fixed], &full).is_empty());
+        assert!(dynamic_placements_in(&doc, std::iter::empty(), &full).is_empty());
+
+        // Negative: an index whose owner table lacks Parent proves every selected
+        // INSERT asks only that index; a per-INSERT walk over every object would
+        // still find the graph.
+        let blind = cad_kernel::DynamicBlockIndex::with_owned_dictionaries(Default::default());
+        assert!(dynamic_placements_in(&doc, selected, &blind).is_empty());
     }
 
     #[test]

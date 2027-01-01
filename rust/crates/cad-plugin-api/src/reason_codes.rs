@@ -17,7 +17,7 @@
 //! `max_files_truncated`, `project_graph_limit_reached` and the fallback `unclassified`.
 
 /// Vocabulary version; incremented whenever codes are appended.
-pub const REASON_CODES_VERSION: u32 = 16;
+pub const REASON_CODES_VERSION: u32 = 17;
 
 /// Coarse grouping of reason codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -351,6 +351,10 @@ reason_codes! {
         "Some named rooms were dropped because every connected part was below the minimum room area.";
     UnitContextConflictsWithCalibration => "unit_context_conflicts_with_calibration", ScaleUnits,
         "The saved project unit conflicts with the drawing calibration. Check the unit before using the measurements.";
+    CanonicalFillFallback => "canonical_fill_fallback", Topology,
+        "Some canonical fills were incomplete. The original contours were used for painting.";
+    CanonicalFillOverlayFallback => "canonical_fill_overlay_fallback", Topology,
+        "Some self-crossing or overlapping fills failed overlay grid snapping; kernel area may be inaccurate.";
 }
 
 /// Frozen prefixes of the independent V5 snapshot. Keep the lengths fixed.
@@ -373,31 +377,34 @@ pub const FROZEN_V6: &[&str] = FROZEN_V7.split_at(105).0;
 pub const FROZEN_V7: &[&str] = FROZEN_V8.split_at(106).0;
 
 /// V8 appended only `underlay_extent_unknown`.
-pub const FROZEN_V8: &[&str] = FROZEN_V16.split_at(107).0;
+pub const FROZEN_V8: &[&str] = FROZEN_V17.split_at(107).0;
 
 /// V9 appended the two wide polyline dash fallback reasons.
-pub const FROZEN_V9: &[&str] = FROZEN_V16.split_at(109).0;
+pub const FROZEN_V9: &[&str] = FROZEN_V17.split_at(109).0;
 
 /// V10 appended the scene traversal loss reason.
-pub const FROZEN_V10: &[&str] = FROZEN_V16.split_at(110).0;
+pub const FROZEN_V10: &[&str] = FROZEN_V17.split_at(110).0;
 
 /// V11 appended only `hatch_path_limit`.
-pub const FROZEN_V11: &[&str] = FROZEN_V16.split_at(111).0;
+pub const FROZEN_V11: &[&str] = FROZEN_V17.split_at(111).0;
 
 /// V12 adds missing INSERT definitions separately from block record ownership.
-pub const FROZEN_V12: &[&str] = FROZEN_V16.split_at(112).0;
+pub const FROZEN_V12: &[&str] = FROZEN_V17.split_at(112).0;
 
 /// V13 appended only `duplicate_attrib_tags`.
-pub const FROZEN_V13: &[&str] = FROZEN_V16.split_at(113).0;
+pub const FROZEN_V13: &[&str] = FROZEN_V17.split_at(113).0;
 
 /// V14 appended only `stale_tile_outputs_not_purged`.
-pub const FROZEN_V14: &[&str] = FROZEN_V16.split_at(114).0;
+pub const FROZEN_V14: &[&str] = FROZEN_V17.split_at(114).0;
 
 /// V15 adds room extraction, layout, topology and work budget diagnostics.
-pub const FROZEN_V15: &[&str] = FROZEN_V16.split_at(129).0;
+pub const FROZEN_V15: &[&str] = FROZEN_V17.split_at(129).0;
 
 /// V16 appended only `unit_context_conflicts_with_calibration`.
-pub const FROZEN_V16: &[&str] = &[
+pub const FROZEN_V16: &[&str] = FROZEN_V17.split_at(130).0;
+
+/// V17 appended the source-contour fallback and overlay-grid fallback reasons for canonical fills.
+pub const FROZEN_V17: &[&str] = &[
     "spline_nonfinite",
     "spline_point_budget",
     "spline_work_budget",
@@ -528,6 +535,8 @@ pub const FROZEN_V16: &[&str] = &[
     "virtual_rooms_extraction_failed",
     "virtual_rooms_named_faces_below_min_part_area",
     "unit_context_conflicts_with_calibration",
+    "canonical_fill_fallback",
+    "canonical_fill_overlay_fallback",
 ];
 
 /// Map a raw `degraded_reasons` entry to its code. Irregular families are matched
