@@ -2414,6 +2414,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         fields: fields.as_deref(),
                         include_entities,
                         single_layout: true,
+                        exact_raw_layout: false,
                         tb_aliases,
                     },
                 )?;

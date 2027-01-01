@@ -38,7 +38,7 @@ const DOOR_MAX_M: f64 = 1.35;
 const DOOR_IMPLAUSIBLE_HEADER_M: f64 = 2.5;
 
 /// ISO 5455 preferred metric & common AEC/imperial scale denominators (`1:N`).
-const PREFERRED_SCALE_DENOMS: &[f64] = &[
+pub const PREFERRED_SCALE_DENOMS: &[f64] = &[
     1.0, 2.0, 4.0, 5.0, 8.0, 10.0, 12.0, 16.0, 20.0, 24.0, 25.0, 48.0, 50.0, 64.0, 75.0, 96.0,
     100.0, 120.0, 128.0, 150.0, 192.0, 200.0, 240.0, 250.0, 300.0, 360.0, 400.0, 480.0, 500.0,
     600.0, 750.0, 1000.0, 1200.0, 1250.0, 1500.0, 2000.0, 2500.0, 5000.0,

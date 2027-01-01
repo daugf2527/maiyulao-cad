@@ -35,6 +35,7 @@ import shutil
 import subprocess
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -457,134 +458,180 @@ def native_blocks_dims_row(
     return ("strict_pass" if kept_native else "diff"), detail
 
 
+def _eval_single_pdf_roundtrip_item(
+    runner: Any,
+    idx: int,
+    it: CorpusItem,
+    dwgread_fn: Any,
+    work: Path,
+) -> tuple[int, list[dict[str, Any]], dict[str, Any] | None]:
+    """Evaluate one corpus item into an isolated subdir and local Tally (thread-safe)."""
+    local_tally = Tally()
+    sub = work / f"pdf_rt_{idx:03d}"
+    sub.mkdir(parents=True, exist_ok=True)
+    if it.ext == ".pdf":
+        rc_i, ins_raw, err_i = runner(["inspect", str(it.path), "--json"])
+        if rc_i != 0:
+            local_tally.record("fail", f"pdf_triage::{it.rel_id}", error=err_i)
+            return idx, local_tally.records, None
+        probe = ((ins_raw.get("inspect") or ins_raw).get("probe")) or {}
+        if probe.get("pdf_is_raster_only"):
+            shutil.copy2(it.path, sub / "scan.pdf")
+            _, res_b, _ = run_eval(
+                runner, sub,
+                'try { cad.importPdf("scan.pdf", "bad.dwg"); return { blocked: false }; } catch (e) { return { blocked: true }; }',
+            )
+            blocked = bool(res_b.get("blocked")) and not (sub / "bad.dwg").exists()
+            local_tally.record("strict_pass" if blocked else "fail", f"raster_pdf_block::{it.rel_id}")
+        else:
+            local_tally.record("strict_pass", f"vector_pdf_triage::{it.rel_id}")
+        return idx, local_tally.records, None
+
+    # Structure matrix runs on its own export, so a failed visual roundtrip never hides it.
+    structure = evaluate_structure_recovery(
+        runner,
+        lambda ws, code: run_eval(runner, ws, code),
+        it.path,
+        sub / "structure",
+    )
+    struct_row = {"id": it.rel_id, **structure} if structure is not None else None
+
+    # CAD -> PDF -> DWG 4-metric roundtrip
+    _, ins0_raw, _ = runner(["inspect", str(it.path), "--json"])
+    ins0 = ins0_raw.get("inspect") or ins0_raw
+    vis0 = int(ins0.get("visible_entities") or 0)
+    if vis0 == 0:
+        return idx, local_tally.records, struct_row
+    orig_png = sub / "orig.png"
+    exp_pdf = sub / "exp.pdf"
+    rc_p0, m_png0, _ = runner(["render", "--allow-external-xrefs", str(it.path), "--theme", "bw", "--max-px", "1000", "-o", str(orig_png), "--json"])
+    rc_pdf, _, err_pdf = runner(["render", "--allow-external-xrefs", str(it.path), "-o", str(exp_pdf), "--json"])
+    if rc_p0 != 0 or rc_pdf != 0 or not exp_pdf.is_file():
+        local_tally.record("fail", f"pdf_roundtrip::{it.rel_id}", stage="export_pdf", error=err_pdf)
+        return idx, local_tally.records, struct_row
+
+    rt_js = """
+    const imp = cad.importPdf("exp.pdf", "back.dwg", """ + json.dumps(ROUNDTRIP_IMPORT_OPTIONS) + """);
+    const q = cad.query("back.dwg", { limit: 5000 });
+    const txts = cad.query("back.dwg", { type: "ANY_TEXT", limit: 2000 }).entities.map(e => e.text || "");
+    const bb = (cad.inspect("back.dwg").inspect || cad.inspect("back.dwg")).bbox;
+    cad.render("back.dwg", "back.png", { theme: "bw", max_px: 1000 });
+    return {
+      total: q.total,
+      layers: [...new Set(q.entities.map(e => e.layer))],
+      texts: txts,
+      bb,
+      import: { mode: imp.mode, use_source_identity: imp.use_source_identity, source_entities: imp.source_entities }
+    };
+    """
+    rc_rt, d_rt, err_rt = run_eval(runner, sub, rt_js)
+    back_dwg = sub / "back.dwg"
+    back_png = sub / "back.png"
+    if rc_rt != 0 or not back_dwg.is_file() or not back_png.is_file():
+        local_tally.record("fail", f"pdf_roundtrip::{it.rel_id}", stage="import_pdf", error=err_rt[:180])
+        return idx, local_tally.records, struct_row
+
+    dr_errs = dwgread_fn(back_dwg)
+    dwg_healthy = dr_errs is None or dr_errs == 0
+    no_mojibake = all("\ufffd" not in str(t) for t in (d_rt.get("texts") or []))
+
+    bb0 = m_png0.get("bbox") or {}
+    bb1 = d_rt.get("bb") or {}
+    aspect_ok = True
+    if isinstance(bb0, dict) and isinstance(bb1, dict):
+        w0 = float(bb0.get("xmax", 0)) - float(bb0.get("xmin", 0))
+        h0 = float(bb0.get("ymax", 0)) - float(bb0.get("ymin", 0))
+        w1 = float(bb1.get("xmax", 0)) - float(bb1.get("xmin", 0))
+        h1 = float(bb1.get("ymax", 0)) - float(bb1.get("ymin", 0))
+        if h0 > 1e-3 and h1 > 1e-3:
+            aspect_ok = abs((w0 / h0) - (w1 / h1)) / max(w0 / h0, 1e-3) <= 0.08
+
+    sim = line_art_similarity(back_png, orig_png, tol_px=4.0, crop_to_ink=True)
+    auto_sim = line_art_similarity(back_png, orig_png, tol_px=2.5, crop_to_ink=False)
+    visual_conserved = sim["grid_8x8_jaccard"] >= 0.72 and sim["f1_tol"] >= 0.70 and auto_sim["f1_tol"] >= 0.55
+
+    if not dwg_healthy or not no_mojibake:
+        local_tally.record("fail", f"pdf_roundtrip::{it.rel_id}", dwgread_errs=dr_errs, no_mojibake=no_mojibake)
+    elif aspect_ok and visual_conserved and len(d_rt.get("layers") or []) >= 1:
+        local_tally.record(
+            "strict_pass",
+            f"pdf_roundtrip::{it.rel_id}",
+            layers_kept=len(d_rt.get("layers") or []),
+            grid_jaccard=sim["grid_8x8_jaccard"],
+            crop_f1=sim["f1_tol"],
+            auto_fit_f1=auto_sim["f1_tol"],
+        )
+    else:
+        local_tally.record(
+            "diff",
+            f"pdf_roundtrip::{it.rel_id}",
+            aspect_ok=aspect_ok,
+            grid_jaccard=sim["grid_8x8_jaccard"],
+            crop_f1=sim["f1_tol"],
+            auto_fit_f1=auto_sim["f1_tol"],
+        )
+
+    # Native object (`INSERT` & `DIMENSION`) counts after the default import; record the mode
+    # the import actually reported instead of assuming one (#1367).
+    orig_types = ins0.get("entity_types") or {}
+    if int(orig_types.get("INSERT") or 0) > 0 or int(orig_types.get("DIMENSION") or 0) > 0:
+        _, ins_b_raw, _ = runner(["inspect", str(back_dwg), "--json"])
+        back_types = ((ins_b_raw.get("inspect") or ins_b_raw).get("entity_types")) or {}
+        status, detail = native_blocks_dims_row(d_rt.get("import"), orig_types, back_types)
+        local_tally.record(status, f"pdf_native_blocks_dims::{it.rel_id}", **detail)
+    return idx, local_tally.records, struct_row
+
+
 def _eval_corpus_pdf_roundtrip_fidelity(
     runner: Any,
     items: list[CorpusItem],
     dwgread_fn: Any,
     work: Path,
     tally: Tally,
+    *,
+    jobs: int = 1,
 ) -> list[dict[str, Any]]:
     """Evaluate real drawings on 4 strict fidelity ratios (layers, mojibake/dedup, aspect, 8x8 visual F1).
 
-    Returns the per-drawing structure recovery matrix (`pdf_structure_recovery`), which compares the
-    visual, recover (with and without source identity) and CLI imports on one fixed layout and page.
+    When `jobs > 1`, items run concurrently in isolated subdirectories while tally and structure
+    rows are replayed strictly in input index order for deterministic output.
     """
+    total = len(items)
+    if total == 0:
+        return []
+    workers = max(1, min(int(jobs), total))
+    t0 = time.monotonic()
+    results_by_idx: dict[int, tuple[list[dict[str, Any]], dict[str, Any] | None]] = {}
+
+    if workers == 1 or total == 1:
+        for idx, it in enumerate(items):
+            _, recs, srow = _eval_single_pdf_roundtrip_item(runner, idx, it, dwgread_fn, work)
+            results_by_idx[idx] = (recs, srow)
+            done = idx + 1
+            if total >= 25 and (done % 25 == 0 or done == total):
+                print(f"[pdf-dwg] {done}/{total} done ({time.monotonic() - t0:.1f}s)", flush=True)
+    else:
+        print(f"[pdf-dwg] starting {total} items across {workers} workers", flush=True)
+        done = 0
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [
+                ex.submit(_eval_single_pdf_roundtrip_item, runner, idx, it, dwgread_fn, work)
+                for idx, it in enumerate(items)
+            ]
+            for fut in as_completed(futs):
+                idx, recs, srow = fut.result()
+                results_by_idx[idx] = (recs, srow)
+                done += 1
+                if done % 25 == 0 or done == total:
+                    print(f"[pdf-dwg] {done}/{total} done ({time.monotonic() - t0:.1f}s)", flush=True)
+
     structure_rows: list[dict[str, Any]] = []
-    for idx, it in enumerate(items):
-        sub = work / f"pdf_rt_{idx:03d}"
-        sub.mkdir(parents=True, exist_ok=True)
-        if it.ext == ".pdf":
-            rc_i, ins_raw, err_i = runner(["inspect", str(it.path), "--json"])
-            if rc_i != 0:
-                tally.record("fail", f"pdf_triage::{it.rel_id}", error=err_i)
-                continue
-            probe = ((ins_raw.get("inspect") or ins_raw).get("probe")) or {}
-            if probe.get("pdf_is_raster_only"):
-                shutil.copy2(it.path, sub / "scan.pdf")
-                _, res_b, _ = run_eval(
-                    runner, sub,
-                    'try { cad.importPdf("scan.pdf", "bad.dwg"); return { blocked: false }; } catch (e) { return { blocked: true }; }',
-                )
-                blocked = bool(res_b.get("blocked")) and not (sub / "bad.dwg").exists()
-                tally.record("strict_pass" if blocked else "fail", f"raster_pdf_block::{it.rel_id}")
-            else:
-                tally.record("strict_pass", f"vector_pdf_triage::{it.rel_id}")
-            continue
-
-        # Structure matrix runs on its own export, so a failed visual roundtrip never hides it.
-        structure = evaluate_structure_recovery(
-            runner,
-            lambda ws, code: run_eval(runner, ws, code),
-            it.path,
-            sub / "structure",
-        )
-        if structure is not None:
-            structure_rows.append({"id": it.rel_id, **structure})
-
-        # CAD -> PDF -> DWG 4-metric roundtrip
-        _, ins0_raw, _ = runner(["inspect", str(it.path), "--json"])
-        ins0 = ins0_raw.get("inspect") or ins0_raw
-        vis0 = int(ins0.get("visible_entities") or 0)
-        if vis0 == 0:
-            continue
-        orig_png = sub / "orig.png"
-        exp_pdf = sub / "exp.pdf"
-        rc_p0, m_png0, _ = runner(["render", "--allow-external-xrefs", str(it.path), "--theme", "bw", "--max-px", "1000", "-o", str(orig_png), "--json"])
-        rc_pdf, _, err_pdf = runner(["render", "--allow-external-xrefs", str(it.path), "-o", str(exp_pdf), "--json"])
-        if rc_p0 != 0 or rc_pdf != 0 or not exp_pdf.is_file():
-            tally.record("fail", f"pdf_roundtrip::{it.rel_id}", stage="export_pdf", error=err_pdf)
-            continue
-
-        rt_js = """
-        const imp = cad.importPdf("exp.pdf", "back.dwg", """ + json.dumps(ROUNDTRIP_IMPORT_OPTIONS) + """);
-        const q = cad.query("back.dwg", { limit: 5000 });
-        const txts = cad.query("back.dwg", { type: "ANY_TEXT", limit: 2000 }).entities.map(e => e.text || "");
-        const bb = (cad.inspect("back.dwg").inspect || cad.inspect("back.dwg")).bbox;
-        cad.render("back.dwg", "back.png", { theme: "bw", max_px: 1000 });
-        return {
-          total: q.total,
-          layers: [...new Set(q.entities.map(e => e.layer))],
-          texts: txts,
-          bb,
-          import: { mode: imp.mode, use_source_identity: imp.use_source_identity, source_entities: imp.source_entities }
-        };
-        """
-        rc_rt, d_rt, err_rt = run_eval(runner, sub, rt_js)
-        back_dwg = sub / "back.dwg"
-        back_png = sub / "back.png"
-        if rc_rt != 0 or not back_dwg.is_file() or not back_png.is_file():
-            tally.record("fail", f"pdf_roundtrip::{it.rel_id}", stage="import_pdf", error=err_rt[:180])
-            continue
-
-        dr_errs = dwgread_fn(back_dwg)
-        dwg_healthy = dr_errs is None or dr_errs == 0
-        no_mojibake = all("\ufffd" not in str(t) for t in (d_rt.get("texts") or []))
-
-        bb0 = m_png0.get("bbox") or {}
-        bb1 = d_rt.get("bb") or {}
-        aspect_ok = True
-        if isinstance(bb0, dict) and isinstance(bb1, dict):
-            w0 = float(bb0.get("xmax", 0)) - float(bb0.get("xmin", 0))
-            h0 = float(bb0.get("ymax", 0)) - float(bb0.get("ymin", 0))
-            w1 = float(bb1.get("xmax", 0)) - float(bb1.get("xmin", 0))
-            h1 = float(bb1.get("ymax", 0)) - float(bb1.get("ymin", 0))
-            if h0 > 1e-3 and h1 > 1e-3:
-                aspect_ok = abs((w0 / h0) - (w1 / h1)) / max(w0 / h0, 1e-3) <= 0.08
-
-        sim = line_art_similarity(back_png, orig_png, tol_px=4.0, crop_to_ink=True)
-        auto_sim = line_art_similarity(back_png, orig_png, tol_px=2.5, crop_to_ink=False)
-        visual_conserved = sim["grid_8x8_jaccard"] >= 0.72 and sim["f1_tol"] >= 0.70 and auto_sim["f1_tol"] >= 0.55
-
-        if not dwg_healthy or not no_mojibake:
-            tally.record("fail", f"pdf_roundtrip::{it.rel_id}", dwgread_errs=dr_errs, no_mojibake=no_mojibake)
-        elif aspect_ok and visual_conserved and len(d_rt.get("layers") or []) >= 1:
-            tally.record(
-                "strict_pass",
-                f"pdf_roundtrip::{it.rel_id}",
-                layers_kept=len(d_rt.get("layers") or []),
-                grid_jaccard=sim["grid_8x8_jaccard"],
-                crop_f1=sim["f1_tol"],
-                auto_fit_f1=auto_sim["f1_tol"],
-            )
-        else:
-            tally.record(
-                "diff",
-                f"pdf_roundtrip::{it.rel_id}",
-                aspect_ok=aspect_ok,
-                grid_jaccard=sim["grid_8x8_jaccard"],
-                crop_f1=sim["f1_tol"],
-                auto_fit_f1=auto_sim["f1_tol"],
-            )
-
-        # Native object (`INSERT` & `DIMENSION`) counts after the roundtrip import above. It passes no
-        # `mode`, so it gets the default (`recover` + `useSourceIdentity`); the row records the mode
-        # the import reported instead of assuming one (#1367).
-        orig_types = ins0.get("entity_types") or {}
-        if int(orig_types.get("INSERT") or 0) > 0 or int(orig_types.get("DIMENSION") or 0) > 0:
-            _, ins_b_raw, _ = runner(["inspect", str(back_dwg), "--json"])
-            back_types = ((ins_b_raw.get("inspect") or ins_b_raw).get("entity_types")) or {}
-            status, detail = native_blocks_dims_row(d_rt.get("import"), orig_types, back_types)
-            tally.record(status, f"pdf_native_blocks_dims::{it.rel_id}", **detail)
+    for idx in range(total):
+        recs, srow = results_by_idx[idx]
+        for r in recs:
+            tally.record(r["status"], r["id"], **{k: v for k, v in r.items() if k not in ("id", "status")})
+        if srow is not None:
+            structure_rows.append(srow)
     return structure_rows
 
 
@@ -856,6 +903,7 @@ def run_pdf_dwg_suite(
     dwgread_fn: Any,
     corpus_sample: list[CorpusItem],
     work_dir: Path,
+    jobs: int = 1,
 ) -> dict[str, Any]:
     work_dir.mkdir(parents=True, exist_ok=True)
     tally = Tally()
@@ -863,7 +911,9 @@ def run_pdf_dwg_suite(
     exams_res = run_all_pdf_exams(bin_path, work_dir / "pr1_to_8_exams")
     for ex in exams_res["exams"]:
         tally.record("strict_pass" if ex["ok"] else "fail", ex["id"], **{k: v for k, v in ex.items() if k not in {"id", "ok"}})
-    structure_rows = _eval_corpus_pdf_roundtrip_fidelity(runner, corpus_sample, dwgread_fn, work_dir / "corpus_rt", tally)
+    structure_rows = _eval_corpus_pdf_roundtrip_fidelity(
+        runner, corpus_sample, dwgread_fn, work_dir / "corpus_rt", tally, jobs=jobs
+    )
     pdf52 = _eval_52check_pdf_pages_rulers_and_template(runner, repo_root, shutil.which("dwgread"), work_dir, tally)
     bc_quad = _eval_bricscad_real_apartment_four_quadrants(runner, bricscad_runner, repo_root, dwgread_fn, work_dir, tally)
     return {
