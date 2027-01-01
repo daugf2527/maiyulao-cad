@@ -340,7 +340,8 @@ pub fn parse_xy_str(pt_str: &str) -> Result<(f64, f64), CadError> {
 // Inspect: strongly-typed request & single-source layout/directory/dst helpers
 // ---------------------------------------------------------------------------
 
-/// JPEG size target of an `inspect --preview` overview when `max_kb` is not given.
+/// JPEG size target of an `inspect --preview` overview when `max_kb` is not given. The Python
+/// `render_file` / `frames_file` bindings default to the same 98 KB target.
 pub const DEFAULT_INSPECT_PREVIEW_MAX_KB: usize = 98;
 
 #[derive(Debug, Clone, Copy)]
@@ -2834,9 +2835,17 @@ impl<'a> QueryFlagSpec<'a> {
                 "`instances` cannot be combined with `text`; omit `instances` to filter entities by both `block` and `text`",
             ));
         }
-        if self.has_instances && self.include_points {
+        // `include_points` only feeds expanded entity rows. Counts never read points, and an
+        // INSERT instance row (`instances`, or `type: INSERT`, which `instance_mode` turns into
+        // instance mode) already carries its insertion point.
+        if self.include_points && aggregate {
             return Err(CadError::invalid_args(
-                "`instances` cannot be combined with `include_points`; query entities for point data",
+                "`include_points` cannot be combined with `count_only` or `group_by`; counts carry no point data, so omit `include_points`",
+            ));
+        }
+        if self.include_points && self.has_instances {
+            return Err(CadError::invalid_args(
+                "`include_points` does not apply to INSERT instance rows (`instances` or `type: INSERT`); each row already carries its insertion point as `x`/`y`, so omit `include_points`",
             ));
         }
         if self.include_blocks && (!self.has_instances || aggregate) {
@@ -4206,6 +4215,21 @@ mod tests {
             ..Default::default()
         };
         assert!(blocks_without_inst.validate().is_err());
+
+        let points = QueryFlagSpec {
+            include_points: true,
+            ..Default::default()
+        };
+        assert!(points.validate().is_ok());
+        for (conflict, want) in [
+            (QueryFlagSpec { count_only: true, ..points }, "counts carry no point data"),
+            (QueryFlagSpec { group_by: Some("layer"), ..points }, "counts carry no point data"),
+            (QueryFlagSpec { group_by: Some("block_name"), has_instances: true, ..points }, "counts carry no point data"),
+            (QueryFlagSpec { has_instances: true, ..points }, "already carries its insertion point"),
+        ] {
+            let err = conflict.validate().unwrap_err().to_string();
+            assert!(err.contains(want), "{conflict:?}: {err}");
+        }
 
         let properties = QueryFlagSpec {
             include_properties: true,

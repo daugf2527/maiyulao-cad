@@ -73,13 +73,15 @@ pub(super) fn call_render_in_process(
         .to_ascii_lowercase();
     // Same rule as the `render` command: only a JPEG output reads `max_kb`, and a `source`
     // highlight is always a PNG. Checked before any branch returns.
+    // A script passes no `format`, so the raster branch writes PNG exactly when
+    // `raster_out_is_png` says so; reuse it instead of a second extension check.
     let non_jpeg_output = if get("source").is_some() {
         Some("source")
     } else {
         match ext.as_str() {
             "pdf" => Some(".pdf output"),
             "svg" => Some(".svg output"),
-            "png" => Some(".png output"),
+            _ if crate::command_dispatch::raster_out_is_png(out_path, None) => Some(".png output"),
             _ => None,
         }
     };

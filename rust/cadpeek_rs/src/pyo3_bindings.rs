@@ -236,9 +236,6 @@ fn clear_cache(py: Python<'_>) -> PyResult<()> {
     Ok(())
 }
 
-/// JPEG size target of `render_file` / `frames_file` when the caller passes no `max_kb`.
-const PY_DEFAULT_MAX_KB: usize = 98;
-
 #[pyfunction]
 #[pyo3(signature = (path, out_path, layout="auto", auto_rotate=true, theme="color", bbox=None, max_px=980, max_kb=None, font_path=None, ctb_path=None, coord_grid=false))]
 fn render_file(
@@ -261,7 +258,7 @@ fn render_file(
         command_dispatch::raster_out_is_png(&out_path, None).then_some(".png output"),
     )
     .map_err(map_cad_err)?;
-    let max_kb = max_kb.unwrap_or(PY_DEFAULT_MAX_KB);
+    let max_kb = max_kb.unwrap_or(command_dispatch::DEFAULT_INSPECT_PREVIEW_MAX_KB);
     let layout_owned = layout.to_string();
     let theme_owned = theme.to_string();
     let out = compute(py, "render", || {
@@ -371,7 +368,7 @@ fn frames_file(
         export_dir.is_none().then_some("frames_file without export_dir"),
     )
     .map_err(map_cad_err)?;
-    let max_kb = max_kb.unwrap_or(PY_DEFAULT_MAX_KB);
+    let max_kb = max_kb.unwrap_or(command_dispatch::DEFAULT_INSPECT_PREVIEW_MAX_KB);
     let layout_owned = layout.to_string();
     let theme_owned = theme.to_string();
     let out = compute(py, "frames", || {

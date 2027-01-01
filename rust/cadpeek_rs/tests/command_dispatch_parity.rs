@@ -572,6 +572,9 @@ fn refuses_unused_route_options() {
         vec!["query", file, "--instances", "--include-points", "--json"],
         vec!["query", file, "--type", "INSERT", "--include-points", "--json"],
         vec!["query", file, "--group-by", " Block_Name ", "--include-points", "--json"],
+        // Counts never read points, so `--include-points` would be dropped silently.
+        vec!["query", file, "--count-only", "--include-points", "--json"],
+        vec!["query", file, "--group-by", "layer", "--include-points", "--json"],
     ] {
         let (code, body) = run_cli_json(&args);
         assert_eq!(code, 2, "{args:?}: {body}");
