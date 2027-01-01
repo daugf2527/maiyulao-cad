@@ -350,6 +350,12 @@ function collectFromAst(root: AstNode, hits: { pos: number; name: string }[], em
       if (isAstNode(node.body)) visit(node.body, fnScope)
       return
     }
+    if (node.type === 'ClassExpression' && isAstNode(node.id)) {
+      const bindings = new Set<string>()
+      collectPatternNames(node.id, bindings)
+      visitChildren(node, extendScope(shadowed, bindings))
+      return
+    }
     if (node.type === 'ForOfStatement' || node.type === 'ForInStatement') {
       const bindings = new Set<string>()
       if (isAstNode(node.left)) collectDeclBindings(node.left, bindings)
@@ -490,6 +496,7 @@ test('a removed name is caught across supported call, member, and destructuring 
     'function f() { const g = () => { var cad = mk() }; cad.note() }',
     'namespace N { var cad = mk() } cad.note()',
     'class A { static { var cad = mk() } } cad.note()',
+    'const C = class cad { note() {} }; cad.note()',
   ]
   for (const script of written) assert.deepEqual(uses(script, script.includes('<cad.') ? 'x.tsx' : 'x.ts'), ['note'], script)
   assert.deepEqual(uses('const { open, note: n, ...rest } = cad'), ['open', 'note'])
@@ -549,6 +556,8 @@ test('comments, prose, paths, shadowed bindings, JSX text, and unrelated binding
     'namespace N { export const cad = mk(); cad.note() }',
     'namespace N { var cad = mk(); cad.note() }',
     'class A { static { var cad = mk(); cad.note() } }',
+    'const C = class cad { note() { cad.note() } }',
+    'const C = class cad extends cad.note() {}',
     'let x: typeof cad.note',
     'export const X = () => <div>cad.note()</div>',
     'export const X = () => <div title="cad.note()" />',
