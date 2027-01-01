@@ -35,7 +35,7 @@ const KNOWN_ENTITY_TYPES: &[&str] = &[
     "design_note", "stitched_token", "ole2meta", "ole2table", "placeholder", "proxy", "segments",
     "table", "linetype",
     // aliases understood by the type filter
-    "any_text", "dim", "mleader", "native_table",
+    "any_text", "dim", "mleader", "native_table", "acad_table_cell_direct",
 ];
 
 /// Requested `--type` values that are neither known entity types nor present in `observed`
@@ -363,28 +363,21 @@ fn is_anonymous_block_ref(pat_lower: &str) -> bool {
         && b[2..].iter().all(u8::is_ascii_digit)
 }
 
-/// Byte length of the UTF-8 sequence starting with lead byte `b`.
-fn utf8_seq_len(b: u8) -> usize {
-    match b {
-        0xF0..=0xFF => 4,
-        0xE0..=0xEF => 3,
-        0xC0..=0xDF => 2,
-        _ => 1,
-    }
-}
-
 /// Match `text` against a glob `pattern` where `*` matches any sequence of characters and `?`
-/// matches any single character (a whole UTF-8 sequence). `pattern` must already be
+/// matches any single character (a whole Unicode scalar). `pattern` must already be
 /// ASCII-lower-cased; `text` is compared ASCII case-insensitively without allocating, the same
 /// folding as the raw INSERT listings ([`crate::text_decode::block_name_filter_matches`]).
 fn wildcard_matches(pattern: &str, text: &str) -> bool {
     let (p, t) = (pattern.as_bytes(), text.as_bytes());
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
+    let next_char_len = |idx: usize| {
+        text.get(idx..).and_then(|s| s.chars().next()).map_or(1, char::len_utf8)
+    };
     while ti < t.len() {
         if pi < p.len() && p[pi] == b'?' {
             pi += 1;
-            ti += utf8_seq_len(t[ti]);
+            ti += next_char_len(ti);
         } else if pi < p.len() && p[pi] == b'*' {
             star = Some((pi, ti));
             pi += 1;
@@ -392,12 +385,9 @@ fn wildcard_matches(pattern: &str, text: &str) -> bool {
             pi += 1;
             ti += 1;
         } else if let Some((sp, st)) = star {
-            // `st <= ti < t.len()`: `st` is only ever set from the current `ti` (at `*`) or to the
-            // new `ti` right here, and the loop guard holds `ti < t.len()`. Every step advances by
-            // a whole UTF-8 sequence from a char boundary (both inputs are valid `&str`, so a
-            // literal run that starts on a boundary only completes on one), hence `st` stays on a
-            // boundary and `next <= t.len()`.
-            let next = st + utf8_seq_len(t[st]);
+            // `text` is valid UTF-8 and every advance steps a whole `char` from a char boundary
+            // via `char::len_utf8()`, so `next` stays on a boundary and `next <= t.len()`.
+            let next = st + next_char_len(st);
             pi = sp + 1;
             ti = next;
             star = Some((sp, next));
@@ -517,6 +507,12 @@ impl<'a> BlockFilter<'a> {
     }
 }
 
+/// Whether a row's etype is an `ACAD_TABLE_CELL`, normalized the same way the
+/// `--type` filter normalizes etypes (trimmed, ASCII case-insensitive).
+fn is_table_cell_etype(etype: &str) -> bool {
+    etype.trim().eq_ignore_ascii_case("ACAD_TABLE_CELL")
+}
+
 pub fn entity_page<'a, Row>(
     scene: &'a NormalizedScene,
     filter: &SceneQueryFilter<'_>,
@@ -535,7 +531,8 @@ pub fn entity_page<'a, Row>(
     } = *filter;
     let PageCursor { offset, limit } = cursor;
     let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let etype_set: HashSet<String> = etypes.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let etype_set: HashSet<String> = etypes.iter().map(|s| s.trim().to_ascii_lowercase()).collect();
+    let direct_cells = etype_set.contains("acad_table_cell_direct");
     let blk_filter = block_name.map(|s| BlockFilter::new(scene, s));
     let compiled_re = match text_filter {
         Some((pat, true)) => {
@@ -576,11 +573,18 @@ pub fn entity_page<'a, Row>(
         } else {
             ent.etype.as_str()
         };
-        if !crate::entity_matches_type_filter_with_text(
-            type_filter_name,
-            ent.text.as_deref(),
-            &etype_set,
-        ) {
+        // For mixed type lists a direct cell matches in addition to the
+        // ordinary filters. Exclude projections before counting and paging.
+        let direct_cell = direct_cells
+            && is_table_cell_etype(&ent.etype)
+            && source::viewport(scene, idx).is_none();
+        if !direct_cell
+            && !crate::entity_matches_type_filter_with_text(
+                type_filter_name,
+                ent.text.as_deref(),
+                &etype_set,
+            )
+        {
             return;
         }
         if let Some(ref blk) = blk_filter {
@@ -1156,7 +1160,7 @@ pub fn list_block_instances_rs(
 
 #[cfg(test)]
 mod type_filter_tests {
-    use super::{closest_entity_type, edit_distance, unknown_entity_types};
+    use super::{closest_entity_type, edit_distance, is_table_cell_etype, unknown_entity_types};
     use std::collections::HashSet;
 
     fn types(v: &[&str]) -> Vec<String> {
@@ -1179,6 +1183,25 @@ mod type_filter_tests {
         assert_eq!(closest_entity_type("LWPOLYLIN"), Some("lwpolyline"));
         assert_eq!(closest_entity_type("NOPE_TYPE"), None);
         assert_eq!(edit_distance("kitten", "sitting"), 3);
+    }
+
+    #[test]
+    fn direct_table_cell_etype_match_is_case_insensitive() {
+        let hits = ["ACAD_TABLE_CELL", "acad_table_cell", "Acad_Table_Cell", " ACAD_TABLE_CELL "];
+        for etype in hits {
+            assert!(is_table_cell_etype(etype), "{etype:?}");
+        }
+        let other = [
+            "",
+            "ACAD_TABLE",
+            "ACAD_TABLE_FIELD",
+            "ACAD_TABLE_CELL_DIRECT",
+            "ACAD_TABLE_CELLS",
+            "TEXT",
+        ];
+        for etype in other {
+            assert!(!is_table_cell_etype(etype), "{etype:?}");
+        }
     }
 }
 

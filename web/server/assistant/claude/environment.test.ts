@@ -9,8 +9,10 @@ const folder = mkdtempSync(path.join(tmpdir(), 'claude-settings-'))
 after(() => rmSync(folder, { recursive: true }))
 
 const SWITCHES = {
-  CLAUDE_CODE_DISABLE_ATTACHMENTS: '1', CLAUDE_CODE_DISABLE_ENVIRONMENT_INFO: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
+  CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING: '1', CLAUDE_CODE_DISABLE_ATTACHMENTS: '1', CLAUDE_CODE_DISABLE_ENVIRONMENT_INFO: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
 }
+/** Another service may not know how to send a tool's input piece by piece. */
+const { CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING: _, ...ELSEWHERE } = SWITCHES
 const clean = (source: Record<string, string>, settings = {}, platform: NodeJS.Platform = 'darwin') => cleanEnvironment(source, settings, platform)
 const elsewhere = { ANTHROPIC_BASE_URL: 'https://ai.example.com/v1', ANTHROPIC_AUTH_TOKEN: 'token' }
 
@@ -22,8 +24,8 @@ test('a running Claude Code and a stray key do not come along', () => {
 })
 
 test('another service gets its own token, and never the sign-in of the person', () => {
-  assert.deepEqual(clean({}, elsewhere), { ...elsewhere, ...SWITCHES })
-  assert.deepEqual(clean(elsewhere), { ...elsewhere, ...SWITCHES })
+  assert.deepEqual(clean({}, elsewhere), { ...elsewhere, ...ELSEWHERE })
+  assert.deepEqual(clean(elsewhere), { ...elsewhere, ...ELSEWHERE })
   assert.deepEqual(clean({ ANTHROPIC_BASE_URL: elsewhere.ANTHROPIC_BASE_URL }), SWITCHES)
   // The token in the shell belongs to the address in the shell.
   assert.deepEqual(clean(elsewhere, { ANTHROPIC_BASE_URL: 'https://other.example.com' }), SWITCHES)

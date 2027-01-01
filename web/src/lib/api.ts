@@ -1,4 +1,4 @@
-import type { AiSettings, AiStatus, ChatEvent, Question, Reply, SettingsChange, SignIn } from '../../shared/chat.ts'
+import type { AiSettings, AiStatus, ChatEvent, DraftResult, Question, Reply, SettingsChange, SignIn } from '../../shared/chat.ts'
 import type { Box, Drawing, EditRequest, EditResult, ExportKind, LayerInfo, NoteText, Properties, SnapGeometry } from '../../shared/types.ts'
 import type { NewUnits } from '../../shared/blankSheet.ts'
 import type { Messages } from '../i18n/en.ts'
@@ -361,6 +361,9 @@ export const api = {
   },
   /** Answers something that the AI asked the person. */
   reply: (chat: string, request: string, reply: Reply) => call(`/chats/${chat}/requests/${request}`, asJson(reply)),
+  /** Puts what the AI drew into the drawing, up to the step `last`. The answer is the new version. */
+  keepDraft: async (chat: string, draft: string, what: { doc: string; last: number }) => (await call(`/chats/${chat}/drafts/${draft}`, asJson(what))).json() as Promise<DraftResult>,
+  dropDraft: (chat: string, draft: string) => void call(`/chats/${chat}/drafts/${draft}`, { method: 'DELETE' }).catch(() => {}),
   /** Nobody looks at the chat now, so the helper can stop its programs. */
   restChat: (chat: string) => void call(`/chats/${chat}/rest`, { method: 'POST' }).catch(() => {}),
   /** The page may be closing, so the browser has to finish this on its own. */

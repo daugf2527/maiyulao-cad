@@ -68,6 +68,9 @@ use crate::{
 
 pub mod query;
 pub mod measure;
+mod measure_bom;
+pub(crate) use measure_bom::PlacementScope;
+pub(crate) mod unit_prior;
 
 /// CLI streams borrowed rows directly. MCP needs an owned JSON result for its transport.
 pub trait JsonOutput: Sized {
@@ -259,12 +262,7 @@ pub fn resolve_bbox_or_norm_coords(
     }
     if let Some((u0, v0, u1, v1)) = norm {
         error_classify::validate_norm4_typed(u0, v0, u1, v1)?;
-        if full_norm_unbounded
-            && u0.min(u1) <= 0.0
-            && v0.min(v1) <= 0.0
-            && u0.max(u1) >= 1.0
-            && v0.max(v1) >= 1.0
-        {
+        if full_norm_unbounded && norm_covers_whole_sheet((u0, v0, u1, v1)) {
             return Ok(None);
         }
         let cached = load_cad_doc_cached(file)?;
@@ -276,6 +274,12 @@ pub fn resolve_bbox_or_norm_coords(
         )));
     }
     Ok(None)
+}
+
+/// Whether a validated `norm` `(u0, v0, u1, v1)` spans the whole sheet on both axes, in either
+/// corner order, so it selects every entity and needs no projection onto any layout.
+pub fn norm_covers_whole_sheet((u0, v0, u1, v1): (f64, f64, f64, f64)) -> bool {
+    u0.min(u1) <= 0.0 && v0.min(v1) <= 0.0 && u0.max(u1) >= 1.0 && v0.max(v1) >= 1.0
 }
 
 /// Resolve `"auto"` layout for measure/audit `--norm` projection using the cached drawing's measure
@@ -925,43 +929,53 @@ pub struct MeasureFinalizeOpts<'a> {
     pub file: &'a str,
     pub active_layout: Option<&'a str>,
     pub unit_name: Option<&'a str>,
+    /// Metres per CAD unit this measure calibrated from *drawing evidence*; a `$INSUNITS = 0`
+    /// drawing with one is not asked for its base unit. Never a `--unit`/`--scale` override.
+    pub calibrated_m_per_unit: Option<f64>,
     pub region_bbox: Option<[f64; 4]>,
     pub skip_block_enrichments: bool,
-    /// Host INSERT placements the response counted (see
-    /// [`crate::measure_search::measure_insert_handles`]); `dynamic_bom_variants` is grouped
-    /// over exactly these.
-    pub insert_handles: Option<&'a [u64]>,
     pub unit_from_context: bool,
     pub source_file: Option<&'a Path>,
     pub pack: &'a RulePack,
     pub save_context: bool,
 }
 
-/// Mark a typed [`StatsOutput`] with `units_source = "context_verified"` (and confidence)
-/// before serialization when physical units came from `ProjectContext`.
-pub fn apply_measure_context_verified_to_stats(res: &mut StatsOutput, unit_from_context: bool) {
-    if !unit_from_context {
+/// Only a unit actually used for the measurement can verify an area. Keep an
+/// unavailable area unavailable even when there is also a project-unit conflict.
+fn apply_unit_provenance(
+    from_context: bool,
+    reasons: &[String],
+    area: Option<f64>,
+    source: &mut String,
+    confidence: &mut String,
+) {
+    if !from_context {
         return;
     }
-    res.units_source = "context_verified".to_string();
-    if res.total_net_area_m2.is_some() {
-        res.area_m2_confidence = cad_plugin_api::CONFIDENCE_CONTEXT_VERIFIED.to_string();
+    let conflict = reasons.iter().any(|r| r == crate::scene_ir::UNIT_CONTEXT_CONFLICT);
+    if !conflict {
+        *source = "context_verified".into();
+    }
+    if area.is_some() {
+        *confidence = if conflict { "conflicted" } else { cad_plugin_api::CONFIDENCE_CONTEXT_VERIFIED }.into();
     }
 }
 
-/// Mark a typed [`ClosedLoopsResult`] with `units_source = "context_verified"` (and confidence)
-/// before serialization when physical units came from `ProjectContext`.
+pub fn apply_measure_context_verified_to_stats(res: &mut StatsOutput, unit_from_context: bool) {
+    apply_unit_provenance(
+        unit_from_context, &res.degraded_reasons, res.total_net_area_m2,
+        &mut res.units_source, &mut res.area_m2_confidence,
+    );
+}
+
 pub fn apply_measure_context_verified_to_loops(
     res: &mut ClosedLoopsResult,
     unit_from_context: bool,
 ) {
-    if !unit_from_context {
-        return;
-    }
-    res.units_source = "context_verified".to_string();
-    if res.total_net_area_m2.is_some() {
-        res.area_m2_confidence = cad_plugin_api::CONFIDENCE_CONTEXT_VERIFIED.to_string();
-    }
+    apply_unit_provenance(
+        unit_from_context, &res.degraded_reasons, res.total_net_area_m2,
+        &mut res.units_source, &mut res.area_m2_confidence,
+    );
 }
 
 /// Build strongly-typed [`MeasureNativeEnrichments`] and [`ContextEnvelope`] for `measure`
@@ -969,17 +983,30 @@ pub fn apply_measure_context_verified_to_loops(
 pub fn finalize_measure_enrichments(
     opts: &MeasureFinalizeOpts<'_>,
 ) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
+    finalize_scoped_measure(opts, None)
+}
+
+/// [`finalize_measure_enrichments`] for a response that counted block placements: the block
+/// enrichments describe exactly the placements `selection` names (see [`PlacementScope`]).
+/// Without a selection no placements were counted, so no `dynamic_bom_variants` are reported.
+fn finalize_scoped_measure(
+    opts: &MeasureFinalizeOpts<'_>,
+    selection: Option<&PlacementScope<'_>>,
+) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
     let cached = load_cad_doc_cached(opts.file)?;
-    let native = native_enablers_bridge::build_measure_native_enrichments(
-        &cached.doc,
-        opts.region_bbox,
-        opts.skip_block_enrichments,
-        opts.insert_handles,
-    );
+    let native = match selection {
+        Some(scope) if !opts.skip_block_enrichments => scope.native(opts.file, &cached.doc)?,
+        _ => native_enablers_bridge::build_measure_native_enrichments(
+            &cached.doc,
+            opts.region_bbox,
+            opts.skip_block_enrichments,
+        ),
+    };
     let signals = SceneSummarySignals::from_measure_units(
         Some(Path::new(opts.file)),
         opts.active_layout,
         opts.unit_name,
+        opts.calibrated_m_per_unit,
     );
     let envelope = elicitation_eval::finalize_context_and_envelope(
         Some(VerbKind::Measure),
@@ -1495,44 +1522,49 @@ fn pyo3_stats_in_request(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), Ca
     }
     let (eff_unit, eff_scale, unit_from_context) =
         rule_pack_ctx::resolve_measure_priors(opts.unit, opts.scale, &pack);
+    let decision = unit_prior::UnitScope {
+        file: opts.path,
+        layout: opts.layout,
+        auto_rotate: opts.auto_rotate,
+        bounds: opts.region_bbox.map(Into::into),
+        include_occluded: opts.include_occluded,
+    }.decide(eff_unit, unit_from_context, unit_prior::ScalePrior::new(opts.scale, eff_scale), false)?;
     let mut res = stats_impl_with_all_opts(
         opts.path,
         opts.layout,
         opts.auto_rotate,
         opts.layer_filter,
         opts.region_bbox,
-        eff_unit,
-        eff_scale,
+        decision.unit,
+        decision.scale,
         opts.include_nonplot_layers,
         opts.gap_tol,
         opts.include_occluded,
     )?;
+    decision.report(&mut res.degraded, &mut res.degraded_reasons);
     apply_measure_context_verified_to_stats(&mut res, unit_from_context);
     let vis = res.total_visible_entities;
-    let layers = crate::scene_ir::split_layer_filter_csv(opts.layer_filter);
-    let inserts = crate::measure_search::measure_insert_handles(
-        opts.path,
-        &crate::measure_search::MeasureInsertScope {
-            layout: &res.active_layout,
-            auto_rotate: opts.auto_rotate,
-            layers: &layers,
-            bbox: opts.region_bbox,
-            instances: false,
-            block: None,
-        },
-    )?;
-    let (native, envelope) = finalize_measure_enrichments(&MeasureFinalizeOpts {
+    let finalize = MeasureFinalizeOpts {
         file: opts.path,
         active_layout: Some(&res.active_layout),
         unit_name: Some(&res.units.name),
+        calibrated_m_per_unit: res.calibrated_m_per_unit(),
         region_bbox: opts.region_bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
         skip_block_enrichments: false,
-        insert_handles: Some(&inserts),
-        unit_from_context,
+        unit_from_context: decision.from_context,
         source_file: source_file.as_deref(),
         pack: &pack,
         save_context: false,
-    })?;
+    };
+    let layers = crate::scene_ir::split_layer_filter_csv(opts.layer_filter);
+    let scope = measure_bom::PlacementScope {
+        layouts: &[(&res.active_layout, finalize.region_bbox)],
+        auto_rotate: opts.auto_rotate,
+        layers: &layers,
+        instances: false,
+        block: None,
+    };
+    let (native, envelope) = finalize_scoped_measure(&finalize, Some(&scope))?;
     let doc_id = crate::request_doc_id_or_derive(opts.path);
     let out = pyo3_agent_json(doc_id.as_deref(), &res, Chain2 { a: &native, b: &envelope })?;
     Ok((out, vis))
@@ -2927,6 +2959,7 @@ pub struct MeasureRoomsRequest<'a> {
     pub limit: usize,
     /// Unit given for this call; without one, the unit in the context of `pack` applies.
     pub unit: Option<&'a str>,
+    /// Scale given for this call; without one, the scale in the context of `pack` applies.
     pub scale: Option<f64>,
     pub pack: &'a RulePack,
 }
@@ -2961,6 +2994,7 @@ pub struct MeasureSymbolsRequest<'a> {
     pub limit: usize,
     /// Unit given for this call; without one, the unit in the context of `pack` applies.
     pub unit: Option<&'a str>,
+    /// Scale given for this call; without one, the scale in the context of `pack` applies.
     pub scale: Option<f64>,
     pub pack: &'a RulePack,
 }
@@ -2976,7 +3010,7 @@ fn execute_measure_symbols_at(
     req: &MeasureSymbolsRequest<'_>,
     offset: usize,
 ) -> Result<crate::response_envelope::MeasureSymbolsBody, CadError> {
-    let units = rule_pack_ctx::MeasureUnits::new(req.unit, req.scale)?;
+    let units = rule_pack_ctx::MeasureUnits::with_context(req.unit, req.scale, &req.pack.context)?;
     let cached = load_cad_doc_cached(req.file)?;
     let layer_states = crate::build_layer_states(&cached.doc);
     let (active_layout, _, _) =
@@ -3028,6 +3062,10 @@ fn execute_measure_symbols_at(
         total_field_instances: rep.total_field_instances,
         total_legend_excluded: rep.total_legend_excluded,
         symbols: rep.symbols,
+        calibrated_m_per_unit: crate::measure_search::drawing_calibrated_m_per_unit(
+            (!rep.unit_inferred).then_some(rep.unit_to_mm / 1000.0),
+            &rep.scale_source,
+        ),
         degraded,
         degraded_reasons,
         degraded_hints,
@@ -3074,8 +3112,17 @@ impl<'a> StatsRequest<'a> {
 }
 
 pub fn execute_stats(req: &StatsRequest<'_>) -> Result<StatsOutput, CadError> {
+    execute_stats_annotated(req, |_| {})
+}
+
+/// Like [`execute_stats`], but `annotate` runs before CSV/XLSX export so exported
+/// status and provenance match the returned result.
+pub fn execute_stats_annotated(
+    req: &StatsRequest<'_>,
+    annotate: impl FnOnce(&mut StatsOutput),
+) -> Result<StatsOutput, CadError> {
     req.validate()?;
-    let res = crate::measure_search::stats_impl_with_opts(
+    let mut res = crate::measure_search::stats_impl_with_opts(
         req.file,
         req.layout,
         &crate::measure_search::MeasureStatsOpts {
@@ -3090,6 +3137,7 @@ pub fn execute_stats(req: &StatsRequest<'_>) -> Result<StatsOutput, CadError> {
             skip_closed_loops: req.skip_closed_loops,
         },
     )?;
+    annotate(&mut res);
     if let Some(dir) = req.csv_dir {
         crate::batch_frames::write_stats_csv(Path::new(dir), &res)?;
     }
@@ -3317,21 +3365,13 @@ pub struct MultiLayoutMeasureAggregator {
     pub has_paper: bool,
     pub net_area_acc: Option<f64>,
     pub linear_length_acc: f64,
-}
-
-impl MeasureFinalizeOpts<'_> {
-    pub fn finish(
-        &self,
-        active_layout: Option<&str>,
-        unit_name: Option<&str>,
-        region_bbox: Option<[f64; 4]>,
-        skip_block_enrichments: bool,
-        insert_handles: Option<&[u64]>,
-    ) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
-        finalize_measure_enrichments(&MeasureFinalizeOpts {
-            active_layout, unit_name, region_bbox, skip_block_enrichments, insert_handles, ..*self
-        })
-    }
+    /// Some layout set the saved project unit aside for its own calibration.
+    pub context_conflict: bool,
+    /// Every measured layout converted with the saved project unit.
+    pub layouts_used_context: bool,
+    /// Metres per CAD unit each measured layout resolved from drawing evidence
+    /// ([`crate::measure_search::drawing_calibrated_m_per_unit`]); PaperSpace layouts report none.
+    pub calibrated_scales: Vec<f64>,
 }
 
 pub struct LayoutMeasureRequest<'a> {
@@ -3348,7 +3388,31 @@ pub struct LayoutMeasureRequest<'a> {
     pub gap_tol: Option<f64>,
     pub include_occluded: bool,
     pub unit_from_context: bool,
+    /// `scale` is the one saved in the drawing context, not one the caller gave.
+    pub scale_from_context: bool,
     pub skip_closed_loops: bool,
+}
+
+impl<'a> LayoutMeasureRequest<'a> {
+    fn decide_unit(
+        &self,
+        layout: &str,
+        bbox: Option<(f64, f64, f64, f64)>,
+        lengths_only: bool,
+    ) -> Result<unit_prior::UnitDecision<'a>, CadError> {
+        unit_prior::UnitScope {
+            file: self.file,
+            layout,
+            auto_rotate: self.auto_rotate,
+            bounds: bbox.map(Into::into),
+            include_occluded: self.include_occluded,
+        }.decide(
+            self.unit,
+            self.unit_from_context,
+            unit_prior::ScalePrior { value: self.scale, from_context: self.scale_from_context },
+            lengths_only,
+        )
+    }
 }
 
 #[derive(Serialize)]
@@ -3365,23 +3429,35 @@ impl MultiLayoutMeasureAggregator {
         layout: &str,
         bbox: Option<(f64, f64, f64, f64)>,
     ) -> Result<impl Serialize + use<>, CadError> {
+        let decision = req.decide_unit(layout, bbox, false)?;
+        // Every transport builds its summary from these, so a per-layout conflict
+        // can never be hidden behind a summary that claims the saved unit.
+        self.context_conflict |= decision.conflicts();
+        self.layouts_used_context &= decision.from_context;
         let result = if self.is_loops_mode {
             let mut res = extract_closed_loops_rs_with_all_opts(
                 req.file, layout, req.auto_rotate, req.layers,
                 bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
-                req.min_area, req.include_vertices, req.limit, req.unit, req.scale,
+                req.min_area, req.include_vertices, req.limit, decision.unit, decision.scale,
                 req.include_nonplot_layers, req.gap_tol, req.include_occluded,
             )?;
+            decision.report(&mut res.degraded, &mut res.degraded_reasons);
             apply_measure_context_verified_to_loops(&mut res, req.unit_from_context);
             self.push_space(res.paper.is_none(), res.total_net_area, None);
+            self.push_calibration(crate::measure_search::drawing_calibrated_m_per_unit(
+                res.meters_per_scaled_unit,
+                &res.scale_source,
+            ));
             LayoutMeasurement::Loops(res)
         } else {
             let mut res = stats_impl_with_all_opts(
-                req.file, layout, req.auto_rotate, req.layer_csv, bbox, req.unit, req.scale,
+                req.file, layout, req.auto_rotate, req.layer_csv, bbox, decision.unit, decision.scale,
                 req.include_nonplot_layers, req.gap_tol, req.include_occluded,
             )?;
+            decision.report(&mut res.degraded, &mut res.degraded_reasons);
             apply_measure_context_verified_to_stats(&mut res, req.unit_from_context);
             self.push_space(res.paper.is_none(), res.total_net_area, Some(res.total_linear_length));
+            self.push_calibration(res.calibrated_m_per_unit());
             LayoutMeasurement::Stats(res)
         };
         Ok(TypedAgentEnvelope::hints_only(result, crate::response_envelope::EmptyExtra))
@@ -3394,7 +3470,23 @@ impl MultiLayoutMeasureAggregator {
             has_paper: false,
             net_area_acc: Some(0.0),
             linear_length_acc: 0.0,
+            context_conflict: false,
+            layouts_used_context: true,
+            calibrated_scales: Vec::new(),
         }
+    }
+
+    fn push_calibration(&mut self, m_per_unit: Option<f64>) {
+        self.calibrated_scales.extend(m_per_unit);
+    }
+
+    /// The one scale every calibrated layout agrees on, for the drawing-wide `base_unit`
+    /// question of `--layout all`. Layouts that disagree leave the base unit open (None), as
+    /// does a set with no calibrated layout at all.
+    pub fn calibrated_m_per_unit(&self) -> Option<f64> {
+        let (&first, rest) = self.calibrated_scales.split_first()?;
+        let key = crate::round_sig12(first);
+        rest.iter().all(|&m| crate::round_sig12(m) == key).then_some(first)
     }
 
     /// Compatibility entry point for callers with canonical space labels only.
@@ -3454,6 +3546,11 @@ impl MultiLayoutMeasureAggregator {
         let (total_net_area, total_net_area_unavailable_reason) = self.resolved_net_area();
         let (total_linear_length, total_linear_length_unavailable_reason) =
             self.resolved_linear_length();
+        let degraded_reasons: Vec<Value> = self
+            .context_conflict
+            .then(|| Value::from(crate::scene_ir::UNIT_CONTEXT_CONFLICT))
+            .into_iter()
+            .collect();
         MultiLayoutMeasureBody {
             multi_layout: true,
             active_layout: "all",
@@ -3463,6 +3560,8 @@ impl MultiLayoutMeasureAggregator {
             layouts_data,
             total_net_area_unavailable_reason,
             total_linear_length_unavailable_reason,
+            degraded_hints: crate::agent_hints::degraded_hints(&degraded_reasons),
+            degraded_reasons,
             units_source: None,
             native: None,
         }
@@ -3478,6 +3577,36 @@ impl MultiLayoutMeasureAggregator {
 mod tests {
     use super::*;
     use crate::error_classify::CadErrorCode;
+
+    #[test]
+    fn layout_all_feeds_base_unit_only_the_scale_every_calibrated_layout_agrees_on() {
+        let calibrated = |scales: &[Option<f64>]| {
+            let mut agg = MultiLayoutMeasureAggregator::new(false);
+            for &m in scales {
+                agg.push_calibration(m);
+            }
+            agg.calibrated_m_per_unit()
+        };
+        assert_eq!(calibrated(&[]), None);
+        // PaperSpace layouts resolve no scale and do not veto the ModelSpace calibration.
+        assert_eq!(calibrated(&[Some(0.01), None, None]), Some(0.01));
+        assert_eq!(calibrated(&[None, Some(0.01), Some(0.01)]), Some(0.01));
+        // Same scale up to 12 significant digits still agrees; a real difference leaves it open.
+        assert_eq!(calibrated(&[Some(0.01), Some(0.010_000_000_000_001)]), Some(0.01));
+        assert_eq!(calibrated(&[Some(0.01), Some(0.001)]), None);
+        assert_eq!(calibrated(&[None, None]), None);
+    }
+
+    #[test]
+    fn only_drawing_evidence_calibrates_the_base_unit() {
+        use crate::measure_search::drawing_calibrated_m_per_unit as cal;
+        assert_eq!(cal(Some(0.01), "dimlfac×area_label_corroborated"), Some(0.01));
+        assert_eq!(cal(Some(0.001), "insunits"), Some(0.001));
+        assert_eq!(cal(Some(0.001), "explicit_override"), None);
+        for bad in [None, Some(0.0), Some(-0.0), Some(-1e-12), Some(f64::NAN), Some(f64::INFINITY)] {
+            assert_eq!(cal(bad, "dimlfac×area_label_corroborated"), None, "{bad:?}");
+        }
+    }
 
     fn sample_inspect_req<'a>() -> InspectRequest<'a> {
         InspectRequest {
@@ -4338,5 +4467,31 @@ mod tests {
         let mut raster_req = sample_render_req();
         raster_req.out = regular_file.to_str().unwrap();
         assert_eq!(raster_req.validate_and_route().unwrap(), RenderRoute::Raster);
+    }
+
+    #[test]
+    fn multi_layout_summary_carries_unit_context_conflict_with_adjacent_hint() {
+        let clean = serde_json::to_value(
+            MultiLayoutMeasureAggregator::new(false).into_body::<Value>(vec![]),
+        )
+        .unwrap();
+        assert!(clean.get("degraded_reasons").is_none(), "{clean}");
+        assert!(clean.get("degraded_hints").is_none(), "{clean}");
+
+        let mut agg = MultiLayoutMeasureAggregator::new(false);
+        agg.push_layout("Model", Some(1.0), Some(2.0));
+        agg.context_conflict = true;
+        let val = serde_json::to_value(agg.into_body::<Value>(vec![])).unwrap();
+        assert_eq!(
+            val["degraded_reasons"],
+            json!([crate::scene_ir::UNIT_CONTEXT_CONFLICT]),
+            "{val}"
+        );
+        let hints = val["degraded_hints"].as_array().expect("hints mirror reasons");
+        assert_eq!(hints.len(), 1, "{val}");
+        assert_eq!(hints[0]["reason_code"], crate::scene_ir::UNIT_CONTEXT_CONFLICT, "{val}");
+        let keys: Vec<&str> = val.as_object().unwrap().keys().map(String::as_str).collect();
+        let at = |k: &str| keys.iter().position(|x| *x == k).unwrap();
+        assert_eq!(at("degraded_hints"), at("degraded_reasons") + 1, "{keys:?}");
     }
 }

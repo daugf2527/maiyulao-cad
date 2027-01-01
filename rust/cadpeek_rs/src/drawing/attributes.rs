@@ -59,7 +59,7 @@ pub(super) fn attach(
     if block.is_anonymous()
         || block.is_model_space()
         || crate::fidelity_ext::is_xref_block(block)
-        || doc.is_dynamic_block(block.handle)
+        || super::is_dynamic_block_record(doc, block.handle)
     {
         return Err("expected static local definition".into());
     }
