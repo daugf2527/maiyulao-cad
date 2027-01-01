@@ -10,6 +10,9 @@ door_openings[].source: string
 door_openings[].xy: array
 door_openings[].xy[]: number
 door_openings[]: object
+door_openings_returned: number
+door_openings_total: number
+door_openings_truncated: bool
 elicitation.blocking: bool
 elicitation.omitted_lower_priority_count: number
 elicitation.protocol: string
