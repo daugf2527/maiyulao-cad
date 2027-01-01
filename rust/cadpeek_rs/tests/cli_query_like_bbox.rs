@@ -103,3 +103,34 @@ fn symbol_matching_rejects_entity_filters_without_dropping_layer_or_paging() {
         assert!(error["message"].as_str().unwrap().contains("like_bbox"));
     }
 }
+
+#[test]
+fn symbol_matching_rejects_hidden_layers_instead_of_silently_omitting_them() {
+    use acadrust::{entities::Circle, tables::Layer, CadDocument, DxfWriter, EntityType};
+
+    let tmp = support::hermetic_tempdir();
+    let path = tmp.path().join("hidden.dxf");
+    let mut doc = CadDocument::new();
+    let mut frozen = Layer::new("FROZEN");
+    frozen.freeze();
+    doc.layers.add(frozen).unwrap();
+    for (x, layer) in [(0., "0"), (40., "FROZEN")] {
+        let mut circle = Circle::from_coords(x, 0., 0., 5.);
+        circle.common.layer = layer.to_owned();
+        doc.add_entity(EntityType::Circle(circle)).unwrap();
+    }
+    DxfWriter::new(&doc).write_to_file(&path).unwrap();
+    let file = support::path_str(&path);
+    let sample = "--like-bbox=-6,-6,6,6";
+    let hidden = "--include-hidden";
+    assert_eq!(query_file(file, &[]).1["total"], 1);
+    assert_eq!(query_file(file, &[hidden]).1["total"], 2);
+    assert_eq!(query_file(file, &[sample]).1["total_matches"], 1);
+    let (exit, error) = query_file(file, &[sample, hidden]);
+    assert_eq!(exit, Some(2), "{error}");
+    assert_eq!(error["error_code"], "INVALID_ARGS");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("--like-bbox") && message.contains(hidden), "{message}");
+    let plain = hermetic_cmd().args(["query", file, hidden, sample]).output().unwrap();
+    assert_eq!(plain.status.code(), Some(2));
+}

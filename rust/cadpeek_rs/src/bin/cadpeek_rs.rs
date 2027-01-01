@@ -763,8 +763,8 @@ struct QueryArgs {
     #[arg(long, conflicts_with = "suggest_links")]
     dependencies: Option<String>,
     /// Match-by-example template bbox (xmin,ymin,xmax,ymax) to find all similar exploded symbols.
-    /// Supports --layer but cannot be combined with --bbox, --norm or --type
-    #[arg(long, allow_hyphen_values = true)]
+    /// Supports --layer but cannot be combined with --bbox, --norm, --type or --include-hidden
+    #[arg(long, allow_hyphen_values = true, conflicts_with = "include_hidden")]
     like_bbox: Option<String>,
     /// Minimum geometric similarity score in [0..1] for --like-bbox (default: 0.85)
     #[arg(long, default_value_t = 0.85)]
