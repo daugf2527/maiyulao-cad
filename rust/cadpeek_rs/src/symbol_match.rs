@@ -739,6 +739,22 @@ pub(crate) fn match_bbox_in_index(
     match_template_from_geoms_with_budget(index, sb, tpl_segs, tpl_circs, opts, &budget)
 }
 
+/// The sampling tolerance can span adjacent rings. For equal scores, prefer a
+/// scale supported by every template radius, even if the drawing has extra rings.
+fn exact_ring_fit(mapped: &[Circ2], drawing: &[Circ2], budget: &MatchWorkBudget) -> Option<bool> {
+    for ring in mapped {
+        if !budget.try_consume(drawing.len()) {
+            return None;
+        }
+        // Allow roundoff from dividing by the anchor radius and scaling back.
+        let roundoff = 8.0 * f64::EPSILON * ring.r;
+        if !drawing.iter().any(|c| c.c == ring.c && (c.r - ring.r).abs() <= roundoff) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
 /// Core geometric template matcher operating on explicit template geometry `(tpl_segs, tpl_circs)`
 /// against a pre-indexed [`SceneGeomIndex`] with an explicit shared lock-free [`MatchWorkBudget`].
 pub(crate) fn match_template_from_geoms_with_budget(
@@ -835,7 +851,11 @@ pub(crate) fn match_template_from_geoms_with_budget(
 
     // Propose candidate similarity transforms using highest-discriminability anchor primitive
     let mut hypotheses: Vec<Sim2D> = Vec::new();
-    let mut seen_grid: HashSet<(i64, i64, i16, i16, bool)> = HashSet::new();
+    let rings = local_segs.is_empty()
+        && local_circs.len() > 1
+        && local_circs.iter().all(|c| c.c == local_circs[0].c)
+        && local_circs.iter().any(|c| c.r != local_circs[0].r);
+    let mut seen_grid = HashSet::new();
     let mut push_hyp = |sim: Sim2D| -> bool {
         if !sim.scale.is_finite() || sim.scale < scale_min || sim.scale > scale_max {
             return true;
@@ -846,7 +866,8 @@ pub(crate) fn match_template_from_geoms_with_budget(
             (c_w[0] / cell).round() as i64,
             (c_w[1] / cell).round() as i64,
             (normalize_deg(sim.rot_rad) / 5.0).round() as i16,
-            (sim.scale * 20.0).round() as i16,
+            // Nearby concentric rings can share a scale bin. Keep both until scoring.
+            if rings { sim.scale.to_bits() } else { (sim.scale * 20.0).round() as u64 },
             sim.mirror_y,
         );
         if seen_grid.insert(key) {
@@ -1006,7 +1027,7 @@ pub(crate) fn match_template_from_geoms_with_budget(
     false
     };
     // Score every hypothesis via symmetric nearest-neighbor verification
-    let mut raw_matches: Vec<SymbolMatchItem> = Vec::new();
+    let mut raw_matches = Vec::new();
     for sim in hypotheses {
         if !budget.try_consume(8) {
             capped = true;
@@ -1226,7 +1247,16 @@ pub(crate) fn match_template_from_geoms_with_budget(
         }
 
         let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
-        raw_matches.push(SymbolMatchItem {
+        let exact = if rings {
+            let Some(fit) = exact_ring_fit(&mapped_circs, &tight_d_circs, budget) else {
+                capped = true;
+                break;
+            };
+            fit
+        } else {
+            false
+        };
+        let item = SymbolMatchItem {
             index: 0,
             center: [r3(center[0]), r3(center[1])],
             bbox: [r3(bx0), r3(by0), r3(bx1), r3(by1)],
@@ -1240,20 +1270,22 @@ pub(crate) fn match_template_from_geoms_with_budget(
             in_legend,
             source_handles: handle_set.into_iter().collect(),
             source_layers: layer_set.into_iter().collect(),
-        });
+        };
+        raw_matches.push((item, exact));
     }
 
-    // Sort highest score first (tie-break: non-mirrored & closest to 0° rotation)
-    raw_matches.sort_by(|a, b| {
+    // Prefer complete ring evidence on score ties before suppressing overlaps.
+    raw_matches.sort_by(|(a, exact_a), (b, exact_b)| {
         b.score
             .total_cmp(&a.score)
+            .then_with(|| exact_b.cmp(exact_a))
             .then_with(|| a.mirrored.cmp(&b.mirrored))
             .then_with(|| a.rotation_deg.total_cmp(&b.rotation_deg))
     });
 
     // Non-Maximum Suppression (NMS)
     let mut kept: Vec<SymbolMatchItem> = Vec::new();
-    for m in raw_matches {
+    for (m, _) in raw_matches {
         let diag_m = (m.bbox[2] - m.bbox[0]).hypot(m.bbox[3] - m.bbox[1]).max(1e-6);
         let suppressed = kept.iter().any(|k| {
             let d = (m.center[0] - k.center[0]).hypot(m.center[1] - k.center[1]);
@@ -1389,6 +1421,43 @@ mod tests {
     use super::*;
     use acadrust::entities::{Circle, Line};
     use acadrust::{CadDocument, EntityType, Vector3};
+
+    #[test]
+    fn concentric_copies_keep_their_scale_and_bounds_in_either_ring_order() {
+        for radii in [[8., 9., 10.], [9.8, 9.9, 10.]] {
+            for reversed in [false, true] {
+                let mut doc = CadDocument::new();
+                let copies = [(0., 1.), (100., 1.), (200., 1.5), (300., 0.5), (400., 1.)];
+                for (x, scale) in copies {
+                    let mut rings = radii.to_vec();
+                    if x == 400. {
+                        rings.push(10.1); // A nearby outer ring is not part of the symbol.
+                    }
+                    if reversed {
+                        rings.reverse();
+                    }
+                    for radius in rings {
+                        let ring = Circle::from_coords(x, 0., 0., radius * scale);
+                        doc.add_entity(EntityType::Circle(ring)).unwrap();
+                    }
+                }
+                let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+                    .unwrap();
+                let result = match_symbol_in_ir(
+                    &ir, [-11., -11., 11., 11.], 0.99, true, false, &[], 0,
+                ).unwrap();
+                assert_eq!(result.total_matches, copies.len());
+                assert!(!result.truncated);
+                for (m, (x, scale)) in result.matches.iter().zip(copies) {
+                    let r = 10. * scale;
+                    assert_eq!(m.center, [x, 0.]);
+                    assert_eq!(m.score, 1.);
+                    assert_eq!(m.scale, scale, "x={x}, radii={radii:?}, reversed={reversed}");
+                    assert_eq!(m.bbox, [x - r, -r, x + r, r]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn segment_distances_agree_for_dimensions_and_symbols() {
