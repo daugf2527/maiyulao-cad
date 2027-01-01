@@ -4711,3 +4711,58 @@ fn entity_block_filter_keeps_absent_anonymous_refs_literal() {
         assert_eq!(page.total, ent_total, "{pattern}: entities");
     }
 }
+
+/// #1328 review: anonymous-block boundaries of entity-mode `--block` next to instance mode.
+/// `*U7` stays literal (never `*U70`), `*7`/`*`/`*U?`/`*U7?` glob WCMATCH-style, an absent
+/// anonymous `*U4` matches nothing even though `*U40`-like names exist, and `""` matches no
+/// entity while instance mode keeps listing every placement (substring contract).
+#[test]
+fn entity_block_filter_anonymous_boundaries_match_review() {
+    let mut doc = CadDocument::new();
+    for (name, x) in [("*U7", 0.0), ("*U70", 100.0), ("MY_U7", 200.0), ("*U40", 300.0)] {
+        let mut br = BlockRecord::new(name);
+        let h = doc.allocate_handle();
+        br.handle = h;
+        doc.block_records.add(br).unwrap();
+        let mut ln = Line::default();
+        ln.end = Vector3::new(1.0, 1.0, 0.0);
+        ln.common.owner_handle = h;
+        doc.add_entity(EntityType::Line(ln)).unwrap();
+        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(x, 0.0, 0.0))))
+            .unwrap();
+    }
+    let mut loose = Line::default();
+    loose.start = Vector3::new(900.0, 0.0, 0.0);
+    loose.end = Vector3::new(901.0, 1.0, 0.0);
+    doc.add_entity(EntityType::Line(loose)).unwrap();
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert_eq!(scene.block_instances.len(), 4);
+
+    let lines = ["LINE".to_string()];
+    for (pattern, inst_total, ent_total) in [
+        ("*U7", 2, 1),
+        ("*u70", 1, 1),
+        ("*U4", 1, 0),
+        ("*7", 0, 2),
+        ("*", 3, 4),
+        ("*U?", 0, 2),
+        ("*U7?", 0, 1),
+        ("", 4, 0),
+    ] {
+        let listed = block_instance_view(&scene, Some(pattern), None, &[], 0, 0);
+        assert_eq!(listed.total, inst_total, "{pattern:?}: instances");
+        let filter = SceneQueryFilter {
+            etypes: &lines,
+            block_name: Some(pattern),
+            ..SceneQueryFilter::default()
+        };
+        let page = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+        assert_eq!(page.total, ent_total, "{pattern:?}: entities");
+        for row in &page.entities {
+            assert!(!row.entity.block_path.is_empty(), "{pattern:?}: loose LINE matched");
+            if pattern == "*U7" {
+                assert_eq!(row.entity.block_path.last().map(String::as_str), Some("*U7"));
+            }
+        }
+    }
+}

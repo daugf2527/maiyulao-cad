@@ -392,6 +392,11 @@ fn wildcard_matches(pattern: &str, text: &str) -> bool {
             pi += 1;
             ti += 1;
         } else if let Some((sp, st)) = star {
+            // `st <= ti < t.len()`: `st` is only ever set from the current `ti` (at `*`) or to the
+            // new `ti` right here, and the loop guard holds `ti < t.len()`. Every step advances by
+            // a whole UTF-8 sequence from a char boundary (both inputs are valid `&str`, so a
+            // literal run that starts on a boundary only completes on one), hence `st` stays on a
+            // boundary and `next <= t.len()`.
             let next = st + utf8_seq_len(t[st]);
             pi = sp + 1;
             ti = next;
@@ -1210,6 +1215,24 @@ mod block_match_tests {
         // ASCII folding only, matching `block_name_filter_matches`: `\u{dc}` is not folded.
         assert!(!wildcard_matches("t\u{fc}r*", "T\u{dc}R"));
         assert!(wildcard_matches("t\u{dc}r*", "T\u{dc}R"));
+    }
+
+    /// #1328 review: star backtracking re-reads `t[st]` and steps whole UTF-8 sequences, so a
+    /// multibyte char under `*` is never split and the backtrack index never reaches `t.len()`.
+    #[test]
+    fn wildcard_matches_backtracks_over_multibyte_chars_in_bounds() {
+        assert!(wildcard_matches("*\u{20ac}x", "a\u{20ac}\u{20ac}x"));
+        assert!(wildcard_matches("*?x", "\u{20ac}\u{20ac}x"));
+        assert!(!wildcard_matches("*\u{20ac}", "a\u{20ac}b"));
+        assert!(!wildcard_matches("*a", "\u{20ac}"));
+        assert!(!wildcard_matches("*a", "\u{1f6aa}\u{fc}"));
+        assert!(wildcard_matches("*\u{1f6aa}?", "x\u{1f6aa}\u{1f6aa}\u{fc}"));
+        // Anonymous-block globs from the review: `*7`, `*`, `*U?`, `*U7` vs `*U70`.
+        assert!(wildcard_matches("*7", "*u7"));
+        assert!(wildcard_matches("*", "*u70"));
+        assert!(wildcard_matches("*u?", "*u7"));
+        assert!(!wildcard_matches("*u?", "*u70"));
+        assert!(!wildcard_matches("*u7", "*u70"));
     }
 
     #[test]
