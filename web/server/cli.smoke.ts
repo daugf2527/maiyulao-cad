@@ -8,7 +8,8 @@ import path from 'node:path'
 import { after, before, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { EXAMPLE } from './assistant/draw/words.ts'
-import { runCli } from './cli/run.ts'
+import { runCli, type Json } from './cli/run.ts'
+import { textHeightIn } from './drawing/textHeight.ts'
 import type { ChatEvent, DraftResult } from '../shared/chat.ts'
 import type { Doc, Drawing, EditResult, Entity, LayerInfo, Properties, SnapGeometry } from '../shared/types.ts'
 
@@ -353,10 +354,16 @@ d.line(0, 0, 1, 1, { layer: 'No such layer' })`
   assert.deepEqual(numbers, [1, 2, 3, 4, 5, 6, 7])
   assert.ok((await bytes(doc.id)).equals(original), 'the version before it is still the original')
   const { entities } = await get<{ entities: Entity[] }>(`/docs/${kept!.id}/at?layout=Model&bbox=1000,200,1200,400&many=1`)
-  // The text of the style in use is an eighth of an inch high, so the dimension brings one of its own.
+  // The text of the style in use is an eighth of an inch high, so the dimension brings one of its own. The drawing has no
+  // text, so its text is a round 1% of the diagonal of the sheet, as `look` tells the AI. The sheet is only what plots:
+  // the dimensional constraints around the plan never frame it (#1329), so it is 480 x 615 and not 1096 x 771.
+  const properties = await get<Properties>(`/docs/${doc.id}/properties`)
+  const { inspect: sheet } = await get<{ inspect: Json & { texts: unknown[]; bbox: { width: number; height: number } } }>(`/docs/${doc.id}/inspect?layout=Model`)
+  assert.deepEqual([sheet.texts.length, Math.round(sheet.bbox.width), Math.round(sheet.bbox.height)], [0, 480, 615])
+  const height = textHeightIn(sheet, false, properties)
+  assert.equal(height, 8)
   const stylesOf = async (id: string) => (await get<Properties>(`/docs/${id}/properties`)).dimStyles
-  const styles = await stylesOf(doc.id)
-  assert.deepEqual((await stylesOf(kept!.id)).toSorted((a, b) => a.name.localeCompare(b.name)), [...styles, { name: 'DIM_10', height: 10, decimals: 0, comma: false, isLevel: true }].toSorted((a, b) => a.name.localeCompare(b.name)))
+  assert.deepEqual((await stylesOf(kept!.id)).toSorted((a, b) => a.name.localeCompare(b.name)), [...properties.dimStyles, { name: `DIM_${height}`, height, decimals: 0, comma: false, isLevel: true }].toSorted((a, b) => a.name.localeCompare(b.name)))
   assert.equal(entities.find(({ etype }) => etype === 'DIMENSION')?.text, '132')
   assert.deepEqual(entities.map(({ etype }) => etype).sort(), ['ARC', 'CIRCLE', 'DIMENSION', 'HATCH', 'LINE', 'LWPOLYLINE', 'TEXT'])
   assert.deepEqual(entities.filter(({ layer }) => layer === 'Wall').map(({ etype }) => etype).sort(), ['LINE', 'LWPOLYLINE'])
