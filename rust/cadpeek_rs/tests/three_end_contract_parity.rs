@@ -538,6 +538,8 @@ fn drift7_render_save_context_timing_and_measure_only_output_parity() {
 const INSPECT_SUMMARY_FIELDS: &[&str] = &[
     "callout_clusters_total",
     "callout_clusters_truncated",
+    "design_notes_total",
+    "design_notes_truncated",
     "dims_total",
     "dims_truncated",
     "entity_rows_omitted",
