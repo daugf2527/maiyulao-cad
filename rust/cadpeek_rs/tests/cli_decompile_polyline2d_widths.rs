@@ -324,3 +324,86 @@ return { code: dec.code, loss: dec.loss_report };"#,
     assert!(polys[2].vertices.iter().all(|v| v.start_width == 0. && v.end_width == 0.));
     assert_eq!(polys[3].constant_width, 50.0);
 }
+
+/// `spline_framed` with an undefined hidden frame vertex: the renderer skips the whole
+/// polyline (`checked_polyline2d_curve`), so decompile refuses it too.
+fn corrupt_framed(width: f64) -> Polyline2D {
+    let mut p = spline_framed();
+    (p.start_width, p.end_width) = (width, width);
+    for v in &mut p.vertices {
+        (v.start_width, v.end_width) = (width, width);
+    }
+    p.vertices[1].location.y = f64::NAN;
+    p
+}
+
+/// A 2D POLYLINE whose hidden spline frame is corrupt is refused once, as
+/// `Polyline2D(corrupt_frame)`, through the CLI, in model space and inside a block alike:
+/// no `POLYLINE_WIDTH` on top, no code line, and its `entities` record writes no width.
+#[test]
+fn decompile_refuses_a_corrupt_spline_frame_once() {
+    let td = tempfile::tempdir().unwrap();
+    let ws = td.path();
+
+    // Model space: the corrupt polyline is wide, beside a written control.
+    let mut doc = CadDocument::new();
+    doc.add_entity(EntityType::Polyline2D(corrupt_framed(30.))).unwrap();
+    doc.add_entity(EntityType::Polyline2D(classic(
+        (0., 0.),
+        &[(0., 0., 25., 25.), (40., 0., 25., 25.), (40., 30., 25., 25.)],
+    )))
+    .unwrap();
+    DwgWriter::write_to_file(&ws.join("model.dwg"), &doc).expect("write fixture");
+    let dec = eval(
+        ws,
+        r#"const dec = cad.open("model.dwg").decompile({ include_code: true });
+return { code: dec.code, loss: dec.loss_report, entities: dec.entities };"#,
+    );
+    let loss = &dec["loss"];
+    assert_eq!(loss["lossy"], json!(true), "loss={loss}");
+    assert_eq!(loss["skipped_by_type"], json!({ "Polyline2D(corrupt_frame)": 1 }), "loss={loss}");
+    assert_eq!(loss["skipped_count"], json!(1), "loss={loss}");
+    let code = dec["code"].as_str().expect("code");
+    let lines: Vec<&str> = code.lines().filter(|l| l.starts_with("d.polyline(")).collect();
+    assert_eq!(lines.len(), 1, "only the control is written: {code}");
+    assert!(lines[0].contains("width: 25 }"), "control keeps its width: {}", lines[0]);
+    let polys: Vec<&Value> =
+        dec["entities"].as_array().expect("entities").iter().filter(|e| e["type"] == "polyline").collect();
+    assert_eq!(polys.len(), 2, "entities={}", dec["entities"]);
+    assert!(
+        polys[0].get("width").is_none() && polys[0].get("widths").is_none(),
+        "the refused polyline's record writes no width: {}",
+        polys[0]
+    );
+    assert_eq!(polys[1]["width"], json!(25));
+
+    // Block path (`emit_block_member`): a thin corrupt member, beside a written control.
+    let mut doc = CadDocument::new();
+    let mut block = BlockRecord::new("FRAMED");
+    block.handle = doc.allocate_handle();
+    block.block_entity_handle = doc.allocate_handle();
+    block.block_end_handle = doc.allocate_handle();
+    let owner = block.handle;
+    doc.block_records.add(block).unwrap();
+    let members = [
+        EntityType::Polyline2D(corrupt_framed(0.)),
+        EntityType::Polyline2D(classic((0., 0.), &[(0., 0., 0., 0.), (40., 0., 0., 0.), (40., 30., 0., 0.)])),
+    ];
+    for mut member in members {
+        member.common_mut().owner_handle = owner;
+        doc.add_entity(member).unwrap();
+    }
+    doc.add_entity(EntityType::Insert(Insert::new("FRAMED", Vector3::new(1000., 0., 0.)))).unwrap();
+    DwgWriter::write_to_file(&ws.join("block.dwg"), &doc).expect("write fixture");
+    let dec = eval(
+        ws,
+        r#"const dec = cad.open("block.dwg").decompile({ include_code: true });
+return { code: dec.code, loss: dec.loss_report };"#,
+    );
+    let loss = &dec["loss"];
+    assert_eq!(loss["skipped_by_type"], json!({ "Polyline2D(corrupt_frame)": 1 }), "loss={loss}");
+    assert_eq!(loss["skipped_count"], json!(1), "loss={loss}");
+    let code = dec["code"].as_str().expect("code");
+    let lines: Vec<&str> = code.lines().map(str::trim_start).filter(|l| l.starts_with("b.polyline(")).collect();
+    assert_eq!(lines.len(), 1, "only the control is written: {code}");
+}

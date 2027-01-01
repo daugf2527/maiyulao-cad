@@ -463,6 +463,9 @@ fn vertex_width_pairs(lp: &acadrust::entities::LwPolyline) -> Result<Option<Vec<
 /// pairs.
 fn uniform_polyline2d_width(lp: &acadrust::entities::LwPolyline) -> Option<f64> {
     let w = lp.vertices.first()?.start_width.abs();
+    // Exact `==` on purpose: these are the stored widths, not computed values, and
+    // only bit-equal widths may collapse into one `width` without changing what is
+    // replayed. An epsilon would fold a slightly tapered polyline into a uniform one.
     let uniform = w > crate::rich_ir::THIN_WIDTH
         && lp.vertices.iter().all(|v| v.start_width.abs() == w && v.end_width.abs() == w);
     uniform.then_some(w)
