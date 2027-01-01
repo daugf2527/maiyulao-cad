@@ -3990,5 +3990,103 @@ fn test_issue1614_anonymous_dynamic_block_canonical_name_parity() {
     assert_eq!(b.canonical_block, None, "measure: lower-case *u is not canonical");
     assert_eq!(b.dynamic_count, 1, "measure: lower-case *u counts as dynamic");
 
+    /// Named static `STATIC_BLK` INSERT carrying a stale `AcDbBlockRepBTag` that points at another
+    /// non-anonymous record: the dynamic `DOOR_DYN` definition, or a plain static `OTHER_BLK`.
+    fn with_stale_tag_on_static(tag_dynamic: bool) -> (CadDocument, Handle, &'static str) {
+        let mut doc = CadDocument::new();
+        let (target, target_name) = if tag_dynamic {
+            (add_dynamic_parent(&mut doc), PARENT)
+        } else {
+            (add_block(&mut doc, "OTHER_BLK", false), "OTHER_BLK")
+        };
+        add_block(&mut doc, "STATIC_BLK", false);
+        let mut app = AppId::new("AcDbBlockRepBTag");
+        app.handle = doc.allocate_handle();
+        doc.app_ids.add(app).unwrap();
+        let mut ins = Insert::new("STATIC_BLK", Vector3::ZERO);
+        ins.common.extended_data.add_record(ExtendedDataRecord {
+            application_name: "AcDbBlockRepBTag".to_string(),
+            values: vec![XDataValue::Handle(target)],
+        });
+        let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        (doc, ins_h, target_name)
+    }
+
+    // Negative: a stale tag on a named static INSERT never renames it or marks it dynamic, in
+    // scene IR, `query --instances`, topology/geometry_audit (`resolve_effective_block_name_rs`),
+    // the enablers, or `measure` after a DXF round trip (the INSERT XData tag is persisted).
+    for tag_dynamic in [true, false] {
+        let (doc, ins_h, target_name) = with_stale_tag_on_static(tag_dynamic);
+        let label = format!("stale tag -> {target_name}");
+        let scene = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).expect("scene");
+        let row = &scene.block_instances[0];
+        assert_eq!(row.block_name, "STATIC_BLK", "{label}: scene block_name");
+        assert_eq!(row.raw_block_name, "STATIC_BLK", "{label}: scene raw_block_name");
+        assert_eq!(row.canonical_block, None, "{label}: scene canonical_block");
+        assert!(!row.is_dynamic_block, "{label}: scene must stay static");
+        let page = crate::scene_ir::list_block_instances_in_scene(&scene, None, None, None, 0);
+        assert_eq!(page.instances[0].block_name, "STATIC_BLK", "{label}: query block_name");
+        assert_eq!(page.instances[0].canonical_block, None, "{label}: query canonical_block");
+        let Some(EntityType::Insert(insert)) = doc.get_entity(ins_h) else {
+            panic!("{label}: insert missing");
+        };
+        assert_eq!(
+            crate::resolve_effective_block_name_rs(&doc, insert),
+            ("STATIC_BLK".to_string(), false),
+            "{label}: effective name"
+        );
+        let info = cad_enablers::extract_dynamic_block_instance(&doc, insert);
+        assert_eq!(info.canonical_block_name, "STATIC_BLK", "{label}: enablers canonical_block_name");
+        assert!(!info.is_dynamic, "{label}: enablers must stay static");
+        let path = dir.join(format!("negative_stale_tag_{tag_dynamic}.dxf"));
+        DxfWriter::new(&doc).write_to_file(&path).unwrap();
+        let st = stats_impl(path.to_str().unwrap(), "Model", false, None, None).expect("stats");
+        let b = st
+            .by_block
+            .iter()
+            .find(|b| b.block == "STATIC_BLK")
+            .unwrap_or_else(|| panic!("{label}: no STATIC_BLK row: {:?}", st.by_block));
+        assert_eq!(b.canonical_block, None, "{label}: measure canonical_block");
+        assert_eq!(b.dynamic_count, 0, "{label}: measure dynamic_count");
+        assert_eq!(b.count, 1, "{label}: measure count");
+        assert!(
+            !st.by_block.iter().any(|b| b.block == target_name),
+            "{label}: measure must not group under the tag target"
+        );
+    }
+
+    // Positive: a named dynamic INSERT spelled in another case (`door_dyn` for record
+    // `DOOR_DYN`) resolves to its own record handle and reports the record's spelling as the
+    // canonical name everywhere, with the INSERT's own spelling kept as the raw name.
+    let mut doc = CadDocument::new();
+    add_dynamic_parent(&mut doc);
+    let ins_h = doc
+        .add_entity(EntityType::Insert(Insert::new("door_dyn", Vector3::ZERO)))
+        .unwrap();
+    let scene = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).expect("scene");
+    let row = &scene.block_instances[0];
+    assert_eq!(row.block_name, PARENT, "dynamic case-variant: scene block_name");
+    assert_eq!(row.raw_block_name, "door_dyn", "dynamic case-variant: scene raw_block_name");
+    assert_eq!(row.canonical_block.as_deref(), Some(PARENT), "dynamic case-variant: scene canonical_block");
+    assert!(row.is_dynamic_block, "dynamic case-variant: scene is_dynamic_block");
+    let page = crate::scene_ir::list_block_instances_in_scene(&scene, None, None, None, 0);
+    assert_eq!(page.instances[0].block_name, PARENT, "dynamic case-variant: query block_name");
+    assert_eq!(
+        page.instances[0].canonical_block.as_deref(),
+        Some(PARENT),
+        "dynamic case-variant: query canonical_block"
+    );
+    let Some(EntityType::Insert(insert)) = doc.get_entity(ins_h) else {
+        panic!("dynamic case-variant insert missing");
+    };
+    assert_eq!(
+        crate::resolve_effective_block_name_rs(&doc, insert),
+        (PARENT.to_string(), true),
+        "dynamic case-variant: effective name"
+    );
+    let info = cad_enablers::extract_dynamic_block_instance(&doc, insert);
+    assert_eq!(info.canonical_block_name, PARENT, "dynamic case-variant: enablers canonical_block_name");
+    assert!(info.is_dynamic, "dynamic case-variant: enablers is_dynamic");
+
     let _ = fs::remove_dir_all(&dir);
 }
