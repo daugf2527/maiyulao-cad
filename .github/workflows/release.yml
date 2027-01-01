@@ -1286,7 +1286,8 @@ jobs:
             echo "Attempt $attempt: tap push rejected; rebasing onto its main."
             if ! git pull --rebase origin main; then
               git rebase --abort || true
-              break
+              echo "::warning::Tap main changed under the push and rebasing the $TAG Formula onto it conflicted (Formula/maiyulao-cad.rb edited upstream?); resolve the conflict in daugf2527/homebrew-tap and sync the Formula manually."
+              exit 0
             fi
           done
           echo "::warning::Tap push for $TAG failed after $attempt attempt(s); sync the Formula manually."

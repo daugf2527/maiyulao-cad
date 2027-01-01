@@ -291,8 +291,101 @@ def test_job_binds_to_release_commit_and_pins_actions(job):
 
 
 def test_tap_token_never_reaches_a_script_or_url(job):
+    token_expr = re.compile(r"secrets\.HOMEBREW_TAP_TOKEN\s*}}")
     for s in job["steps"]:
-        text = yaml.safe_dump({k: v for k, v in s.items() if k != "with"})
-        assert "secrets.HOMEBREW_TAP_TOKEN }}" not in text or s.get("id") == "gate", s.get("name")
-        assert "x-access-token" not in text
+        name = s.get("name") or s.get("id") or s.get("uses")
+        # No script may expand any secret inline; secrets only enter through env/with.
+        assert "secrets." not in s.get("run", ""), name
+        assert "x-access-token" not in yaml.safe_dump(s), name
+        # In env, the token may only appear inside the `!= ''` presence check, never as its value.
+        for key, value in (s.get("env") or {}).items():
+            assert not token_expr.search(str(value)), (name, key)
+        if s.get("id") != "tap":
+            assert "HOMEBREW_TAP_TOKEN" not in yaml.safe_dump(s.get("with") or {}), name
     assert step(job, "gate")["env"]["TAP_TOKEN_SET"] == "${{ secrets.HOMEBREW_TAP_TOKEN != '' }}"
+
+
+def test_push_rebase_conflict_warns_without_failing(job, tap):
+    # The tap gains a different Formula after our checkout: the push is rejected
+    # and the rebase conflicts on Formula/maiyulao-cad.rb.
+    upstream = formula(version="13.9.0", tag="v13.9.0")
+    seed_commit(tap, "Formula/maiyulao-cad.rb", upstream, "upstream edit")
+    stdout = run_push(job, tap)
+    assert "::warning::" in stdout and "conflicted" in stdout and TAG in stdout
+    assert "after 3 attempt(s)" not in stdout
+    assert remote_formula(tap) == upstream
+    assert remote_log(tap) == ["upstream edit", "init"]
+    assert not (tap["work"] / "homebrew-tap" / ".git" / "rebase-merge").exists()
+
+
+# --- Render (sync_versions.py --sync-release-sha256) -> gate, end to end ------
+
+
+@pytest.fixture
+def sync_versions(tmp_path, monkeypatch):
+    """scripts/ci/sync_versions.py pointed at a scratch copy of every file it manages."""
+    import importlib
+    import sys
+
+    monkeypatch.syspath_prepend(str(ROOT / "scripts" / "ci"))
+    module = importlib.import_module("sync_versions")
+    for rel in module.ALL_MANAGED_FILES:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, tmp_path / rel)
+    monkeypatch.setattr(module, "REPO", tmp_path)
+    yield module
+    sys.modules.pop("sync_versions", None)
+
+
+def release_sums(module, tmp_path, version):
+    """Write a SHA256SUMS.txt covering every asset a release of `version` publishes."""
+    names = [f"maiyulao-cad-v{version}-{t}.{e}" for t, e in module.release_targets(version, module.ALL_TARGETS)]
+    names.append(f"maiyulao-cad-{version}.mcpb")
+    path = tmp_path / "SHA256SUMS.txt"
+    path.write_text("".join(f"{hashlib.sha256(n.encode()).hexdigest()}  {n}\n" for n in names))
+    return path
+
+
+def render(module, tmp_path, version):
+    assert module.bump_tier_a(version, force=True) == 0
+    return module.sync_release_sha256(release_sums(module, tmp_path, version), version)
+
+
+def test_stable_tag_after_an_rc_renders_and_passes_the_gate(job, tmp_path, sync_versions):
+    # sync-back has no prerelease filter, so main's Formula can sit on an rc
+    # when the next stable tag is cut from it.
+    assert render(sync_versions, tmp_path, "14.1.0-rc.1") == 0
+    rc_formula = (tmp_path / "Formula" / "maiyulao-cad.rb").read_text()
+    assert "/v14.1.0-rc.1/maiyulao-cad-v14.1.0-rc.1-darwin-arm64.tar.gz" in rc_formula
+
+    assert render(sync_versions, tmp_path, "14.1.0") == 0
+    text = (tmp_path / "Formula" / "maiyulao-cad.rb").read_text()
+    assert "rc.1" not in text
+    for target in BREW_TARGETS:
+        name = f"maiyulao-cad-v14.1.0-{target}.tar.gz"
+        assert f"/releases/download/v14.1.0/{name}" in text
+        assert hashlib.sha256(name.encode()).hexdigest() in text
+
+    lines, stdout, staged = run_gate(job, tmp_path, None, None, TAG="v14.1.0")
+    assert lines == ["proceed=true"], stdout
+    assert staged.read_text() == text
+
+
+@pytest.mark.parametrize("version", ["14.1.0-rc.2", "14.1.0+build.7", "14.1.0-0.3.7-x"])
+def test_render_rewrites_every_url_for_suffixed_versions(tmp_path, sync_versions, version):
+    assert render(sync_versions, tmp_path, "14.1.0-rc.1") == 0
+    assert render(sync_versions, tmp_path, version) == 0
+    urls = re.findall(r'url "([^"]+)"', (tmp_path / "Formula" / "maiyulao-cad.rb").read_text())
+    assert len(urls) == len(BREW_TARGETS)
+    assert all(f"/v{version}/maiyulao-cad-v{version}-" in u for u in urls), urls
+
+
+def test_render_fails_instead_of_half_updating_the_formula(tmp_path, sync_versions):
+    rb = tmp_path / "Formula" / "maiyulao-cad.rb"
+    # A URL block the renderer cannot recognise (here: another repo) must not
+    # leave a Formula whose version moved while its URLs stayed behind.
+    original = rb.read_text().replace("daugf2527/maiyulao-cad/releases", "someone/fork/releases", 1)
+    rb.write_text(original)
+    sync_versions.bump_tier_a("14.1.0", force=True)  # its Tier-B check already flags the Formula
+    assert sync_versions.sync_release_sha256(release_sums(sync_versions, tmp_path, "14.1.0"), "14.1.0") == 1
+    assert rb.read_text() == original
