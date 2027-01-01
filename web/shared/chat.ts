@@ -1,4 +1,5 @@
 /** What the page and the helper tell each other about the chat with an AI. */
+import type { Box } from './types.ts'
 
 export const MAX_QUESTION = 8000
 /** As many as the page can select at once. */
@@ -16,13 +17,30 @@ export const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'
 export type ChatFile = { name: string; type: (typeof IMAGE_TYPES)[number] | 'application/pdf' | 'text/plain'; data: string }
 
 /** The tools of the AI. It has no others. `permit` is only for the AI program, which asks there before it searches the web. */
-export type AiTool = 'look' | 'ask' | 'ask_person' | 'permit'
+export type AiTool = 'look' | 'ask' | 'show' | 'ask_person' | 'permit'
 
 /** What a script is for, which is only for the icon in the chat. */
 export const STEP_KINDS = ['count', 'measure', 'read', 'check'] as const
 
 /** One use of a tool, or one search on the web. `title` is in the words of the AI, so it is only ever shown as text. */
-export type Step = { id: number; tool: 'look' | 'ask' | 'search'; kind?: (typeof STEP_KINDS)[number]; title?: string }
+export type Step = { id: number; tool: 'look' | 'ask' | 'show' | 'search'; kind?: (typeof STEP_KINDS)[number]; title?: string }
+
+/** A place that the AI points at. The helper found it in this version of the drawing, on this sheet. */
+export type Shown = {
+  docId: string
+  layout: string
+  box: Box
+  /** The objects to select. None for a room or an area, or when they are too many. */
+  handles: string[]
+  /** How many objects it is about, also when they are too many to select. */
+  count?: number
+  /** How many of the objects that the AI named are not there. */
+  missing?: number
+  /** Its number in the list of rooms. */
+  room?: number
+  /** The layer that it is about. */
+  layer?: string
+}
 
 export type Choice = { name: string; detail?: string; recommended?: boolean }
 /** Something that the AI wants to know. Without choices, it is a question for yes or no. */
@@ -99,7 +117,7 @@ export type Question = {
 export type ChatEvent =
   | { type: 'text'; text: string }
   | { type: 'step'; step: Step }
-  | { type: 'step-end'; id: number; failed: boolean }
+  | { type: 'step-end'; id: number; failed: boolean; shown?: Shown }
   | { type: 'request'; request: Request }
   /** The AI does not wait for a reply any more, with or without one. */
   | { type: 'request-end'; id: string; reply?: Reply }
