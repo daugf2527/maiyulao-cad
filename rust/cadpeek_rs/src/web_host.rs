@@ -330,7 +330,7 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
     let (cached, _, version) = doc_loader::load_versioned_doc_for_layout(file, layout, None)?;
     backend.pin_active_doc(doc_path, version, &cached);
     let doc_id = crate::cache_version::verify_request_snapshot_version_typed(doc_path, None)?;
-    let (raw_layout, _, ents, layouts, _) =
+    let (raw_layout, layout_block, ents, layouts, _) =
         cad_scene_ir::geometry_core::resolve_active_layout_with_reason(
             &cached.doc,
             layout,
@@ -352,7 +352,9 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
             })
         })
         .collect();
-    let (expanded, _, clamped) = doc_loader::estimate_expanded_entities_with_clamped(&cached.doc);
+    // Scoped to what this sheet's walk reaches: Model alone, or a paper sheet plus the Model
+    // Space its viewports show. A clamped array on another paper sheet must not degrade it.
+    let (expanded, clamped) = doc_loader::estimate_expanded_entities_for_layout(&cached.doc, layout_block);
     ensure_not_cancelled()?;
     let mut deferred_reason = if clamped > 0 {
         Some("clamped_array")

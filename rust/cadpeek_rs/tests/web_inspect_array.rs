@@ -193,6 +193,49 @@ fn clamped_array_defers_geometry_without_publishing_definition_heights() {
     assert!(summary.get("bbox").is_none());
 }
 
+/// PR #1556 review: the clamp preflight is scoped to the sheet being opened. A clamped array
+/// on a paper sheet leaves the Model opening expanded (bbox, labels); the paper sheet itself,
+/// and any paper sheet whose viewports could show a clamped Model array, still defers.
+#[test]
+fn clamped_array_defers_only_the_sheets_that_can_reach_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wide_cols = cad_kernel::MAX_MINSERT_DIM + 1;
+    let mut wide = Insert::new("PUMP", Vector3::new(0., 0., 0.));
+    wide.column_count = wide_cols as _;
+    wide.row_count = 3;
+    wide.row_spacing = 800.;
+    wide.column_spacing = 1500.;
+
+    let paper_path = dir.path().join("paper_clamp.dxf");
+    let mut doc = fixture_doc(4, 3, 1);
+    doc.add_paper_space_entity(EntityType::Insert(wide)).expect("paper array");
+    write(&doc, &paper_path);
+    let backend = NativeWebBackend::new_shared();
+    let model = backend.inspect(&paper_path, "Model").expect("model opening");
+    let model = &model["inspect"];
+    assert_eq!(model["expansion_deferred"], false, "{model}");
+    assert_eq!(model["expansion_deferred_reason"], serde_json::Value::Null);
+    assert_eq!(model["bbox"]["xmax"], 5500.);
+    assert_eq!(model["texts_total"], 12);
+    let paper = backend.inspect(&paper_path, "Layout1").expect("paper opening");
+    let paper = &paper["inspect"];
+    assert_eq!(paper["active_layout"], "Layout1");
+    assert_eq!(paper["expansion_deferred"], true, "{paper}");
+    assert_eq!(paper["expansion_deferred_reason"], "clamped_array");
+    assert!(paper.get("bbox").is_none());
+
+    let model_path = dir.path().join("model_clamp.dxf");
+    let mut doc = fixture_doc(wide_cols, 3, 1);
+    let mut border = LwPolyline::new();
+    border.vertices = vec![LwVertex::from_coords(0., 0.), LwVertex::from_coords(420., 297.)];
+    doc.add_paper_space_entity(EntityType::LwPolyline(border)).expect("paper border");
+    write(&doc, &model_path);
+    let paper = backend.inspect(&model_path, "Layout1").expect("paper opening");
+    let paper = &paper["inspect"];
+    assert_eq!(paper["expansion_deferred"], true, "{paper}");
+    assert_eq!(paper["expansion_deferred_reason"], "clamped_array");
+}
+
 #[test]
 fn working_set_refusal_opens_the_deferred_summary_instead_of_failing() {
     let dir = tempfile::tempdir().expect("tempdir");
