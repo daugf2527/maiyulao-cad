@@ -8,6 +8,7 @@
 use crate::scene_ir::point_in_polygon;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
+use std::collections::{HashMap, HashSet};
 
 /// Normalized wall-candidate segment carrying entity provenance for evidence traceability.
 #[derive(Clone)]
@@ -669,8 +670,7 @@ pub(crate) fn filter_overhanging_gridlines(
             [s.a[0].min(s.b[0]) - snap_tol, s.a[1].min(s.b[1]) - snap_tol],
             [s.a[0].max(s.b[0]) + snap_tol, s.a[1].max(s.b[1]) + snap_tol],
         );
-        let mut t_hits: Vec<f64> = Vec::new();
-        let mut hit_lines: Vec<usize> = Vec::new();
+        let mut hits: Vec<(f64, usize, f64, [f64; 2], [f64; 2])> = Vec::new();
         for nb in sl_tree.locate_in_envelope_intersecting(env) {
             let oi = nb.data;
             if oi == si {
@@ -695,19 +695,35 @@ pub(crate) fn filter_overhanging_gridlines(
             let qpy = os.a[1] - s.a[1];
             let t = (qpx * oy - qpy * ox) / denom;
             let u = (qpx * dy - qpy * dx) / denom;
+            if t > 0.01 && t < 0.99 && (-0.01..=1.01).contains(&u) {
+                let (p0, p1) = if (os.a[0], os.a[1]) <= (os.b[0], os.b[1]) {
+                    (os.a, os.b)
+                } else {
+                    (os.b, os.a)
+                };
+                hits.push((t, oi, olen, p0, p1));
+            }
+        }
+        // Sort longest crossing stroke first (ties: canonical endpoints) so a bridge segment
+        // overlapping two shorter collinear pieces always becomes the representative regardless
+        // of R-tree or entity order.
+        hits.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| a.3[0].total_cmp(&b.3[0]))
+                .then_with(|| a.3[1].total_cmp(&b.3[1]))
+                .then_with(|| a.4[0].total_cmp(&b.4[0]))
+                .then_with(|| a.4[1].total_cmp(&b.4[1]))
+        });
+        let mut t_hits: Vec<f64> = Vec::new();
+        let mut hit_lines: Vec<usize> = Vec::new();
+        for (t, oi, _, _, _) in hits {
+            let os = &cand_segs[oi];
             // Several strokes of one transverse line (a wall or mark drawn twice in place,
-            // `is_collinear_overlap`) are one crossing, not several: otherwise a doorway-long
-            // free stroke crossed by a doubled stroke (a cross drawn twice) would read as a
-            // gridline cutting two walls and vanish, while the same plan drawn once keeps it.
-            if t > 0.01
-                && t < 0.99
-                && (-0.01..=1.01).contains(&u)
-                && !hit_lines.iter().any(|&hj| {
-                    let hs = &cand_segs[hj];
-                    is_collinear_overlap(hs, os, snap_tol)
-                        || is_collinear_overlap(os, hs, snap_tol)
-                })
-            {
+            // `is_collinear_overlap`) are one crossing, not several.
+            if !hit_lines.iter().any(|&hj| {
+                let hs = &cand_segs[hj];
+                is_collinear_overlap(hs, os, snap_tol) || is_collinear_overlap(os, hs, snap_tol)
+            }) {
                 t_hits.push(t);
                 hit_lines.push(oi);
             }
@@ -725,6 +741,19 @@ pub(crate) fn filter_overhanging_gridlines(
         kept.push(si);
     }
     kept
+}
+
+/// Whether both endpoints of `os` lie within `tol` of the infinite carrier line through
+/// `(pt, out_dir)` (covering both overlapping copies and end-to-end collinear continuations).
+fn is_same_carrier_line(pt: [f64; 2], out_dir: [f64; 2], os: &RawSeg, tol: f64) -> bool {
+    if (os.b[0] - os.a[0]).hypot(os.b[1] - os.a[1]) <= tol * 2.0 {
+        return false;
+    }
+    [os.a, os.b].iter().all(|q| {
+        let rx = q[0] - pt[0];
+        let ry = q[1] - pt[1];
+        (rx * out_dir[1] - ry * out_dir[0]).abs() <= tol
+    })
 }
 
 /// Whether `os` is a collinear backing stroke of the wall end at `pt` (outward unit direction
@@ -750,7 +779,7 @@ fn is_collinear_backing(pt: [f64; 2], out_dir: [f64; 2], os: &RawSeg, tol: f64) 
 /// `anchored` is `true` only when the segment touches a non-collinear wall segment at either end
 /// (or any member collapsed into the same group does), distinguishing real wall jambs from floating
 /// symbol strokes drawn on a wall layer.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct FreeEnd {
     seg: usize,
     pt: [f64; 2],
@@ -803,6 +832,9 @@ fn dedup_backed_free_ends(cand_segs: &[RawSeg], free_ends: &mut Vec<FreeEnd>, to
             }
         }
     }
+    for list in &mut neighbors {
+        list.sort_unstable();
+    }
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&k| {
         let fe = free_ends[k];
@@ -814,16 +846,14 @@ fn dedup_backed_free_ends(cand_segs: &[RawSeg], free_ends: &mut Vec<FreeEnd>, to
     });
     let mut keep_flag = vec![false; n];
     for k in order {
-        let mut matched_keeper = None;
+        let mut absorbed = false;
         for &r in &neighbors[k] {
             if keep_flag[r] {
-                matched_keeper = Some(r);
-                break;
+                free_ends[r].anchored |= free_ends[k].anchored;
+                absorbed = true;
             }
         }
-        if let Some(r) = matched_keeper {
-            free_ends[r].anchored |= free_ends[k].anchored;
-        } else {
+        if !absorbed {
             keep_flag[k] = true;
         }
     }
@@ -871,6 +901,8 @@ fn single_line_free_ends_with_anchor(
     sl_snap: f64,
 ) -> Vec<FreeEnd> {
     let mut free_ends: Vec<FreeEnd> = Vec::new();
+    let mut direct_anchored: HashSet<usize> = HashSet::new();
+    let mut carrier_adj: HashMap<usize, Vec<usize>> = HashMap::new();
     for &si in sl_indices {
         let s = &cand_segs[si];
         let dx = s.b[0] - s.a[0];
@@ -881,14 +913,14 @@ fn single_line_free_ends_with_anchor(
         }
         let ux = dx / len;
         let uy = dy / len;
-        let first_end = free_ends.len();
-        let mut anchored = false;
         for (pt, out_dir) in [(s.a, [-ux, -uy]), (s.b, [ux, uy])] {
             let env = AABB::from_corners(
                 [pt[0] - sl_snap, pt[1] - sl_snap],
                 [pt[0] + sl_snap, pt[1] + sl_snap],
             );
             let mut touches_other = false;
+            // Inspect every contact within `sl_snap` (no early break) so a collinear continuation
+            // can never mask a transverse wall contact depending on R-tree order.
             for nb in sl_tree.locate_in_envelope_intersecting(env) {
                 let oi = nb.data;
                 if oi == si {
@@ -898,26 +930,40 @@ fn single_line_free_ends_with_anchor(
                 if dist_pt_seg(pt, os.a, os.b) > sl_snap {
                     continue;
                 }
-                if is_collinear_backing(pt, out_dir, os, sl_snap) {
-                    continue;
+                if is_same_carrier_line(pt, out_dir, os, sl_snap) {
+                    carrier_adj.entry(si).or_default().push(oi);
+                    carrier_adj.entry(oi).or_default().push(si);
+                    if is_collinear_backing(pt, out_dir, os, sl_snap) {
+                        continue;
+                    }
+                    touches_other = true;
+                } else {
+                    direct_anchored.insert(si);
+                    touches_other = true;
                 }
-                // Only non-collinear wall contacts anchor a segment for corner ray-casting; a
-                // partial collinear overlap on the same carrier still blocks this interior end
-                // without turning a floating stroke into an anchored jamb.
-                if !is_collinear_overlap(s, os, sl_snap) && !is_collinear_overlap(os, s, sl_snap) {
-                    anchored = true;
-                }
-                touches_other = true;
-                break;
             }
             if !touches_other {
                 free_ends.push(FreeEnd { seg: si, pt, dir: out_dir, anchored: false });
             }
         }
-        if anchored {
-            for fe in &mut free_ends[first_end..] {
-                fe.anchored = true;
+    }
+    // Propagate transverse anchoring along connected collinear-carrier chains (e.g. a wall copy
+    // that runs past an anchored jamb into an opening), while leaving unanchored collinear chains
+    // floating.
+    let mut anchored_segs = direct_anchored.clone();
+    let mut stack: Vec<usize> = direct_anchored.into_iter().collect();
+    while let Some(cur) = stack.pop() {
+        if let Some(adj) = carrier_adj.get(&cur) {
+            for &nxt in adj {
+                if anchored_segs.insert(nxt) {
+                    stack.push(nxt);
+                }
             }
+        }
+    }
+    for fe in &mut free_ends {
+        if anchored_segs.contains(&fe.seg) {
+            fe.anchored = true;
         }
     }
     free_ends.sort_by(|a, b| {
@@ -1336,23 +1382,77 @@ mod tests {
     fn non_transitive_backing_chain_keeps_distant_ends_apart() {
         // Three parallel wall ends shifted laterally by 0.8 * SNAP each: A-B and B-C satisfy
         // direct backing, but A-C are 1.6 * SNAP (> SNAP) apart. Non-transitive dedup keeps two
-        // distinct ends rather than collapsing all three into one.
-        let lines = [
-            ([0.0, 0.0], [1000.0, 0.0]),
-            ([0.0, 8.0], [1000.0, 8.0]),
-            ([0.0, 16.0], [1000.0, 16.0]),
-        ];
-        let segs: Vec<RawSeg> = lines.iter().map(|&(a, b)| seg(a, b)).collect();
-        let idx = [0, 1, 2];
-        let tree = single_line_seg_tree(&segs, &idx);
-        let ends = single_line_free_ends(&segs, &idx, &tree, SNAP);
-        let right_ends: Vec<[f64; 2]> =
-            ends.iter().filter(|e| e.2[0] > 0.5).map(|e| e.1).collect();
-        assert_eq!(right_ends.len(), 2, "ends={ends:?}");
-        assert!(
-            (right_ends[0][1] - right_ends[1][1]).abs() > SNAP,
-            "right_ends={right_ends:?}"
-        );
+        // distinct ends in both forward and reverse entity orders.
+        let a = ([0.0, 0.0], [1000.0, 0.0]);
+        let b = ([0.0, 8.0], [1000.0, 8.0]);
+        let c = ([0.0, 16.0], [1000.0, 16.0]);
+        for lines in [[a, b, c], [c, b, a], [b, a, c]] {
+            let segs: Vec<RawSeg> = lines.iter().map(|&(p, q)| seg(p, q)).collect();
+            let idx = [0, 1, 2];
+            let tree = single_line_seg_tree(&segs, &idx);
+            let ends = single_line_free_ends(&segs, &idx, &tree, SNAP);
+            let right_ends: Vec<[f64; 2]> =
+                ends.iter().filter(|e| e.2[0] > 0.5).map(|e| e.1).collect();
+            assert_eq!(right_ends.len(), 2, "lines={lines:?} ends={ends:?}");
+            assert!(
+                (right_ends[0][1] - right_ends[1][1]).abs() > SNAP,
+                "lines={lines:?} right_ends={right_ends:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn end_to_end_collinear_floating_segments_stay_unanchored() {
+        // Two collinear segments meeting end-to-end inside a hall have no transverse contact, so
+        // their outer tips remain unanchored and cast no corner bridges.
+        let mut lines = HALL.to_vec();
+        lines.push(([1000.0, 2000.0], [2000.0, 2000.0]));
+        lines.push(([2000.0, 2000.0], [3000.0, 2000.0]));
+        for (deg, off) in MOTIONS {
+            assert!(bridges(&lines, deg, off).is_empty(), "deg={deg}");
+        }
+    }
+
+    #[test]
+    fn collinear_extension_never_masks_transverse_anchor_or_order() {
+        // A jamb touching the bottom wall AND overlapped by a collinear extension running past its
+        // doorway end keeps both segments anchored regardless of entity order.
+        let bottom = ([0.0, 0.0], [10000.0, 0.0]);
+        let jamb = ([5000.0, 0.0], [5000.0, 2000.0]);
+        let ext = ([5000.0, 1000.0], [5000.0, 2500.0]);
+        for order in [[bottom, jamb, ext], [ext, jamb, bottom], [jamb, ext, bottom]] {
+            let segs: Vec<RawSeg> = order.iter().map(|&(p, q)| seg(p, q)).collect();
+            let idx = [0, 1, 2];
+            let tree = single_line_seg_tree(&segs, &idx);
+            let ends = single_line_free_ends_with_anchor(&segs, &idx, &tree, SNAP);
+            let tip = ends.iter().find(|fe| (fe.pt[1] - 2500.0).abs() < 1e-6).unwrap();
+            assert!(tip.anchored, "order={order:?} tip={tip:?}");
+        }
+    }
+
+    #[test]
+    fn filter_overhanging_gridlines_is_order_independent_for_overlapping_chain() {
+        // Three collinear crossing pieces A=[-0.1,30], B=[-30,30], C=[-30,-0.1] over a free axis
+        // with SNAP=10: A-B and B-C overlap, A-C do not. Sorting longest-first keeps the count at
+        // 1 crossing for every permutation so the axis is never dropped as a gridline.
+        let axis = ([0.0, 0.0], [2000.0, 0.0]);
+        let a = ([1000.0, -0.1], [1000.0, 30.0]);
+        let b = ([1000.0, -30.0], [1000.0, 30.0]);
+        let c = ([1000.0, -30.0], [1000.0, -0.1]);
+        for perms in [
+            [a, b, c],
+            [a, c, b],
+            [b, a, c],
+            [b, c, a],
+            [c, a, b],
+            [c, b, a],
+        ] {
+            let mut segs = vec![seg(axis.0, axis.1)];
+            segs.extend(perms.iter().map(|&(p, q)| seg(p, q)));
+            let idx = [0, 1, 2, 3];
+            let kept = filter_overhanging_gridlines(&segs, &idx, SNAP, 300.0);
+            assert!(kept.contains(&0), "perms={perms:?} kept={kept:?}");
+        }
     }
 
     #[test]
