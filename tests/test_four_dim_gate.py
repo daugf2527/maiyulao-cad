@@ -359,6 +359,9 @@ class TestReforgedFourDimGate(unittest.TestCase):
         mark = {"changes": [{"op": "add", "handle_hex": "1a0", "handles": ["1a0", "1a1", "1a2"]}]}
         self.assertEqual(added_handles_from_receipt(mark), {"1A0", "1A1", "1A2"})
         self.assertEqual(added_handles_from_receipt({"entities_created": 2}), set())
+        # An add that lists no handle contributes nothing rather than an empty or "NONE" handle.
+        blank = {"changes": [{"op": "add", "handle_hex": None, "handles": ["", None]}]}
+        self.assertEqual(added_handles_from_receipt(blank), set())
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             before = export(root / "before.dxf", 0x100)
@@ -373,6 +376,9 @@ class TestReforgedFourDimGate(unittest.TestCase):
             blind = oda_strict_compare_pair(before, after, set())
             self.assertFalse(blind["strict_clean"])
             self.assertGreater(blind["untouched_retyped_or_layer_drift"] + blind["code_360_dict_drift"], 0)
+            # A handle that is not hex bounds nothing: the audit compares as it would without added handles.
+            junk = oda_strict_compare_pair(before, after, {"ZZ"})
+            self.assertEqual((junk["strict_clean"], junk["export_objects_left_in_place"]), (False, 0), junk)
             for change, field in (
                 ({"layer": "A-WALL"}, "untouched_retyped_or_layer_drift"),
                 ({"points_at": "60"}, "code_360_dict_drift"),
