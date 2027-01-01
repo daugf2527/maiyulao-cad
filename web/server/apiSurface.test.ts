@@ -3,13 +3,14 @@ import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { parseAst, transformWithOxc } from 'vite'
 
 // Scripts sent to `maiyulao-cad mcp` call the `cad.*` namespace. Every name they read must
 // still exist in docs/api_surface.json (stable or experimental `cad_export`).
-// Scans every .ts/.tsx/.mjs/.js file under web/ (excluding node_modules, dist, and this file).
+// Parses every .ts/.tsx/.mjs/.js file under web/ (excluding node_modules, dist, and this file)
+// using Vite's built-in OXC parser (`transformWithOxc` + `parseAst`) rather than a hand-rolled lexer.
 // Known blind spots: `doc.*` instance methods, dynamic `cad[k]`, `Reflect.get(cad, ...)`,
-// aliased bindings (`const c = cad`), and bare dot reads not immediately called or chained
-// (e.g. `const f = cad.note; f()`).
+// and aliased bindings (`const c = cad`).
 const here = path.dirname(fileURLToPath(import.meta.url))
 const selfFile = fileURLToPath(import.meta.url)
 const surface = JSON.parse(readFileSync(path.join(here, '../../docs/api_surface.json'), 'utf8')) as {
@@ -18,395 +19,191 @@ const surface = JSON.parse(readFileSync(path.join(here, '../../docs/api_surface.
   removed: { kind: string; name: string; replacement?: string }[]
 }
 const known = new Set([...surface.stable.cad_export, ...surface.experimental.cad_export])
-const gone = new Map(surface.removed.filter(({ kind }) => kind === 'cad_export').map(({ name, replacement }) => [name, replacement]))
+const gone = new Map(
+  surface.removed.filter(({ kind }) => kind === 'cad_export').map(({ name, replacement }) => [name, replacement]),
+)
 
 const dynamic = '${…}'
+const DYN_ID = '__CAD_DYNAMIC_MEMBER__'
 const skippedDirs = new Set(['node_modules', 'dist'])
-const identChar = /[\w$]/
-const regexPrefixKeywords = new Set(['return', 'throw', 'case', 'typeof', 'void', 'delete', 'in', 'instanceof', 'of', 'await', 'yield', 'new', 'else', 'do'])
-const regexPrefixPunct = new Set(['=', '(', '[', '{', ',', ';', ':', '!', '&', '|', '?', '+', '-', '*', '%', '^', '~'])
-const wsOrBlockComment = '(?:\\s|\\/\\*[\\s\\S]*?\\*\\/)*'
-const ident = '[A-Za-z_$][\\w$]*'
+const identRe = /^[A-Za-z_$][\w$]*$/
 
-// Small deterministic lexer that strips `//` and `/* ... */` comments outside strings,
-// preserves string/template text verbatim (so `http://` inside strings stays intact),
-// strips comments inside `${...}` template expressions, and blanks regex literals so
-// patterns like `/cad\.open\(/` are not mistaken for calls.
-function findRegexEnd(source: string, start: number): number {
-  let inClass = false
-  for (let i = start + 1; i < source.length; i++) {
-    const ch = source[i]!
-    if (ch === '\\') {
-      if (i + 1 < source.length && source[i + 1] !== '\n' && source[i + 1] !== '\r') i++
-      continue
-    }
-    if (ch === '\n' || ch === '\r') return -1
-    if (ch === '[') inClass = true
-    else if (ch === ']') inClass = false
-    else if (ch === '/' && !inClass) return i
+type AstNode = {
+  type: string
+  start?: number
+  [key: string]: unknown
+}
+
+function isAstNode(value: unknown): value is AstNode {
+  return typeof value === 'object' && value !== null && typeof (value as { type?: unknown }).type === 'string'
+}
+
+function unwrap(node: AstNode): AstNode {
+  let cur = node
+  while (cur.type === 'ParenthesizedExpression' || cur.type === 'ChainExpression' || cur.type === 'TSAsExpression' || cur.type === 'TSNonNullExpression') {
+    const next = cur.expression
+    if (!isAstNode(next)) break
+    cur = next
   }
-  return -1
+  return cur
 }
 
-function stripComments(source: string): string {
-  const out: string[] = []
-  const templateStack: number[] = []
-  let inTemplateText = false
-  let prevSig: 'op' | 'value' = 'op'
-  let afterDot = false
-  let i = 0
-
-  while (i < source.length) {
-    const ch = source[i]!
-    const next = source[i + 1]
-
-    if (inTemplateText) {
-      if (ch === '\\' && i + 1 < source.length) {
-        out.push(ch, next!)
-        i += 2
-        continue
-      }
-      if (ch === '`') {
-        out.push(ch)
-        inTemplateText = false
-        prevSig = 'value'
-        afterDot = false
-        i++
-        continue
-      }
-      if (ch === '$' && next === '{') {
-        out.push('${')
-        templateStack.push(1)
-        inTemplateText = false
-        prevSig = 'op'
-        afterDot = false
-        i += 2
-        continue
-      }
-      out.push(ch)
-      i++
-      continue
-    }
-
-    if (ch === '/' && next === '/') {
-      out.push(' ')
-      i += 2
-      while (i < source.length && source[i] !== '\n') i++
-      continue
-    }
-    if (ch === '/' && next === '*') {
-      out.push(' ')
-      i += 2
-      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) {
-        if (source[i] === '\n') out.push('\n')
-        i++
-      }
-      i += 2
-      continue
-    }
-    if (ch === '"' || ch === "'") {
-      const quote = ch
-      out.push(ch)
-      i++
-      while (i < source.length) {
-        const cur = source[i]!
-        out.push(cur)
-        i++
-        if (cur === '\\' && i < source.length) {
-          out.push(source[i]!)
-          i++
-          continue
-        }
-        if (cur === quote) break
-      }
-      prevSig = 'value'
-      afterDot = false
-      continue
-    }
-    if (ch === '`') {
-      out.push(ch)
-      inTemplateText = true
-      i++
-      continue
-    }
-    if (ch === '/' && prevSig === 'op' && source[i - 1] !== '<') {
-      const end = findRegexEnd(source, i)
-      if (end !== -1) {
-        out.push(' '.repeat(end - i + 1))
-        i = end + 1
-        while (i < source.length && /[A-Za-z]/.test(source[i]!)) {
-          out.push(' ')
-          i++
-        }
-        prevSig = 'value'
-        afterDot = false
-        continue
-      }
-    }
-    if (ch === '{') {
-      if (templateStack.length > 0) templateStack[templateStack.length - 1]!++
-      out.push(ch)
-      prevSig = 'op'
-      afterDot = false
-      i++
-      continue
-    }
-    if (ch === '}') {
-      if (templateStack.length > 0) {
-        templateStack[templateStack.length - 1]!--
-        if (templateStack[templateStack.length - 1] === 0) {
-          templateStack.pop()
-          out.push(ch)
-          inTemplateText = true
-          i++
-          continue
-        }
-      }
-      out.push(ch)
-      prevSig = 'value'
-      afterDot = false
-      i++
-      continue
-    }
-    if (/\s/.test(ch)) {
-      out.push(ch)
-      i++
-      continue
-    }
-    if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
-      out.push(ch, next)
-      prevSig = 'value'
-      afterDot = false
-      i += 2
-      continue
-    }
-    if (/[A-Za-z_$]/.test(ch)) {
-      let end = i + 1
-      while (end < source.length && identChar.test(source[end]!)) end++
-      const word = source.slice(i, end)
-      out.push(word)
-      prevSig = !afterDot && regexPrefixKeywords.has(word) ? 'op' : 'value'
-      afterDot = false
-      i = end
-      continue
-    }
-    if (/\d/.test(ch)) {
-      out.push(ch)
-      prevSig = 'value'
-      afterDot = false
-      i++
-      continue
-    }
-    out.push(ch)
-    afterDot = ch === '.'
-    prevSig = regexPrefixPunct.has(ch) ? 'op' : 'value'
-    i++
-  }
-  return out.join('')
-}
-
-function skipWsBack(source: string, idx: number): number {
-  let i = idx
-  while (i >= 0 && /\s/.test(source[i]!)) i--
-  return i
-}
-
-function skipWsForward(source: string, idx: number): number {
-  let i = idx
-  while (i < source.length) {
-    if (/\s/.test(source[i]!)) {
-      i++
-      continue
-    }
-    if (source[i] === '/' && source[i + 1] === '*') {
-      const end = source.indexOf('*/', i + 2)
-      if (end === -1) return source.length
-      i = end + 2
-      continue
-    }
-    break
-  }
-  return i
-}
-
-function isStandaloneWordEndingAt(source: string, endIdx: number, word: string): boolean {
-  const start = endIdx - word.length + 1
-  if (start < 0 || source.slice(start, endIdx + 1) !== word) return false
-  if (start > 0 && /[\w$#.]/.test(source[start - 1]!)) return false
-  return true
-}
-
-function isCallGroupingOpen(source: string, openIdx: number): boolean {
-  const prev = skipWsBack(source, openIdx - 1)
-  if (prev < 0) return true
-  const ch = source[prev]!
-  if (ch === ')' || ch === ']') return false
-  if (!identChar.test(ch)) return true
-  let start = prev
-  while (start > 0 && identChar.test(source[start - 1]!)) start--
-  return regexPrefixKeywords.has(source.slice(start, prev + 1))
-}
-
-function isCadNamespace(source: string, cadStart: number): boolean {
-  // Identifier continuation or private field / backslash directly touching `cad` is not the binding.
-  if (cadStart > 0 && /[\w$#\\]/.test(source[cadStart - 1]!)) return false
-  // Reject `// cad.note()` and `http://cad.note()` inside strings without affecting `1/cad.note()`.
-  let lineBack = cadStart - 1
-  while (lineBack >= 0 && (source[lineBack] === ' ' || source[lineBack] === '\t')) lineBack--
-  if (lineBack >= 1 && source[lineBack] === '/' && source[lineBack - 1] === '/') return false
-  const prev = skipWsBack(source, cadStart - 1)
-  if (prev < 0) return true
-  if (source[prev] === '.') {
-    // Allow spread `...cad`.
-    if (prev >= 2 && source[prev - 1] === '.' && source[prev - 2] === '.') return true
-    const dotStart = prev >= 1 && source[prev - 1] === '?' ? prev - 1 : prev
-    const beforeDot = skipWsBack(source, dotStart - 1)
-    return beforeDot >= 0 && isStandaloneWordEndingAt(source, beforeDot, 'globalThis')
-  }
-  return true
-}
-
-function hasMemberFollowUp(source: string, idx: number): boolean {
-  const pos = skipWsForward(source, idx)
-  if (pos >= source.length) return false
-  const ch = source[pos]!
-  if (ch === '(' || ch === '[') return true
-  if (ch === '?' && source[pos + 1] === '.') {
-    const afterOpt = skipWsForward(source, pos + 2)
-    return source[afterOpt] === '(' || source[afterOpt] === '[' || /[A-Za-z_$]/.test(source[afterOpt] ?? '')
-  }
-  if (ch === '.') {
-    const afterDot = skipWsForward(source, pos + 1)
-    return /[A-Za-z_$]/.test(source[afterDot] ?? '')
+function isCadNamespace(node: AstNode): boolean {
+  const expr = unwrap(node)
+  if (expr.type === 'Identifier') return expr.name === 'cad'
+  if (expr.type === 'MemberExpression' && !expr.computed && !expr.optional) {
+    const obj = isAstNode(expr.object) ? unwrap(expr.object) : null
+    const prop = isAstNode(expr.property) ? expr.property : null
+    return Boolean(obj && obj.type === 'Identifier' && obj.name === 'globalThis' && prop && prop.type === 'Identifier' && prop.name === 'cad')
   }
   return false
 }
 
-function findMatchingOpenBrace(source: string, closeIdx: number): number {
-  let depth = 0
-  for (let i = closeIdx; i >= 0; i--) {
-    const ch = source[i]!
-    if (ch === '}') depth++
-    else if (ch === '{') {
-      depth--
-      if (depth === 0) return i
+function keyName(node: AstNode): string | null {
+  if (node.type === 'Identifier' && typeof node.name === 'string') return node.name
+  if (node.type === 'Literal' && typeof node.value === 'string' && identRe.test(node.value)) return node.value
+  if (node.type === 'TemplateLiteral') {
+    const quasis = node.quasis as AstNode[]
+    const exprs = node.expressions as AstNode[]
+    if (exprs.length === 0 && quasis.length === 1) {
+      const raw = (quasis[0]!.value as { cooked?: string | null }).cooked
+      if (typeof raw === 'string' && identRe.test(raw)) return raw
     }
   }
-  return -1
+  return null
 }
 
-function parseDestructuredKeys(body: string): string[] {
-  const keys: string[] = []
-  let depthParen = 0
-  let depthBracket = 0
-  let depthBrace = 0
-  let quote: string | null = null
-  let itemStart = 0
-
-  const flush = (end: number) => {
-    const part = body.slice(itemStart, end).trim()
-    if (!part || part.startsWith('...')) return
-    const keyMatch = /^(?:(?<q>['"])(?<qkey>[A-Za-z_$][\w$]*)\k<q>|(?<key>[A-Za-z_$][\w$]*))(?:\s*(?:[:=,]|$))/.exec(part)
-    const key = keyMatch?.groups?.qkey ?? keyMatch?.groups?.key
-    if (key) keys.push(key)
-  }
-
-  for (let i = 0; i < body.length; i++) {
-    const ch = body[i]!
-    if (quote) {
-      if (ch === '\\') i++
-      else if (ch === quote) quote = null
-      continue
-    }
-    if (ch === '"' || ch === "'" || ch === '`') quote = ch
-    else if (ch === '(') depthParen++
-    else if (ch === ')') depthParen--
-    else if (ch === '[') depthBracket++
-    else if (ch === ']') depthBracket--
-    else if (ch === '{') depthBrace++
-    else if (ch === '}') depthBrace--
-    else if (ch === ',' && depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
-      flush(i)
-      itemStart = i + 1
+function literalText(node: AstNode): string | null {
+  if (node.type === 'Literal' && typeof node.value === 'string') return node.value
+  if (node.type === 'TemplateLiteral') {
+    const quasis = node.quasis as AstNode[]
+    const exprs = node.expressions as AstNode[]
+    if (exprs.length === 0 && quasis.length === 1) {
+      const raw = (quasis[0]!.value as { cooked?: string | null }).cooked
+      if (typeof raw === 'string') return raw
     }
   }
-  flush(body.length)
-  return keys
+  return null
 }
 
-const bindingPrefix = `(?<pre>(?<prefix>\\(?)${wsOrBlockComment}(?:globalThis${wsOrBlockComment}(?:\\?\\.|\\.)${wsOrBlockComment})?)cad(?<closeParen>\\)?)`
-const dotMember = new RegExp(`${bindingPrefix}${wsOrBlockComment}(?:\\?\\.|\\.)${wsOrBlockComment}(?:(?<dotDynamic>\\$\\{)|(?<dot>${ident})(?![\\w$]))`, 'g')
-const bracketMember = new RegExp(
-  `${bindingPrefix}${wsOrBlockComment}(?:\\?\\.)?${wsOrBlockComment}\\[${wsOrBlockComment}(?:\\$\\{${wsOrBlockComment}(?:(?<iq>['"\`])(?<ikey>${ident})\\k<iq>|(?<iDynamic>[^}]+))${wsOrBlockComment}\\}|(?<q>['"\`])(?:(?<keyDynamic>\\$\\{[^}]*\\})|(?<key>${ident}))\\k<q>)${wsOrBlockComment}\\]`,
-  'g',
-)
-const destructureAssign = /(?<![=!<>+\-*/%&|^])=(?![=>])/g
-const rhsCad = new RegExp(`^(?<pre>${wsOrBlockComment}(?<open>\\(?)${wsOrBlockComment}(?:globalThis${wsOrBlockComment}(?:\\?\\.|\\.)${wsOrBlockComment})?)cad(?<close>\\)?)(?![\\w$])`)
-
-function checkWrappedBinding(source: string, matchStart: number, cadPos: number, isWrapped: boolean): number | null {
-  if (isWrapped && !isCallGroupingOpen(source, matchStart)) return null
-  if (!isCadNamespace(source, cadPos)) return null
-  return cadPos
+function templateToCode(node: AstNode): string {
+  const quasis = node.quasis as AstNode[]
+  const exprs = node.expressions as AstNode[]
+  let out = ''
+  for (let i = 0; i < quasis.length; i++) {
+    out += (quasis[i]!.value as { cooked?: string | null; raw: string }).cooked ?? (quasis[i]!.value as { raw: string }).raw
+    if (i < exprs.length) {
+      const inner = literalText(exprs[i]!)
+      out += inner !== null && !out.trimEnd().endsWith('.') ? JSON.stringify(inner) : DYN_ID
+    }
+  }
+  return out
 }
 
-const uses = (source: string): string[] => {
-  const cleaned = stripComments(source)
-  const hits: { index: number; name: string }[] = []
-  const seen = new Set<number>()
-
-  for (const match of cleaned.matchAll(dotMember)) {
-    const groups = match.groups!
-    const hasOpen = groups.prefix === '('
-    const hasClose = groups.closeParen === ')'
-    if (hasOpen !== hasClose && hasClose) continue
-    const cadPos = checkWrappedBinding(cleaned, match.index, match.index + groups.pre!.length, hasOpen && hasClose)
-    if (cadPos === null || seen.has(cadPos)) continue
-    if (groups.dotDynamic) {
-      seen.add(cadPos)
-      hits.push({ index: cadPos, name: dynamic })
-      continue
-    }
-    if (!hasMemberFollowUp(cleaned, match.index + match[0].length)) continue
-    seen.add(cadPos)
-    hits.push({ index: cadPos, name: groups.dot! })
-  }
-
-  for (const match of cleaned.matchAll(bracketMember)) {
-    const groups = match.groups!
-    const hasOpen = groups.prefix === '('
-    const hasClose = groups.closeParen === ')'
-    if (hasOpen !== hasClose && hasClose) continue
-    const cadPos = checkWrappedBinding(cleaned, match.index, match.index + groups.pre!.length, hasOpen && hasClose)
-    if (cadPos === null || seen.has(cadPos)) continue
-    seen.add(cadPos)
-    if (groups.keyDynamic || groups.iDynamic) hits.push({ index: cadPos, name: dynamic })
-    else hits.push({ index: cadPos, name: (groups.key ?? groups.ikey)! })
-  }
-
-  for (const eq of cleaned.matchAll(destructureAssign)) {
-    const rhsStart = eq.index + 1
-    const rhs = rhsCad.exec(cleaned.slice(rhsStart))
-    if (!rhs) continue
-    const hasOpen = rhs.groups!.open === '('
-    const hasClose = rhs.groups!.close === ')'
-    if (hasOpen !== hasClose) continue
-    const cadPos = rhsStart + rhs.groups!.pre!.length
-    if (!isCadNamespace(cleaned, cadPos)) continue
-    const afterRhs = skipWsForward(cleaned, rhsStart + rhs[0].length)
-    // `const { ok } = cad.open("a")` destructures the return value, not the `cad` namespace.
-    const nextChar = cleaned[afterRhs]
-    if (nextChar === '.' || nextChar === '[' || (nextChar === '?' && cleaned[afterRhs + 1] === '.')) continue
-    if (hasOpen && !isCallGroupingOpen(cleaned, rhsStart + rhs[0].indexOf('('))) continue
-    const closeBrace = skipWsBack(cleaned, eq.index - 1)
-    if (closeBrace < 0 || cleaned[closeBrace] !== '}') continue
-    const openBrace = findMatchingOpenBrace(cleaned, closeBrace)
-    if (openBrace === -1) continue
-    for (const key of parseDestructuredKeys(cleaned.slice(openBrace + 1, closeBrace))) {
-      hits.push({ index: cadPos, name: key })
+function parseProgram(code: string, allowReturn: boolean): AstNode | null {
+  try {
+    return parseAst(code) as unknown as AstNode
+  } catch {
+    if (!allowReturn) return null
+    try {
+      return parseAst(`function _() {\n${code}\n}`) as unknown as AstNode
+    } catch {
+      return null
     }
   }
+}
 
-  return hits.sort((a, b) => a.index - b.index).map(({ name }) => name)
+function collectEmbedded(text: string, hits: { pos: number; name: string }[], basePos: number) {
+  if (!text.includes('cad')) return
+  const ast = parseProgram(text, true)
+  if (ast) {
+    collectFromAst(ast, hits, true, basePos)
+    return
+  }
+  // `cli.smoke.ts` embeds scripts inside backtick-delimited commands (e.g. `USE ask \`return cad.open(...)\``).
+  for (const match of text.matchAll(/`([^`]+)`/g)) {
+    const inner = match[1]
+    if (inner && inner.includes('cad')) collectEmbedded(inner, hits, basePos + (match.index ?? 0))
+  }
+}
+
+function isBareEmbeddedMember(ast: AstNode, node: AstNode): boolean {
+  const body = (ast.type === 'Program' && Array.isArray(ast.body)) ? ast.body as AstNode[] : []
+  const stmt = body.length === 1 && body[0]!.type === 'FunctionDeclaration'
+    ? ((body[0]!.body as AstNode).body as AstNode[])
+    : body
+  if (stmt.length !== 1 || stmt[0]!.type !== 'ExpressionStatement') return false
+  const expr = unwrap(stmt[0]!.expression as AstNode)
+  if (expr === node) return true
+  // Path/file strings such as `'testing/cad.mjs'` or `'maiyulao-cad.exe'` parse as `/` or `-` arithmetic.
+  return expr.type === 'BinaryExpression' && (expr.operator === '/' || expr.operator === '-') && expr.right === node
+}
+
+function collectFromAst(root: AstNode, hits: { pos: number; name: string }[], embedded: boolean, basePos = 0) {
+  const push = (node: AstNode, name: string) => hits.push({ pos: basePos + (node.start ?? 0), name })
+  const visit = (node: AstNode) => {
+    if (node.type === 'MemberExpression' && isAstNode(node.object) && isAstNode(node.property) && isCadNamespace(node.object)) {
+      if (node.computed) {
+        const arg = node.property
+        const lit = literalText(arg)
+        if (lit !== null) {
+          if (lit.includes(DYN_ID)) push(node.object, dynamic)
+          else if (identRe.test(lit)) push(node.object, lit)
+        } else if (arg.type === 'Identifier' && arg.name === DYN_ID) {
+          push(node.object, dynamic)
+        } else if (arg.type === 'TemplateLiteral' && templateToCode(arg).includes(DYN_ID)) {
+          push(node.object, dynamic)
+        }
+      } else {
+        const name = keyName(node.property)
+        if (name && (name === DYN_ID || !(embedded && isBareEmbeddedMember(root, node)))) {
+          push(node.object, name === DYN_ID ? dynamic : name)
+        }
+      }
+    } else if (
+      (node.type === 'VariableDeclarator' && isAstNode(node.id) && node.id.type === 'ObjectPattern' && isAstNode(node.init) && isCadNamespace(node.init))
+      || (node.type === 'AssignmentExpression' && node.operator === '=' && isAstNode(node.left) && node.left.type === 'ObjectPattern' && isAstNode(node.right) && isCadNamespace(node.right))
+    ) {
+      const pattern = (node.type === 'VariableDeclarator' ? node.id : node.left) as AstNode
+      const target = (node.type === 'VariableDeclarator' ? node.init : node.right) as AstNode
+      for (const prop of (pattern.properties as AstNode[])) {
+        if (prop.type === 'Property' && isAstNode(prop.key) && !prop.computed) {
+          const name = keyName(prop.key)
+          if (name) push(target, name)
+        }
+      }
+    } else if (!embedded && node.type === 'Literal' && typeof node.value === 'string') {
+      collectEmbedded(node.value, hits, node.start ?? 0)
+      return
+    } else if (!embedded && node.type === 'TemplateLiteral') {
+      collectEmbedded(templateToCode(node), hits, node.start ?? 0)
+      for (const expr of (node.expressions as AstNode[])) visit(expr)
+      return
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (k === 'type' || k === 'start' || k === 'end' || k === 'loc') continue
+      if (Array.isArray(v)) {
+        for (const item of v) if (isAstNode(item)) visit(item)
+      } else if (isAstNode(v)) {
+        visit(v)
+      }
+    }
+  }
+  visit(root)
+}
+
+async function uses(source: string, fileName = 'script.ts'): Promise<string[]> {
+  let code = source
+  try {
+    code = (await transformWithOxc(source, fileName)).code
+  } catch {
+    // Fragments such as `return cad.open("a.dwg")` need the function wrapper inside parseProgram.
+  }
+  const ast = parseProgram(code, true)
+  if (!ast) return []
+  const hits: { pos: number; name: string }[] = []
+  collectFromAst(ast, hits, false)
+  return hits.sort((a, b) => a.pos - b.pos).map(({ name }) => name)
 }
 
 const sources = (dir: string): string[] =>
@@ -416,14 +213,14 @@ const sources = (dir: string): string[] =>
     return /\.(?:tsx?|mjs|js)$/.test(entry.name) && file !== selfFile ? [file] : []
   })
 
-test('finds the cad names a script uses, also a name that was taken away', () => {
-  assert.deepEqual(uses('return cad.open("a.dwg"); cad.annotate ("x", "y", []); new cad.Sketch()'), ['open', 'annotate', 'Sketch'])
-  const old = uses(`return cad.${'note'}("a.dxf", "b.dxf", [])`)
+test('finds the cad names a script uses, also a name that was taken away', async () => {
+  assert.deepEqual(await uses('return cad.open("a.dwg"); cad.annotate ("x", "y", []); new cad.Sketch()'), ['open', 'annotate', 'Sketch'])
+  const old = await uses(`return cad.${'note'}("a.dxf", "b.dxf", [])`)
   assert.deepEqual(old, ['note'])
   assert.ok(!known.has(old[0]!) && gone.has(old[0]!), 'note is a removed name')
 })
 
-test('a removed name is caught across supported call, member, and destructuring forms', () => {
+test('a removed name is caught across supported call, member, and destructuring forms', async () => {
   const written = [
     'cad.note()',
     'cad?.note()',
@@ -433,8 +230,8 @@ test('a removed name is caught across supported call, member, and destructuring 
     'cad["note"]("a")',
     "cad?.[ 'note' ]('a')",
     'cad[`note`]',
-    'cad[${"note"}]',
-    "cad[${'note'}]",
+    '`cad[${"note"}]`',
+    "`cad[${'note'}]`",
     'const { note } = cad',
     'const { note: n } = cad',
     'const { note: n = fallback } = cad',
@@ -450,12 +247,12 @@ test('a removed name is caught across supported call, member, and destructuring 
     'f(...cad.note("a"))',
     `'cad.note("a")'`,
   ]
-  for (const script of written) assert.deepEqual(uses(script), ['note'], script)
-  assert.deepEqual(uses('const { open, note: n, ...rest } = cad'), ['open', 'note'])
-  assert.deepEqual(uses('`const u = "http://x"; return cad.note()`'), ['note'])
+  for (const script of written) assert.deepEqual(await uses(script), ['note'], script)
+  assert.deepEqual(await uses('const { open, note: n, ...rest } = cad'), ['open', 'note'])
+  assert.deepEqual(await uses('`const u = "http://x"; return cad.note()`'), ['note'])
 })
 
-test('comments, prose, paths, and unrelated bindings are ignored', () => {
+test('comments, prose, paths, and unrelated bindings are ignored', async () => {
   const written = [
     '// cad.note()',
     '/* cad.note() */',
@@ -489,17 +286,17 @@ test('comments, prose, paths, and unrelated bindings are ignored', () => {
     'const re = /cad.note()/.test(code)',
     'import x from "./cad.mjs"; cadence.open(); const cad2 = 1; cad',
   ]
-  for (const script of written) assert.deepEqual(uses(script), [], script)
-  assert.deepEqual(uses('const { ok } = cad.open("a").summary()'), ['open'])
+  for (const script of written) assert.deepEqual(await uses(script), [], script)
+  assert.deepEqual(await uses('const { ok } = cad.open("a").summary()'), ['open'])
 })
 
-test('a member built while the script runs is reported, not read as a name', () => {
-  const written = ['`return cad.${n}("a")`', '`cad?.${n}`', '`cad["${n}"]("a")`', '`cad[`${n}`]`', '`cad.${"note"}`', '`cad[${n}]`']
-  for (const script of written) assert.deepEqual(uses(script), [dynamic], script)
-  assert.deepEqual(uses('cad.$("a"); cad["$y"]'), ['$', '$y'])
+test('a member built while the script runs is reported, not read as a name', async () => {
+  const written = ['`return cad.${n}("a")`', '`cad?.${n}`', '`cad["${n}"]("a")`', '`cad[\\`${n}\\`]`', '`cad.${"note"}`', '`cad[${n}]`']
+  for (const script of written) assert.deepEqual(await uses(script), [dynamic], script)
+  assert.deepEqual(await uses('cad.$("a"); cad["$y"]'), ['$', '$y'])
 })
 
-test('nothing under web/ uses a cad name the program no longer has', () => {
+test('nothing under web/ uses a cad name the program no longer has', async () => {
   const problem = (name: string) =>
     name === dynamic
       ? ' builds the member name while the script runs, so it can not be checked against docs/api_surface.json: write the name out'
@@ -508,7 +305,8 @@ test('nothing under web/ uses a cad name the program no longer has', () => {
         : ' is not in docs/api_surface.json'
   const files = sources(path.join(here, '..'))
   assert.ok(files.length > 0)
-  const hits = files.flatMap((file) => uses(readFileSync(file, 'utf8')).map((name) => ({ file, name })))
+  const allHits = await Promise.all(files.map(async (file) => (await uses(readFileSync(file, 'utf8'), file)).map((name) => ({ file, name }))))
+  const hits = allHits.flat()
   assert.ok(hits.length > 0, 'expected real cad.* calls under web/')
   const wrong = hits
     .filter(({ name }) => !known.has(name))
