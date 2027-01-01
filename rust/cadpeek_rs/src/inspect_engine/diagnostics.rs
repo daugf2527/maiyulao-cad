@@ -111,9 +111,18 @@ pub(crate) fn compute_3d_solid_dominance(
 /// little. This hint
 /// names tabs the user has not typed, and exists to reach a raw tab whose name
 /// differs from its decoded alias. Those raw names carry DXF `%%nnn` / `%%d`
-/// control codes, so `%%` pairs and other quote-inert characters (`#`, `&`, `+`,
-/// CJK, ...) must stay literal: the same raw `Tab%%065` is a placeholder there and
-/// literal here. Sharing one helper means choosing one of the two policies.
+/// control codes, so `%%` pairs and other characters that are literal inside
+/// `"..."` (`#`, `&`, `+`, CJK, ...) must stay literal: the same raw `Tab%%065` is
+/// a placeholder there and literal here. Sharing one helper means choosing one of
+/// the two policies.
+///
+/// `%%` is literal in POSIX shells and PowerShell, but not always in cmd.exe. An
+/// interactive cmd.exe prompt still expands `%NAME%` when the text between two `%`
+/// signs names a set variable, so a raw `%%OS%%` reaches the CLI as `%Windows_NT%`;
+/// a batch file collapses every `%%` to `%`. The hint targets an interactive prompt
+/// and keeps `%%` pairs anyway: DXF control codes put digits or one letter after
+/// `%%`, which practically never spell a set variable, and hiding every raw name
+/// with `%%` would defeat the hint.
 fn other_layout_hint(raw: &str) -> String {
     if raw.is_empty() || raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("all") {
         // These are selectors. Only enumeration can reach the literal tab.
@@ -130,8 +139,9 @@ fn other_layout_hint(raw: &str) -> String {
 /// `$` and `` ` `` (POSIX, PowerShell), `!` (bash history, cmd delayed
 /// expansion), `"`, `\` (no escape is correct in every shell, and AutoCAD
 /// forbids it in layout names anyway), PowerShell's typographic quotes, and
-/// control characters. A `%` outside a DXF `%%` pair could start a cmd.exe
-/// `%VAR%` expansion.
+/// control characters. A lone `%` outside a DXF `%%` pair could start a cmd.exe
+/// `%VAR%` expansion. `%%` pairs pass here; their remaining cmd.exe risk is
+/// described on [`other_layout_hint`].
 fn needs_manual_quoting(raw: &str) -> bool {
     raw.contains(['$', '`', '!', '"', '\\', '\u{201C}', '\u{201D}', '\u{201E}'])
         || raw.chars().any(char::is_control)
