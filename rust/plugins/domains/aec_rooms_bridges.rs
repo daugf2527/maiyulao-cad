@@ -670,6 +670,7 @@ pub(crate) fn filter_overhanging_gridlines(
             [s.a[0].max(s.b[0]) + snap_tol, s.a[1].max(s.b[1]) + snap_tol],
         );
         let mut t_hits: Vec<f64> = Vec::new();
+        let mut hit_lines: Vec<usize> = Vec::new();
         for nb in sl_tree.locate_in_envelope_intersecting(env) {
             let oi = nb.data;
             if oi == si {
@@ -694,8 +695,21 @@ pub(crate) fn filter_overhanging_gridlines(
             let qpy = os.a[1] - s.a[1];
             let t = (qpx * oy - qpy * ox) / denom;
             let u = (qpx * dy - qpy * dx) / denom;
-            if t > 0.01 && t < 0.99 && (-0.01..=1.01).contains(&u) {
+            // Several strokes of one transverse line (a wall or mark drawn twice in place,
+            // `is_collinear_overlap`) are one crossing, not several: otherwise a doorway-long
+            // free stroke crossed by a doubled stroke (a cross drawn twice) would read as a
+            // gridline cutting two walls and vanish, while the same plan drawn once keeps it.
+            if t > 0.01
+                && t < 0.99
+                && (-0.01..=1.01).contains(&u)
+                && !hit_lines.iter().any(|&hj| {
+                    let hs = &cand_segs[hj];
+                    is_collinear_overlap(hs, os, snap_tol)
+                        || is_collinear_overlap(os, hs, snap_tol)
+                })
+            {
                 t_hits.push(t);
+                hit_lines.push(oi);
             }
         }
         if t_hits.len() >= 2 {
@@ -1301,6 +1315,33 @@ mod tests {
                 let kept = gridline_kept(&extra, deg, off);
                 assert_eq!(kept, vec![0, 1, 2, 3], "deg={deg} extra={extra:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_doubled_crossing_stroke_counts_as_one_gridline_crossing() {
+        // A 2 m cross of free wall strokes drawn 1-3 times in place: each arm is crossed only by
+        // the other arm (and its copies), i.e. by one line, so it is never a gridline and every
+        // copy stays in the wall set, as the single cross does.
+        for (deg, off) in MOTIONS {
+            for copies in 1..=3usize {
+                let mut extra = Vec::new();
+                for _ in 0..copies {
+                    extra.push(([1000.0, 2000.0], [3000.0, 2000.0]));
+                    extra.push(([2000.0, 1000.0], [2000.0, 3000.0]));
+                }
+                let kept = gridline_kept(&extra, deg, off);
+                let all: Vec<usize> = (0..4 + extra.len()).collect();
+                assert_eq!(kept, all, "deg={deg} copies={copies}");
+            }
+            // A free stub crossing only the bottom wall, which is drawn twice: still one crossing.
+            let stub = ([4000.0, -1000.0], [4000.0, 1000.0]);
+            let kept = gridline_kept(&[([0.0, 0.0], [10000.0, 0.0]), stub], deg, off);
+            assert_eq!(kept, vec![0, 1, 2, 3, 4, 5], "deg={deg}");
+            // A real axis crossing both the doubled bottom wall and the top wall is still dropped.
+            let axis = ([4000.0, -1000.0], [4000.0, 9000.0]);
+            let kept = gridline_kept(&[([0.0, 0.0], [10000.0, 0.0]), axis], deg, off);
+            assert_eq!(kept, vec![0, 1, 2, 3, 4], "deg={deg}");
         }
     }
 
