@@ -750,11 +750,18 @@ fn polyline2d_wide_view(p: &acadrust::entities::Polyline2D) -> Option<LwPolyline
         lp.vertices.push(lv);
     }
     lp.is_closed = p.flags.is_closed();
+    lp.plinegen = polyline2d_plinegen(p);
     lp.normal = p.normal;
     lp.elevation = p.elevation;
     lp.common = p.common.clone();
     lwpolyline_filled_vertex_width(&lp)?;
     Some(lp)
+}
+
+/// Linetype generation (PLINEGEN) of a 2D `POLYLINE`: group 70 bit 128, the bit an
+/// `LWPOLYLINE` keeps as `plinegen`.
+fn polyline2d_plinegen(p: &acadrust::entities::Polyline2D) -> bool {
+    p.flags.bits() & acadrust::entities::PolylineFlags::LINETYPE_CONTINUOUS.bits() != 0
 }
 
 /// The larger of the two stretches of a plane that is scaled unevenly or sheared, where a line
@@ -2071,6 +2078,37 @@ impl<'a> RichBuildCtx<'a> {
             let points = part.points.into_iter().map(|p| [p.x, p.y]).collect();
             self.emit_polyline_with_linetype(points, closed, style);
             self.attach_last_bezier_cubics(index, cubics);
+        }
+    }
+
+    /// Strokes a thin or evenly wide `LWPOLYLINE` / 2D `POLYLINE` with its linetype.
+    ///
+    /// With linetype generation off (PLINEGEN, group 70 bit 128 clear, AutoCAD's default for
+    /// new polylines) every segment starts and ends its own pattern at its vertices, a bulge arc
+    /// counting as one segment, exactly as the same segments drawn as separate lines. With it on,
+    /// one pattern runs on along the whole polyline. A linetype that can never draw a gap looks
+    /// the same either way, so it keeps one path and its joins: `CONTINUOUS` and its spellings,
+    /// but also an `LTYPE` pattern every backend strokes solid (no gap, no dash, or only
+    /// vanishing lengths). Zero-length segments draw nothing either way.
+    fn emit_planar_polyline(
+        &mut self,
+        spec: &crate::entity_geom::polyline::PlanarPolylineSpec,
+        px_scale: f64,
+        plinegen: bool,
+        style: PolylineStyle<'_>,
+    ) {
+        use crate::entity_geom::polyline::{sample_planar_bulge_world, sample_planar_bulge_world_segments};
+        let one_segment = spec.raw_vertices.len() < 3 && !spec.closed;
+        let can_dash = crate::render::linetype_can_dash(&self.merged_linetypes, style.lt_name);
+        if plinegen || one_segment || !can_dash {
+            let pts = sample_planar_bulge_world(spec, px_scale);
+            self.emit_polyline_with_linetype(pts, spec.closed, style);
+        } else {
+            for run in sample_planar_bulge_world_segments(spec, px_scale) {
+                if run.iter().any(|p| *p != run[0]) {
+                    self.emit_polyline_with_linetype(run, false, style);
+                }
+            }
         }
     }
 
@@ -4033,11 +4071,10 @@ impl<'a> RichBuildCtx<'a> {
                         }
                     }
                 }
-                let world_pts =
-                    crate::entity_geom::polyline::sample_planar_bulge_world(&spec, px_scale);
-                self.emit_polyline_with_linetype(
-                    world_pts,
-                    lp.is_closed,
+                self.emit_planar_polyline(
+                    &spec,
+                    px_scale,
+                    lp.plinegen,
                     PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id)
                         .with_constant_width(stroke_width * mat_scale),
                 );
@@ -4060,10 +4097,10 @@ impl<'a> RichBuildCtx<'a> {
                 else {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 };
-                let wpts = crate::entity_geom::polyline::sample_planar_bulge_world(&spec, px_scale);
-                self.emit_polyline_with_linetype(
-                    wpts,
-                    spec.closed,
+                self.emit_planar_polyline(
+                    &spec,
+                    px_scale,
+                    polyline2d_plinegen(p),
                     PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
                 );
             }
@@ -7944,6 +7981,9 @@ pub fn build_rich_scene_ir(
 mod wide_dash_tests;
 
 #[cfg(test)]
+mod plinegen_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{
@@ -9042,10 +9082,10 @@ mod tests {
         let (nx0, nx1) = x_bounds(&neg);
         assert!(x0 > 0.0 && x1 > x0, "+Z glyph extends right: [{x0}, {x1}]");
         assert!(nx1 < 0.0 && nx0 < nx1, "-Z glyph mirrors left: [{nx0}, {nx1}]");
-        assert!(
-            (x0 + nx1).abs() < 1e-6 && (x1 + nx0).abs() < 1e-6,
-            "mirror mismatch: [{x0}, {x1}] vs [{nx0}, {nx1}]"
-        );
+        // N = (0,0,-1) has the exact arbitrary-axis basis Ax = (-1,0,0), Ay = (0,1,0), so every
+        // stroke vertex must be the bit-exact mirror of its +Z counterpart: no tolerance needed.
+        let mirrored: Vec<[f64; 2]> = pos.iter().map(|p| [-p[0], p[1]]).collect();
+        assert_eq!(neg, mirrored, "-Z SHAPE strokes must mirror +Z exactly about the anchor");
         // Oblique normal: strokes must land on the canonical OCS arbitrary-axis projection,
         // not on the old WCS-plane rotation of the same offsets.
         let oblique = Vector3::new(0.6, 0.0, 0.8);
