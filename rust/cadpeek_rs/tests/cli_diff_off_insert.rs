@@ -32,7 +32,7 @@ fn add_block(doc: &mut CadDocument, name: &str) -> acadrust::Handle {
 }
 
 /// `MARK` holds a line on `ON` (skipped by the `move` edit) and one on layer `"0"`.
-fn add_mark(doc: &mut CadDocument, edit: &str, delta: f64) {
+fn add_mark(doc: &mut CadDocument, edit: &str, delta: f64) -> acadrust::Handle {
     let mark = add_block(doc, "MARK");
     for layer in ["ON", "0"] {
         if edit == "move" && layer == "ON" {
@@ -45,6 +45,7 @@ fn add_mark(doc: &mut CadDocument, edit: &str, delta: f64) {
         line.common.owner_handle = mark;
         doc.add_entity(EntityType::Line(line)).unwrap();
     }
+    mark
 }
 
 fn finish(doc: &mut CadDocument, path: &Path) {
@@ -57,7 +58,17 @@ fn finish(doc: &mut CadDocument, path: &Path) {
 
 fn drawing(path: &Path, placement: &str, edit: &str, delta: f64) {
     let mut doc = new_doc();
-    add_mark(&mut doc, edit, delta);
+    let mark = add_mark(&mut doc, edit, delta);
+    if placement == "big" {
+        // More members than the exact walk visits (2048), so the bounds come from the
+        // block-bounds fallback; every filler stays inside the box of the ON line.
+        for _ in 0..2049 {
+            let mut filler = Line::from_coords(1., 1., 0., 2., 2., 0.);
+            filler.common.layer = "ON".into();
+            filler.common.owner_handle = mark;
+            doc.add_entity(EntityType::Line(filler)).unwrap();
+        }
+    }
     let parent = add_block(&mut doc, "PARENT");
     let x = if edit == "move" { delta } else { 0. };
     let mut child = Insert::new("MARK", Vector3::new(x, 0., 0.));
@@ -68,7 +79,12 @@ fn drawing(path: &Path, placement: &str, edit: &str, delta: f64) {
     }
     .into();
     child.common.invisible = placement == "invisible";
-    if matches!(placement, "top" | "mixed") {
+    if placement == "grid" {
+        // 25 cells are more than the exact walk takes (16), so this also uses the fallback.
+        (child.row_count, child.column_count) = (5, 5);
+        (child.row_spacing, child.column_spacing) = (100., 100.);
+    }
+    if matches!(placement, "top" | "mixed" | "grid" | "big") {
         doc.add_entity(EntityType::Insert(child)).unwrap();
         if placement == "mixed" {
             let mut other = Insert::new("MARK", Vector3::new(2000., 0., 0.));
@@ -147,10 +163,11 @@ fn diff_expands_off_references_but_hides_inherited_leaves() {
 }
 
 /// The bounds of an OFF reference, and of a parent holding nothing but one, cover the children
-/// it shows on other layers and none of the layer-"0" children that inherit OFF.
+/// it shows on other layers and none of the layer-"0" children that inherit OFF, also when the
+/// reference is a large array (`grid`) or its block too big (`big`) for the exact walk.
 #[test]
 fn off_reference_bounds_cover_only_what_it_shows() {
-    for placement in ["top", "only"] {
+    for (placement, reach) in [("top", 0.), ("only", 0.), ("grid", 400.), ("big", 0.)] {
         let tmp = hermetic_tempdir();
         let a = tmp.path().join("old.dxf");
         let b = tmp.path().join("new.dxf");
@@ -165,7 +182,9 @@ fn off_reference_bounds_cover_only_what_it_shows() {
             .map(|v| v.as_f64().unwrap())
             .collect();
         // The ON line now runs from (0, 0) to (70, 50); the hidden layer-"0" line reaches y = 100.
-        for (got, want) in bbox.iter().zip([0., 0., 70., 50.]) {
+        // `reach` is how far the last array cell sits from the first on each axis.
+        assert_eq!(bbox.len(), 4, "{placement}: {bbox:?}");
+        for (got, want) in bbox.iter().zip([0., 0., 70. + reach, 50. + reach]) {
             assert!((got - want).abs() < 1e-6, "{placement}: {bbox:?}");
         }
     }

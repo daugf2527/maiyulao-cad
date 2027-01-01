@@ -128,9 +128,9 @@ def render(
         font_path=font_path, ctb_path=ctb_path, coord_grid=coord_grid,
     )
 
-def audit(path: str | Path, *, layout: str = "auto", auto_rotate: bool = True, gap_tol: float | None = None) -> dict[str, Any]:
-    """Audit dimension overrides, closed loops, and leader bindings."""
-    return _call_json(_rust_core.audit_file, str(path), layout=layout, auto_rotate=auto_rotate, gap_tol=gap_tol)
+def audit(path: str | Path, *, layout: str = "auto", auto_rotate: bool = True, gap_tol: float | None = None, spec: bool = False) -> dict[str, Any]:
+    """Audit drawing health. Set spec=True to include the DXF/DWG specification report."""
+    return _call_json(_rust_core.audit_file, str(path), layout=layout, auto_rotate=auto_rotate, gap_tol=gap_tol, spec=spec)
 
 def diff(
     path_a: str | Path, path_b: str | Path, *, layout: str = "auto", auto_rotate: bool = True,
