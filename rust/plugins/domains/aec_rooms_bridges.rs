@@ -816,24 +816,12 @@ fn dedup_backed_free_ends(
     });
 }
 
-/// Insert doorway bridges across free endpoints of single-line architectural walls
-/// (arbitrary orientation end-to-end facing pairs + corner ray-cast).
-pub(crate) fn single_line_door_bridges(
+/// R-tree of the single-line wall segments' bounding boxes, keyed by index into `cand_segs`.
+fn single_line_seg_tree(
     cand_segs: &[RawSeg],
     sl_indices: &[usize],
-    snap_tol: f64,
-    g_min: f64,
-    g_max: f64,
-    cos_face: f64,
-    out_bridges: &mut Vec<([f64; 2], [f64; 2])>,
-) {
-    if sl_indices.len() < 2 {
-        return;
-    }
-    let sl_snap = snap_tol.max(1e-9);
-    // Narrowest gap ever bridged: facing pairs and corner rays both accept `[sl_g_min, g_max]`.
-    let sl_g_min = g_min * 0.85;
-    let sl_tree = RTree::bulk_load(
+) -> RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> {
+    RTree::bulk_load(
         sl_indices
             .iter()
             .map(|&si| {
@@ -847,11 +835,23 @@ pub(crate) fn single_line_door_bridges(
                 )
             })
             .collect::<Vec<_>>(),
-    );
+    )
+}
 
-    // Collect degree-1 free endpoints (not touching any other wall segment within `sl_snap`).
-    // Overlapping collinear copies of the same wall (`is_collinear_backing`) are one stroke, not a
-    // junction, so a doorway jamb drawn twice keeps its free end (#1374).
+/// Degree-1 free endpoints `(segment, point, outward unit direction)` of the single-line walls
+/// `sl_indices`: ends not touching any other wall segment within `sl_snap`, sorted canonically by
+/// coordinates, with the ends reported by the copies of one doubled wall collapsed to one
+/// (`dedup_backed_free_ends`).
+///
+/// Overlapping collinear copies of the same wall (`is_collinear_backing`) are one stroke, not a
+/// junction, so a doorway jamb drawn twice keeps its free end (#1374).
+fn single_line_free_ends(
+    cand_segs: &[RawSeg],
+    sl_indices: &[usize],
+    sl_tree: &RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+    sl_snap: f64,
+    sl_g_min: f64,
+) -> Vec<(usize, [f64; 2], [f64; 2])> {
     let mut free_ends: Vec<(usize, [f64; 2], [f64; 2])> = Vec::new();
     for &si in sl_indices {
         let s = &cand_segs[si];
@@ -893,20 +893,19 @@ pub(crate) fn single_line_door_bridges(
         }
         // The exemption above frees ends that a copy used to block. A stroke that has a collinear
         // copy, dangles at both ends and is shorter than the narrowest bridgeable gap (`sl_g_min`,
-        // the same bound the pairing below uses) is a floating mark (a symbol cross drawn twice),
-        // not a wall, so it contributes no free end and its tips cannot ray-cast corner bridges.
-        // A single such stroke keeps both ends: without a copy there is no duplication evidence,
-        // and its ends were free before #1374 as well. This is not an exact replay of the old
-        // behaviour for a short stroke backed by only a partial copy at one end: the stroke's own
-        // ends are dropped here, while the copy (free at its outer tip only, so not truncated)
-        // keeps that outer tip. Before #1374 the one surviving free end was the stroke's far tip
-        // instead. Still one free end for the pair; the difference is accepted.
+        // the same bound the pairing in `single_line_door_bridges` uses) is a floating mark (a
+        // symbol cross drawn twice), not a wall, so it contributes no free end and its tips cannot
+        // ray-cast corner bridges. A single such stroke keeps both ends: without a copy there is no
+        // duplication evidence, and its ends were free before #1374 as well. This is not an exact
+        // replay of the old behaviour for a short stroke backed by only a partial copy at one end:
+        // the stroke's own ends are dropped here, while the copy (free at its outer tip only, so
+        // not truncated) keeps that outer tip (pinned by
+        // `short_stroke_with_a_partial_copy_keeps_only_the_copy_outer_tip`). Before #1374 the one
+        // surviving free end was the stroke's far tip instead. Still one free end for the pair; the
+        // difference is accepted.
         if backed && len < sl_g_min && free_ends.len() == first_end + 2 {
             free_ends.truncate(first_end);
         }
-    }
-    if free_ends.is_empty() {
-        return;
     }
     free_ends.sort_by(|a, b| {
         a.1[0]
@@ -916,6 +915,31 @@ pub(crate) fn single_line_door_bridges(
             .then_with(|| a.2[1].total_cmp(&b.2[1]))
     });
     dedup_backed_free_ends(cand_segs, &mut free_ends, sl_snap);
+    free_ends
+}
+
+/// Insert doorway bridges across free endpoints of single-line architectural walls
+/// (arbitrary orientation end-to-end facing pairs + corner ray-cast).
+pub(crate) fn single_line_door_bridges(
+    cand_segs: &[RawSeg],
+    sl_indices: &[usize],
+    snap_tol: f64,
+    g_min: f64,
+    g_max: f64,
+    cos_face: f64,
+    out_bridges: &mut Vec<([f64; 2], [f64; 2])>,
+) {
+    if sl_indices.len() < 2 {
+        return;
+    }
+    let sl_snap = snap_tol.max(1e-9);
+    // Narrowest gap ever bridged: facing pairs and corner rays both accept `[sl_g_min, g_max]`.
+    let sl_g_min = g_min * 0.85;
+    let sl_tree = single_line_seg_tree(cand_segs, sl_indices);
+    let free_ends = single_line_free_ends(cand_segs, sl_indices, &sl_tree, sl_snap, sl_g_min);
+    if free_ends.is_empty() {
+        return;
+    }
 
     let seg_crosses_open_interior =
         |p0: [f64; 2], p1: [f64; 2], skip_a: usize, skip_b: usize| -> bool {
@@ -1092,6 +1116,14 @@ mod tests {
         move |p: [f64; 2]| [p[0] * c - p[1] * s + off[0], p[0] * s + p[1] * c + off[1]]
     }
 
+    /// Absolute tolerance for coordinates and lengths read back from a plan moved by
+    /// `rigid(_, off)`: rounding grows with the largest coordinate magnitude (the ~1e4 mm plan
+    /// plus the offset), so allow a few thousand ulps of it (about 1e-8 at the origin, 1e-5 at
+    /// 1e7) rather than one fixed absolute bound.
+    fn coord_tol(off: [f64; 2]) -> f64 {
+        1e-12 * (1.0e4 + off[0].abs().max(off[1].abs()))
+    }
+
     const MOTIONS: [(f64, [f64; 2]); 4] = [
         (0.0, [0.0, 0.0]),
         (33.3, [-2.5e6, 4.0e6]),
@@ -1173,7 +1205,8 @@ mod tests {
                 assert_eq!(out.len(), 1, "deg={deg} copies={copies} bridges={out:?}");
                 let (p, q) = out[0];
                 let (lo, hi) = (t([0.0, 2000.0]), t([0.0, 2900.0]));
-                let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6;
+                let tol = coord_tol(off);
+                let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < tol;
                 assert!(
                     (near(p, lo) && near(q, hi)) || (near(p, hi) && near(q, lo)),
                     "deg={deg} copies={copies} bridges={out:?}"
@@ -1217,8 +1250,59 @@ mod tests {
                 assert_eq!(out.len(), 1, "deg={deg} extra={extra:?} bridges={out:?}");
                 let (p, q) = out[0];
                 let w = (q[0] - p[0]).hypot(q[1] - p[1]);
-                assert!((w - 900.0).abs() < 1e-6, "deg={deg} extra={extra:?} width={w}");
+                assert!((w - 900.0).abs() < coord_tol(off), "deg={deg} extra={extra:?} width={w}");
             }
+        }
+    }
+
+    #[test]
+    fn short_stroke_with_a_partial_copy_keeps_only_the_copy_outer_tip() {
+        // The accepted difference noted at the `sl_g_min` truncation in `single_line_free_ends`:
+        // a dangling 400 mm stroke (< sl_g_min = 425 mm) backed by a 100 mm copy at one end drops
+        // both of its own ends; the copy is blocked at its inner tip by the stroke and keeps its
+        // outer tip. Exactly one free end survives, at the copy's outer tip, pointing away from
+        // the stroke (before #1374 it was the stroke's far tip). Pin both the count and which end.
+        let stroke = ([0.0, 2900.0], [0.0, 3300.0]);
+        for (deg, off) in MOTIONS {
+            let t = rigid(deg, off);
+            let turn = rigid(deg, [0.0, 0.0]);
+            let tol = coord_tol(off);
+            let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < tol;
+            for (copy, tip, out) in [
+                (([0.0, 2900.0], [0.0, 3000.0]), [0.0, 2900.0], [0.0, -1.0]),
+                (([0.0, 3300.0], [0.0, 3200.0]), [0.0, 3300.0], [0.0, 1.0]),
+            ] {
+                for order in [[stroke, copy], [copy, stroke]] {
+                    let segs: Vec<RawSeg> = order.iter().map(|&(a, b)| seg(t(a), t(b))).collect();
+                    let idx: Vec<usize> = (0..segs.len()).collect();
+                    let tree = single_line_seg_tree(&segs, &idx);
+                    let ends = single_line_free_ends(&segs, &idx, &tree, SNAP, G_MIN * 0.85);
+                    let copy_idx = if order[0] == copy { 0 } else { 1 };
+                    assert_eq!(ends.len(), 1, "deg={deg} order={order:?} ends={ends:?}");
+                    let (si, pt, dir) = ends[0];
+                    assert_eq!(si, copy_idx, "deg={deg} order={order:?} ends={ends:?}");
+                    assert!(near(pt, t(tip)), "deg={deg} order={order:?} ends={ends:?}");
+                    let want = turn(out);
+                    let dir_err = (dir[0] - want[0]).hypot(dir[1] - want[1]);
+                    assert!(dir_err < 1e-9, "deg={deg} order={order:?} ends={ends:?}");
+                }
+            }
+        }
+        // End to end: that surviving tip is what faces a wall 900 mm below, so the pair bridges
+        // exactly that doorway, once.
+        let copy = ([0.0, 2900.0], [0.0, 3000.0]);
+        for (deg, off) in MOTIONS {
+            let t = rigid(deg, off);
+            let tol = coord_tol(off);
+            let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < tol;
+            let out = bridges(&[([0.0, 0.0], [0.0, 2000.0]), stroke, copy], deg, off);
+            assert_eq!(out.len(), 1, "deg={deg} bridges={out:?}");
+            let (p, q) = out[0];
+            let (lo, hi) = (t([0.0, 2000.0]), t([0.0, 2900.0]));
+            assert!(
+                (near(p, lo) && near(q, hi)) || (near(p, hi) && near(q, lo)),
+                "deg={deg} bridges={out:?}"
+            );
         }
     }
 
@@ -1270,7 +1354,8 @@ mod tests {
             for (deg, off) in MOTIONS {
                 let t = rigid(deg, off);
                 let (lo, hi) = (t([5000.0, start_y]), t([5000.0, 2900.0]));
-                let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6;
+                let tol = coord_tol(off);
+                let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < tol;
                 for order in [[jamb, copy], [copy, jamb]] {
                     let mut lines = two_rooms(&[]);
                     let _jamb = lines.remove(4);

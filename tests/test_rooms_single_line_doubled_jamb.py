@@ -33,6 +33,10 @@ def _cad_bin() -> str:
         cand = ROOT / rel
         if cand.exists():
             return str(cand)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        # CI builds the CLI and sets MAIYULAO_CAD_BIN before pytest: a missing binary there is a
+        # broken job, and skipping would let these #1374 cases go green without running.
+        pytest.fail(f"maiyulao-cad binary not found in CI (MAIYULAO_CAD_BIN={env_bin!r})")
     pytest.skip("maiyulao-cad binary not built")
 
 
@@ -106,6 +110,7 @@ def test_doubled_jamb_keeps_doorway_bridge(tmp_path: Path, extra: list[Seg]) -> 
     ],
 )
 def test_bench_04_doubled_doorway_wall_keeps_room(tmp_path: Path, dup: Seg) -> None:
+    assert BENCH_04.is_file(), f"takeoff bench fixture missing: {BENCH_04}"
     doc = ezdxf.readfile(BENCH_04)
     doc.modelspace().add_line(*dup, dxfattribs={"layer": "A-WALL"})
     path = tmp_path / "bench04_dup.dxf"

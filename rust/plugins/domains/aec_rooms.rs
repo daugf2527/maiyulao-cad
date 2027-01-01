@@ -5156,7 +5156,8 @@ mod tests {
             &[((5000.0, 0.0), (5000.0, 2000.0))],
             &[((5000.0, 2900.0), (5000.0, 4000.0))],
             &[((5000.0, 1000.0), (5000.0, 2000.0)), ((5000.0, 2900.0), (5000.0, 5000.0))],
-            // Control: a jamb split into collinear pieces that meet end to end.
+            // Control: a short copy nested inside the jamb, away from both of its ends. Its own
+            // ends lie on the jamb's interior, so it adds no free end.
             &[((5000.0, 500.0), (5000.0, 1500.0))],
         ];
         for extra in cases {
