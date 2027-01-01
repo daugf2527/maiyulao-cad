@@ -485,6 +485,32 @@ pub enum RichPrimitive {
     PositionedText(Box<PositionedTextData>),
 }
 
+/// Both painters need the complete set of rings for parity and winding fills.
+/// Never paint a partial projection, even if it still has a valid exterior.
+pub(crate) fn paint_fill_rings<'a>(
+    source: &'a [Vec<[f64; 2]>],
+    geometry: Option<cad_kernel::CanonicalGeometry>,
+    fallbacks: &mut usize,
+) -> std::borrow::Cow<'a, [Vec<[f64; 2]>]> {
+    let rings = geometry.as_ref().map(cad_kernel::canonical_fill_rings).unwrap_or_default();
+    if rings.len() < source.len() {
+        let drawable = |ring: &&Vec<[f64; 2]>| {
+            ring.len() >= 3 && ring.iter().all(|p| p[0].is_finite() && p[1].is_finite())
+        };
+        if rings.iter().filter(drawable).count() < source.iter().filter(drawable).count() {
+            *fallbacks += 1;
+            return std::borrow::Cow::Borrowed(source);
+        }
+    }
+    std::borrow::Cow::Owned(rings)
+}
+
+pub(crate) fn report_fill_fallbacks(count: usize, reasons: &mut Vec<String>) {
+    if count > 0 {
+        reasons.push(format!("canonical_fill_fallback({count})"));
+    }
+}
+
 impl RichPrimitive {
     #[inline]
     pub fn style_id(&self) -> StyleId {
@@ -554,6 +580,37 @@ impl RichPrimitive {
             Self::RasterQuad(_) | Self::PointMarker { .. } | Self::PositionedText(_) => None,
             _ => None,
         }
+    }
+
+    /// Shared 2D length and area of `geometry`, this primitive's [`Self::canonical_geometry`].
+    ///
+    /// A closed `StrokePolyline` and a `WipeoutMask` project to the same `Polygons` shape as a
+    /// fill, so the shape alone cannot tell them apart. Only a `FilledContours` is painted as a
+    /// fill, so only it is measured as the region its painters fill under its own rule; every
+    /// other primitive keeps the kernel metrics, the `|signed area|` SceneIR gives a closed
+    /// outline (#1156).
+    pub fn canonical_metrics_checked(
+        &self,
+        geometry: &cad_kernel::CanonicalGeometry,
+    ) -> (f64, f64, bool) {
+        match self {
+            Self::FilledContours { fill_rule, .. } => {
+                let rule = match fill_rule {
+                    RichFillRule::EvenOdd => crate::scene_ir::PathFillRule::EvenOdd,
+                    RichFillRule::Winding => crate::scene_ir::PathFillRule::NonZero,
+                };
+                crate::scene_ir::canonical_fill_metrics_checked(geometry, rule)
+            }
+            _ => {
+                let (length, area) = cad_kernel::canonical_geometry_metrics(geometry);
+                (length, area, false)
+            }
+        }
+    }
+
+    pub fn canonical_metrics(&self, geometry: &cad_kernel::CanonicalGeometry) -> (f64, f64) {
+        let (length, area, _) = self.canonical_metrics_checked(geometry);
+        (length, area)
     }
 
     /// Compute the unrotated CAD WCS axis-aligned bounding box `[xmin, ymin, xmax, ymax]`.
@@ -744,16 +801,37 @@ pub struct RichSceneIR {
     pub(crate) hatch_limits: HatchLimits,
     pub depth_truncated_count: usize,
     pub cycle_refs_count: usize,
+    pub unresolved_block_refs: usize,
     pub hidden_layer_entity_count: usize,
     pub hidden_by_layer: BTreeMap<String, usize>,
     cached_canonical: CachedCanonicalCell,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BlockSkips {
+    pub cycles: usize,
+    pub depth: usize,
+    pub unresolved: usize,
+}
+
 impl RichSceneIR {
-    /// Never publish a partial drawing after a single MTEXT exceeded the layout budget.
-    pub(crate) fn check_text_layout(&self) -> Result<(), String> {
+    pub(crate) fn block_skips(&self) -> BlockSkips {
+        BlockSkips {
+            cycles: self.cycle_refs_count,
+            depth: self.depth_truncated_count,
+            unresolved: self.unresolved_block_refs,
+        }
+    }
+
+    /// Never publish a partial drawing after a single MTEXT exceeded the layout budget,
+    /// or after a DIMENSION's graphics exceeded the expansion budget its bounds enforce.
+    pub(crate) fn check_publish_limits(&self) -> Result<(), String> {
         if self.unsupported_kinds.contains(&"MTEXT_RUN_LIMIT") {
             return Err("ResourceLimit: MTEXT exceeds the styled text run limit".to_owned());
+        }
+        if self.unsupported_kinds.contains(&"DIMENSION_EXPANSION_LIMIT") {
+            let limit = crate::CadError::resource_limit(cad_scene_ir::DIMENSION_EXPANSION_LIMIT);
+            return Err(limit.to_string());
         }
         crate::cache_version::check_cancelled()
     }
@@ -763,15 +841,41 @@ impl RichSceneIR {
         self.cached_canonical.0.get_or_init(|| self.to_canonical_scene())
     }
 
+    fn canonical_warnings(
+        &self,
+        invalid_parents: usize,
+        invalid_clips: usize,
+        fill_overlay_fallbacks: usize,
+    ) -> Vec<String> {
+        let mut degraded_reasons = Vec::new();
+        if self.unresolved_block_refs > 0 {
+            degraded_reasons.push(crate::DegradedReasonKind::UnresolvedBlockRefs
+                .format_with_count(self.unresolved_block_refs));
+        }
+        self.hatch_limits.append_reason(&mut degraded_reasons);
+        if invalid_parents != 0 {
+            degraded_reasons.push(format!("canonical_invalid_clip_parent({invalid_parents})"));
+        }
+        self.wide_dash_fallbacks.append_reasons(&mut degraded_reasons);
+        if invalid_clips != 0 {
+            degraded_reasons.push(format!("canonical_unresolved_clip({invalid_clips})"));
+        }
+        if fill_overlay_fallbacks != 0 {
+            degraded_reasons.push(format!("canonical_fill_overlay_fallback({fill_overlay_fallbacks})"));
+        }
+        self.linetype_rep_limits.append_reason(&mut degraded_reasons);
+        degraded_reasons
+    }
+
     fn canonical_entity(
         &self,
         prim: &RichPrimitive,
         source: Option<(u64, usize, usize)>,
         paths: &mut rustc_hash::FxHashMap<usize, (Arc<[String]>, Arc<[String]>)>,
         clips_len: usize,
-    ) -> (Option<cad_kernel::CanonicalEntity>, bool) {
+    ) -> (Option<cad_kernel::CanonicalEntity>, bool, bool) {
         let Some(bbox) = prim.world_bbox() else {
-            return (None, false);
+            return (None, false, false);
         };
         let style_id = prim.style_id().0;
         let layer = self
@@ -792,10 +896,10 @@ impl RichSceneIR {
         let (block_path, insert_handle_path) =
             paths.entry(path_id).or_insert_with(|| self.origins.path(path_id)).clone();
         let geometry = prim.canonical_geometry();
-        let (length, area) = geometry
+        let (length, area, fill_overlay_fallback) = geometry
             .as_ref()
-            .map(cad_kernel::canonical_geometry_metrics)
-            .unwrap_or((0.0, 0.0));
+            .map(|geometry| prim.canonical_metrics_checked(geometry))
+            .unwrap_or((0.0, 0.0, false));
         (
             Some(cad_kernel::CanonicalEntity {
                 source_document_id,
@@ -814,6 +918,7 @@ impl RichSceneIR {
                 flags,
             }),
             invalid_clip,
+            fill_overlay_fallback,
         )
     }
 
@@ -854,6 +959,7 @@ impl RichSceneIR {
             })
             .collect();
         let mut invalid_clips = 0usize;
+        let mut fill_overlay_fallbacks = 0usize;
         let mut entities = Vec::with_capacity(self.primitives.len());
         let mut ranges = self.origins.runs.0.iter().peekable();
         let mut paths = rustc_hash::FxHashMap::default();
@@ -862,22 +968,16 @@ impl RichSceneIR {
                 ranges.next();
             }
             let source = ranges.peek().filter(|r| r.0.contains(&index)).map(|(_, source)| *source);
-            let (entity, invalid) = self.canonical_entity(prim, source, &mut paths, clips.len());
+            let (entity, invalid, fill_fallback) =
+                self.canonical_entity(prim, source, &mut paths, clips.len());
             invalid_clips += usize::from(invalid);
+            fill_overlay_fallbacks += usize::from(fill_fallback);
             if let Some(entity) = entity {
                 entities.push(entity);
             }
         }
-        let mut degraded_reasons = Vec::new();
-        self.hatch_limits.append_reason(&mut degraded_reasons);
-        if invalid_parents != 0 {
-            degraded_reasons.push(format!("canonical_invalid_clip_parent({invalid_parents})"));
-        }
-        self.wide_dash_fallbacks.append_reasons(&mut degraded_reasons);
-        if invalid_clips != 0 {
-            degraded_reasons.push(format!("canonical_unresolved_clip({invalid_clips})"));
-        }
-        self.linetype_rep_limits.append_reason(&mut degraded_reasons);
+        let degraded_reasons =
+            self.canonical_warnings(invalid_parents, invalid_clips, fill_overlay_fallbacks);
         crate::scene_ir::build_canonical_scene_shared(
             crate::scene_ir::CanonicalProjectionSpec {
                 path: self.path.clone(),
@@ -949,6 +1049,203 @@ mod tests {
     use acadrust::types::Vector3;
     use acadrust::{CadDocument, EntityType, Handle};
     use std::path::Path;
+
+    #[test]
+    fn canonical_projection_keeps_crossing_holes_for_even_odd_paint() {
+        fn pixels(rings: &[Vec<[f64; 2]>]) -> Vec<u8> {
+            use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
+            let mut path = PathBuilder::new();
+            for ring in rings {
+                path.move_to(ring[0][0] as f32, ring[0][1] as f32);
+                for &[x, y] in &ring[1..] {
+                    path.line_to(x as f32, y as f32);
+                }
+                path.close();
+            }
+            let mut image = Pixmap::new(120, 120).unwrap();
+            image.fill_path(
+                &path.finish().unwrap(),
+                &Paint::default(),
+                FillRule::EvenOdd,
+                Transform::from_scale(10., 10.),
+                None,
+            );
+            image.data().to_vec()
+        }
+
+        // P's probe belongs to A, but C is in the part of P beyond A's notch.
+        let source = vec![
+            vec![[0., 0.], [10., 0.], [10., 6.], [4., 6.], [4., 10.], [0., 10.]],
+            vec![[5., 1.], [9., 1.], [9., 9.], [5., 9.]],
+            vec![[6., 7.], [8., 7.], [8., 8.], [6., 8.]],
+        ];
+        for order in [[0, 1, 2], [2, 1, 0]] {
+            let contours: Vec<_> = order.iter().map(|&i| source[i].clone()).collect();
+            let primitive = RichPrimitive::FilledContours {
+                contours: contours.clone(),
+                fill_rule: RichFillRule::EvenOdd,
+                use_fill_palette: true,
+                alpha_override: None,
+                gradient: None,
+                style: StyleId(0),
+                clip_id: None,
+            };
+            let geometry = primitive.canonical_geometry().unwrap();
+            // The canonical entity measures the region it paints: even-odd 66, not 76 - 32 - 2.
+            let (_, area) = primitive.canonical_metrics(&geometry);
+            assert!((area - 66.).abs() < 1e-6, "area={area}");
+            let mut count = 0;
+            let rings = paint_fill_rings(&contours, Some(geometry), &mut count);
+            assert_eq!(count, 0);
+            assert_eq!(rings.len(), 3);
+            assert!(contours.iter().all(|c| rings.contains(c)));
+            assert!(pixels(&rings) == pixels(&source), "even-odd pixels changed");
+        }
+    }
+
+    /// The projection of a `FilledContours` keeps every ring either painter can draw, so the
+    /// source fallback stays a guard for foreign geometry and never fires for real fills.
+    #[test]
+    fn canonical_projection_of_filled_contours_never_falls_back() {
+        let square = |x: f64, y: f64, s: f64| vec![[x, y], [x + s, y], [x + s, y + s], [x, y + s]];
+        let contours = vec![
+            square(0., 0., 10.),
+            square(0., 0., 10.),
+            Vec::new(),
+            vec![[1., 1.], [2., 1.], [3., 1.]],
+            vec![[f64::NAN, 2.], [3., 2.], [3., 3.]],
+            square(2., 2., 6.),
+            square(3., 3., 4.),
+            square(4., 4., 2.),
+        ];
+        for fill_rule in [RichFillRule::EvenOdd, RichFillRule::Winding] {
+            let primitive = RichPrimitive::FilledContours {
+                contours: contours.clone(),
+                fill_rule,
+                use_fill_palette: true,
+                alpha_override: None,
+                gradient: None,
+                style: StyleId(0),
+                clip_id: None,
+            };
+            let mut count = 0;
+            let rings = paint_fill_rings(&contours, primitive.canonical_geometry(), &mut count);
+            assert_eq!(count, 0);
+            // Only the empty ring is left out; it has nothing to paint.
+            assert_eq!(rings.len(), contours.len() - 1);
+            let finite = |c: &&Vec<[f64; 2]>| !c.is_empty() && c.iter().all(|p| p[0].is_finite());
+            assert!(contours.iter().filter(finite).all(|c| rings.contains(c)));
+        }
+    }
+
+    #[test]
+    fn canonical_projection_incomplete_fill_uses_source_and_reports_once() {
+        let outer = vec![[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        let partial = || Some(cad_kernel::CanonicalGeometry::Polyline {
+            points: outer.clone(),
+            closed: true,
+        });
+        let source = [outer.clone(), vec![[2., 2.], [3., 2.], [3., 3.]]];
+        let mut count = 0;
+        let rings = paint_fill_rings(&source, partial(), &mut count);
+        assert_eq!(rings.as_ref(), &source);
+        let invalid = [outer.clone(), Vec::new()];
+        assert_eq!(paint_fill_rings(&invalid, partial(), &mut count).len(), 1);
+        let mut reasons = Vec::new();
+        report_fill_fallbacks(count, &mut reasons);
+        assert_eq!(reasons, ["canonical_fill_fallback(1)"]);
+    }
+
+    /// #1156 review: a closed `StrokePolyline` and a `WipeoutMask` project to the same `Polygons`
+    /// shape as a fill, but only `FilledContours` is painted as one. Through the real projection,
+    /// the outlines keep SceneIR's `|signed area|` (bow tie 0, figure eight 48 - 16 = 32) while the
+    /// fill measures what its painters fill under its own rule (both lobes: 50 and 64).
+    #[test]
+    fn canonical_entities_measure_only_fills_by_their_painted_region() {
+        let bow_tie = vec![[0., 0.], [10., 10.], [10., 0.], [0., 10.]];
+        let figure_eight = vec![[0., 0.], [16., 16.], [8., 0.], [0., 8.]];
+        let stroke = |pts: &Vec<[f64; 2]>| RichPrimitive::StrokePolyline {
+            pts: pts.clone(),
+            closed: true,
+            width_mul: 1.0,
+            constant_width_world: 0.0,
+            force_solid: false,
+            explicit_dash_px: None,
+            bezier_cubics: None,
+            style: StyleId(0),
+            clip_id: None,
+        };
+        let wipeout = |pts: &Vec<[f64; 2]>| RichPrimitive::WipeoutMask {
+            polygon: pts.clone(),
+            style: StyleId(0),
+            clip_id: None,
+        };
+        let filled = |pts: &Vec<[f64; 2]>, fill_rule| RichPrimitive::FilledContours {
+            contours: vec![pts.clone()],
+            fill_rule,
+            use_fill_palette: true,
+            alpha_override: None,
+            gradient: None,
+            style: StyleId(0),
+            clip_id: None,
+        };
+        let doc = acadrust::CadDocument::new();
+        let mut rich = build_rich_scene_ir(&doc, Path::new(""), "Model", false, None).unwrap();
+        rich.primitives.clear();
+        let mut expected = Vec::new();
+        for (ring, outline, painted) in [(&bow_tie, 0., 50.), (&figure_eight, 32., 64.)] {
+            rich.primitives.extend([
+                stroke(ring),
+                wipeout(ring),
+                filled(ring, RichFillRule::EvenOdd),
+                filled(ring, RichFillRule::Winding),
+            ]);
+            expected.extend([outline, outline, painted, painted]);
+        }
+        for prim in &rich.primitives {
+            let geometry = prim.canonical_geometry().unwrap();
+            assert!(matches!(geometry, cad_kernel::CanonicalGeometry::Polygons { .. }), "{geometry:?}");
+            if !matches!(prim, RichPrimitive::FilledContours { .. }) {
+                assert_eq!(prim.canonical_metrics(&geometry), cad_kernel::canonical_geometry_metrics(&geometry));
+            }
+        }
+        let view = rich.to_canonical_scene();
+        assert_eq!(view.entities.len(), expected.len());
+        for (entity, want) in view.entities.iter().zip(expected) {
+            assert!((entity.area - want).abs() < 1e-6, "{}: area {} != {want}", entity.etype, entity.area);
+        }
+    }
+
+    /// Under `Winding` the painters fill same-direction nested rings twice over and overlapping
+    /// rings as their union, so the canonical area follows the fill's own rule, not even-odd.
+    #[test]
+    fn canonical_fill_area_follows_the_primitive_fill_rule() {
+        let square = |x: f64, y: f64, s: f64| vec![[x, y], [x + s, y], [x + s, y + s], [x, y + s]];
+        let clockwise = |mut ring: Vec<[f64; 2]>| {
+            ring.reverse();
+            ring
+        };
+        for (contours, even_odd, winding) in [
+            (vec![square(0., 0., 10.), square(2., 2., 6.)], 64., 100.),
+            (vec![square(0., 0., 10.), clockwise(square(2., 2., 6.))], 64., 64.),
+            (vec![square(0., 0., 10.), square(5., 5., 10.)], 150., 175.),
+        ] {
+            for (fill_rule, want) in [(RichFillRule::EvenOdd, even_odd), (RichFillRule::Winding, winding)] {
+                let primitive = RichPrimitive::FilledContours {
+                    contours: contours.clone(),
+                    fill_rule,
+                    use_fill_palette: true,
+                    alpha_override: None,
+                    gradient: None,
+                    style: StyleId(0),
+                    clip_id: None,
+                };
+                let geometry = primitive.canonical_geometry().unwrap();
+                let (_, area) = primitive.canonical_metrics(&geometry);
+                assert!((area - want).abs() < 1e-6, "{fill_rule:?} {contours:?}: area {area} != {want}");
+            }
+        }
+    }
 
     #[test]
     fn canonical_projection_preserves_holes_and_disconnected_regions() {
@@ -1202,5 +1499,28 @@ mod tests {
             .primitives
             .iter()
             .any(|p| matches!(p, RichPrimitive::PositionedText(d) if d.text == "GAS")));
+    }
+
+    #[test]
+    fn canonical_scene_reports_fill_overlay_fallback() {
+        let m = 2e12_f64;
+        let doc = acadrust::CadDocument::new();
+        let mut rich = build_rich_scene_ir(&doc, Path::new(""), "Model", false, None).unwrap();
+        rich.primitives.clear();
+        rich.primitives.push(RichPrimitive::FilledContours {
+            contours: vec![vec![[m, m], [m + 10.0, m + 10.0], [m + 10.0, m], [m, m + 10.0]]],
+            fill_rule: RichFillRule::EvenOdd,
+            use_fill_palette: true,
+            alpha_override: None,
+            gradient: None,
+            style: StyleId(0),
+            clip_id: None,
+        });
+        let scene = rich.to_canonical_scene();
+        assert!(
+            scene.diagnostics.degraded_reasons.contains(&"canonical_fill_overlay_fallback(1)".to_string()),
+            "degraded_reasons={:?}",
+            scene.diagnostics.degraded_reasons
+        );
     }
 }

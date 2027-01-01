@@ -19,6 +19,9 @@ mod hatch_loop;
 mod document;
 mod draw_order;
 mod dyn_block_eval;
+#[cfg(test)]
+#[path = "dynamic_gates/tests.rs"]
+mod dynamic_gate_tests;
 pub(crate) mod edit_lossy;
 mod entities;
 #[cfg(feature = "agent-compiler")]
@@ -58,9 +61,29 @@ pub use lineage::area::{export_net_drawing, replay_areas, pdf::export_evidence_p
 pub use dependencies::dependencies;
 pub(crate) use curves::{accepts_hatch_boundary, check_hatch_boundary};
 pub(crate) use entities::accepts_table_grid;
-pub(crate) use properties::{accepts_hatch_style, check_lineweight};
+pub(crate) use properties::{accepts_hatch_style, check_lineweight, check_text};
 pub(crate) use parameters::APP as PARAM_APP;
 pub use transaction::{create_blank_web_drawing, edit, edit_and_warm_cache_typed};
+
+/// Whether block record `block` is a dynamic block definition or an evaluated
+/// representation of one. Every edit gate that refuses dynamic blocks asks this, so a
+/// DWG definition whose evaluation graph is reachable only through its owner (which
+/// `CadDocument::is_dynamic_block` misses, while inspect lists its parameters) is
+/// refused too.
+pub(crate) fn is_dynamic_block_record(doc: &acadrust::CadDocument, block: acadrust::Handle) -> bool {
+    is_dynamic_block_record_in(doc, block, None)
+}
+
+/// [`is_dynamic_block_record`] for a gate asking about many records of `doc`, which
+/// passes one [`cad_kernel::DynamicBlockIndex`] of `doc` for all of them: unindexed,
+/// each record without an extension dictionary of its own walks every object.
+pub(crate) fn is_dynamic_block_record_in(
+    doc: &acadrust::CadDocument,
+    block: acadrust::Handle,
+    index: Option<&cad_kernel::DynamicBlockIndex>,
+) -> bool {
+    cad_kernel::block_record_dynamic_definition(doc, block, index).is_some()
+}
 
 /// Shared cap on model + operation + block-definition entities when creating or exporting a drawing.
 /// Nested block expansion remains independently bounded by `Batch::budget` (500,000) and `MAX_BLOCK_DEPTH`.

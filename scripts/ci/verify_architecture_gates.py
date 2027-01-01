@@ -44,13 +44,17 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
    14. `[P2-WASM-PORTABLE-VM]` (#783): `cad-vm` and its browser probe use no std API that
        compiles for wasm32-unknown-unknown but panics or returns Unsupported at run time
        (`std::time::{Instant,SystemTime}`, `std::thread`, `std::fs`, `std::process`, `std::net`, `rayon`).
+   15. `[P2-SHADOW-PARSER-FULL]` (#1370): direct CAD/PDF parser dependencies in any repository
+       Cargo manifest are restricted to existing consumers.
 """
 from __future__ import annotations
 
 import argparse
 import os
+import posixpath
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -530,8 +534,134 @@ def check_area_paths(source: Path, scene_source: Path = SCENE_IR_SRC_ROOT) -> li
     return errors
 
 
+# Direct CAD/PDF parser crates that must stay behind the shared entry points (#1370).
+SHADOW_PARSER_CRATES = frozenset({"acadrust", "hayro", "lopdf"})
+SHADOW_PARSER_CRATE_PREFIXES = ("hayro-",)
+# Directories that never hold a first-party crate manifest: build output, VCS, envs, caches.
+_MANIFEST_SKIP_DIRS = frozenset({".git", "target", "node_modules", ".venv", "venv", "__pycache__"})
+_MAIN_MANIFEST = "rust/cadpeek_rs/Cargo.toml"
+
+# Keep exceptions bound to the existing consumers and to the exact parser crates they already
+# declare, not to a package name a new crate can reuse or a whole manifest (#1370).
+_ACADRUST_ONLY = frozenset({"acadrust"})
+_PARSER_CONSUMERS: dict[str, frozenset[str]] = {
+    # The main crate owns PDF import and the native CAD entry points.
+    _MAIN_MANIFEST: frozenset({"acadrust", "hayro-interpret", "lopdf"}),
+    **{
+        f"rust/crates/{name}/Cargo.toml": _ACADRUST_ONLY
+        for name in (
+            "cad-enablers", "cad-kernel", "cad-render-assets", "cad-runtime", "cad-scene-ir",
+            "cad-shx", "cad-sidecar", "cad-standards", "cad-vm",
+        )
+    },
+    # Offline 3D evaluation harness: its own workspace, never linked into a shipped crate.
+    "scripts/eval/cad3d/Cargo.toml": _ACADRUST_ONLY,
+}
+
+
+def _crate_key(package: str) -> str:
+    # Cargo treats `-`/`_` as equivalent and registry names are case-insensitive.
+    return package.replace("_", "-").lower()
+
+
+def _is_shadow_parser(package: str) -> bool:
+    name = _crate_key(package)
+    return name in SHADOW_PARSER_CRATES or name.startswith(SHADOW_PARSER_CRATE_PREFIXES)
+
+
+def _direct_dependencies(
+    manifest: dict, workspace_deps: dict
+) -> Iterator[tuple[str, str | None]]:
+    """Yield `(location, package)`; `package` is None for a table Cargo would reject."""
+    scopes: list[tuple[str, object]] = [("", manifest)]
+    targets = manifest.get("target", {})
+    if isinstance(targets, dict):
+        scopes.extend((f"target.{cfg}.", table) for cfg, table in targets.items())
+    else:
+        yield "target", None
+    for prefix, scope in scopes:
+        if not isinstance(scope, dict):
+            yield prefix.rstrip("."), None
+            continue
+        for section, deps in scope.items():
+            if section.replace("_", "-") not in {"dependencies", "build-dependencies", "dev-dependencies"}:
+                continue
+            if not isinstance(deps, dict):
+                yield f"{prefix}{section}", None
+                continue
+            for alias, spec in deps.items():
+                if isinstance(spec, dict) and spec.get("workspace") is True:
+                    spec = workspace_deps.get(alias)
+                package = spec.get("package", alias) if isinstance(spec, dict) else alias
+                yield f"{prefix}{section}.{alias}", package if isinstance(package, str) else None
+
+
+def _workspace_root(rel: str, manifests: dict[str, dict]) -> str:
+    """Resolve the manifest `workspace = true` inherits from, the way Cargo does."""
+    package = manifests[rel].get("package")
+    explicit = package.get("workspace") if isinstance(package, dict) else None
+    if isinstance(explicit, str):
+        return posixpath.normpath(posixpath.join(posixpath.dirname(rel), explicit, "Cargo.toml"))
+    directory = posixpath.dirname(rel)
+    while True:
+        candidate = posixpath.join(directory, "Cargo.toml") if directory else "Cargo.toml"
+        if isinstance(manifests.get(candidate, {}).get("workspace"), dict):
+            return candidate
+        if not directory:
+            # Cargo would reject the inheritance; still check it against the main workspace.
+            return _MAIN_MANIFEST
+        directory = posixpath.dirname(directory)
+
+
+def check_shadow_parser_dependencies(repo_root: Path = REPO) -> list[str]:
+    """Check direct Cargo declarations without resolving the graph or running build scripts."""
+    tag = "[P2-SHADOW-PARSER-FULL]"
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        try:
+            import tomli as tomllib
+        except ModuleNotFoundError:
+            return [f"{tag} run P2 with Python 3.11+ or install tomli on Python 3.10"]
+
+    errors = []
+    manifests: dict[str, dict] = {}
+    # Scan the whole repository: a crate under scripts/ or tools/ links the same parsers.
+    for directory, dirs, files in os.walk(repo_root):
+        dirs[:] = sorted(d for d in dirs if d not in _MANIFEST_SKIP_DIRS and not d.startswith(".cache"))
+        if "Cargo.toml" not in files:
+            continue
+        path = Path(directory) / "Cargo.toml"
+        rel = path.relative_to(repo_root).as_posix()
+        try:
+            manifests[rel] = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+            errors.append(f"{tag} {rel}: {exc}")
+
+    for rel, manifest in manifests.items():
+        allowed = _PARSER_CONSUMERS.get(rel, frozenset())
+        # A workspace entry is a shared definition, not a dependency until a member opts in.
+        workspace = manifests.get(_workspace_root(rel, manifests), {}).get("workspace", {})
+        workspace_deps = workspace.get("dependencies", {}) if isinstance(workspace, dict) else {}
+        if not isinstance(workspace_deps, dict):
+            workspace_deps = {}
+        for location, package in _direct_dependencies(manifest, workspace_deps):
+            if package is None:
+                errors.append(f"{tag} {rel} [{location}] is not a valid dependency table")
+                continue
+            if _crate_key(package) in allowed:
+                continue
+            if _is_shadow_parser(package):
+                errors.append(
+                    f"{tag} {rel} [{location}] must not depend directly on `{package}`; "
+                    "use the shared CAD/PDF entry points"
+                )
+    return errors
+
+
 def check_p2(notices: list[str] | None = None) -> list[str]:
     errors = check_area_paths(SRC_ROOT, SCENE_IR_SRC_ROOT)
+    errors.extend(check_shadow_parser_dependencies())
     kernel_toml = KERNEL_CRATE_ROOT / "Cargo.toml"
     if not kernel_toml.is_file():
         errors.append("[P2-KERNEL] rust/crates/cad-kernel/Cargo.toml does not exist")
@@ -1259,6 +1389,12 @@ PLATFORM_PATH_ENV_READS: dict[str, re.Pattern[str]] = {
 ENV_PASSTHROUGH_RE = re.compile(r"\bpub\s+fn\s+(?:var|var_os|var_result|parse_usize|parse_u64)\s*\(")
 CAD_REVIEW_ENV_RE = re.compile(r"\bCAD_REVIEW_[A-Z0-9_]+\b")
 SCORE_MAGIC_RE = re.compile(r"\bscore\s*\+=")
+UNLAYERED_BBOX_CALL_RE = re.compile(r"\bentity_bbox_rotated_indexed\s*\(")
+GLOBAL_XREF_CALL_RE = re.compile(r"\bset_allow_external_xrefs\s*\(")
+SCALE_HEURISTIC_RE = re.compile(
+    r"\bfn\s+infer_[a-z0-9_]*scale\s*\(|\b(?:let|const|static)\s+(?:mut\s+)?std_scales\b"
+)
+_FN_DEF_PREFIX_RE = re.compile(r"\bfn\s+$")
 RESULT_TYPE_RE = re.compile(r"\bResult\s*(?:::\s*)?<")
 # The error argument of a result type, also as a default: `type Result<T, E = String>`.
 STRING_ERROR_RE = re.compile(r"(?:\w+\s*=\s*)?(?:(?:::)?(?:std|alloc)::string::)?String")
@@ -1302,7 +1438,6 @@ LEGACY_TMA_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/cad_protocol.rs": 1,
     "rust/cadpeek_rs/src/dimensions_scale.rs": 1,
     "rust/plugins/domains/aec_rooms_bridges.rs": 1,
-    "rust/cadpeek_rs/src/drawing/dimensions.rs": 1,
     "rust/cadpeek_rs/src/health_annotate.rs": 1,
     "rust/cadpeek_rs/src/measure_search.rs": 3,
     "rust/cadpeek_rs/src/pdf_export.rs": 3,
@@ -1317,7 +1452,7 @@ LEGACY_TMA_FILES: dict[str, int] = {
     "rust/crates/cad-kernel/src/canonical_scene.rs": 1,
     "rust/crates/cad-kernel/src/expander.rs": 4,
     "rust/crates/cad-scene-ir/src/fidelity_ext.rs": 1,
-    "rust/crates/cad-scene-ir/src/geometry_core.rs": 6,
+    "rust/crates/cad-scene-ir/src/geometry_core.rs": 5,
     "rust/crates/cad-scene-ir/src/scale_consensus.rs": 1,
     "rust/crates/cad-scene-ir/src/scale_metrics.rs": 1,
     "rust/crates/cad-scene-ir/src/scene_ir.rs": 1,
@@ -1340,7 +1475,7 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/compiler_host/doc_handle.rs": 16,
     "rust/cadpeek_rs/src/compiler_host/drawing_session.rs": 3,
     "rust/cadpeek_rs/src/compiler_host/geometry_audit.rs": 1,
-    "rust/cadpeek_rs/src/compiler_host/mod.rs": 25,
+    "rust/cadpeek_rs/src/compiler_host/mod.rs": 24,
     "rust/cadpeek_rs/src/compiler_host/pdf_import.rs": 6,
     "rust/cadpeek_rs/src/compiler_host/render_call.rs": 2,
     "rust/cadpeek_rs/src/compiler_host/sketch_solver.rs": 31,
@@ -1351,7 +1486,7 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/plugins/domains/mod.rs": 1,
     "rust/cadpeek_rs/src/drawing/associative.rs": 5,
     "rust/cadpeek_rs/src/drawing/attributes.rs": 5,
-    "rust/cadpeek_rs/src/drawing/batch.rs": 18,
+    "rust/cadpeek_rs/src/drawing/batch.rs": 16,
     "rust/cadpeek_rs/src/drawing/curves.rs": 8,
     "rust/cadpeek_rs/src/drawing/dependencies.rs": 2,
     "rust/cadpeek_rs/src/drawing/derive.rs": 10,
@@ -1395,7 +1530,6 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/drawing/validation.rs": 1,
     "rust/cadpeek_rs/src/drawing/xref_overlay.rs": 2,
     "rust/cadpeek_rs/src/elicitation_eval.rs": 3,
-    "rust/cadpeek_rs/src/health_annotate.rs": 14,
     "rust/cadpeek_rs/src/inspect_engine.rs": 13,
     "rust/cadpeek_rs/src/inspect_engine/layout_analysis.rs": 1,
     "rust/cadpeek_rs/src/inspect_engine/walk_bridge.rs": 2,
@@ -1498,6 +1632,19 @@ LEGACY_MAP_ERR_TO_STRING_FILES: dict[str, int] = {
 # Tracking issue #278 (closed: 0 files / 0 hits across the entire Rust workspace)
 LEGACY_SCORE_MAGIC_FILES: dict[str, int] = {}
 
+LEGACY_UNLAYERED_BBOX_FILES: dict[str, int] = {
+    "rust/cadpeek_rs/src/inspect_engine/entity_extract.rs": 1,
+    "rust/cadpeek_rs/src/inspect_engine/table_extract.rs": 1,
+    "rust/cadpeek_rs/src/rich_ir/normalize.rs": 1,
+    "rust/crates/cad-scene-ir/src/geometry_core.rs": 1,
+}
+
+LEGACY_GLOBAL_XREF_FILES: dict[str, int] = {}
+
+LEGACY_SCALE_HEURISTIC_FILES: dict[str, int] = {
+    "rust/cadpeek_rs/src/batch_frames.rs": 1,
+}
+
 # Tracking issue #266 (166 legacy production functions > 150 lines; new fns <= 150, legacy growth <= +10)
 LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/advanced_tables.rs", "detect_diagonal_header_from_segments"): 160,
@@ -1545,7 +1692,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/inspect_engine/table_extract.rs", "extract_table_entity"): 310,
     ("rust/cadpeek_rs/src/inspect_engine/walk_bridge.rs", "on_entity"): 176,
     ("rust/cadpeek_rs/src/mcp_stdio.rs", "read_next_mcp_message_ex"): 221,
-    ("rust/cadpeek_rs/src/measure_search.rs", "collect_quantities"): 162,
     ("rust/cadpeek_rs/src/measure_search.rs", "search_inspect_output_with_opts"): 341,
     ("rust/cadpeek_rs/src/measure_search.rs", "stats_impl_with_opts"): 429,
     ("rust/cadpeek_rs/src/pdf_export.rs", "emit_all"): 412,
@@ -1581,12 +1727,10 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/topology.rs", "hash_entity_local_content"): 232,
     ("rust/cadpeek_rs/src/writeback/conservation.rs", "same_payload"): 264,
     ("rust/cadpeek_rs/src/writeback/fidelity.rs", "writeback_fidelity_report"): 307,
-    ("rust/crates/cad-enablers/src/dynamic_blocks.rs", "extract_dynamic_block_instance"): 229,
     ("rust/crates/cad-enablers/src/enablers_impl.rs", "decode_document_custom_entities_with_registry"): 405,
     ("rust/crates/cad-enablers/src/enablers_impl.rs", "extract_proxy_primitives_from_acgi"): 186,
     ("rust/crates/cad-enablers/src/native_engines.rs", "extract_underlays_and_gis"): 180,
     ("rust/crates/cad-enablers/src/vertical_classes.rs", "inspect_vertical_classes"): 421,
-    ("rust/crates/cad-json-projection/src/lib.rs", "apply_inspect_token_budget_map"): 491,
     ("rust/crates/cad-kernel/src/entity_geom/leader.rs", "extract_multileader_with_decoder"): 223,
     ("rust/crates/cad-kernel/src/expander.rs", "visit_entity_rec"): 158,
     ("rust/crates/cad-kernel/src/expander.rs", "visit_insert_rec"): 320,
@@ -1599,7 +1743,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-scene-ir/src/fidelity_ext.rs", "extract_proxy_fallback_with_ctx"): 192,
     ("rust/crates/cad-scene-ir/src/fidelity_ext.rs", "parse_acgi_proxy_stream_with_ctx"): 240,
     ("rust/crates/cad-scene-ir/src/geometry_core.rs", "compute_smart_bbox_with_stats_and_kinds"): 328,
-    ("rust/crates/cad-scene-ir/src/geometry_core.rs", "dimension_bbox_points_2d"): 169,
     ("rust/crates/cad-scene-ir/src/geometry_core.rs", "exact_insert_bbox_mat4_with_clips"): 216,
     ("rust/crates/cad-scene-ir/src/scale_consensus.rs", "detect_graphic_scale_bar"): 159,
     ("rust/crates/cad-scene-ir/src/scale_consensus.rs", "resolve_m_per_cad_with_scene_evidence"): 224,
@@ -1621,7 +1764,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-scene-ir/src/scene_ir/spline_nodes/line_contacts.rs", "line_contacts"): 528,
     ("rust/crates/cad-scene-ir/src/scene_ir/spline_nodes/line_contacts.rs", "prepare"): 177,
     ("rust/crates/cad-scene-ir/src/scene_ir/stitch.rs", "stitch_with_budget"): 453,
-    ("rust/crates/cad-scene-ir/src/scene_ir/wipeout.rs", "apply_wipeout_occlusion"): 289,
     ("rust/crates/cad-scene-ir/src/text_stitch.rs", "collect_stitched_with"): 224,
     ("rust/crates/cad-sidecar/src/accore_bridge.rs", "build_accore_invocation"): 185,
     ("rust/crates/cad-sidecar/src/stroke_ocr.rs", "detect_exploded_stroke_text"): 292,
@@ -2193,6 +2335,89 @@ def check_no_new_score_magic(
         "P2-NO-NEW-SCORE-MAGIC",
         "#278",
         "heuristic `score +=` float accumulators (use deterministic evidence tiers)",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+def _count_non_def_matches(blob: str, pattern: re.Pattern[str]) -> int:
+    return sum(
+        1
+        for m in pattern.finditer(blob)
+        if not _FN_DEF_PREFIX_RE.search(blob[max(0, m.start() - 32) : m.start()])
+    )
+
+
+def _prod_code_no_lits(path: Path) -> str:
+    return _RUST_LIT_RE.sub('""', read_prod_blob(path))
+
+
+def check_no_new_unlayered_bbox(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_UNLAYERED_BBOX_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        blob = _prod_code_no_lits(p)
+        if "entity_bbox_rotated_indexed" not in blob:
+            continue
+        c = _count_non_def_matches(blob, UNLAYERED_BBOX_CALL_RE)
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-NO-NEW-UNLAYERED-BBOX",
+        "#1522",
+        "unlayered `entity_bbox_rotated_indexed(` call(s) (pass `layer_states` via `entity_bbox_rotated_indexed_with_layers`)",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+def check_no_new_global_xref(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_GLOBAL_XREF_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        blob = _prod_code_no_lits(p)
+        if "set_allow_external_xrefs" not in blob:
+            continue
+        c = _count_non_def_matches(blob, GLOBAL_XREF_CALL_RE)
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-NO-NEW-GLOBAL-XREF",
+        "#1440",
+        "process-global `set_allow_external_xrefs(` call(s) (use scoped `enter_allow_external_xrefs` RAII guard)",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+def check_no_new_scale_heuristic(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_SCALE_HEURISTIC_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        if rel == "rust/crates/cad-scene-ir/src/scale_consensus.rs":
+            continue
+        blob = _prod_code_no_lits(p)
+        if "scale" not in blob:
+            continue
+        c = len(SCALE_HEURISTIC_RE.findall(blob))
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-NO-NEW-SCALE-HEURISTIC",
+        "#1626",
+        "standalone `infer_*scale` / `std_scales` definition(s) (route through `cad_scene_ir::scale_consensus`)",
         counts,
         legacy_allowlist,
         notices=notices,
@@ -2825,6 +3050,9 @@ def check_p2_standards_ratchets(
     errors.extend(check_kernel_no_shadow_solver(repo_root))
     errors.extend(check_error_classify_guesses(repo_root, notices=notices))
     errors.extend(check_no_new_score_magic(repo_root, notices=notices))
+    errors.extend(check_no_new_unlayered_bbox(repo_root, notices=notices))
+    errors.extend(check_no_new_global_xref(repo_root, notices=notices))
+    errors.extend(check_no_new_scale_heuristic(repo_root, notices=notices))
     errors.extend(check_public_repo_hygiene(repo_root))
     errors.extend(check_governance(repo_root, notices=notices))
     errors.extend(check_wasm_portable_vm(repo_root))

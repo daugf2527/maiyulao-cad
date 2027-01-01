@@ -21,7 +21,7 @@ use crate::rich_ir::{
     RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::{
-    build_layer_states, collect_layouts, entity_blocks_container, entity_is_visible, layout_entities,
+    build_layer_states, collect_layouts, entity_can_show, layout_entities,
     resolve_active_layout, rot_xy,
 };
 use acadrust::CadDocument;
@@ -76,7 +76,8 @@ pub struct PdfPageInfo {
     pub label: String,
     pub width_pt: f32,
     pub height_pt: f32,
-    /// Model mm per paper mm from the export transform and declared $INSUNITS.
+    /// Model mm per paper mm from the export transform and the unit measure resolves:
+    /// $INSUNITS, unless its physical-sanity rule reads a template header on a mm drawing.
     /// Pass as cad.importPdf's scale for this unchanged page. No survey calibration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_mm_per_paper_mm: Option<f64>,
@@ -87,11 +88,9 @@ pub struct PdfPageInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_glyphs: Option<MissingGlyphsReport>,
     #[serde(skip)]
+    block_skips: crate::rich_ir::BlockSkips,
+    #[serde(skip)]
     linetype_rep_limits: crate::rich_ir::linetype::RepLimitHits,
-    #[serde(skip)]
-    pub(crate) cycle_refs_count: usize,
-    #[serde(skip)]
-    pub(crate) depth_truncated_count: usize,
     #[serde(skip)]
     hatch_limits: crate::rich_ir::HatchLimits,
     #[serde(skip)]
@@ -106,6 +105,8 @@ pub struct PdfPageInfo {
     /// Closed shapes whose area the page coordinates could not keep (#894).
     #[serde(skip)]
     pub(crate) lossy_closed_shapes: usize,
+    #[serde(skip)]
+    fill_fallbacks: usize,
     #[serde(skip)]
     pub(crate) geo_measure: Option<geo_links::PdfGeoMeasure>,
 }
@@ -209,6 +210,21 @@ impl PdfViewport {
             cos_a: rad.cos(),
             sin_a: rad.sin(),
         }
+    }
+
+    /// Whether conservative text run bounds reach the page and the visible part of the
+    /// text's own clip chain. A clip only hides text; viewers would still search and
+    /// extract it, so text outside is never written (#1426).
+    fn keeps_text_run(
+        &self,
+        clip: &crate::render::ClipChainCuller<'_, PdfViewport>,
+        run: Option<tiny_skia::Rect>,
+        clip_id: Option<u32>,
+    ) -> bool {
+        let Some(page) = tiny_skia::Rect::from_xywh(0., 0., self.width_pt, self.height_pt) else {
+            return false;
+        };
+        run.and_then(|r| r.intersect(&page)).is_some_and(|r| clip.keeps_run(r, clip_id))
     }
 
     #[inline]
@@ -328,6 +344,21 @@ enum PdfGraphicKey {
     RepeatedShape(u128),
 }
 
+/// PDF page space: points, y down, from the same mapping that places every primitive.
+impl crate::render::ClipSpace for PdfViewport {
+    #[inline]
+    fn project(&self, wx: f64, wy: f64) -> (f64, f64) {
+        self.world_to_pt_f64(wx, wy)
+    }
+
+    /// Half a default user-space unit (1/144 in, ISO 32000-1 8.3.2.3), the PDF counterpart
+    /// of the raster half-pixel rule, so the text layer and `--labels-json` agree.
+    #[inline]
+    fn min_visible_extent(&self) -> f64 {
+        0.5
+    }
+}
+
 struct PdfEmitter<'a, 'b> {
     pens: Option<Vec<((u8, u8, u8), f32)>>,
     ir: &'a RichSceneIR,
@@ -343,6 +374,7 @@ struct PdfEmitter<'a, 'b> {
     pending_links: Vec<(Rect, usize, String)>,
     base_lw: f32,
     clip_paths: Vec<Option<(krilla::geom::Path, FillRule)>>,
+    text_clip: crate::render::ClipChainCuller<'a, PdfViewport>,
     /// Pre-counted primitive occurrence frequencies (mitigates krilla #496:
     /// `ZlibEncoder::new` allocates 300KB per Form XObject stream, so we ONLY
     /// promote symbols occurring >= 3 times into a shared `krilla::Graphic`).
@@ -351,6 +383,7 @@ struct PdfEmitter<'a, 'b> {
     drawn: usize,
     text_drawn: usize,
     lossy_closed_shapes: usize,
+    fill_fallbacks: usize,
     layers: &'b mut Layers,
     current_ocg: Option<layers::Run>,
     clip_run: ClipRun,
@@ -456,6 +489,40 @@ struct PdfPageRenderCtx<'a, 'doc> {
     sheet_targets: &'a HashMap<String, usize>,
     current_page_idx: usize,
     scale_bbox_opt: Option<(f64, f64, f64, f64)>,
+    model_units: &'a ModelUnits<'doc>,
+}
+
+/// Millimetres per Model unit, resolved at most once per export (#1358).
+struct ModelUnits<'doc> {
+    doc: &'doc CadDocument,
+    // A `Cell` keeps this free of drop glue, so the borrow of `doc` ends with its last use.
+    mm: std::cell::Cell<Option<Option<f64>>>,
+}
+
+impl<'doc> ModelUnits<'doc> {
+    fn new(doc: &'doc CadDocument) -> Self {
+        Self { doc, mm: std::cell::Cell::new(None) }
+    }
+
+    /// The unit measure reports for the same drawing, so a page's `/Measure` agrees with it.
+    fn mm(&self) -> Option<f64> {
+        if let Some(mm) = self.mm.get() {
+            return mm;
+        }
+        let header = crate::scene_ir::resolve_drawing_units(self.doc);
+        // Only a header a template can fake needs the drawing's own evidence.
+        // If scene building fails on a fakeable header (1/2/5/6), abstain instead of silently
+        // emitting a potentially 25.4x-wrong `/Measure` dict.
+        let mm = if crate::scale_consensus::header_may_be_fake_mm(header.insunits_code) {
+            crate::doc_loader::request_or_build_unrotated_scene(self.doc, "Model")
+                .ok()
+                .and_then(|scene| scene.model_unit_mm())
+        } else {
+            header.to_mm
+        };
+        self.mm.set(Some(mm));
+        mm
+    }
 }
 
 impl<'a, 'b> PdfEmitter<'a, 'b> {
@@ -568,7 +635,8 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         Self {
             pens, ir, lut, vp, surface, font, font_metrics, fallback_fonts, shx_reg, sheet_targets, current_page_idx,
             pending_links: Vec::new(), base_lw, clip_paths, graphic_freq, graphic_cache: HashMap::new(),
-            drawn: 0, text_drawn: 0, lossy_closed_shapes: 0, layers, current_ocg: None,
+            text_clip: crate::render::ClipChainCuller::new(vp, &ir.clips),
+            drawn: 0, text_drawn: 0, lossy_closed_shapes: 0, fill_fallbacks: 0, layers, current_ocg: None,
             clip_run: ClipRun::default(),
         }
     }
@@ -926,6 +994,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         &mut self,
         placement: &TextPlacement<'_>,
         rgb_col: (u8, u8, u8),
+        clip_id: Option<u32>,
     ) {
         let TextPlacement {
             text,
@@ -964,8 +1033,13 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 rgb_col,
                 stroke_w_pt,
                 opacity,
+                text_clip: &self.text_clip,
+                clip_id,
             };
-            if shx_text::try_emit_pdfshx2(self.surface, placement, cleaned, &ctx) {
+            if let Some(drawn) = shx_text::try_emit_pdfshx2(self.surface, placement, cleaned, &ctx) {
+                if !drawn {
+                    return;
+                }
                 let font_pt = (height_world.abs()
                     * self.vp.scale
                     * chain.em_per_cap_height()) as f32;
@@ -997,13 +1071,11 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         let needs_rot = deg_y_down.abs() > 0.5;
         let needs_scale = (wf - 1.0).abs() > f32::EPSILON;
         let lw_est = chain.line_width_pt(cleaned, font_pt);
-        let Some(page) = tiny_skia::Rect::from_xywh(0., 0., self.vp.width_pt, self.vp.height_pt) else {
-            return;
-        };
-        if crate::rich_ir::text_layout::run_bounds(
+        let run = crate::rich_ir::text_layout::run_bounds(
             (x, y), lw_est * wf, font_pt, (h_align, v_align),
             if needs_rot { deg_y_down } else { 0. }, font_pt * wf.max(1.),
-        ).and_then(|r| r.intersect(&page)).is_none() {
+        );
+        if !self.vp.keeps_text_run(&self.text_clip, run, clip_id) {
             return;
         }
         if needs_rot {
@@ -1474,13 +1546,10 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     gradient,
                     ..
                 } => {
-                    let canonical_rings = prim
-                        .canonical_geometry()
-                        .map(|geometry| cad_kernel::canonical_fill_rings(&geometry));
-                    let contours = canonical_rings
-                        .as_deref()
-                        .filter(|rings| !rings.is_empty())
-                        .unwrap_or(contours.as_slice());
+                    let rings = crate::rich_ir::paint_fill_rings(
+                        contours, prim.canonical_geometry(), &mut self.fill_fallbacks,
+                    );
+                    let contours = rings.as_ref();
                     let rgb_col = if *use_fill_palette {
                         pen.map_or_else(|| self.lut.resolve_fill_resolved(style.color), |p| p.0)
                     } else {
@@ -1652,7 +1721,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 }
                 RichPrimitive::PositionedText(pt_data) => {
                     let placement = TextPlacement::from_rich(pt_data.as_ref(), style.alpha);
-                    self.draw_text_line(&placement, rgb_col);
+                    self.draw_text_line(&placement, rgb_col, pt_data.clip_id);
                 }
             }
         }
@@ -1737,11 +1806,8 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
 
 /// An unused sheet still has its own viewport. An INSERT on an OFF layer can show its children.
 fn shows_only_viewports(ents: &[&acadrust::EntityType], states: &HashMap<String, crate::LayerState>) -> bool {
-    ents.iter().all(|e| match e {
-        acadrust::EntityType::Viewport(_) => true,
-        _ if cad_kernel::as_insert(e).is_some() => entity_blocks_container(e, states),
-        _ => !entity_is_visible(e, states),
-    })
+    ents.iter()
+        .all(|e| matches!(e, acadrust::EntityType::Viewport(_)) || !entity_can_show(e, states))
 }
 
 fn hide_unplottable(states: &mut HashMap<String, crate::LayerState>) {
@@ -1867,13 +1933,14 @@ fn render_prepared_into_pdf_doc(
         sheet_targets,
         current_page_idx,
         scale_bbox_opt,
+        model_units,
         ..
     } = ctx;
     let opts = page_options(vp, target_bbox, plot.is_none(), shx_dir, layer_filter);
     let (ir, mut pdf_primitives) = build_for_pdf(
         doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),
     );
-    ir.check_text_layout()?;
+    ir.check_publish_limits()?;
     let shx_reg = crate::shx_font::cached_shx_registry_for_drawing(
         shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
         Some(parent_path),
@@ -1926,7 +1993,7 @@ fn render_prepared_into_pdf_doc(
         0.70
     };
 
-    let (drawn, text_drawn, lossy_closed_shapes, pending_links) = {
+    let (drawn, text_drawn, lossy_closed_shapes, fill_fallbacks, pending_links) = {
         let mut emitter = PdfEmitter::new(
             PdfEmitterInit {
                 ir: &ir,
@@ -1959,7 +2026,7 @@ fn render_prepared_into_pdf_doc(
             emitter.draw_coord_grid(target_bbox, 4);
         }
 
-        (emitter.drawn, emitter.text_drawn, emitter.lossy_closed_shapes, emitter.pending_links)
+        (emitter.drawn, emitter.text_drawn, emitter.lossy_closed_shapes, emitter.fill_fallbacks, emitter.pending_links)
     };
 
     surface.finish();
@@ -1971,23 +2038,14 @@ fn render_prepared_into_pdf_doc(
     // Model pages carry no viewports (`PreparedLayout::ps_viewports` is paper-only), so they keep
     // their own unit scale.
     let frame_scale = if plot.is_none() && !prepared.ps_viewports.is_empty() {
-        frame_scale::resolve(
-            doc,
-            prepared,
-            vp,
-            scale_bbox_opt.unwrap_or(target_bbox).into(),
-            &ir,
-        )
+        let bounds = scale_bbox_opt.unwrap_or(target_bbox).into();
+        let sheet_frame = scale_bbox_opt.or_else(|| ctx.bbox_opt.is_none().then_some(target_bbox)).map(Into::into);
+        frame_scale::resolve(doc, model_units, prepared, vp, frame_scale::FrameRegion { bounds, sheet_frame }, &ir)
     } else {
         frame_scale::FrameScale::NoViewport
     };
-    let (vp_mm_per_pt, model_mm_per_paper_mm) = match frame_scale {
-        frame_scale::FrameScale::Calibrated(mm) => (Some(mm), Some(mm / crate::pdf_ingest::PT_TO_MM)),
-        _ => (
-            compute_page_vp_mm_per_pt(doc, &prepared.raw_layout, vp.scale),
-            vp.model_mm_per_paper_mm(&prepared.raw_layout, doc.header.insertion_units),
-        ),
-    };
+    let (vp_mm_per_pt, model_mm_per_paper_mm) =
+        page_measure(&frame_scale, model_units, &prepared.raw_layout, vp);
     let geo_measure = geo_links::compute_page_geo_measure(doc, Some(parent_path), &prepared.raw_layout, &vp);
 
     Ok(PdfPageInfo {
@@ -2014,13 +2072,13 @@ fn render_prepared_into_pdf_doc(
         drawn_primitives: drawn,
         text_drawn,
         missing_glyphs,
+        block_skips: ir.block_skips(),
         linetype_rep_limits: ir.linetype_rep_limits,
-        cycle_refs_count: ir.cycle_refs_count,
-        depth_truncated_count: ir.depth_truncated_count,
         hatch_limits: ir.hatch_limits,
         vp_mm_per_pt,
         invalid_lineage: ir.unsupported_kinds.contains(&"INVALID_ENTITY_LINEAGE"),
         lossy_closed_shapes,
+        fill_fallbacks,
         geo_measure,
     })
 }
@@ -2031,6 +2089,7 @@ fn push_page_geometry_reasons(pages: &[PdfPageInfo], reasons: &mut Vec<String>) 
         limits.include(&page.hatch_limits);
     }
     limits.append_reason(reasons);
+    crate::rich_ir::report_fill_fallbacks(pages.iter().map(|p| p.fill_fallbacks).sum(), reasons);
     // Closed shapes whose area even exact points in a frame of their own could not keep (#894).
     let lossy: usize = pages.iter().map(|p| p.lossy_closed_shapes).sum();
     if lossy > 0 {
@@ -2049,11 +2108,30 @@ fn push_linetype_limits(pages: &[PdfPageInfo], reasons: &mut Vec<String>) {
     linetypes.append_reason(reasons);
 }
 
-fn compute_page_vp_mm_per_pt(doc: &CadDocument, raw_layout: &str, pt_per_unit: f64) -> Option<f64> {
+/// Millimetres per point and Model mm per paper mm: a calibrated sheet viewport's,
+/// else the Model unit measure resolves (#1358).
+fn page_measure(
+    frame_scale: &frame_scale::FrameScale,
+    model_units: &ModelUnits<'_>,
+    raw_layout: &str,
+    vp: PdfViewport,
+) -> (Option<f64>, Option<f64>) {
+    if let frame_scale::FrameScale::Calibrated(mm) = *frame_scale {
+        return (Some(mm), Some(mm / crate::pdf_ingest::PT_TO_MM));
+    }
+    // A sheet without a calibrated viewport has no Model unit to resolve.
+    let model_mm = if raw_layout.eq_ignore_ascii_case("Model") { model_units.mm() } else { None };
+    (
+        compute_page_vp_mm_per_pt(model_mm, raw_layout, vp.scale),
+        vp.model_mm_per_paper_mm(raw_layout, model_mm),
+    )
+}
+
+fn compute_page_vp_mm_per_pt(mm_per_unit: Option<f64>, raw_layout: &str, pt_per_unit: f64) -> Option<f64> {
     if !raw_layout.eq_ignore_ascii_case("Model") || !pt_per_unit.is_finite() || pt_per_unit <= 1e-12 {
         return None;
     }
-    let mm_per_unit = crate::scene_ir::resolve_drawing_units(doc).to_mm?;
+    let mm_per_unit = mm_per_unit?;
     let mm_per_pt = mm_per_unit / pt_per_unit;
     (mm_per_pt.is_finite() && mm_per_pt > 0.0).then_some(mm_per_pt)
 }
@@ -2102,6 +2180,16 @@ fn new_pdf_document(path: &Path) -> Document {
     pdf_doc
 }
 
+fn sum_block_skips(pages: &[PdfPageInfo]) -> crate::rich_ir::BlockSkips {
+    let mut total = crate::rich_ir::BlockSkips::default();
+    for p in pages {
+        total.cycles += p.block_skips.cycles;
+        total.depth += p.block_skips.depth;
+        total.unresolved += p.block_skips.unresolved;
+    }
+    total
+}
+
 fn load_pdf_ctb(ctb_path: Option<&str>, degraded_reasons: &mut Vec<String>) -> Option<CtbMap> {
     match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => match crate::ctb::parse_ctb_file_checked(Path::new(p)) {
@@ -2144,8 +2232,6 @@ fn finish_pdf(
         degraded_reasons.push("invalid_entity_lineage".into());
     }
     push_page_geometry_reasons(&pages, &mut degraded_reasons);
-    let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
-    let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
     crate::append_render_doc_degraded_reasons(
         &mut degraded_reasons,
         doc,
@@ -2153,8 +2239,7 @@ fn finish_pdf(
         xref_status,
         shx_dir,
         Some(path),
-        cycle_total,
-        depth_total,
+        sum_block_skips(&pages),
     );
     let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), &pages, pdf_layers, doc, &mut degraded_reasons)?;
     let total_pages = pages.len();
@@ -2294,7 +2379,7 @@ fn render_all_layouts_into_pdf(
             skipped_layouts.push(decoded);
             continue;
         }
-        if !ents.iter().any(|e| entity_is_visible(e, &layer_states)) {
+        if !ents.iter().any(|e| entity_can_show(e, &layer_states)) {
             skipped_layouts.push(decoded);
             continue;
         }
@@ -2310,7 +2395,8 @@ fn render_all_layouts_into_pdf(
             true,
         )?;
         // Other objects without bounds, such as an XLINE, stay an error: they would be lost.
-        if unused && prepared.smart_bbox.is_none() {
+        // An OFF INSERT whose members all inherit OFF shows nothing either.
+        if (unused || prepared.visible_entities == 0) && prepared.smart_bbox.is_none() {
             skipped_layouts.push(decoded);
             continue;
         }
@@ -2318,6 +2404,7 @@ fn render_all_layouts_into_pdf(
     }
     let labels: Vec<String> = candidates.iter().map(|(l, _)| l.clone()).collect();
     let sheet_targets = geo_links::build_sheet_targets(&labels);
+    let model_units = ModelUnits::new(ctx.doc);
     let mut pages = Vec::with_capacity(candidates.len());
     for (page_idx, (decoded, prepared)) in candidates.iter().enumerate() {
         let info = render_prepared_into_pdf_doc(
@@ -2342,6 +2429,7 @@ fn render_all_layouts_into_pdf(
                 sheet_targets: &sheet_targets,
                 current_page_idx: page_idx,
                 scale_bbox_opt: None,
+                model_units: &model_units,
             },
             pdf_layers,
         )
@@ -2466,6 +2554,7 @@ fn build_pdf_document_with_scale(
         }
         let label = prepared.decoded_layout.clone();
         let empty_targets = HashMap::new();
+        let model_units = ModelUnits::new(&doc);
         let info = render_prepared_into_pdf_doc(
             &mut pdf_doc,
             PdfPageRenderCtx {
@@ -2488,6 +2577,7 @@ fn build_pdf_document_with_scale(
                 sheet_targets: &empty_targets,
                 current_page_idx: 0,
                 scale_bbox_opt,
+                model_units: &model_units,
             },
             &mut pdf_layers,
         )?;
@@ -2536,8 +2626,6 @@ fn finalize_pdf_outcome(
         degraded_reasons.push("invalid_entity_lineage".into());
     }
     push_page_geometry_reasons(&pages, &mut degraded_reasons);
-    let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
-    let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
     crate::append_render_doc_degraded_reasons(
         &mut degraded_reasons,
         &doc,
@@ -2545,8 +2633,7 @@ fn finalize_pdf_outcome(
         &xref_status,
         opts.shx_dir,
         Some(path),
-        cycle_total,
-        depth_total,
+        sum_block_skips(&pages),
     );
     let (size_kb, bytes_opt) = match out_path_opt {
         Some(out_path_str) => {
@@ -2752,6 +2839,7 @@ pub(crate) fn export_pdf_frame_crops(
             .collect();
     let frame_labels: Vec<String> = opts.frames.iter().map(|c| c.label.clone()).collect();
     let sheet_targets = geo_links::build_sheet_targets(&frame_labels);
+    let model_units = ModelUnits::new(&doc);
 
     for (page_idx, crop) in opts.frames.iter().enumerate() {
         let info = render_prepared_into_pdf_doc(
@@ -2776,6 +2864,7 @@ pub(crate) fn export_pdf_frame_crops(
                 sheet_targets: &sheet_targets,
                 current_page_idx: page_idx,
                 scale_bbox_opt: crop.scale_bbox,
+                model_units: &model_units,
             },
             &mut pdf_layers,
         )?;
@@ -2828,6 +2917,7 @@ fn build_diff_redline_pdf(
             .filter_map(|lf| lf.pdf_font().map(|kf| (lf, kf)))
             .collect();
     let empty_targets = HashMap::new();
+    let model_units = ModelUnits::new(&doc);
     let info = render_prepared_into_pdf_doc(
         &mut pdf_doc,
         PdfPageRenderCtx {
@@ -2850,6 +2940,7 @@ fn build_diff_redline_pdf(
             sheet_targets: &empty_targets,
             current_page_idx: 0,
             scale_bbox_opt: None,
+            model_units: &model_units,
         },
         &mut pdf_layers,
     )?;
@@ -2890,8 +2981,7 @@ fn finalize_diff_redline_pdf(
         &xref_status,
         None,
         Some(path),
-        info.cycle_refs_count,
-        info.depth_truncated_count,
+        info.block_skips,
     );
     info.linetype_rep_limits.append_reason(&mut degraded_reasons);
     if info.invalid_lineage {
@@ -3032,7 +3122,7 @@ mod tests {
         assert_eq!(endpoints.len(), 2);
         assert_eq!(endpoints[0], (endpoints[1].1, endpoints[1].0));
         let page = PdfViewport::from_bbox(bounds, 0.);
-        let scale = page.model_mm_per_paper_mm("Model", 4).unwrap();
+        let scale = page.model_mm_per_paper_mm("Model", Some(1.)).unwrap();
         let imported = load_single_pdf_page_for_export(
             &pdf, 1, PdfScaleMode::Fixed(scale), PdfCurveMode::Native,
         ).unwrap();
@@ -3043,6 +3133,70 @@ mod tests {
         let step = 1. / (page.scale * page_points::STEPS_PER_PT);
         assert!((actual.radius - radius).abs() <= step);
         assert!(actual.start_angle.cos() > 0. && actual.end_angle.cos() < 0.);
+    }
+
+    /// `$INSUNITS = 1` from an English template on a 5000 x 4000 mm room with a 900 mm door.
+    pub(super) fn fake_inch_fixture() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/takeoff_bench/02_fake_inches_metric_mm.dxf")
+    }
+
+    #[test]
+    fn model_units_agree_with_measure_on_template_and_real_headers() {
+        let (mut doc, _) = crate::doc_loader::load_cad_doc(&fake_inch_fixture()).unwrap();
+        assert_eq!(doc.header.insertion_units, 1);
+        // Measure reads this drawing in millimetres (physical_sanity_fake_inches_to_mm).
+        assert_eq!(ModelUnits::new(&doc).mm(), Some(1.));
+        doc.header.insertion_units = 4;
+        assert_eq!(ModelUnits::new(&doc).mm(), Some(1.));
+        doc.header.insertion_units = 0;
+        assert_eq!(ModelUnits::new(&doc).mm(), None);
+        // A 36 in leaf is a real inch door, so the inch header holds.
+        doc.header.insertion_units = 1;
+        for entity in doc.entities_mut() {
+            if let EntityType::Arc(arc) = entity {
+                arc.radius = 36.;
+            }
+        }
+        let inches = crate::scene_ir::resolve_drawing_units(&doc).to_mm;
+        assert!(inches.is_some_and(|mm| (mm - 25.4).abs() < 1e-9));
+        assert_eq!(ModelUnits::new(&doc).mm(), inches);
+    }
+
+    #[test]
+    fn template_inch_header_exports_the_millimetres_measure_reads() {
+        use crate::pdf_curves::PdfCurveMode;
+        use crate::pdf_ingest::{load_single_pdf_page_for_export, PdfScaleMode};
+        let dir = tempfile::tempdir().unwrap();
+        let bounds = (-1000., -1500., 6000., 5000.);
+        let export = |src: &Path, name: &str| {
+            let pdf = dir.path().join(name);
+            let out = export_pdf_impl(
+                src.to_str().unwrap(), pdf.to_str().unwrap(), "Model", false, "bw",
+                Some(bounds), None, None, false,
+            ).unwrap();
+            (pdf, out.pages[0].model_mm_per_paper_mm.unwrap())
+        };
+        // Controls without door evidence: the header is all there is, whatever it says.
+        let control = |insunits: i16, name: &str| {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = insunits;
+            doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 5000., 4000., 0.))).unwrap();
+            let src = dir.path().join(format!("{name}.dxf"));
+            DxfWriter::new(&doc).write_to_file(&src).unwrap();
+            export(src.as_path(), format!("{name}.pdf").as_str()).1
+        };
+        let mm = control(4, "mm");
+        let inch = control(1, "inch");
+        assert!((inch / mm - 25.4).abs() < 1e-9, "{inch} / {mm}");
+
+        let (pdf, fake) = export(fake_inch_fixture().as_path(), "fake.pdf");
+        assert_eq!(fake, mm);
+        let back = load_single_pdf_page_for_export(&pdf, 1, PdfScaleMode::Auto, PdfCurveMode::Native)
+            .unwrap();
+        assert_eq!(back.scale_source, "pdf_vp_measure");
+        assert_eq!(back.doc.header.insertion_units, 4);
+        assert!((back.scale_ratio.unwrap() / mm - 1.).abs() < 1e-6, "{:?}", back.scale_ratio);
     }
 
     #[test]

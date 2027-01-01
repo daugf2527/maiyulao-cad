@@ -26,7 +26,7 @@ use crate::scene_ir::PageCursor;
 use cad_vm::{CadVm, CadVmConfig, CadVmHost, HostReturn, VmError, VmPhaseTelemetry};
 use construction_ir::{ConstructionIr, IrNodeSpec};
 use count_options::{count_option, page_cursor};
-use doc_handle::{parse_bbox_opt, parse_string_list, resolve_relative, OpenDocHandle};
+use doc_handle::{parse_string_list, resolve_relative, OpenDocHandle, RegionOpts};
 use geometry_audit::verify_protected_geometry;
 use log_guard::{
     build_handle_trace, build_ir_handle_trace, build_module_trace, compress_console_logs,
@@ -196,6 +196,16 @@ pub fn eval_cad_script(source: &str, opts: &CompilerEvalOpts) -> Result<Value, V
             Err(vm_error_to_json(&err, &host))
         }
     }
+}
+
+/// Stable error code of a failed [`eval_cad_script`] result. The CLI `eval`, PyO3 `cad_eval` and
+/// MCP `cad_eval` close their traces with this code, so a script failure is recorded as a failed
+/// span with the same code whether the transport returns it as data or as a tool error.
+pub fn eval_error_code(err: &Value) -> &str {
+    err.get("error_code")
+        .and_then(Value::as_str)
+        .filter(|code| !code.is_empty())
+        .unwrap_or("EVAL_ERROR")
 }
 
 fn compact_telemetry_json(t: &VmPhaseTelemetry) -> Value {
@@ -517,18 +527,19 @@ impl CadCompilerHost {
             "query" => {
                 let raw = req_arg_str(args, 0, "query(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                query_file(&p, args.get(1).and_then(Value::as_object)).map(HostReturn::Json)
+                in_file_layout(&p, args.get(1).and_then(Value::as_object), call_query_in_process)
+                    .map(HostReturn::Json)
             }
             "measure" => {
                 let raw = req_arg_str(args, 0, "measure(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                call_measure_in_process(&p, args.get(1).and_then(Value::as_object))
+                in_file_layout(&p, args.get(1).and_then(Value::as_object), call_measure_in_process)
                     .map(HostReturn::Json)
             }
             "audit" => {
                 let raw = req_arg_str(args, 0, "audit(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                call_audit_in_process(&p, args.get(1).and_then(Value::as_object))
+                in_file_layout(&p, args.get(1).and_then(Value::as_object), call_audit_in_process)
                     .map(HostReturn::Json)
             }
             "diff" => {
@@ -1256,10 +1267,16 @@ pub(super) fn call_inspect_in_process(
     serde_json::to_value(out).map_err(|e| e.to_string())
 }
 
-/// `cad.query(path, opts)`: the rows and what is added to them come from one version of the file.
-fn query_file(path: &str, opts: Option<&Map<String, Value>>) -> Result<Value, String> {
+/// `cad.query` / `cad.measure` / `cad.audit(path, opts)`: the `norm` projection, the rows and
+/// what is added to them all come from one version of the file, read with the PDF page scope
+/// of the requested layout. `cad.open(...)` handles get the same scope from `dispatch_in_view`.
+fn in_file_layout<T>(
+    path: &str,
+    opts: Option<&Map<String, Value>>,
+    call: impl FnOnce(&str, Option<&Map<String, Value>>) -> T,
+) -> T {
     let layout = opts.and_then(|o| o.get("layout")).and_then(Value::as_str).unwrap_or("auto");
-    crate::with_request_layout_snapshot(path, layout, || call_query_in_process(path, opts))
+    crate::with_request_layout_snapshot(path, layout, || call(path, opts))
 }
 
 pub(super) fn call_query_in_process(
@@ -1279,7 +1296,7 @@ pub(super) fn call_query_in_process(
     let block = opts
         .and_then(|o| o.get("block").or_else(|| o.get("block_name")))
         .and_then(Value::as_str);
-    let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?;
+    let region = RegionOpts::parse(opts)?;
     let text = opts.and_then(|o| o.get("text")).and_then(Value::as_str);
     let regex = opts
         .and_then(|o| o.get("regex"))
@@ -1335,13 +1352,20 @@ pub(super) fn call_query_in_process(
         group_by: raw_group,
         offset,
         is_dir: Path::new(path).is_dir(),
-        has_spatial_filter: bbox.is_some(),
+        has_spatial_filter: region.is_some(),
         has_layer_filter: !layers.is_empty(),
         has_type_filter: !etypes.is_empty(),
     }
     .validate()?;
     // Reject incompatible query scopes before opening the path as a drawing.
     crate::verify_request_snapshot_version(Path::new(path), expected_snapshot)?;
+    // Pages over every layout resolve the region per layout, like `query --layout all --norm`.
+    let paged_all_layouts = layout.eq_ignore_ascii_case("all") && !count_only && group_by.is_none();
+    let bbox = if paged_all_layouts {
+        None
+    } else {
+        region.resolve(path, layout, auto_rotate)?
+    };
     let filter = crate::scene_ir::SceneQueryFilter {
         bbox,
         layers: &layers,
@@ -1365,7 +1389,7 @@ pub(super) fn call_query_in_process(
         .map_err(|e| e.to_string())?;
         return serde_json::to_value(out).map_err(|e| e.to_string());
     }
-    if layout.eq_ignore_ascii_case("all") {
+    if paged_all_layouts {
         let opts = crate::scene_ir::QueryExecOpts {
             auto_rotate,
             filter,
@@ -1374,8 +1398,9 @@ pub(super) fn call_query_in_process(
             include_raw_text: false,
             instances,
         };
-        let (_, page) =
-            crate::command_dispatch::query::query_all_layouts(path, &opts, |_| Ok(bbox))?;
+        let (_, page) = crate::command_dispatch::query::query_all_layouts(path, &opts, |lay| {
+            region.resolve(path, lay, auto_rotate)
+        })?;
         return Ok(page);
     }
     let page = crate::scene_ir::QueryPage::load_with_opts(
@@ -1402,16 +1427,28 @@ fn resolve_measure_priors_opt(
     let (_source_file, pack) =
         crate::rule_pack_ctx::resolve_rule_pack_readonly(Path::new(path), context_arg.as_deref())?;
     let explicit_unit = opts.and_then(|o| o.get("unit")).and_then(Value::as_str);
-    let explicit_scale = opts.and_then(|o| o.get("scale")).and_then(Value::as_f64);
     let (eff_unit, eff_scale, unit_from_context) =
-        crate::rule_pack_ctx::resolve_measure_priors(explicit_unit, explicit_scale, &pack);
+        crate::rule_pack_ctx::resolve_measure_priors(explicit_unit, explicit_scale(opts), &pack);
     Ok((eff_unit.map(str::to_string), eff_scale, unit_from_context))
+}
+
+/// The scale the caller gave, before the saved context fills one in.
+fn explicit_scale(opts: Option<&Map<String, Value>>) -> Option<f64> {
+    opts.and_then(|o| o.get("scale")).and_then(Value::as_f64)
+}
+
+fn scale_prior(
+    opts: Option<&Map<String, Value>>,
+    effective: Option<f64>,
+) -> crate::command_dispatch::unit_prior::ScalePrior {
+    crate::command_dispatch::unit_prior::ScalePrior::new(explicit_scale(opts), effective)
 }
 
 fn measure_all_layouts_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
     layers: &[String],
+    region: RegionOpts,
     PageCursor { offset, limit }: PageCursor,
     priors: (Option<&str>, Option<f64>, bool),
 ) -> Result<Value, crate::CadError> {
@@ -1427,7 +1464,8 @@ fn measure_all_layouts_in_process(
         .and_then(|o| o.get("instances"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox"))).map_err(crate::CadError::from)?;
+    // Each layout projects `norm` onto its own extent, like `measure --layout all --norm`.
+    let bounds = |lay: &str| region.resolve(path, lay, auto_rotate);
     let layout_names =
         crate::list_target_layouts_for_all_file(path).map_err(crate::CadError::from)?;
     if instances && !loops_mode {
@@ -1447,7 +1485,7 @@ fn measure_all_layouts_in_process(
             false,
             offset,
             limit,
-            |_| Ok(bbox),
+            |lay| bounds(lay).map_err(String::from),
         )
         .map_err(crate::CadError::from);
     }
@@ -1484,18 +1522,38 @@ fn measure_all_layouts_in_process(
         gap_tol,
         include_occluded,
         unit_from_context: priors.2,
+        scale_from_context: scale_prior(opts, priors.1).from_context,
         skip_closed_loops: false,
     };
-    let bb_tuple = bbox.map(|[a, b, c, d]| (a, b, c, d));
     let mut layouts_data = Vec::with_capacity(layout_names.len());
     for lay in &layout_names {
+        let bb_tuple = bounds(lay)?.map(|[a, b, c, d]| (a, b, c, d));
         let res = agg.measure_layout(&req, lay, bb_tuple)?;
         layouts_data.push(
             serde_json::to_value(res).map_err(|e| crate::CadError::runtime(e.to_string()))?,
         );
     }
-    serde_json::to_value(agg.into_body(layouts_data))
+    // Same summary provenance as the CLI: only claim the saved unit if every layout used it.
+    let from_context = priors.2 && agg.layouts_used_context;
+    serde_json::to_value(agg.into_body(layouts_data).with_measure_finalize(from_context, None))
         .map_err(|e| crate::CadError::runtime(e.to_string()))
+}
+
+/// Native `measure --instances` enrichments whose `dynamic_bom_variants` group exactly the
+/// placements the instance rows count (same block/layer/region filter), as the CLI path does.
+fn measure_instances_native(
+    path: &str,
+    scope: &crate::measure_search::MeasureInsertScope<'_>,
+) -> Result<crate::native_enablers_bridge::MeasureNativeEnrichments, crate::CadError> {
+    let inserts = crate::measure_search::measure_insert_handles(path, scope)?;
+    let cached = crate::load_cad_doc_cached(path)?;
+    let bbox = scope.bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+    Ok(crate::native_enablers_bridge::build_measure_native_enrichments(
+        &cached.doc,
+        bbox,
+        false,
+        Some(&inserts),
+    ))
 }
 
 pub(super) fn call_measure_in_process(
@@ -1516,19 +1574,15 @@ pub(super) fn call_measure_in_process(
         use crate::scene_ir::source::{from_options, Action};
         return from_options(path, args, Action::Measure).map_err(String::from);
     }
+    // A boolean option the caller set to `true`; absent, null or non-boolean reads as false.
+    let flag = |key: &str| opts.and_then(|o| o.get(key)).and_then(Value::as_bool) == Some(true);
     let layout = opts
         .and_then(|o| o.get("layout"))
         .and_then(Value::as_str)
         .unwrap_or("auto");
-    let auto_rotate = !opts
-        .and_then(|o| o.get("no_rotate"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let loops_mode = opts
-        .and_then(|o| o.get("loops"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?;
+    let auto_rotate = !flag("no_rotate");
+    let loops_mode = flag("loops");
+    let region = RegionOpts::parse(opts)?;
     let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
     let (eff_unit, eff_scale, unit_from_context) =
         resolve_measure_priors_opt(path, opts).map_err(|e| e.to_string())?;
@@ -1537,41 +1591,42 @@ pub(super) fn call_measure_in_process(
             path,
             opts,
             &layers,
+            region,
             cursor,
             (eff_unit.as_deref(), eff_scale, unit_from_context),
         )
         .map_err(|e| e.to_string());
     }
+    let bbox = region.resolve_for_measure(path, layout, auto_rotate)?;
     let gap_tol = opts.and_then(|o| o.get("gap_tol")).and_then(Value::as_f64);
-    let include_nonplot = opts
-        .and_then(|o| o.get("include_nonplot_layers"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let include_occluded = opts
-        .and_then(|o| o.get("include_occluded"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !loops_mode && opts.and_then(|o| o.get("instances")).and_then(Value::as_bool) == Some(true) {
+    let include_nonplot = flag("include_nonplot_layers");
+    let include_occluded = flag("include_occluded");
+    if !loops_mode && flag("instances") {
         // Resolve auto as a measurement before loading the page. A query on "auto"
         // may select a paper layout even when measure defaults to Model.
         let read_page = || -> Result<_, crate::CadError> {
             let (active, reason) = crate::command_dispatch::resolve_measure_norm_layout(path, layout)?;
+            let block = opts
+                .and_then(|o| o.get("block").or_else(|| o.get("block_filter")))
+                .and_then(Value::as_str);
             let filter = crate::scene_ir::SceneQueryFilter {
                 bbox,
                 layers: &layers,
-                block_name: opts
-                    .and_then(|o| o.get("block").or_else(|| o.get("block_filter")))
-                    .and_then(Value::as_str),
+                block_name: block,
                 ..Default::default()
             };
             let page = crate::scene_ir::QueryPage::load_with_opts(
                 path, &active, auto_rotate, &filter, cursor, true,
             )?;
             let result = page.instances()?;
-            let cached = crate::load_cad_doc_cached(path)?;
-            let native = crate::native_enablers_bridge::build_measure_native_enrichments(
-                &cached.doc, bbox, false,
-            );
+            let native = measure_instances_native(path, &crate::measure_search::MeasureInsertScope {
+                layout: &result.active_layout,
+                auto_rotate,
+                layers: &layers,
+                bbox: bbox.map(|[x0, y0, x1, y1]| (x0, y0, x1, y1)),
+                instances: true,
+                block,
+            })?;
             let body = crate::response_envelope::BlockInstancesPageBody::from_instances_result(
                 &result, None, None,
             ).with_measure_meta(reason.as_deref(), unit_from_context, Some(&native));
@@ -1584,23 +1639,23 @@ pub(super) fn call_measure_in_process(
             serde_json::to_value(response)
                 .map_err(|e| crate::CadError::runtime(format!("Failed serializing measure instances: {e}")))
         };
-        // A caller that already projected a region may have pinned this file version.
-        return if crate::doc_loader::request_host_version(path).is_some() {
-            read_page()
-        } else {
-            crate::with_request_layout_snapshot(path, layout, read_page)
-        }
-        .map_err(String::from);
+        // Callers (`in_file_layout`, `dispatch_in_view`) already hold the request scope the
+        // region above was projected in; a nested scope here would read another file version.
+        return read_page().map_err(String::from);
     }
+    let decision = crate::command_dispatch::unit_prior::UnitScope {
+        file: path,
+        layout,
+        auto_rotate,
+        bounds: bbox,
+        include_occluded,
+    }.decide(eff_unit.as_deref(), unit_from_context, scale_prior(opts, eff_scale), false).map_err(String::from)?;
     if loops_mode {
         let min_area = opts
             .and_then(|o| o.get("min_area"))
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
-        let include_vertices = !opts
-            .and_then(|o| o.get("no_vertices"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let include_vertices = !flag("no_vertices");
         let mut out = crate::scene_ir::extract_closed_loops_rs_with_all_opts(
             path,
             layout,
@@ -1610,16 +1665,14 @@ pub(super) fn call_measure_in_process(
             min_area,
             include_vertices,
             cursor.limit,
-            eff_unit.as_deref(),
-            eff_scale,
+            decision.unit,
+            decision.scale,
             include_nonplot,
             gap_tol,
             include_occluded,
         )?;
-        crate::command_dispatch::apply_measure_context_verified_to_loops(
-            &mut out,
-            unit_from_context,
-        );
+        decision.report(&mut out.degraded, &mut out.degraded_reasons);
+        crate::command_dispatch::apply_measure_context_verified_to_loops(&mut out, unit_from_context);
         return serde_json::to_value(out).map_err(|e| e.to_string());
     }
     let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
@@ -1629,12 +1682,13 @@ pub(super) fn call_measure_in_process(
         auto_rotate,
         layer_csv.as_deref(),
         bbox.map(|[a, b, c, d]| (a, b, c, d)),
-        eff_unit.as_deref(),
-        eff_scale,
+        decision.unit,
+        decision.scale,
         include_nonplot,
         gap_tol,
         include_occluded,
     )?;
+    decision.report(&mut out.degraded, &mut out.degraded_reasons);
     crate::command_dispatch::apply_measure_context_verified_to_stats(&mut out, unit_from_context);
     serde_json::to_value(out).map_err(|e| e.to_string())
 }
@@ -1679,7 +1733,7 @@ pub(super) fn call_audit_in_process(
         .and_then(|o| o.get("no_rotate"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?;
+    let bbox = RegionOpts::parse(opts)?.resolve_for_measure(path, layout, auto_rotate)?;
     let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
     let gap_tol = opts.and_then(|o| o.get("gap_tol")).and_then(Value::as_f64);
     let (audit, health) = crate::health_annotate::audit_with_health(
@@ -1784,6 +1838,20 @@ pub(super) fn call_note_in_process(
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn eval_error_code_names_script_failures_for_every_transport() {
+        let opts = CompilerEvalOpts::default();
+        let syntax = eval_cad_script("return (", &opts).expect_err("syntax error must fail");
+        assert_eq!(eval_error_code(&syntax), "SYNTAX_ERROR");
+        let thrown = eval_cad_script("throw new Error(\"boom\");", &opts).expect_err("throw must fail");
+        assert_eq!(eval_error_code(&thrown), "RUNTIME_ERROR");
+        assert!(eval_cad_script("return 1;", &opts).is_ok());
+        // A failure without a usable code still closes as failed, never as success.
+        assert_eq!(eval_error_code(&json!({"ok": false})), "EVAL_ERROR");
+        assert_eq!(eval_error_code(&json!({"ok": false, "error_code": ""})), "EVAL_ERROR");
+        assert_eq!(eval_error_code(&json!({"ok": false, "error_code": 7})), "EVAL_ERROR");
+    }
 
     #[test]
     fn exports_stay_in_sync_with_dts_and_stdlib_ast() {
@@ -3073,6 +3141,149 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         assert!(entities_json[1].get("color").is_none());
     }
 
+    #[test]
+    fn decompiled_dimensions_keep_their_text_and_its_place_1260() {
+        let up = acadrust::Vector3::UNIT_Z;
+        let mut d = linear_dim_on(0.0, up);
+        d.base_mut().set_text_override(Some("<> TYP".to_owned()));
+        d.base_mut().text_middle_point = acadrust::Vector3::new(-5.0, 8.25, 0.0);
+        d.base_mut().text_user_positioned = true;
+        let (res, ents, code) = decompile_one_dim(&d);
+        assert_eq!(res, Ok(()), "{code}");
+        assert!(code.contains(r#"text_override: "<> TYP", text_middle_point: [-5, 8.25]"#), "{code}");
+        assert_eq!((&ents[0]["text_override"], &ents[0]["text_middle_point"]), (&json!("<> TYP"), &json!([-5.0, 8.25])), "{ents:?}");
+        assert!(ents[0].get("style").is_none(), "{ents:?}");
+        // DXF 11 is in the OCS: on a -Z plane its x is WCS -x, like the 50 angle.
+        d.base_mut().normal = acadrust::Vector3::new(0.0, 0.0, -1.0);
+        let (res, _, code) = decompile_one_dim(&d);
+        assert_eq!(res, Ok(()), "{code}");
+        assert!(code.contains("text_middle_point: [5, 8.25]"), "{code}");
+        // A stored point counts even when the text was not placed by hand, and
+        // so does the origin when it was.
+        for (at, by_hand, js) in [((3.0, 4.0), false, "[3, 4]"), ((0.0, 0.0), true, "[0, 0]")] {
+            let mut d = linear_dim_on(0.0, up);
+            d.base_mut().text_middle_point = acadrust::Vector3::new(at.0, at.1, 0.0);
+            d.base_mut().text_user_positioned = by_hand;
+            let (_, _, code) = decompile_one_dim(&d);
+            assert!(code.contains(&format!("text_middle_point: {js}")), "{code}");
+        }
+        // The measured text ("" or "<>") at its default place needs no option.
+        for text in [None, Some(""), Some("<>")] {
+            let mut d = linear_dim_on(0.0, up);
+            d.base_mut().set_text_override(text.map(str::to_owned));
+            d.base_mut().style_name = "standard".to_owned();
+            let (res, ents, code) = decompile_one_dim(&d);
+            assert_eq!(res, Ok(()), "{code}");
+            assert!(!code.contains("text_override") && !code.contains("text_middle_point"), "{text:?}: {code}");
+            assert!(["text_override", "text_middle_point", "style"].iter().all(|k| ents[0].get(*k).is_none()), "{ents:?}");
+        }
+        // Radial and angular dimensions carry the same options.
+        let mut rad = acadrust::entities::DimensionRadius::new(
+            acadrust::Vector3::new(10.0, 20.0, 0.0),
+            acadrust::Vector3::new(15.0, 20.0, 0.0),
+        );
+        rad.base.set_text_override(Some("R-X".to_owned()));
+        let mut ang = acadrust::entities::DimensionAngular3Pt::new(
+            acadrust::Vector3::new(0.0, 0.0, 0.0),
+            acadrust::Vector3::new(10.0, 0.0, 0.0),
+            acadrust::Vector3::new(10.0, 10.0, 0.0),
+        );
+        ang.definition_point = acadrust::Vector3::new(8.0, 3.0, 0.0);
+        ang.base.set_text_override(Some("45 DEG".to_owned()));
+        for d in [acadrust::entities::Dimension::Radius(rad), acadrust::entities::Dimension::Angular3Pt(ang)] {
+            let (res, _, code) = decompile_one_dim(&d);
+            assert_eq!(res, Ok(()), "{code}");
+            assert!(code.contains("text_override: \"R-X\"") || code.contains("text_override: \"45 DEG\""), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_dimension_text_or_style_replay_cannot_rebuild_is_recorded_not_written_1260() {
+        let mut d = linear_dim_on(0.0, acadrust::Vector3::UNIT_Z);
+        d.base_mut().set_text_override(Some("A\nB".to_owned()));
+        d.base_mut().style_name = "BIG".to_owned();
+        let (res, ents, code) = decompile_one_dim(&d);
+        // The geometry still replays; only the text and the style are lost.
+        assert_eq!(res, Ok(()), "{code}");
+        assert!(code.contains("mode: \"linear\"") && !code.contains("text_override") && !code.contains("BIG"), "{code}");
+        assert_eq!((&ents[0]["text_override"], &ents[0]["style"]), (&json!("A\nB"), &json!("BIG")), "{ents:?}");
+    }
+
+    #[test]
+    fn decompile_writes_a_dxf_dimension_text_and_its_place_1260() {
+        fn g(code: u16, value: impl std::fmt::Display) -> String {
+            format!("{code}\n{value}\n")
+        }
+        fn dim(layer: &str, extra: &str) -> String {
+            [g(0, "DIMENSION"), g(8, layer), g(70, 0)].concat()
+                + &[(10, [10.0, 5.0]), (13, [0.0, 0.0]), (14, [20.0, 0.0])]
+                    .iter()
+                    .map(|&(code, [x, y])| [g(code, x), g(code + 10, y), g(code + 20, 0)].concat())
+                    .collect::<String>()
+                + extra
+        }
+        let dir = std::env::temp_dir().join(format!("cadpeek_dim_text_1260_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let entities = [
+            g(0, "SECTION"), g(2, "ENTITIES"),
+            dim("KEEP", &[g(1, "ABC"), g(11, 10), g(21, 6), g(31, 0)].concat()),
+            dim("PLAIN", ""),
+            g(0, "ENDSEC"), g(0, "EOF"),
+        ]
+        .concat();
+        std::fs::write(dir.join("dims.dxf"), entities).expect("write dims.dxf");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const doc = cad.open("dims.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, loss: dec.loss_report };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let (code, loss) = (out["result"]["code"].as_str().expect("code"), &out["result"]["loss"]);
+        let keep = code.lines().find(|l| l.contains("layer: \"KEEP\"")).unwrap_or_else(|| panic!("no KEEP: {code}"));
+        assert!(keep.contains("text_override: \"ABC\", text_middle_point: [10, 6]"), "{keep}");
+        let plain = code.lines().find(|l| l.contains("layer: \"PLAIN\"")).unwrap_or_else(|| panic!("no PLAIN: {code}"));
+        assert!(!plain.contains("text_override") && !plain.contains("text_middle_point"), "{plain}");
+        // With no DIMSTYLE table both are on the imperial Standard (DIMTXT 0.18,
+        // DIMDEC 4: "20.0000"), which `dimension_height` cannot give replay.
+        assert_eq!(loss["skipped_by_type"], json!({ "DIMENSION_STYLE": 2 }), "{loss}");
+        assert_eq!(loss["emitted_entity_count"], json!(2), "{loss}");
+        assert_eq!(loss["lossy"], json!(true), "{loss}");
+        assert!(code.starts_with("const d = new cad.Drawing({ units: \"mm\" });\n"), "{code}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompile_rebuilds_the_standard_dimension_style_replay_draws_alike_1260() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_dim_standard_1260_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let decompile = |file: &str| format!(
+            "const doc = cad.open({file:?}, {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn {{ code: dec.code, loss: dec.loss_report }};\n"
+        );
+        let source = format!(
+            "const d = new cad.Drawing({{ units: \"mm\", dimension_height: 1.75 }});\nd.linearDim([0, 0], [20, 0], {{ offset: 5 }});\nd.alignedDim([0, 20], [20, 30], {{ offset: 5 }});\nd.save(\"std.dxf\");\n{}",
+            decompile("std.dxf")
+        );
+        let out = eval_cad_script(&source, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let (code, loss) = (out["result"]["code"].as_str().expect("code").to_owned(), &out["result"]["loss"]);
+        // 1.75 is not the 20 / 24 replay would infer: only the option keeps it.
+        assert!(code.starts_with("const d = new cad.Drawing({ units: \"mm\", dimension_height: 1.75 });\n"), "{code}");
+        assert_eq!(loss["skipped_by_type"], json!({}), "{loss}");
+        assert_eq!(loss["lossy"], json!(false), "{loss}");
+        let replay = format!("{code}d.save(\"replay.dxf\");\n{}", decompile("replay.dxf"));
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"]["code"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        // A drawing without dimensions needs no option.
+        let lines = format!("const d = new cad.Drawing({{ units: \"mm\", dimension_height: 1.75 }});\nd.line(0, 0, 20, 0);\nd.save(\"lines.dxf\");\n{}", decompile("lines.dxf"));
+        let out = eval_cad_script(&lines, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        assert!(out["result"]["code"].as_str().expect("code").starts_with("const d = new cad.Drawing({ units: \"mm\" });\n"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Linear dimension (0,0)-(-10,5) stored with OCS rotation `deg` on `normal`,
     /// its dimension line through (4.33, 7.5): the X mirror of (0,0)-(10,5) at 30°.
     fn linear_dim_on(deg: f64, normal: acadrust::Vector3) -> acadrust::entities::Dimension {
@@ -3261,9 +3472,11 @@ return { code: dec.code, entities: dec.entities, loss: dec.loss_report };
         let res = &out["result"];
         let code = res["code"].as_str().expect("decompiled code").to_owned();
         let loss = &res["loss"];
-        assert_eq!(loss["skipped_by_type"], json!({ "Dimension(tilted_ocs)": 3 }), "{loss}");
-        assert_eq!(loss["skipped_by_type"]["Dimension(tilted_ocs)"], json!(3), "{loss}");
-        assert_eq!(loss["skipped_count"], json!(3), "each tilted dimension is counted once: {loss}");
+        // LNEG and RUP replay, but on the imperial Standard a DXF with no
+        // DIMSTYLE table reads as, which `dimension_height` cannot give replay.
+        assert_eq!(loss["skipped_by_type"], json!({ "Dimension(tilted_ocs)": 3, "DIMENSION_STYLE": 2 }), "{loss}");
+        assert_eq!(loss["skipped_by_type"]["Dimension(tilted_ocs)"], json!(3), "each tilted dimension is counted once: {loss}");
+        assert_eq!(loss["skipped_count"], json!(5), "{loss}");
         assert_eq!(loss["emitted_entity_count"], json!(2), "LNEG and RUP: {loss}");
         assert_eq!(loss["lossy"], json!(true), "{loss}");
         for gone in ["LTILT", "RTILT", "ATILT"] {

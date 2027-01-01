@@ -224,8 +224,12 @@ declare namespace cad {
   interface LoopInfo {
     index: number; layer: string; area: number; area_m2: number | null;
     perimeter: number; bbox: [number, number, number, number]; centroid: Pt; vertices: Pt[];
+    /** Layout whose frame `bbox`, `centroid` and `vertices` are in. On `paper` layouts, one row is
+     *  emitted per viewport showing the loop: `area` is restored to model units while `bbox`,
+     *  `centroid` and `vertices` remain in paper coordinates. */
+    active_layout: string; space: "model" | "paper";
   }
-  interface DuplicateSegmentGroup { layer: string; p1: Pt; p2: Pt; length: number; count: number; handles: string[]; }
+  interface DuplicateSegmentGroup { layer: string; p1: Pt; p2: Pt; length: number; count: number; handles: string[]; active_layout: string; space: "model" | "paper"; }
   /** Native ARC and polyline arc spans count with their analytic length and follow the same rules
    *  as straight spans: collinear deduplication, parallel pairing and cross-layer matching use exact
    *  circular geometry (foot inside the partner, separation in the band, tangents within the angle).
@@ -258,6 +262,8 @@ declare namespace cad {
     bbox?: BBox4 | string; parallel_gap?: [number, number];
     max_cap_len?: number; collinear_tol?: number; angle_tol_deg?: number;
     against_max_gap?: number; same_layer_only?: boolean; include_hidden?: boolean;
+    /** Layout to measure; overrides `cad.open`'s (`null` counts as unset; non-string throws `InvalidArgs`). `auto` picks it as `measure` does (Model unless empty); `bbox` is in its frame. */
+    layout?: string;
   }
   interface SegmentRelationsResult extends SegmentRelationMetrics {
     parallel_gap_applied: [number, number] | null;
@@ -265,6 +271,12 @@ declare namespace cad {
     collinear_tol: number;
     against_max_gap: number;
     by_layer: Record<string, SegmentRelationMetrics>;
+    /** Layout measured, chosen as `measure` chooses it. */
+    active_layout: string;
+    layout_selection_reason: string;
+    active_layout_per_tilemode: string | null;
+    /** `paper`: `segmentRelations()` returns paper-projected lengths, each at its viewport's own scale. */
+    space: "model" | "paper";
   }
   interface ViewportInfo {
     layout: string; handle: string; id: number; scale_ratio: string; lambda: number;
@@ -296,10 +308,18 @@ declare namespace cad {
     texts(opts?: DocPageOptions & { layer?: string | string[]; regex?: string; bbox?: number[] | string; include_hidden?: boolean; include_occluded?: boolean }): Array<{ handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; text: string; x: number; y: number; height: number; rotation: number; bbox: number[] }>;
     dimensions(opts?: { layer?: string | string[]; include_hidden?: boolean }): DimInfo[];
     inserts(opts?: { block?: string; layer?: string | string[]; include_hidden?: boolean }): InsertInfo[];
-    loops(opts?: { layer?: string | string[]; bbox?: number[] | string }): LoopInfo[];
-    pointInLoop(x: number, y: number, opts?: { layer?: string | string[] }): { inside: boolean; loop_index: number | null; area: number | null };
-    segments(opts?: { layer?: string | string[]; include_hidden?: boolean }): Array<{ handle: string; layer: string; x1: number; y1: number; x2: number; y2: number; length: number }>;
-    duplicateSegments(opts?: { layer?: string | string[]; tol?: number }): DuplicateSegmentGroup[];
+    /** Every method below takes its own `layout` (`null` counts as unset; non-string throws `InvalidArgs`).
+     *  Without one, `loops` and `pointInLoop` read `cad.open`'s view: the frame `summary`, `texts`, `entities`,
+     *  `dimensions` and the `bbox` of `inserts` are in, so a point or bbox read off those goes straight in
+     *  (an insert's `x`/`y` is its stored insertion point, not a sheet point). `segments`, `duplicateSegments`
+     *  and `segmentRelations` measure the layout `measure` would, where `auto` means Model unless Model is
+     *  empty. Every object result, and every row of an array result, names its layout (`active_layout`,
+     *  `space`); on `paper`, `loops()` keeps `area` in model units while `bbox`/`centroid`/`vertices` stay in
+     *  paper coordinates, and `segmentRelations()` returns paper-projected lengths. */
+    loops(opts?: { layer?: string | string[]; bbox?: number[] | string; layout?: string }): LoopInfo[];
+    pointInLoop(x: number, y: number, opts?: { layer?: string | string[]; layout?: string }): { inside: boolean; loop_index: number | null; area: number | null; active_layout: string; layout_selection_reason: string; active_layout_per_tilemode: string | null; space: "model" | "paper" };
+    segments(opts?: { layer?: string | string[]; include_hidden?: boolean; layout?: string }): Array<{ handle: string; layer: string; x1: number; y1: number; x2: number; y2: number; length: number; active_layout: string; space: "model" | "paper" }>;
+    duplicateSegments(opts?: { layer?: string | string[]; tol?: number; layout?: string }): DuplicateSegmentGroup[];
     /** Pure-geometric separation of short caps, collinear overlaps, parallel-paired bands, and cross-layer overlaps (no domain constants). */
     segmentRelations(opts?: SegmentRelationsOpts): SegmentRelationsResult;
     /** Fast PaperSpace viewport clip polygons (`clip_model_bbox`), scale ratios, and `frozen_layers_in_vp` (pass `{ layout: 'all' }` across all sheets). */
@@ -399,8 +419,14 @@ declare namespace cad {
     addText(x: number | PtLike, y: number | string, value?: string | CommonOpts, opts?: CommonOpts & { height?: number; rotation?: number; rotation_deg?: number; justify?: string; align?: string; style?: string; width_factor?: number; oblique_deg?: number; backward?: boolean; upside_down?: boolean }): EntityRef;
     addMtext(x: number | PtLike, y: number | string, value?: string | CommonOpts, opts?: CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }): EntityRef;
     addInsert(blockName: string, x: number | PtLike, y?: number | CommonOpts, opts?: CommonOpts & { scale?: number; scale_x?: number; scale_y?: number; rotation?: number; rotation_deg?: number; attrs?: Record<string, string>; attributes?: Record<string, string> }): EntityRef;
-    fillet(a: TargetRef, b: TargetRef, radius: number, opts?: { picks?: [Pt, Pt]; id?: string }): this;
-    chamfer(a: TargetRef, b: TargetRef, distance: number, opts?: { distance2?: number; picks?: [Pt, Pt]; id?: string }): this;
+    /** LINE or ARC with LINE or ARC: both stay and a tangent ARC joins them (`layer` names its layer). LINE with the end
+     * segment of an open LWPOLYLINE: the polyline takes the LINE in, on `layer` if the two layers differ. */
+    fillet(a: TargetRef, b: TargetRef, radius: number, opts?: { picks?: [Pt, Pt]; layer?: string; id?: string }): this;
+    /** Corners of one LWPOLYLINE: the one between two picked neighbouring segments, or `all`. */
+    fillet(target: TargetRef, radius: number, opts?: { picks?: [Pt, Pt]; all?: boolean; id?: string }): this;
+    /** LINE with LINE or with the end segment of an open LWPOLYLINE. `distance` is for `a`, `distance2` for `b`. */
+    chamfer(a: TargetRef, b: TargetRef, distance: number, opts?: { distance2?: number; picks?: [Pt, Pt]; layer?: string; id?: string }): this;
+    chamfer(target: TargetRef, distance: number, opts?: { distance2?: number; picks?: [Pt, Pt]; all?: boolean; id?: string }): this;
     offset(target: TargetRef, distance: number, side: string, opts?: { id?: string }): this;
     trim(target: TargetRef, against: TargetRef | TargetRef[], pick: Pt, opts?: { id?: string }): this;
     extend(target: TargetRef, to: TargetRef, opts?: { end?: "start" | "end"; id?: string }): this;
@@ -489,8 +515,14 @@ declare namespace cad {
     addText(x: number | PtLike, y: number | string, value?: string | Opts, opts?: Opts): EntityRef;
     addMtext(x: number | PtLike, y: number | string, value?: string | Opts, opts?: Opts): EntityRef;
     addInsert(blockName: string, x: number | PtLike, y?: number | Opts, opts?: Opts): EntityRef;
-    fillet(a: TargetRef, b: TargetRef, radius: number, opts?: { picks?: [Pt, Pt]; id?: string }): this;
-    chamfer(a: TargetRef, b: TargetRef, distance: number, opts?: { distance2?: number; picks?: [Pt, Pt]; id?: string }): this;
+    /** LINE or ARC with LINE or ARC: both stay and a tangent ARC joins them (`layer` names its layer). LINE with the end
+     * segment of an open LWPOLYLINE: the polyline takes the LINE in, on `layer` if the two layers differ. */
+    fillet(a: TargetRef, b: TargetRef, radius: number, opts?: { picks?: [Pt, Pt]; layer?: string; id?: string }): this;
+    /** Corners of one LWPOLYLINE: the one between two picked neighbouring segments, or `all`. */
+    fillet(target: TargetRef, radius: number, opts?: { picks?: [Pt, Pt]; all?: boolean; id?: string }): this;
+    /** LINE with LINE or with the end segment of an open LWPOLYLINE. `distance` is for `a`, `distance2` for `b`. */
+    chamfer(a: TargetRef, b: TargetRef, distance: number, opts?: { distance2?: number; picks?: [Pt, Pt]; layer?: string; id?: string }): this;
+    chamfer(target: TargetRef, distance: number, opts?: { distance2?: number; picks?: [Pt, Pt]; all?: boolean; id?: string }): this;
     offset(target: TargetRef, distance: number, side: string, opts?: { id?: string }): this;
     trim(target: TargetRef, against: TargetRef | TargetRef[], pick: Pt, opts?: { id?: string }): this;
     extend(target: TargetRef, to: TargetRef, opts?: { end?: "start" | "end"; id?: string }): this;
@@ -508,7 +540,9 @@ declare namespace cad {
     blockify(name: string, targets: TargetRef | TargetRef[], opts?: { base_point?: Pt; layer?: string; id?: string }): this;
     replaceStrokesWithText(targets: TargetRef | TargetRef[], x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string; style?: string }): this;
     /** A HATCH also takes `pattern`, `pattern_scale`, `pattern_angle`, `pattern_lines`, `gradient` and, for a new
-     * boundary, `points`, `bulges`, `holes`, `hole_bulges`, `edges`, `hole_edges`. Values are final, not factors. */
+     * boundary, `points`, `bulges`, `holes`, `hole_bulges`, `edges`, `hole_edges`. Values are final, not factors.
+     * A polyline also takes `closed`, `reverse`, `constant_width`, `plinegen` and
+     * `vertex_edits: {index, move?, insert?, remove?, bulge?, width?}[]`. Numbers count from 0 in the order before the operation. */
     set(target: TargetRef, patch: Opts): this;
     setDynamicParams(target: TargetRef, params: Record<string, string | number | boolean>): this;
     protect(opts: { layers?: string[]; handles?: string[]; tol?: number }): this;
@@ -675,7 +709,11 @@ declare namespace cad {
    * HATCH rows carry the same `perimeter` as DrawingDoc.entities(), with or without include_points. */
   function query(path: string, opts?: Opts): Result;
   /** source accepts a lineage ID or source_ref to measure one entity. */
-  /** rooms:true selects candidates on one layout. Optional layer(s), bbox (centroid), unit,
+  /** bbox (world) or norm ([u0,v0,u1,v1] fractions of the measured layout, as `--norm`) limits the
+   * take-off; an explicit bbox wins, a whole-sheet norm is no filter, a bad norm is an error.
+   * The same region options apply to cad.query and cad.audit. With layout "all", query and
+   * measure project norm onto each layout; audit refuses a partial norm there (name one layout).
+   * rooms:true selects candidates on one layout. Optional layer(s), bbox or norm (centroid), unit,
    * scale, context, limit (0 for all), no_vertices and no_rotate. Check truncated, degraded,
    * rooms_meta, rooms[].source_handles and room_reconciliation before using area_m2.
    * A candidate may contain several scheduled rooms. Do not assign its area to each label. */

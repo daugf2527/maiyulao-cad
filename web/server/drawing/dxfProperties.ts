@@ -7,7 +7,7 @@ const FIRST_UTF8 = 'AC1021'
 /** What DXF writes when an object follows its layer. */
 const BY_LAYER = { color: 256, weight: -1 }
 /** What each number means in a DIMSTYLE record. The scale is 0 for a style that follows the sheet, which Model does not have. */
-const DIM = { name: 2, scale: 40, height: 140, decimals: 271, point: 278 }
+const DIM = { name: 2, scale: 40, height: 140, decimals: 271, point: 278, level: 73 }
 const COMMA = 44
 /** The most decimals that a size may have in AutoCAD. A damaged file can say anything. */
 const MAX_DECIMALS = 8
@@ -71,6 +71,7 @@ export function propertyReader() {
       height: number(DIM.height) * scale,
       decimals: Math.min(MAX_DECIMALS, Math.max(0, number(DIM.decimals))),
       comma: number(DIM.point) === COMMA,
+      ...(number(DIM.level) !== 0 && { isLevel: true }),
     }
     if (found.name !== '' && found.height > 0) result.dimStyles.push(found)
   }

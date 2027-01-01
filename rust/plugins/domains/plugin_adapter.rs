@@ -203,7 +203,7 @@ fn page_after_window<T>(items: &mut Vec<T>, limit: usize) -> (usize, bool) {
 }
 
 fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRoomsBody, CadError> {
-    let units = crate::rule_pack_ctx::MeasureUnits::new(args.unit, args.scale)?;
+    let units = crate::rule_pack_ctx::MeasureUnits::with_context(args.unit, args.scale, &args.pack.context)?;
     let cached = crate::load_cad_doc_cached(args.file)?;
     let (active_layout, _, _) =
         crate::resolve_measure_layout_with_reason(&cached.doc, args.layout, cached.layer_states())?;
@@ -333,6 +333,10 @@ fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRo
         truncated,
         rooms_count: total,
         rooms_total_area_m2: vr.virtual_rooms_total_area_m2,
+        calibrated_m_per_unit: crate::measure_search::drawing_calibrated_m_per_unit(
+            (!vr.unit_inferred).then_some(vr.unit_to_mm / 1000.0),
+            &vr.scale_source,
+        ),
         rooms_meta,
         rooms,
         door_openings_total,

@@ -10,10 +10,10 @@ export const isVec = (value: unknown): value is Vec => Array.isArray(value) && v
 export const isPair = (value: unknown): value is [Vec, Vec] => Array.isArray(value) && value.length === 2 && value.every(isVec)
 export const isHandle = (value: unknown): value is string => typeof value === 'string' && /^[0-9A-F]{1,16}$/i.test(value)
 export const isCount = (value: unknown): value is number => Number.isInteger(value) && Number(value) >= 1 && Number(value) <= MAX_CELLS
-/** One line of text, which may be empty. The CLI takes no tabs and no new lines in it (`check_text` in properties.rs). */
-export const isLine = (value: unknown): value is string => typeof value === 'string' && value.length <= MAX_TEXT && !/\p{Cc}/u.test(value)
+/** One line of text, which may be empty. The CLI takes no tabs, no new lines (`check_text` in properties.rs) and no half of an emoji. */
+export const isLine = (value: unknown): value is string => typeof value === 'string' && value.length <= MAX_TEXT && !/[\p{Cc}\p{Cs}]/u.test(value)
 /** A text with several lines (`encode_mtext_content` in entities.rs). */
 export const isLongText = (value: unknown): value is string =>
-  typeof value === 'string' && value.trim() !== '' && value.length <= MAX_LONG_TEXT && !/[^\P{Cc}\n]/u.test(value)
+  typeof value === 'string' && value.trim() !== '' && value.length <= MAX_LONG_TEXT && !/[^\P{Cc}\n]|\p{Cs}/u.test(value)
 export const isOneOf = <T extends string>(value: unknown, choices: readonly T[]): value is T => choices.some((choice) => choice === value)
 export const isList = <T>(value: unknown, fits: (item: unknown) => item is T): value is T[] => Array.isArray(value) && value.every(fits)
