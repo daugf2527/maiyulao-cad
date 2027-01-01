@@ -71,7 +71,7 @@ export function propertyReader() {
       height: number(DIM.height) * scale,
       decimals: Math.min(MAX_DECIMALS, Math.max(0, number(DIM.decimals))),
       comma: number(DIM.point) === COMMA,
-      ...(number(DIM.level) === 1 && { isLevel: true }),
+      ...(number(DIM.level) !== 0 && { isLevel: true }),
     }
     if (found.name !== '' && found.height > 0) result.dimStyles.push(found)
   }

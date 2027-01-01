@@ -68,6 +68,11 @@ test('reads the dimension styles with their scale, and which one is in use', () 
   assert.deepEqual(dimStyles, [{ name: 'Plan 100', height: 350, decimals: 0, comma: true }, { name: 'Annotative', height: 2.5, decimals: 2, comma: false, isLevel: true }])
 })
 
+test('text is level for any value other than 0, as acadrust reads DIMTIH', () => {
+  const level = (value: string) => read([0, 'SECTION'], [2, 'TABLES'], [0, 'DIMSTYLE'], [2, 'A'], [140, '1'], [73, value], [0, 'ENDTAB']).dimStyles[0]?.isLevel
+  assert.deepEqual(['0', '  0', '-0', '1', '2', '-1', 'x', ''].map(level), [undefined, undefined, undefined, true, true, true, undefined, undefined])
+})
+
 test('a damaged number of decimals stays within what can be written', () => {
   const decimals = (value: string) => read([0, 'SECTION'], [2, 'TABLES'], [0, 'DIMSTYLE'], [2, 'A'], [140, '1'], [271, value], [0, 'ENDTAB']).dimStyles[0]?.decimals
   assert.deepEqual(['-1', '3', '30000', 'x'].map(decimals), [0, 3, 8, 0])
