@@ -485,6 +485,9 @@ pub(crate) fn publish_annotation(
 /// lookup by handle (`get_entity`, edits, `rawEntities`, the readback checks) reaches one
 /// of them only, so no readback can prove that the other was written intact.
 ///
+/// Entities with their sub-records, block records, the entries of every symbol table,
+/// each table's own control record and the objects all share one handle space.
+///
 /// The refusal names the kind of both records, so two entities read
 /// `Duplicate entity handle 0x32: an earlier entity already carries it`.
 fn refuse_duplicate_entity_handles(doc: &CadDocument) -> Result<(), crate::CadError> {
@@ -579,6 +582,24 @@ fn refuse_duplicate_entity_handles(doc: &CadDocument) -> Result<(), crate::CadEr
         .chain(doc.vx_table.iter().map(|e| e.handle))
     {
         check(h, "table entry")?;
+    }
+    // Each table's own control record: the DXF writer emits it under group code 5 in
+    // `write_table_header` and the DWG writer under its handle in `write_table_control`.
+    // DXF reads reassign colliding control handles in `resolve_references`, but DWG reads
+    // and API-built documents keep whatever the control carries.
+    for h in [
+        doc.layers.handle(),
+        doc.line_types.handle(),
+        doc.text_styles.handle(),
+        doc.dim_styles.handle(),
+        doc.app_ids.handle(),
+        doc.views.handle(),
+        doc.vports.handle(),
+        doc.ucss.handle(),
+        doc.block_records.handle(),
+        doc.vx_table.handle(),
+    ] {
+        check(h, "table")?;
     }
     // `objects` is a hash map whose walk order changes from one document to the next:
     // walk it in handle order so the refusal names the same record on every run.
@@ -913,6 +934,70 @@ mod tests {
             "{err}"
         );
         assert!(tx.staged_path().is_none() && !target.exists());
+    }
+
+    #[test]
+    fn table_control_handles_take_part_in_the_check() {
+        use acadrust::DxfVersion;
+        for version in [
+            DxfVersion::AC1015,
+            DxfVersion::AC1018,
+            DxfVersion::AC1024,
+            DxfVersion::AC1032,
+        ] {
+            let fresh = CadDocument::with_version(version);
+            if let Err(e) = refuse_duplicate_entity_handles(&fresh) {
+                panic!("a new {version:?} document has distinct handles: {e}");
+            }
+        }
+
+        // A control sharing an entity's handle: both writers emit the control under it.
+        for name in ["dup_ctrl.dxf", "dup_ctrl.dwg"] {
+            let mut doc = two_lines(0x4400, 0x4401);
+            doc.layers.set_handle(acadrust::Handle::new(0x4401));
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join(name);
+            let mut tx =
+                WritebackTransaction::new(&target, name.ends_with(".dwg"), PublishMode::CreateNew);
+            let err = tx
+                .stage_document(&doc, |_| Ok(()))
+                .expect_err("a table control sharing an entity handle must be refused");
+            assert_eq!(err.code(), crate::CadErrorCode::LossyWriteRefused, "{err}");
+            assert!(
+                err.to_string().contains(
+                    "Duplicate table handle 0x4401: an earlier entity already carries it"
+                ),
+                "{err}"
+            );
+            assert!(tx.staged_path().is_none() && !target.exists());
+        }
+
+        // Two controls sharing one handle, the VX control included.
+        let mut doc = two_lines(0x4500, 0x4501);
+        let ucs = doc.ucss.handle();
+        assert!(!ucs.is_null(), "a new document gives the UCS control a handle");
+        doc.vx_table.set_handle(ucs);
+        let err = refuse_duplicate_entity_handles(&doc)
+            .expect_err("two table controls sharing a handle must be refused");
+        assert!(
+            err.to_string().contains(&format!(
+                "Duplicate table handle {ucs}: an earlier table already carries it"
+            )),
+            "{err}"
+        );
+
+        // A control sharing a table entry's handle.
+        let mut doc = two_lines(0x4600, 0x4601);
+        let layer0 = doc.layers.iter().next().expect("layer 0").handle;
+        doc.line_types.set_handle(layer0);
+        let err = refuse_duplicate_entity_handles(&doc)
+            .expect_err("a table control sharing an entry handle must be refused");
+        assert!(
+            err.to_string().contains(&format!(
+                "Duplicate table handle {layer0}: an earlier table entry already carries it"
+            )),
+            "{err}"
+        );
     }
 
     #[test]
