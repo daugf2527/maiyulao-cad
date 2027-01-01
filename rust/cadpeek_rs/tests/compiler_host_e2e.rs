@@ -30,6 +30,127 @@ fn temp_ws() -> tempfile::TempDir {
     tmp
 }
 
+#[test]
+fn drawing_validation_reports_the_hatch_call() {
+    let ws = temp_ws();
+    let code = "const d = new cad.Drawing();\nd.line(0,0,1,0);\nd.hatch([[0,0],[10,10],[0,10],[10,0]]);\nd.save('bad.dxf');";
+    let err = eval_cad_script(code, &opts_in(ws.path())).unwrap_err();
+    assert_eq!(err["location"]["line"], 3, "{err}");
+    assert!(err["message"].as_str().unwrap().contains("invalid hatch polygon or hole:"), "{err}");
+    assert!(!ws.path().join("bad.dxf").exists());
+}
+
+#[test]
+fn drawing_validation_recovers_without_partial_hatches() {
+    let ws = temp_ws();
+    let code = r#"
+        const d = new cad.Drawing({ units: "mm" });
+        const box = [[0,0],[10,0],[10,10],[0,10]];
+        const cross = [[0,0],[10,10],[0,10],[10,0]];
+        let errors = 0;
+        try { d.hatch({ polygons: [{ exterior: box }, { exterior: cross }] }); } catch (e) { errors++; }
+        try { d.hatch(box, { holes: [[[20,20],[22,20],[20,22]]] }); } catch (e) { errors++; }
+        try { d.hatch([[0,0],[1,0],[1,0]]); } catch (e) { errors++; }
+        for (const gap of [1.99, 0.01, 0.000001]) {
+            d.hatch([[0,0],[gap,0],[10,0],[10,10],[0,10]]);
+        }
+        return [errors, d.save("near.dxf").entities_created];
+    "#;
+    let out = eval_cad_script(code, &opts_in(ws.path())).unwrap();
+    assert_eq!(out["result"], serde_json::json!([3, 3]), "{out}");
+}
+
+#[test]
+fn drawing_validation_weights_use_writer_units() {
+    let ws = temp_ws();
+    let code = r#"
+        const d = new cad.Drawing();
+        const errors = [];
+        for (const w of [0.5, 0.53, 54]) {
+            try { d.line(0,0,1,0,{lineweight:w}); } catch (e) { errors.push(e.message); }
+        }
+        try { d.layer("BAD", {lineweight: "0.54mm"}); } catch (e) { errors.push(e.message); }
+        d.layer("OK", {lineweight: "0.53mm"});
+        d.line(0,0,1,0,{lineweight:53});
+        d.line(0,1,1,1,{lineweight:"0.53mm"});
+        d.line(0,2,1,2,{lineweight:"ByLayer"});
+        return [errors, d.save("weights.dwg").entities_created];
+    "#;
+    let out = eval_cad_script(code, &opts_in(ws.path())).unwrap();
+    let errors = out["result"][0].as_array().unwrap();
+    for (i, hint) in ["pass 50", "pass 53", "0.53mm", "0.53mm"].iter().enumerate() {
+        assert!(errors[i].as_str().unwrap().contains(hint), "{out}");
+    }
+    assert_eq!(out["result"][1], 3);
+}
+
+#[test]
+fn drawing_validation_retains_source_for_late_failures() {
+    let ws = temp_ws();
+    for stmt in ["d.add({type:'circle',center:[0,0],radius:-1});", "d.hatch({refs:['missing']});"] {
+        let code = format!("const d = new cad.Drawing();\n{stmt}\nd.save('late.dxf');");
+        let err = eval_cad_script(&code, &opts_in(ws.path())).unwrap_err();
+        assert!(err["message"].as_str().unwrap().contains("script line 2"), "{err}");
+    }
+}
+
+/// Untraced runs record each draw's own line, so a first draw run from a promise job
+/// (no script frame) neither borrows a line nor turns attribution off for later draws.
+#[test]
+fn drawing_validation_late_failure_lines_survive_a_frameless_first_draw() {
+    let ws = temp_ws();
+    let cases = [
+        (
+            "await Promise.resolve().then(d.line.bind(d, [0, 0], [10, 0]));\nd.add({type:'circle',center:[0,0],radius:-1});",
+            Some("entities[1]: radius must be positive (script line 3)"),
+        ),
+        (
+            "await Promise.resolve().then(d.add.bind(d, {type:'circle',center:[0,0],radius:-1}));\nd.line([0, 0], [0, 10]);",
+            None,
+        ),
+    ];
+    for (body, expected) in cases {
+        let code = format!("const d = new cad.Drawing();\n{body}\nd.save('late.dxf');");
+        let err = eval_cad_script(&code, &opts_in(ws.path())).unwrap_err();
+        let message = err["message"].as_str().unwrap();
+        match expected {
+            Some(text) => assert!(message.contains(text), "{err}"),
+            None => {
+                assert!(message.contains("entities[0]: radius must be positive"), "{err}");
+                assert!(!message.contains("script line"), "{err}");
+            }
+        }
+        assert!(!ws.path().join("late.dxf").exists());
+    }
+}
+
+/// Call-site hatch validation runs on `booleanPolygons` output, so a hole tangent to its
+/// shell (OGC-valid, #1230) is accepted like the same explicit region, while a caller's
+/// pinched ring that revisits a vertex is refused at its own script line with no file.
+#[test]
+fn drawing_validation_accepts_tangent_holes_and_refuses_pinched_rings_at_the_call() {
+    let ws = temp_ws();
+    let code = r#"const sq = [[0,0],[100,0],[100,100],[0,100]];
+const diamond = [[50,0],[60,10],[50,20],[40,10]];
+const d = new cad.Drawing({ units: "mm" });
+d.hatch(cad.booleanPolygons("difference", [sq], [diamond]));
+d.hatch({ points: sq, holes: [diamond] });
+d.hatch({ points: [[0,100],[0,0],[50,0],[40,10],[50,20],[60,10],[50,0],[100,0],[100,100]] });
+d.save("tangent.dxf");"#;
+    let err = eval_cad_script(code, &opts_in(ws.path())).unwrap_err();
+    assert_eq!(err["location"]["line"], 6, "{err}");
+    assert!(err["message"].as_str().unwrap().contains("invalid hatch polygon or hole:"), "{err}");
+    assert!(!ws.path().join("tangent.dxf").exists());
+
+    let ok = code.replace(
+        "d.hatch({ points: [[0,100],[0,0],[50,0],[40,10],[50,20],[60,10],[50,0],[100,0],[100,100]] });\n",
+        "",
+    );
+    let out = eval_cad_script(&ok, &opts_in(ws.path())).unwrap();
+    assert_eq!(out["result"]["entities_created"], 2, "{out}");
+    assert!(ws.path().join("tangent.dxf").exists());
+}
+
 /// Entities read from a drawing can be added to another one without renaming their fields (#243).
 #[test]
 fn e2e_read_fields_can_be_drawn_again() {

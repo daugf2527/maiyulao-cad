@@ -2407,10 +2407,16 @@ pub fn record_request_scene(
 ) {
     let req_key = (normalize_request_layout_key(layout), auto_rotate);
     let active_key = (normalize_request_layout_key(&scene.active_layout), auto_rotate);
+    // Avoid poisoning selector `"auto"` with a literal paper tab named `"auto"`/`""` (#1551).
+    let active_collides = active_key.0 == "auto";
     REQUEST_SNAPSHOT.with_mut(|slot| {
         if let Some(snapshot) = slot.filter(|s| s.path == path_str) {
-            snapshot.scene_cache.insert(req_key, Arc::clone(scene));
-            snapshot.scene_cache.insert(active_key, Arc::clone(scene));
+            if !(active_collides && req_key.0 == "auto") {
+                snapshot.scene_cache.insert(req_key, Arc::clone(scene));
+            }
+            if !active_collides {
+                snapshot.scene_cache.insert(active_key, Arc::clone(scene));
+            }
         }
     });
 }
