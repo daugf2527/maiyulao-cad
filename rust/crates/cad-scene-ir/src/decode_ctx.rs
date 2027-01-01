@@ -118,13 +118,22 @@ pub fn parent_dir_or_dot(path: &Path) -> Option<&Path> {
 impl DocDecodeCtx {
     /// Build a fresh per-document decode context from `doc` and its optional on-disk `source_path`.
     pub fn from_doc(doc: &CadDocument, source_path: Option<&Path>) -> Arc<Self> {
+        Self::from_doc_with_shx_dir(doc, source_path, None)
+    }
+
+    /// Use the drawing's own fonts and the optional search directory of this render.
+    pub fn from_doc_with_shx_dir(
+        doc: &CadDocument,
+        source_path: Option<&Path>,
+        shx_dir: Option<&Path>,
+    ) -> Arc<Self> {
         let code_page_name = doc.header.code_page.trim().to_string();
         let legacy_encoding = encoding_from_code_page(&code_page_name)
             .unwrap_or_else(|| LegacyEncoding::from(encoding_rs::WINDOWS_1252));
         let doc_dir = source_path
             .and_then(parent_dir_or_dot)
             .map(Path::to_path_buf);
-        let shx_registry = ShxFontRegistry::for_doc_dir(doc_dir.as_deref());
+        let shx_registry = crate::shx_font::cached_shx_registry_for_drawing(shx_dir, source_path);
         crate::cad_trace!(
             "text.decode",
             "code_page" => &code_page_name,

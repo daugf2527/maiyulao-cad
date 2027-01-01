@@ -2300,15 +2300,11 @@ fn render_all_layouts_into_pdf(
             continue;
         }
         let unused = shows_only_viewports(&ents, &layer_states);
-        let prepared = PreparedLayout::prepare_for_block(
-            ctx.doc,
-            ctx.path,
-            raw_name,
-            br_h,
-            ents,
-            layer_states.clone(),
-            ctx.auto_rotate,
-            true,
+        let prepared = PreparedLayout::prepare_render_block(
+            ctx.doc, ctx.path, (raw_name, br_h, ents), layer_states.clone(),
+            crate::rich_ir::normalize::RenderFrame {
+                auto_rotate: ctx.auto_rotate, need_bbox: true, shx_dir: ctx.shx_dir,
+            },
         )?;
         // Other objects without bounds, such as an XLINE, stay an error: they would be lost.
         // An OFF INSERT whose members all inherit OFF shows nothing either.
@@ -2453,13 +2449,9 @@ fn build_pdf_document_with_scale(
             },
         )?
     } else {
-        let mut prepared = PreparedLayout::prepare(
-            &doc,
-            path,
-            opts.layout,
-            auto_rotate,
-            opts.bbox_opt.is_none(),
-        )?;
+        let mut prepared = PreparedLayout::prepare_render(&doc, path, opts.layout, crate::rich_ir::normalize::RenderFrame {
+            auto_rotate, need_bbox: opts.bbox_opt.is_none(), shx_dir: opts.shx_dir,
+        })?;
         // One sheet: report its own scale even when an all-pages cache entry served it.
         // `all` keeps the book-level probe, which `for_layout("all")` leaves untouched too.
         probe.project_layout(&prepared.raw_layout);

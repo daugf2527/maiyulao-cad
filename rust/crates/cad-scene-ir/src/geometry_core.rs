@@ -1971,7 +1971,18 @@ pub fn compute_block_bboxes_with_shown(
     shown: Option<ShownBounds<'_>>,
 ) -> HashMap<String, (f64, f64, f64, f64)> {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
-    let leaf = BlockLeafBounds { decode: &decode_ctx, shown };
+    compute_block_bboxes_with_decode(doc, layer_states, xclip_index, shown, &decode_ctx)
+}
+
+/// Use the same font metrics for block members as for top-level text.
+pub fn compute_block_bboxes_with_decode(
+    doc: &CadDocument,
+    layer_states: &HashMap<String, LayerState>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
+    shown: Option<ShownBounds<'_>>,
+    decode: &crate::decode_ctx::DocDecodeCtx,
+) -> HashMap<String, (f64, f64, f64, f64)> {
+    let leaf = BlockLeafBounds { decode, shown };
     let mut memo: HashMap<(String, bool), CachedBlockBbox> = HashMap::new();
     let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
     let mut step_budget = BLOCK_BBOX_STEPS;
@@ -2347,6 +2358,17 @@ pub fn annotated_entity_bbox(
     anno: &crate::scene_ir::SceneMat2D,
     rot: (f64, f64, bool),
 ) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
+    annotated_entity_bbox_with_decode(view, e, anno, rot, None)
+}
+
+/// Pass a render's text context when available. Callers without one keep the lazy default.
+pub fn annotated_entity_bbox_with_decode(
+    view: &BboxViewCtx<'_>,
+    e: &EntityType,
+    anno: &crate::scene_ir::SceneMat2D,
+    rot: (f64, f64, bool),
+    decode: Option<&crate::decode_ctx::DocDecodeCtx>,
+) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
     let (cos_a, sin_a, do_rot) = rot;
     let raw = |rotate| {
         let (c, s) = if rotate { (cos_a, sin_a) } else { (1.0, 0.0) };
@@ -2367,9 +2389,10 @@ pub fn annotated_entity_bbox(
     if anno.is_identity() && !matches!(e, EntityType::MText(_)) {
         return raw(do_rot);
     }
-    let ctx = crate::decode_ctx::DocDecodeCtx::from_doc(view.doc, None);
+    let fallback = std::cell::LazyCell::new(|| crate::decode_ctx::DocDecodeCtx::from_doc(view.doc, None));
+    let ctx = decode.unwrap_or_else(|| fallback.as_ref());
     if let EntityType::Tolerance(tol) = e {
-        let source = TextSource { doc: view.doc, decode: &ctx };
+        let source = TextSource { doc: view.doc, decode: ctx };
         return Ok(tolerance::Layout::new(tol, source).bounds(|x, y| {
             let (wx, wy) = anno.apply(x, y);
             if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) }
@@ -2377,14 +2400,14 @@ pub fn annotated_entity_bbox(
     }
     let corners = match e {
         EntityType::Text(t) => {
-            text_visual_corners_2d_with_font(t, &ctx, doc_style_primary_font(view.doc, &t.style))
+            text_visual_corners_2d_with_font(t, ctx, doc_style_primary_font(view.doc, &t.style))
         }
         EntityType::MText(m) => {
-            let source = TextSource { doc: view.doc, decode: &ctx };
+            let source = TextSource { doc: view.doc, decode: ctx };
             let font = if anno.is_identity() { "" } else { doc_style_primary_font(view.doc, &m.style) };
             mtext_visual_corners_2d_with_font(m, source, font)?
         }
-        _ => match attdef_entity_corners(e, TextSource { doc: view.doc, decode: &ctx }, false) {
+        _ => match attdef_entity_corners(e, TextSource { doc: view.doc, decode: ctx }, false) {
             Some(corners) => corners,
             None => raw(false)?.map(|(l, b, r, t)| [(l, b), (r, b), (r, t), (l, t)]),
         },

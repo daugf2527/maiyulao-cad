@@ -133,6 +133,48 @@ static PREPARED_ARTIFACT_CACHE: std::sync::OnceLock<
     std::sync::Mutex<Vec<Arc<CachedPreparedArtifact>>>,
 > = std::sync::OnceLock::new();
 
+/// The same per-request search path is used for fitting and painting MTEXT.
+pub(crate) struct RenderFrame<'s> {
+    pub auto_rotate: bool,
+    pub need_bbox: bool,
+    pub shx_dir: Option<&'s str>,
+}
+
+fn sheet_bounds(
+    boxes: &[(f64, f64, f64, f64)],
+    box_is_text: &[bool],
+    viewports: &[&acadrust::entities::Viewport],
+) -> Option<(f64, f64, f64, f64)> {
+    let mut sheet = compute_smart_bbox_unrounded_with_kinds(boxes, Some(box_is_text));
+    // PaperSpace viewports are the sheet, even when the outlier filter drops them.
+    for vp in viewports {
+        sheet = Some(union_box_opt(sheet, viewport_box_2d(vp)));
+    }
+    sheet
+}
+
+fn layout_xrefs(doc: &CadDocument, path: &Path) -> Result<Vec<ResolvedXref>, crate::CadError> {
+    let key = path.to_string_lossy();
+    let resolved_xrefs = if let Some(version) = crate::doc_loader::request_host_version(&key) {
+        let host = crate::scene_ir::scene_host_path(path);
+        let policy = crate::fidelity_ext::current_xref_sandbox_policy(&host);
+        let mut deps = crate::fidelity_ext::XrefDependencies::default();
+        let resolved = crate::fidelity_ext::resolve_xrefs_tracked(
+            doc,
+            &host,
+            crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH,
+            &policy,
+            Some(&mut deps),
+            None,
+        );
+        crate::doc_loader::derive_request_identity(&key, version, &deps, &policy, &host)?;
+        resolved
+    } else {
+        resolve_xrefs_rs(doc, path, 4)
+    };
+    Ok(resolved_xrefs)
+}
+
 impl<'a> PreparedLayout<'a> {
     /// Prepare the active layout using an in-process LRU cache keyed by live `Arc<CadDocument>`,
     /// sharing `blk_bboxes`, `xclip_index`, `smart_bbox`, and `rstar::RTree` spatial structures
@@ -249,20 +291,21 @@ impl<'a> PreparedLayout<'a> {
         auto_rotate: bool,
         need_bbox: bool,
     ) -> Result<Self, String> {
+        Self::prepare_render(doc, path, layout_arg, RenderFrame { auto_rotate, need_bbox, shx_dir: None })
+            .map_err(String::from)
+    }
+
+    pub(crate) fn prepare_render(
+        doc: &'a CadDocument,
+        path: &Path,
+        layout_arg: &str,
+        frame: RenderFrame<'_>,
+    ) -> Result<Self, crate::CadError> {
         crate::ensure_domain_hooks_registered();
         let layer_states = build_layer_states(doc);
         let (raw_layout, br_h, ents, _layouts) =
             resolve_active_layout(doc, layout_arg, &layer_states)?;
-        Self::prepare_for_block(
-            doc,
-            path,
-            raw_layout,
-            br_h,
-            ents,
-            layer_states,
-            auto_rotate,
-            need_bbox,
-        )
+        Self::prepare_render_block(doc, path, (raw_layout, br_h, ents), layer_states, frame)
     }
 
     /// Prepare an explicitly chosen layout block (used by multi-layout `pdf --layout all`).
@@ -282,6 +325,19 @@ impl<'a> PreparedLayout<'a> {
         auto_rotate: bool,
         need_bbox: bool,
     ) -> Result<Self, String> {
+        Self::prepare_render_block(
+            doc, path, (raw_layout, block_record_handle, ents), layer_states,
+            RenderFrame { auto_rotate, need_bbox, shx_dir: None },
+        ).map_err(String::from)
+    }
+
+    pub(crate) fn prepare_render_block(
+        doc: &'a CadDocument,
+        path: &Path,
+        (raw_layout, block_record_handle, ents): (String, Handle, Vec<&'a EntityType>),
+        layer_states: HashMap<String, LayerState>,
+        RenderFrame { auto_rotate, need_bbox, shx_dir }: RenderFrame<'_>,
+    ) -> Result<Self, crate::CadError> {
         let sort_index = SortOrderIndex::build(doc);
         let ucs_deg = if auto_rotate {
             detect_ucs_deg(doc, &raw_layout, &ents, &layer_states)
@@ -293,28 +349,16 @@ impl<'a> PreparedLayout<'a> {
         let rad = -ucs_deg.to_radians();
         let (cos_a, sin_a) = (rad.cos(), rad.sin());
         let xclip_index = crate::scene_ir::build_xclip_index(doc);
-        let key = path.to_string_lossy();
-        let resolved_xrefs = if let Some(version) = crate::doc_loader::request_host_version(&key) {
-            let host = crate::scene_ir::scene_host_path(path);
-            let policy = crate::fidelity_ext::current_xref_sandbox_policy(&host);
-            let mut deps = crate::fidelity_ext::XrefDependencies::default();
-            let resolved = crate::fidelity_ext::resolve_xrefs_tracked(
-                doc,
-                &host,
-                crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH,
-                &policy,
-                Some(&mut deps),
-                None,
-            );
-            crate::doc_loader::derive_request_identity(&key, version, &deps, &policy, &host)?;
-            resolved
-        } else {
-            resolve_xrefs_rs(doc, path, 4)
-        };
+        let resolved_xrefs = layout_xrefs(doc, path)?;
         let underlay_pages = underlay::load_pages(doc, path, &layer_states, &resolved_xrefs);
         let local = underlay::LocalBounds::new(&underlay_pages, doc, path);
         let shown = |e: &EntityType| local.of(e);
-        let blk_bboxes = compute_block_bboxes_with_shown(doc, &layer_states, Some(&xclip_index), Some(&shown));
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc_with_shx_dir(
+            doc, Some(path), shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
+        );
+        let blk_bboxes = crate::geometry_core::compute_block_bboxes_with_decode(
+            doc, &layer_states, Some(&xclip_index), Some(&shown), &decode_ctx,
+        );
         let prepared_xref_boxes = if need_bbox && !resolved_xrefs.is_empty() {
             PreparedXrefBboxNode::build_map(&layer_states, &resolved_xrefs, &underlay_pages)
         } else {
@@ -393,7 +437,12 @@ impl<'a> PreparedLayout<'a> {
                     if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
                 });
                 let view = crate::geometry_core::BboxViewCtx { doc, blk_bboxes: &blk_bboxes, layer_states: &layer_states, xclip_index: &xclip_index };
-                let eb_opt = page_box.map_or_else(|| crate::geometry_core::annotated_entity_bbox(&view, e, &anno, (cos_a, sin_a, do_rot)), |b| Ok(Some(b))).map_err(|error| error.to_string())?;
+                let eb_opt = match page_box {
+                    Some(b) => Some(b),
+                    None => crate::geometry_core::annotated_entity_bbox_with_decode(
+                        &view, e, &anno, (cos_a, sin_a, do_rot), Some(&decode_ctx),
+                    )?,
+                };
                 if let Some(eb) = eb_opt {
                     boxes.push(eb);
                     box_is_text.push(is_text_like_entity(e));
@@ -414,6 +463,7 @@ impl<'a> PreparedLayout<'a> {
                         xref_names_lower: &xref_names_lower,
                         rot: Rotation2D { do_rot, cos_a, sin_a },
                         shown: Some(&shown),
+                        decode: &decode_ctx,
                     },
                     &ordered_ents,
                     &mut boxes,
@@ -422,20 +472,9 @@ impl<'a> PreparedLayout<'a> {
             }
         }
 
-        let smart_bbox = if need_bbox {
-            let mut sb_opt = compute_smart_bbox_unrounded_with_kinds(&boxes, Some(&box_is_text));
-            // PaperSpace viewports ARE the drawing sheet — never let the P10..P90 outlier fence
-            // discard a renderable VIEWPORT just because a dense title block has more small boxes.
-            if is_ps {
-                for vpe in &ps_viewports {
-                    sb_opt = Some(union_box_opt(sb_opt, viewport_box_2d(vpe)));
-                }
-            }
-            sb_opt
-        } else {
-            None
-        };
-        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(path));
+        let smart_bbox = need_bbox.then(|| {
+            sheet_bounds(&boxes, &box_is_text, if is_ps { &ps_viewports } else { &[] })
+        }).flatten();
         let decoded_layout = decode_ctx.decode_text(&raw_layout, "");
 
         Ok(Self {
@@ -623,6 +662,7 @@ impl Rotation2D {
 
 #[derive(Clone, Copy)]
 struct BboxScanCtx<'a> {
+    decode: &'a crate::decode_ctx::DocDecodeCtx,
     doc: &'a CadDocument,
     layer_states: &'a HashMap<String, LayerState>,
     xclip_index: &'a crate::scene_ir::XClipIndex,
@@ -655,9 +695,9 @@ fn expand_sparse_inserts_into_boxes(
         xref_names_lower,
         rot: Rotation2D { do_rot, cos_a, sin_a },
         shown,
+        decode,
     } = *ctx;
-    let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
-    let leaf = crate::geometry_core::BlockLeafBounds { decode: &decode, shown };
+    let leaf = crate::geometry_core::BlockLeafBounds { decode, shown };
     let mut expanded = Vec::new();
     let mut replaced = Vec::new();
     let scale = cad_enablers::document_annotation_scale(doc).name;
@@ -1049,6 +1089,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
                 blk_bboxes: eff_blk_bboxes,
                 xref_names_lower: &xref_names_lower,
                 rot,
+                decode: &crate::decode_ctx::DocDecodeCtx::from_doc(doc, None),
                 shown: (!underlay_pages.is_empty()).then_some(&shown),
             },
             ents,
@@ -6381,7 +6422,9 @@ fn normalize_layout<'a>(
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
     output: LayoutOutput,
 ) -> (RichSceneIR, PdfPrimitives) {
-    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(parent_path));
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc_with_shx_dir(
+        doc, Some(parent_path), opts.shx_dir.as_deref().filter(|s| !s.trim().is_empty()).map(Path::new),
+    );
     let used_draworder = prepared.sort_index.get(prepared.block_record_handle).is_some();
     let (mut linetypes, lt_by_handle) = build_linetype_tables(doc);
     let complex_linetypes = build_complex_linetype_map(doc);
@@ -6398,13 +6441,7 @@ fn normalize_layout<'a>(
     let (page_images, page_image_bytes) = underlay::images(&prepared.underlay_pages);
     let mut xref_by_id: Vec<Option<&Arc<PreparedRichXref<'_>>>> = Vec::new();
     PreparedRichXref::collect_flat(&xref_map, &mut xref_by_id);
-    let text_shx_reg = crate::render::cached_shx_registry_for_drawing(
-        opts.shx_dir
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(Path::new),
-        Some(parent_path),
-    );
+    let text_shx_reg = Arc::clone(&decode_ctx.shx_registry);
     let shx_reg = opts.expand_complex_linetypes.then(|| Arc::clone(&text_shx_reg));
 
     let track_hidden_layers = !matches!(output, LayoutOutput::Paint | LayoutOutput::Pdf);

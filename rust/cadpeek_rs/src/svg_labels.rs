@@ -757,7 +757,9 @@ pub fn export_labels_json(label_opts: &SvgLabelOpts<'_>) -> Result<LabelsExportO
 
     let path = Path::new(path_str);
     let (doc, _probe, _doc_hit) = load_cached_doc(path)?;
-    let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_override.is_none())?;
+    let prepared = PreparedLayout::prepare_render(&doc, path, layout_arg, crate::rich_ir::normalize::RenderFrame {
+        auto_rotate, need_bbox: bbox_override.is_none(), shx_dir,
+    })?;
     let target_bbox = prepared.framed_bbox(bbox_override).ok_or_else(|| {
         "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
     })?;
@@ -2149,13 +2151,11 @@ pub(crate) fn prepare_rich_ir_for_svg_opts(
     let (doc, mut probe, _doc_hit) = load_cached_doc(path)?;
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
-    let prepared = PreparedLayout::prepare(
-        &doc,
-        path,
-        svg_opts.layout,
-        svg_opts.auto_rotate,
-        svg_opts.bbox_override.is_none(),
-    )?;
+    let prepared = PreparedLayout::prepare_render(&doc, path, svg_opts.layout, crate::rich_ir::normalize::RenderFrame {
+        auto_rotate: svg_opts.auto_rotate,
+        need_bbox: svg_opts.bbox_override.is_none(),
+        shx_dir: svg_opts.shx_dir,
+    })?;
     // Project onto the sheet actually drawn, so an all-pages cache entry reports its scale.
     probe.project_layout(&prepared.raw_layout);
     let scene_bbox = if let Some(b) = svg_opts.bbox_override {
