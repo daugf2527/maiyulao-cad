@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 
 import pytest
@@ -78,18 +79,23 @@ def test_labels_follow_concave_viewport_clip(tmp_path):
     assert straddled["pixel_bbox"][2] == pytest.approx(boundary_x, abs=0.01)
 
 
-def _text_layers(binary, tmp_path, doc, stem):
-    """Render one layout to SVG and PDF and return the words each text layer carries."""
+def _text_layers(binary, tmp_path, doc, stem, reports=None):
+    """Render one layout to SVG and PDF and return the words each text layer carries.
+
+    When `reports` is a dict, each backend's `render --json` report is stored in it by extension.
+    """
     dxf = tmp_path / f"{stem}.dxf"
     doc.saveas(dxf)
     words = {}
     for ext in ("svg", "pdf"):
         out = tmp_path / f"{stem}.{ext}"
-        subprocess.run(
+        proc = subprocess.run(
             [binary, "render", dxf, "--layout", "Layout1", "--no-rotate", "--bbox", "0,0,400,400",
-             "--out", out],
-            check=True, capture_output=True, timeout=30,
+             "--out", out, "--json"],
+            check=True, capture_output=True, text=True, timeout=30,
         )
+        if reports is not None:
+            reports[ext] = json.loads(proc.stdout)
         if ext == "svg":
             text = " ".join(re.findall(r"<text [^>]*>([^<]*)</text>", out.read_text(encoding="utf-8")))
         else:
@@ -171,8 +177,13 @@ def test_pdfshx_overlay_drops_text_outside_viewport_clip(tmp_path):
     binary = _cli_binary()
     if shutil.which("pdftotext") is None:
         pytest.skip("pdftotext (poppler-utils) is required")
+    # No .shx ships with the repo and CI has none in the standard dirs, so without a font on
+    # disk `layout_shx_hybrid` finds no face and the PDF silently falls back to TTF. Put a
+    # synthetic shapes font beside the drawing (the drawing folder is an SHX search dir). Its
+    # name is unique so a txt.shx installed on a developer box cannot stand in for it.
+    (tmp_path / "hark1426.shx").write_bytes(_synthetic_shapes_shx())
     doc = ezdxf.new("R2010")
-    doc.styles.add("SHXTXT", font="txt.shx")
+    doc.styles.add("SHXTXT", font="hark1426.shx")
     model = doc.modelspace()
     paper = doc.layout("Layout1")
     paper.page_setup(size=(400, 400), margins=(0, 0, 0, 0), units="mm")
@@ -189,6 +200,44 @@ def test_pdfshx_overlay_drops_text_outside_viewport_clip(tmp_path):
     ]:
         model.add_text(name, dxfattribs={"insert": pos, "height": 5, "style": "SHXTXT"})
 
-    words = _text_layers(binary, tmp_path, doc, "shx")
+    reports = {}
+    words = _text_layers(binary, tmp_path, doc, "shx", reports)
+    # The font was resolved, so the PDF really took the SHX stroke + invisible overlay path.
+    assert not any(
+        r.startswith("missing_shx_fonts") for r in reports["pdf"].get("degraded_reasons", [])
+    ), reports["pdf"]
     assert sorted(words["pdf"]) == ["EDGEHUG", "STRADDLES", "VISIBLE"]
     assert sorted(words["svg"]) == ["EDGEHUG", "STRADDLES", "VISIBLE"]
+
+
+def test_pdfshx_probe_font_is_reported_missing_without_the_file(tmp_path):
+    """Guard for the test above: the same style with no font on disk is flagged as missing,
+    so its clean report really proves the synthetic SHX font was found and used."""
+    binary = _cli_binary()
+    doc = ezdxf.new("R2010")
+    doc.styles.add("SHXTXT", font="hark1426.shx")
+    doc.modelspace().add_text("VISIBLE", dxfattribs={"insert": (20, 130), "height": 5, "style": "SHXTXT"})
+    dxf = tmp_path / "noshx.dxf"
+    doc.saveas(dxf)
+    proc = subprocess.run(
+        [binary, "render", dxf, "--out", tmp_path / "noshx.pdf", "--json"],
+        check=True, capture_output=True, text=True, timeout=30,
+    )
+    assert "missing_shx_fonts(1)" in json.loads(proc.stdout).get("degraded_reasons", [])
+
+
+def _synthetic_shapes_shx():
+    """A minimal `AutoCAD-86 shapes 1.1` text font (same layout as the cad-shx unit tests):
+    every printable ASCII code draws an open box 6 units tall and advances 4 units."""
+    glyph = bytes([0x00, 0x01, 0x64, 0x20, 0x6C, 0x02, 0x20, 0x00])
+    shapes = [(code, glyph) for code in range(0x21, 0x7F)]
+    info = b"Synthetic #1426" + bytes([0, 6, 2, 0, 0])
+    buf = bytearray(b"AutoCAD-86 shapes 1.1\r\n\x1a")
+    buf += struct.pack("<HHH", 0, 255, len(shapes) + 1)
+    buf += struct.pack("<HH", 0, len(info))
+    for code, raw in shapes:
+        buf += struct.pack("<HH", code, len(raw))
+    buf += info
+    for _, raw in shapes:
+        buf += raw
+    return bytes(buf)

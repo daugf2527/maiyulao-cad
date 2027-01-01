@@ -1397,8 +1397,15 @@ impl<'a, S: ClipSpace> ClipChainCuller<'a, S> {
 
     /// Intersect `bbox` (in the culler's output space) with each positive clip polygon, not
     /// with its outer bounds: concave viewport cutouts would otherwise keep invisible text.
+    ///
+    /// The sliver rule only judges what a clip cut away: an axis is dropped when clipping
+    /// left it below the space's visible extent *and* below its own unclipped size. A run
+    /// that is tiny to begin with but wholly inside its clip is kept exactly as unclipped
+    /// text of the same size is, since vector output can be zoomed and searched.
     pub(crate) fn clipped_bounds(&self, mut bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
         let min_extent = self.space.min_visible_extent();
+        let min_w = min_extent.min(bbox[2] - bbox[0]);
+        let min_h = min_extent.min(bbox[3] - bbox[1]);
         for id in crate::rich_ir::clip_chain(self.regions, clip_id) {
             let reg = &self.regions[id as usize];
             if reg.inverted || reg.polygon_world.len() < 3 {
@@ -1415,7 +1422,7 @@ impl<'a, S: ClipSpace> ClipChainCuller<'a, S> {
                 [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
                 |[x0, y0, x1, y1], &(x, y)| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
             );
-            if bbox[2] - bbox[0] < min_extent || bbox[3] - bbox[1] < min_extent {
+            if bbox[2] - bbox[0] < min_w || bbox[3] - bbox[1] < min_h {
                 return None;
             }
         }
@@ -5771,5 +5778,27 @@ mod tests {
         assert!(!doubled.keeps_run(run(19.6, 4., 28., 8.), Some(0)));
         // A run wholly past the edge has no clipped bounds in any space.
         assert_eq!(ClipChainCuller::new(fine, &regions).clipped_bounds([20., 20., 30., 30.], Some(0)), None);
+    }
+
+    #[test]
+    fn clip_chain_culler_keeps_tiny_runs_the_clip_does_not_cut() {
+        let square = |a: f64, b: f64| [[a, a], [b, a], [b, b], [a, b]];
+        let regions = [clip(&square(0., 10.), false, None), clip(&square(1., 9.), false, Some(0))];
+        let culler = ClipChainCuller::new(SAME, &regions);
+        // Thinner than the half-unit rule on both axes, wholly inside every clip of the chain:
+        // kept, like the same run without a clip (#1426 review).
+        let tiny = run(4., 4., 4.3, 4.2);
+        assert!(culler.keeps_run(tiny, None));
+        assert!(culler.keeps_run(tiny, Some(0)));
+        assert!(culler.keeps_run(tiny, Some(1)));
+        assert_eq!(culler.clipped_bounds([4., 4., 4.3, 4.2], Some(1)), Some([4., 4., 4.3, 4.2]));
+        // Only one axis tiny, the other far inside: still kept.
+        assert!(culler.keeps_run(run(2., 4., 7., 4.1), Some(1)));
+        // A tiny run the clip does cut is judged again: its clipped sliver is below both the
+        // rule and its own size, so it is dropped.
+        assert!(!culler.keeps_run(run(8.8, 4., 9.1, 4.2), Some(1)));
+        // A normal run cut to a sliver keeps the old rule.
+        assert!(!culler.keeps_run(run(8.7, 4., 14., 6.), Some(1)));
+        assert!(culler.keeps_run(run(8.5, 4., 14., 6.), Some(1)));
     }
 }
