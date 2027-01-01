@@ -19,6 +19,7 @@ use acadrust::objects::{
 use acadrust::types::Handle;
 use acadrust::xdata::XDataValue;
 use acadrust::CadDocument;
+use cad_kernel::expander::resolve_dynamic_block_definition;
 
 pub use cad_plugin_api::{
     DynamicBlockInstanceInfo, DynamicBomVariant, DynamicLookupMatch, DynamicParamValue,
@@ -45,7 +46,13 @@ pub fn extract_dynamic_block_instance(
     let insert_handle_hex = format!("{:X}", insert.common.handle.value());
     let def_handle = resolve_canonical_definition_handle(doc, insert);
     let canonical_block_name = def_handle
-        .and_then(|h| doc.block_records.iter().find(|r| r.handle == h))
+        .and_then(|h| {
+            // For ordinary definitions use the name index; still read the record's
+            // spelling and fall back to handle lookup for indirect or unset handles.
+            cad_kernel::resolve_insert_block(doc, insert)
+                .filter(|r| !h.is_null() && r.handle == h)
+                .or_else(|| doc.block_records.iter().find(|r| r.handle == h))
+        })
         .map(|r| r.name.clone())
         .unwrap_or_else(|| insert.block_name.clone());
 
@@ -623,12 +630,10 @@ fn normalize_mtext_newlines(raw: &str) -> String {
 
 fn resolve_canonical_definition_handle(doc: &CadDocument, insert: &Insert) -> Option<Handle> {
     // 1. Native `CadDocument::dynamic_definition_for_insert` (walks AcDbBlockRepresentationData)
-    if let Some(def_h) = doc.dynamic_definition_for_insert(insert.common.handle) {
-        if let Some(resolved) = doc.dynamic_block_definition(def_h) {
+    let native = doc.dynamic_definition_for_insert(insert.common.handle);
+    if let Some(def_h) = native {
+        if let Some(resolved) = resolve_dynamic_block_definition(doc, def_h) {
             return Some(resolved);
-        }
-        if doc.is_dynamic_block(def_h) {
-            return Some(def_h);
         }
         // Check if insert's own block record differs from def_h (anonymous *U -> parent)
         let raw_h = cad_kernel::resolve_insert_block(doc, insert).map(|r| r.handle);
@@ -655,13 +660,12 @@ fn resolve_canonical_definition_handle(doc: &CadDocument, insert: &Insert) -> Op
             return Some(h);
         }
     }
-    if let Some(rec) = cad_kernel::resolve_insert_block(doc, insert) {
-        if let Some(resolved) = doc.dynamic_block_definition(rec.handle) {
-            return Some(resolved);
-        }
-        return Some(rec.handle);
+    // If step 1 reached here with a handle, it was the raw block and already missed.
+    if native.is_some() {
+        return native;
     }
-    None
+    let raw = cad_kernel::resolve_insert_block(doc, insert)?.handle;
+    Some(resolve_dynamic_block_definition(doc, raw).unwrap_or(raw))
 }
 
 fn find_representation_block_in_tree(
