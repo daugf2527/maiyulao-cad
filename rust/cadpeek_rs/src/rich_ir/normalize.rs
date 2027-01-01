@@ -16,6 +16,7 @@
 //! - `RasterImage` safe `image 0.25` decoding (cached per build) & placeholder fallback
 //! - `Wipeout`, `MultiLeader`, `Tolerance`, `Point`, `Ray`, `XLine`, `Extended`/`Unknown` proxy graphics
 
+mod leader_block;
 mod wide_dash;
 pub(crate) use wide_dash::WideDashFallbacks;
 
@@ -3330,6 +3331,16 @@ impl<'a> RichBuildCtx<'a> {
         ctx: WalkCtx<'_>,
         stack: &mut Vec<String>,
     ) {
+        self.visit_block_with_values(bname, ctx, stack, &HashMap::new());
+    }
+
+    fn visit_block_with_values(
+        &mut self,
+        bname: &str,
+        ctx: WalkCtx<'_>,
+        stack: &mut Vec<String>,
+        values: &HashMap<Handle, &str>,
+    ) {
         let WalkCtx {
             mat,
             parent_color,
@@ -3388,8 +3399,9 @@ impl<'a> RichBuildCtx<'a> {
         stack.push(bname.to_string());
         for &h in ordered.iter() {
             if let Some(be) = self.doc.get_entity(h) {
+                let attribute = values.get(&h).and_then(|v| leader_block::attribute_value(be, v));
                 self.visit_entity(
-                    be,
+                    attribute.as_deref().unwrap_or(be),
                     WalkCtx {
                         mat: &eff_mat,
                         parent_color,
@@ -3706,7 +3718,7 @@ impl<'a> RichBuildCtx<'a> {
             | EntityType::Body(_) => self.emit_solid_or_surface(ctx),
             EntityType::Hatch(h) => self.emit_hatch_entity(h, ctx),
             EntityType::Leader(_) | EntityType::MultiLeader(_) => {
-                self.emit_leader_or_multileader(ctx)
+                self.emit_leader_or_multileader(ctx, stack)
             }
             EntityType::Dimension(_) => {
                 let parent = std::mem::replace(&mut self.in_dimension_graphics, true);
@@ -4702,7 +4714,7 @@ impl<'a> RichBuildCtx<'a> {
         });
     }
 
-    fn emit_leader_or_multileader(&mut self, ctx: &EmitCtx<'_>) {
+    fn emit_leader_or_multileader(&mut self, ctx: &EmitCtx<'_>, stack: &mut Vec<String>) {
         let &EmitCtx {
             e,
             world,
@@ -4745,6 +4757,7 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::MultiLeader(ml) => {
+                self.emit_leader_block(ml, ctx, stack);
                 if let Some(ex) = crate::entity_geom::leader::extract_multileader(
                     ml,
                     &self.decode_ctx,
@@ -8067,6 +8080,8 @@ mod tests {
         CustomEntityKind, CustomStroke, CustomTextSpan, DecodedCustomEntity,
         DecodedCustomRenderable,
     };
+
+    mod leader_block;
 
     #[test]
     fn hatch_limit_tracks_accepted_paths_and_whole_hatch_skips() {

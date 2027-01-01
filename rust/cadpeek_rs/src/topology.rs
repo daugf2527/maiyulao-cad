@@ -1425,6 +1425,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     })
 }
 
+mod alignment;
 mod hidden_frame;
 use hidden_frame::{note_frame_change, HiddenFrame};
 mod space_polyline;
@@ -2349,37 +2350,21 @@ fn same_segment(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) ->
 /// Compare geometry across bins. A color or linetype change can be
 /// reported after alignment without invalidating its spatial evidence.
 /// Stream hits instead of allocating a second pair list.
-fn alignment_support(a: &[DiffEnt], b: &[DiffEnt], tol: f64) -> usize {
+fn alignment_support(
+    a: &[DiffEnt], b: &[DiffEnt], tol: f64,
+) -> Result<usize, crate::CadError> {
     let (mut used, mut matched_b, pairs, _) = match_exact_diff_entities(a, b, tol);
     let mut count = pairs.len();
     if count == a.len().min(b.len()) {
-        return count;
+        return Ok(count);
     }
-    let tree = unmatched_diff_index(a, &used);
-    for (bi, e) in b.iter().enumerate() {
-        if matched_b[bi] {
-            continue;
-        }
-        let bounds = AABB::from_corners(
-            [e.bbox.0 - tol, e.bbox.1 - tol],
-            [e.bbox.2 + tol, e.bbox.3 + tol],
-        );
-        for item in tree.locate_in_envelope_intersecting(bounds) {
-            let ai = item.data;
-            if !used[ai] && diff_geom_within_tol(&a[ai], e, tol, false) {
-                used[ai] = true;
-                matched_b[bi] = true;
-                count += 1;
-                break;
-            }
-        }
-    }
-    drop(tree);
+    drop(pairs);
+    count += alignment::match_remaining(a, b, tol, &mut used, &mut matched_b)?;
     if count < a.len().min(b.len()) {
         count += exploded_support(a, &used, b, &mut matched_b, tol);
         count += exploded_support(b, &matched_b, a, &mut used, tol);
     }
-    count
+    Ok(count)
 }
 
 fn improves_alignment(
@@ -2388,13 +2373,13 @@ fn improves_alignment(
     target: &[DiffEnt],
     tol: f64,
     info: &mut DiffAlignmentInfo,
-) -> bool {
-    let baseline = alignment_support(original, target, tol);
-    let support = alignment_support(aligned, target, tol);
+) -> Result<bool, crate::CadError> {
+    let baseline = alignment_support(original, target, tol)?;
+    let support = alignment_support(aligned, target, tol)?;
     // A two-point similarity interpolates its defining pair exactly. Those
     // two correspondences alone cannot confirm a drawing-wide transformation.
     if support > baseline && (info.inliers != 2 || support > 2) {
-        return true;
+        return Ok(true);
     }
     *info = DiffAlignmentInfo {
         requested: true,
@@ -2407,7 +2392,7 @@ fn improves_alignment(
         total_landmarks: info.total_landmarks,
         rms_error: 0.0,
     };
-    false
+    Ok(false)
 }
 
 fn estimate_diff_alignment_ransac(
@@ -4262,7 +4247,7 @@ pub fn diff_impl_opts_with_theme(
             let evidence_tol = explicit_tol.unwrap_or_else(|| {
                 base_unchanged_tol.max(residual_tol.min(candidate_tol))
             });
-            if improves_alignment(&ents_a, &aligned_a, &ents_b, evidence_tol, &mut info) {
+            if improves_alignment(&ents_a, &aligned_a, &ents_b, evidence_tol, &mut info)? {
                 eff_unchanged_tol = candidate_tol;
                 ents_a = aligned_a;
                 unresolved_a = unresolved;

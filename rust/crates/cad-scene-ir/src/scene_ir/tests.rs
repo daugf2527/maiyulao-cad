@@ -1875,6 +1875,63 @@ fn dimension_samples_borrow_contiguous_rows_and_preserve_fallback() {
 }
 
 #[test]
+fn model_unit_reads_the_dimensions_measure_reads_under_a_wipeout() {
+    use crate::scene_ir::spatial::Representation;
+    // `$INSUNITS = 1` from an English template on a millimetre room with a 900 mm door.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../tests/fixtures/takeoff_bench/02_fake_inches_metric_mm.dxf");
+    let (doc, _) = crate::doc_loader::load_cad_doc(&path).unwrap();
+    assert_eq!(doc.header.insertion_units, 1);
+    let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    // The fixture carries its own dimensions; verify Rule 1 fires with calibrating samples,
+    // then clear them to test empty/unscoped behavior against measure's exact contract.
+    assert!(!scene.dim_samples.is_empty());
+    assert_eq!(scene.model_unit_mm(), Some(1.));
+    scene.dim_samples.clear();
+    // Without calibrating dimensions, measure returns `no_calibrating_dimensions` (not
+    // `insunits`), so Rule 1 does not run and `model_unit_mm` leaves the declared header.
+    assert_eq!(scene.model_unit_mm(), Some(25.4));
+    let (none, unscoped) = scene.unit_dim_samples(None, false);
+    assert!(none.is_empty() && !unscoped);
+
+    // A host dimension whose DIMPOST names a unit, hidden under a WIPEOUT.
+    scene.dim_samples.push(crate::DimScaleSample {
+        bbox: [0., 0., 900., 50.],
+        dimlfac: 1.,
+        dimpost_unit_to_m: Some(0.001),
+        explicit_m_per_cad: None,
+    });
+    scene.entities.push(SceneEntity {
+        representation: Representation::Dimension,
+        occluded_by_wipeout: true,
+        bbox: [0., 0., 900., 50.],
+        ..Default::default()
+    });
+    let (hidden, unscoped) = scene.unit_dim_samples(None, false);
+    assert!(hidden.is_empty() && unscoped);
+    for bbox in [None, Some([0., 0., 900., 50.]), Some([-1e8, -1e8, 1e8, 1e8])] {
+        assert!(scene.unit_dim_samples(bbox, false).1);
+        assert_eq!(scene.unit_dim_samples(bbox, true).0.len(), 1);
+    }
+    // With the host dimension hidden under a WIPEOUT, `unit_dim_samples` abstains and returns
+    // `&[]`, so measure gets `no_calibrating_dimensions` rather than `insunits` or the hidden
+    // `DIMPOST`, and `model_unit_mm` leaves the declared header untouched.
+    assert_eq!(scene.model_unit_mm(), Some(25.4));
+
+    // An occluded dimension from an XREF says nothing about the host's samples.
+    let last = scene.entities.len() - 1;
+    scene.entities[last].source_document_id = 1;
+    let (kept, unscoped) = scene.unit_dim_samples(None, false);
+    assert_eq!((kept.len(), unscoped), (1, false));
+    // A visible host dimension is evidence as before.
+    scene.entities[last].source_document_id = 0;
+    scene.entities[last].occluded_by_wipeout = false;
+    let (kept, unscoped) = scene.unit_dim_samples(None, false);
+    assert_eq!((kept.len(), unscoped), (1, false));
+    assert_eq!(kept.as_ptr(), scene.dim_samples.as_ptr());
+}
+
+#[test]
 fn viewport_compaction_preserves_prefix_and_split_order() {
     let row = |handle| SceneEntity { handle, ..Default::default() };
     for counts in [[0, 0, 0, 0], [1, 1, 1, 1], [3, 2, 0, 4], [0, 2, 3, 1], [3, 0, 1, 0]] {
