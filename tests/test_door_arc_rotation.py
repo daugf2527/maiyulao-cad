@@ -53,7 +53,14 @@ def test_rotating_a_metric_room_preserves_units_and_door(tmp_path: Path, angle, 
 
 @pytest.mark.parametrize(
     "radius,xscale,yscale,expected",
-    [(450, 2, 2, 0.001), (450, -2, 2, 0.001), (36, 1, 1, 0.0254), (900, 1, 0.95, 0.0254)],
+    [
+        (450, 2, 2, 0.001),
+        (450, -2, 2, 0.001),
+        (36, 1, 1, 0.0254),
+        (900, 1, 0.95, 0.0254),
+        # A float32 round trip of a uniform scale is still a circle.
+        (900, 1, 0.99999994, 0.001),
+    ],
 )
 def test_insert_uses_the_placed_circle(tmp_path: Path, radius, xscale, yscale, expected):
     doc = ezdxf.readfile(FIXTURE)
