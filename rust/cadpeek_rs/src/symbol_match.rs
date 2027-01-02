@@ -1058,8 +1058,13 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
         &[false]
     };
 
-    // Propose candidate similarity transforms using highest-discriminability anchor primitive
+    // Propose candidate similarity transforms using highest-discriminability anchor primitive.
+    // Keep one primary slot per dedup cell across the whole drawing so a dense concentric cell
+    // cannot exhaust `MAX_CANDIDATE_HYPOTHESES` and drop valid matches elsewhere; secondary
+    // complete-ring fits sharing an occupied cell fill only the remaining capacity.
     let mut hypotheses: Vec<Sim2D> = Vec::new();
+    let mut extra_ring_hyps: Vec<Sim2D> = Vec::new();
+    let mut extra_ring_capped = false;
     // Same shared-center test as `offset_circle` below: a template is a ring stack exactly when
     // no circle carries an orientation. A template whose rings are off-center by drafting noise
     // is eccentric and is proposed from circle pairs, which outrank zero-angle fallbacks.
@@ -1115,11 +1120,13 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
                     hypotheses[*slot] = sim;
                     *held = kind;
                 } else if kind == Proposal::CompleteRing && *held == Proposal::CompleteRing {
-                    // Another distinct complete fit: keep both for scoring.
-                    if hypotheses.len() == MAX_CANDIDATE_HYPOTHESES {
-                        return false;
+                    // Another distinct complete fit in an already-occupied cell: hold in the
+                    // secondary queue so it never crowds out primary cells elsewhere on the sheet.
+                    if extra_ring_hyps.len() < MAX_CANDIDATE_HYPOTHESES {
+                        extra_ring_hyps.push(sim);
+                    } else {
+                        extra_ring_capped = true;
                     }
-                    hypotheses.push(sim);
                 }
                 // Otherwise proposals of one kind in one cell are interchangeable.
             }
@@ -1311,8 +1318,26 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
 
     false
     };
-    // Score every hypothesis via symmetric nearest-neighbor verification
-    let mut raw_matches = Vec::new();
+    let mut budget_capped = false;
+    let remaining_hyps = MAX_CANDIDATE_HYPOTHESES.saturating_sub(hypotheses.len());
+    if extra_ring_capped || extra_ring_hyps.len() > remaining_hyps {
+        capped = true;
+    }
+    hypotheses.extend(extra_ring_hyps.into_iter().take(remaining_hyps));
+    // Score every hypothesis via symmetric nearest-neighbor verification.
+    // Source handle/layer provenance is collected *after* NMS picks winning matches,
+    // so dense overlapping cells never materialize millions of discarded handle copies.
+    struct PendingMatch {
+        item: SymbolMatchItem,
+        reported: [f64; 4],
+        sim: Sim2D,
+        tol: f64,
+        bx0: f64,
+        by0: f64,
+        bx1: f64,
+        by1: f64,
+    }
+    let mut raw_matches: Vec<PendingMatch> = Vec::new();
     for sim in hypotheses {
         if !budget.try_consume(8) {
             capped = true;
@@ -1381,6 +1406,11 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
             .locate_in_envelope_intersecting(query_env)
             .map(|n| n.data)
             .collect();
+        // Charge the shared work budget for the actual neighbor candidates scanned in this box.
+        if !budget.try_consume(local_seg_idxs.len().saturating_add(local_circ_idxs.len())) {
+            budget_capped = true;
+            break;
+        }
         if local_seg_idxs.is_empty() && local_circ_idxs.is_empty() {
             continue;
         }
@@ -1485,52 +1515,6 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
                 && center[1] <= tb[3] + pad
         });
 
-        // Deterministic sorted handle & layer provenance from matched scene primitives
-        let mut handle_set: BTreeSet<String> = BTreeSet::new();
-        let mut layer_set: BTreeSet<String> = BTreeSet::new();
-        if !index.handles.is_empty() {
-            for s in &tight_d_segs {
-                let Some(ei) = s.entity_idx else {
-                    continue;
-                };
-                let hits_tpl = mapped_segs
-                    .iter()
-                    .any(|ms| {
-                        point_to_segment_dist_sq(s.mid, ms) <= tol_sq
-                            && (point_to_segment_dist_sq(s.a, ms) <= tol_sq * 2.0
-                                || point_to_segment_dist_sq(s.b, ms) <= tol_sq * 2.0)
-                    })
-                    || mapped_circs
-                        .iter()
-                        .any(|mc| point_near_circle(s.mid, mc, tol));
-                if hits_tpl {
-                    if let Some(h) = index.handles.get(ei).filter(|h| !h.is_empty()) {
-                        handle_set.insert(h.clone());
-                    }
-                    if let Some(l) = index.layers.get(ei).filter(|l| !l.is_empty()) {
-                        layer_set.insert(l.clone());
-                    }
-                }
-            }
-            for c in &tight_d_circs {
-                let Some(ei) = c.entity_idx else {
-                    continue;
-                };
-                let hits_tpl = mapped_circs.iter().any(|mc| {
-                    (c.c[0] - mc.c[0]).hypot(c.c[1] - mc.c[1]) <= tol * 1.5
-                        && (c.r - mc.r).abs() <= tol * 1.5
-                });
-                if hits_tpl {
-                    if let Some(h) = index.handles.get(ei).filter(|h| !h.is_empty()) {
-                        handle_set.insert(h.clone());
-                    }
-                    if let Some(l) = index.layers.get(ei).filter(|l| !l.is_empty()) {
-                        layer_set.insert(l.clone());
-                    }
-                }
-            }
-        }
-
         let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
         let item = SymbolMatchItem {
             index: 0,
@@ -1544,8 +1528,8 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
             local_precision: (local_precision * 10_000.0).round() / 10_000.0,
             is_sample,
             in_legend,
-            source_handles: handle_set.into_iter().collect(),
-            source_layers: layer_set.into_iter().collect(),
+            source_handles: Vec::new(),
+            source_layers: Vec::new(),
         };
         // Sampling may miss circle extrema or skip a segment endpoint. Use the
         // unrounded transform, not the rounded scale and angle in the response.
@@ -1557,13 +1541,49 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
         } else {
             item.bbox
         };
-        raw_matches.push((item, reported));
+        raw_matches.push(PendingMatch {
+            item,
+            reported,
+            sim,
+            tol,
+            bx0,
+            by0,
+            bx1,
+            by1,
+        });
     }
 
-    let kept = suppress_overlapping_matches(raw_matches);
+    // Run NMS on lightweight candidates first, then populate provenance only for winners.
+    let mut kept_pending = suppress_overlapping_matches(raw_matches, |p| (&p.item, p.reported));
+    for p in &mut kept_pending {
+        p.item.bbox = p.reported;
+    }
+    if !index.handles.is_empty() {
+        for p in &mut kept_pending {
+            let (handles, layers) = collect_match_provenance(
+                index,
+                &local_segs,
+                &local_circs,
+                p.sim,
+                p.tol,
+                tpl_diag,
+                [p.bx0, p.by0, p.bx1, p.by1],
+            );
+            p.item.source_handles = handles;
+            p.item.source_layers = layers;
+        }
+    }
+    let kept: Vec<SymbolMatchItem> = kept_pending.into_iter().map(|p| p.item).collect();
     let total_matches = kept.len();
     let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
-    Ok(SymbolMatchOutcome {
+        let mut degraded_reasons = Vec::new();
+        if capped {
+            degraded_reasons.push("hypothesis_cap_reached");
+        }
+        if budget_capped {
+            degraded_reasons.push("work_budget_reached");
+        }
+        Ok(SymbolMatchOutcome {
         ok: true,
         layout: index.active_layout.clone(),
         template: SymbolTemplateStats {
@@ -1579,17 +1599,116 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
         allow_mirror,
         total_matches,
         returned: total_matches,
-        truncated: capped,
-        degraded_reasons: if capped { vec!["hypothesis_cap_reached"] } else { Vec::new() },
+        truncated: capped || budget_capped,
+        degraded_reasons,
         matches: kept,
     })
 }
 
-fn suppress_overlapping_matches(
-    mut raw_matches: Vec<(SymbolMatchItem, [f64; 4])>,
-) -> Vec<SymbolMatchItem> {
+fn collect_match_provenance(
+    index: &SceneGeomIndex,
+    local_segs: &[Seg2],
+    local_circs: &[Circ2],
+    sim: Sim2D,
+    tol: f64,
+    tpl_diag: f64,
+    box_bounds: [f64; 4],
+) -> (Vec<String>, Vec<String>) {
+    let [bx0, by0, bx1, by1] = box_bounds;
+    let tol_sq = tol * tol;
+    let query_env = AABB::from_corners([bx0 - tol, by0 - tol], [bx1 + tol, by1 + tol]);
+    let mapped_segs: Vec<Seg2> = local_segs
+        .iter()
+        .map(|s| {
+            let a = sim.apply(s.a);
+            let b = sim.apply(s.b);
+            Seg2 {
+                a,
+                b,
+                len: s.len * sim.scale,
+                mid: [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])],
+                entity_idx: None,
+                in_block: false,
+            }
+        })
+        .collect();
+    let mapped_circs: Vec<Circ2> = local_circs
+        .iter()
+        .map(|c| Circ2 {
+            c: sim.apply(c.c),
+            r: c.r * sim.scale,
+            entity_idx: None,
+            in_block: false,
+        })
+        .collect();
+    let mut handle_set: BTreeSet<String> = BTreeSet::new();
+    let mut layer_set: BTreeSet<String> = BTreeSet::new();
+    for node in index.seg_tree.locate_in_envelope_intersecting(query_env) {
+        let s = index.segs[node.data];
+        if !(s.mid[0] >= bx0 - tol
+            && s.mid[0] <= bx1 + tol
+            && s.mid[1] >= by0 - tol
+            && s.mid[1] <= by1 + tol
+            && s.len <= tpl_diag * sim.scale * 1.45)
+        {
+            continue;
+        }
+        let Some(ei) = s.entity_idx else {
+            continue;
+        };
+        let hits_tpl = mapped_segs.iter().any(|ms| {
+            point_to_segment_dist_sq(s.mid, ms) <= tol_sq
+                && (point_to_segment_dist_sq(s.a, ms) <= tol_sq * 2.0
+                    || point_to_segment_dist_sq(s.b, ms) <= tol_sq * 2.0)
+        }) || mapped_circs
+            .iter()
+            .any(|mc| point_near_circle(s.mid, mc, tol));
+        if hits_tpl {
+            if let Some(h) = index.handles.get(ei).filter(|h| !h.is_empty()) {
+                handle_set.insert(h.clone());
+            }
+            if let Some(l) = index.layers.get(ei).filter(|l| !l.is_empty()) {
+                layer_set.insert(l.clone());
+            }
+        }
+    }
+    for node in index.circ_tree.locate_in_envelope_intersecting(query_env) {
+        let c = index.circs[node.data];
+        if !(c.c[0] >= bx0 - tol
+            && c.c[0] <= bx1 + tol
+            && c.c[1] >= by0 - tol
+            && c.c[1] <= by1 + tol
+            && c.r <= tpl_diag * sim.scale * 0.8)
+        {
+            continue;
+        }
+        let Some(ei) = c.entity_idx else {
+            continue;
+        };
+        let hits_tpl = mapped_circs.iter().any(|mc| {
+            (c.c[0] - mc.c[0]).hypot(c.c[1] - mc.c[1]) <= tol * 1.5
+                && (c.r - mc.r).abs() <= tol * 1.5
+        });
+        if hits_tpl {
+            if let Some(h) = index.handles.get(ei).filter(|h| !h.is_empty()) {
+                handle_set.insert(h.clone());
+            }
+            if let Some(l) = index.layers.get(ei).filter(|l| !l.is_empty()) {
+                layer_set.insert(l.clone());
+            }
+        }
+    }
+    (handle_set.into_iter().collect(), layer_set.into_iter().collect())
+}
+
+fn suppress_overlapping_matches<T>(
+    mut raw_matches: Vec<T>,
+    view: impl Fn(&T) -> (&SymbolMatchItem, [f64; 4]),
+) -> Vec<T> {
     // Sort highest score first (tie-break: non-mirrored & closest to 0° rotation)
-    raw_matches.sort_by(|(a, _), (b, _)| {
+    raw_matches.sort_by(|lhs, rhs| {
+        let (a, _) = view(lhs);
+        let (b, _) = view(rhs);
         b.score
             .total_cmp(&a.score)
             .then_with(|| a.mirrored.cmp(&b.mirrored))
@@ -1597,24 +1716,23 @@ fn suppress_overlapping_matches(
     });
 
     // Non-Maximum Suppression (NMS)
-    let mut kept: Vec<(SymbolMatchItem, [f64; 4])> = Vec::new();
-    for (m, reported) in raw_matches {
+    let mut kept: Vec<T> = Vec::new();
+    for cand in raw_matches {
+        let (m, _) = view(&cand);
         let diag_m = (m.bbox[2] - m.bbox[0]).hypot(m.bbox[3] - m.bbox[1]).max(1e-6);
-        let suppressed = kept.iter().any(|(k, _)| {
+        let suppressed = kept.iter().any(|prev| {
+            let (k, _) = view(prev);
             let d = (m.center[0] - k.center[0]).hypot(m.center[1] - k.center[1]);
             d < diag_m * 0.45 || bbox_iou(m.bbox, k.bbox) > 0.35
         });
         if !suppressed {
-            kept.push((m, reported));
+            kept.push(cand);
         }
     }
-    let mut kept: Vec<_> = kept.into_iter().map(|(mut item, reported)| {
-        item.bbox = reported;
-        item
-    }).collect();
-
-    // Deterministic ordering after NMS: score desc, center_x asc, center_y asc (#5.20).
-    kept.sort_by(|a, b| {
+    // Sort deterministically (score desc, center_x asc, center_y asc); callers apply `reported` bbox.
+    kept.sort_by(|lhs, rhs| {
+        let (a, _) = view(lhs);
+        let (b, _) = view(rhs);
         b.score
             .total_cmp(&a.score)
             .then_with(|| a.center[0].total_cmp(&b.center[0]))
@@ -1904,6 +2022,49 @@ mod tests {
             .unwrap();
         assert_eq!(seeds.len(), 1);
         assert_eq!(seeds[0].scale, 1.);
+    }
+
+    #[test]
+    fn neighbor_scan_consumes_work_budget_on_dense_ring_cell() {
+        let mut doc = CadDocument::new();
+        // Template 10/5 at origin, plus a tight cluster of slightly varying concentric 10/5 pairs
+        // around x = 200 sharing one hypothesis cell.
+        for (cx, r) in [(0., 10.), (0., 5.)] {
+            doc.add_entity(EntityType::Circle(Circle::from_coords(cx, 0., 0., r))).unwrap();
+        }
+        for i in 0..40 {
+            let s = 1.0 + (i as f64) * 0.0005;
+            doc.add_entity(EntityType::Circle(Circle::from_coords(200., 0., 0., 10. * s))).unwrap();
+            doc.add_entity(EntityType::Circle(Circle::from_coords(200., 0., 0., 5. * s))).unwrap();
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let index = SceneGeomIndex::from_rich_ir(&ir, None);
+        let tpl_segs = Vec::new();
+        let tpl_circs = vec![
+            Circ2 { c: [0., 0.], r: 10., entity_idx: None, in_block: false },
+            Circ2 { c: [0., 0.], r: 5., entity_idx: None, in_block: false },
+        ];
+        // Budget covers proposal + flat 8-unit checks, so only charging neighbor scans caps it.
+        let opts = MatchOptions {
+            min_score: 0.8,
+            allow_scale: true,
+            scale_band: (0.8, 1.25),
+            allow_mirror: false,
+            strict_local_precision: false,
+            legend_bboxes: &[],
+        };
+        let budget = MatchWorkBudget::new(1_200);
+        let out = match_template_from_geoms_with_budget(
+            &index, [-11., -11., 11., 11.], tpl_segs, tpl_circs, MatchRequest::Example(opts), &budget,
+        )
+        .unwrap();
+        assert!(out.truncated, "dense cell neighbor scans must trip budget: {out:?}");
+        assert!(
+            out.degraded_reasons.contains(&"work_budget_reached"),
+            "expected work_budget_reached, got {:?}",
+            out.degraded_reasons
+        );
     }
 
     #[test]
