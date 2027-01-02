@@ -197,3 +197,92 @@ fn classic_polyline_reads_plinegen_from_flag_bit_128() {
     let on = scene(vec![EntityType::Polyline2D(Box::new(on))], "DASH64");
     assert_eq!(strokes(&on), vec![(L_SHAPE.to_vec(), false, 0.)]);
 }
+
+// #1805. One cached definition can have different effective linetypes per INSERT.
+#[cfg(test)]
+fn block_scene(
+    points: &[[f64; 2]],
+    closed: bool,
+    plinegen: bool,
+    lt: &str,
+    inserts: &[(&str, &str)],
+) -> RichSceneIR {
+    use acadrust::entities::Insert;
+    use acadrust::tables::BlockRecord;
+    let mut doc = CadDocument::new();
+    let mut dash = LineType::new("DASH64");
+    for length in [6.0, -4.0] {
+        dash.elements.push(LineTypeElement {
+            length,
+            complex: None,
+        });
+    }
+    doc.line_types.add(dash).unwrap();
+    let mut layer = acadrust::tables::Layer::new("PATH");
+    layer.line_type = "DASH64".into();
+    doc.layers.add(layer).unwrap();
+    let mut block = BlockRecord::new("MARK");
+    block.handle = doc.allocate_handle();
+    let mut lp = lw(points, plinegen);
+    lp.is_closed = closed;
+    lp.common.owner_handle = block.handle;
+    lp.common.linetype = lt.into();
+    doc.block_records.add(block).unwrap();
+    doc.add_entity(EntityType::LwPolyline(lp)).unwrap();
+    for (i, &(name, layer)) in inserts.iter().enumerate() {
+        let mut ins = Insert::new("MARK", Vector3::new(i as f64 * 32., 0., 0.));
+        ins.common.linetype = name.into();
+        ins.common.layer = layer.into();
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
+    }
+    // Indexed output tracks origins and bypasses block prototypes. Exercise
+    // the paint path used by raster export, with the indexed walk as control.
+    let path = Path::new("block.dxf");
+    let prepared = PreparedLayout::prepare(&doc, path, "Model", false, false).unwrap();
+    let opts = RichBuildOptions::default();
+    let painted = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, None);
+    let indexed = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
+    assert_eq!(strokes(&painted), strokes(&indexed));
+    painted
+}
+
+#[test]
+fn block_uses_the_insert_linetype_before_deciding_to_restart() {
+    let shifted = L_SHAPE.map(|[x, y]| [x + 32., y]);
+    for (first, second) in [("DASH64", "CONTINUOUS"), ("CONTINUOUS", "DASH64")] {
+        for flag in [false, true] {
+            let scene = block_scene(
+                &L_SHAPE,
+                false,
+                flag,
+                "BYBLOCK",
+                &[(first, "0"), (second, "0")],
+            );
+            let mut expected = vec![];
+            for (lt, pts) in [(first, L_SHAPE), (second, shifted)] {
+                if !flag && lt == "DASH64" {
+                    expected.extend(open_runs(&pts));
+                } else {
+                    expected.push((pts.to_vec(), false, 0.0));
+                }
+            }
+            assert_eq!(strokes(&scene), expected);
+        }
+    }
+}
+
+#[test]
+fn block_restarts_the_closing_edge_and_skips_empty_segments() {
+    let pts = [[0., 0.], [8., 0.], [8., 0.], [8., 8.], [0., 8.]];
+    let ir = block_scene(&pts, true, false, "DASH64", &[("CONTINUOUS", "0")]);
+    assert_eq!(
+        strokes(&ir),
+        open_runs(&[[0., 0.], [8., 0.], [8., 8.], [0., 8.], [0., 0.]])
+    );
+}
+
+#[test]
+fn block_layer_zero_inherits_the_insert_layer_pattern() {
+    let ir = block_scene(&L_SHAPE, false, false, "BYLAYER", &[("CONTINUOUS", "PATH")]);
+    assert_eq!(strokes(&ir), open_runs(&L_SHAPE));
+}
