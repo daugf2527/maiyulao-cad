@@ -2343,6 +2343,11 @@ return {
 
 #[test]
 fn deeply_nested_brackets_fail_as_syntax_errors_before_parsing() {
+    // Deliberately on libtest's small default stack: these sources must be
+    // refused by the lexical scan without ever reaching SWC's recursion.
+    // Ordinary nesting that is parsed for real is covered on a script-worker
+    // sized stack in `tests/nesting_depth.rs` (this crate's src may not spawn
+    // threads, see P2-WASM-PORTABLE-VM).
     let limit = crate::compiler::MAX_SOURCE_NESTING;
     let sources = [
         format!("return {}1{};", "(".repeat(2000), ")".repeat(2000)),
@@ -2358,20 +2363,6 @@ fn deeply_nested_brackets_fail_as_syntax_errors_before_parsing() {
         let report = crate::preflight::preflight_source(source, "", &BTreeMap::new(), &[]).expect("preflight");
         assert_eq!(report.ast_nodes, 0);
     }
-    // Ordinary nesting still compiles and runs.
-    let parens = format!("return {}1{};", "(".repeat(64), ")".repeat(64));
-    assert_eq!(CadVm::default().eval(&parens, &mut NoopHost).expect("64 parens").value, json!(1));
-    let arrays = format!("return {}1{}.flat(Infinity)[0];", "[".repeat(64), "]".repeat(64));
-    assert_eq!(CadVm::default().eval(&arrays, &mut NoopHost).expect("64 arrays").value, json!(1));
-    let blocks = format!("let x = 0;{}x = 2;{}return x;", "{".repeat(64), "}".repeat(64));
-    assert_eq!(CadVm::default().eval(&blocks, &mut NoopHost).expect("64 blocks").value, json!(2));
-    // Brackets inside strings, template text, comments and regex literals do not nest.
-    let decoys = format!(
-        "const s = '{p}'; const d = \"{p}\"; const t = `{p}`; // {p}\n/* {p} */\nconst r = /{e}[(]/;\nreturn s.length + d.length + t.length + r.source.length;",
-        p = "(".repeat(2000),
-        e = "\\(".repeat(2000),
-    );
-    assert_eq!(CadVm::default().eval(&decoys, &mut NoopHost).expect("decoy brackets").value, json!(10003));
 }
 
 #[test]
