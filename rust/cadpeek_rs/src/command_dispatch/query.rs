@@ -22,6 +22,23 @@ struct QueryMapExtra {
     context: ContextEnvelope,
 }
 
+/// `dynamic_blocks` of a JSON instance page (`query --layout all --instances`): the dynamic
+/// INSERTs its `instances` rows list, as [`crate::native_enablers_bridge::listed_dynamic_blocks`]
+/// reads them. Shared by the CLI/MCP multi-layout writer and the script host's `cad.query`.
+pub(crate) fn page_dynamic_blocks(
+    file: &str,
+    page: &Value,
+) -> Option<Vec<cad_plugin_api::DynamicBlockInstanceInfo>> {
+    let rows = page.get("instances").and_then(Value::as_array).into_iter().flatten();
+    crate::native_enablers_bridge::listed_dynamic_blocks(
+        file,
+        rows.filter_map(|r| {
+            let document = r.get("source_document_id")?.as_u64()?;
+            Some((usize::try_from(document).ok()?, r.get("handle")?.as_u64()?))
+        }),
+    )
+}
+
 pub(super) fn instance_blocks(file: &str, rows: &[InstanceRow<'_>]) -> Option<Vec<BlockDefinitionOut>> {
     let names: Vec<_> = rows
         .iter()
@@ -135,18 +152,7 @@ impl QueryResponse<'_> {
             .map(str::to_string)
             .collect();
         let context = finalize_query_context_and_enrich(&missing, opts)?;
-        let dynamic_blocks = if opts.instances {
-            let rows = val.get("instances").and_then(Value::as_array).into_iter().flatten();
-            crate::native_enablers_bridge::listed_dynamic_blocks(
-                opts.file,
-                rows.filter_map(|r| {
-                    let document = r.get("source_document_id")?.as_u64()?;
-                    Some((usize::try_from(document).ok()?, r.get("handle")?.as_u64()?))
-                }),
-            )
-        } else {
-            None
-        };
+        let dynamic_blocks = if opts.instances { page_dynamic_blocks(opts.file, &val) } else { None };
         let extra = QueryMapExtra { blocks, dynamic_blocks, context };
         let env = TypedAgentEnvelope::with_doc_id(&val, Some(&id), extra).with_snapshot_version(Some(&id));
         output.write("multi-layout query", &env)

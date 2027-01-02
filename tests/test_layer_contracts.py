@@ -16,9 +16,9 @@ def test_hostile_processes():
     assert libprobes.validate_crafted(rows) == 0
 
 
-def _cli(verb, path, *args):
+def _cli(verb, path, *args, layout="Model"):
     output = subprocess.check_output(
-        [common.cad_bin(), verb, path, "--layout", "Model", *args, "--json"], timeout=90, text=True
+        [common.cad_bin(), verb, path, "--layout", layout, *args, "--json"], timeout=90, text=True
     )
     value = json.loads(output)
     assert common.valid_payload(verb, value)
@@ -81,6 +81,180 @@ def test_three_interfaces(tmp_path, missing):
             assert page.get("next_offset") == (2 if offset == 0 else None)
             assert [row["text"] for row in page["entities"]] == [f"T{3-offset}", f"T{2-offset}"]
         assert pages[0]["snapshot_version"] == pages[1]["snapshot_version"]
+
+
+@pytest.mark.parametrize("loops", [False, True], ids=["stats", "loops"])
+def test_native_blocks_scope_duplicate_counts(tmp_path, loops):
+    import cadpeek
+    import ezdxf
+
+    doc = ezdxf.new("R2010", units=4)
+    doc.blocks.new("MARK").add_circle((0, 0), 1)
+    for x in (100, 100, 500):
+        doc.modelspace().add_blockref("MARK", (x, 200))
+    path = tmp_path / "marks.dxf"
+    doc.saveas(path)
+    for bbox, expected in [(None, 1), ((480, 180, 520, 220), 0)]:
+        flags = ["--loops"] if loops else []
+        opts = {"loops": loops}
+        if bbox:
+            flags.extend(["--bbox", ",".join(map(str, bbox))])
+            opts["bbox"] = bbox
+        for result in (
+            _cli("measure", path, *flags),
+            _mcp("measure", path, **opts),
+            cadpeek.measure(path, layout="Model", **opts),
+        ):
+            assert result["overlapping_block_duplicates_count"] == expected
+            assert "dynamic_bom_variants" not in result
+
+
+def test_native_blocks_match_across_interfaces(tmp_path):
+    from pathlib import Path
+    import shutil
+
+    import cadpeek
+
+    path = tmp_path / "title.dwg"
+    shutil.copyfile(Path(__file__).parent / "fixtures/public_dwgs/title_block-iso.dwg", path)
+    for loops in (False, True):
+        flags = ["--loops"] if loops else []
+        variants = _cli("measure", path, *flags)["dynamic_bom_variants"]
+        assert variants
+        assert _mcp("measure", path, loops=loops)["dynamic_bom_variants"] == variants
+        assert cadpeek.measure(path, layout="Model", loops=loops)["dynamic_bom_variants"] == variants
+
+    blocks = _cli("query", path, "--instances")["dynamic_blocks"]
+    assert blocks
+    assert _mcp("query", path, instances=True)["dynamic_blocks"] == blocks
+    assert cadpeek.query(path, layout="Model", instances=True)["dynamic_blocks"] == blocks
+    assert "dynamic_blocks" not in _mcp("query", path, limit=1)
+
+
+def _eval_all_instances(path, **options):
+    """`measure` with layout=all + instances through cad_eval: MCP subprocess, then PyO3."""
+    from pathlib import Path
+
+    import cadpeek
+
+    target = Path(path).resolve()
+    args = {"layout": "all", "instances": True, **options}
+    code = f"return cad.measure({json.dumps(target.name)}, {json.dumps(args)});"
+    return (
+        _mcp("measure", path, **args),
+        cadpeek.cad_eval(code, workspace=str(target.parent))["result"],
+    )
+
+
+def test_native_blocks_all_layout_instances_match_cli(tmp_path):
+    from pathlib import Path
+    import shutil
+
+    import ezdxf
+
+    # Dynamic block variants: CLI is the reference for cad_eval (MCP) and Python.
+    title = tmp_path / "title.dwg"
+    shutil.copyfile(Path(__file__).parent / "fixtures/public_dwgs/title_block-iso.dwg", title)
+    cli = _cli("measure", title, "--instances", layout="all")
+    assert cli["multi_layout"] is True and cli["dynamic_bom_variants"]
+    for result in _eval_all_instances(title):
+        assert result["multi_layout"] is True
+        assert result["dynamic_bom_variants"] == cli["dynamic_bom_variants"]
+        assert result["overlapping_block_duplicates_count"] == cli["overlapping_block_duplicates_count"]
+        assert result["instances"] == cli["instances"]
+        assert (result["total"], result["returned"]) == (cli["total"], cli["returned"])
+
+    # Overlapping duplicates count the stacked copies among the listed placements, as in the
+    # CLI: a bbox that keeps one copy of the pair reports none; no variants are invented.
+    doc = ezdxf.new("R2010", units=4)
+    doc.blocks.new("MARK").add_circle((0, 0), 1)
+    for x in (100, 100, 500):
+        doc.modelspace().add_blockref("MARK", (x, 200))
+    marks = tmp_path / "marks.dxf"
+    doc.saveas(marks)
+    for bbox, total, duplicates in [(None, 3, 1), ((480, 180, 520, 220), 1, 0), ((80, 180, 120, 220), 2, 1)]:
+        flags = ["--bbox", ",".join(map(str, bbox))] if bbox else []
+        opts = {"bbox": list(bbox)} if bbox else {}
+        cli = _cli("measure", marks, "--instances", *flags, layout="all")
+        for result in (cli, *_eval_all_instances(marks, **opts)):
+            assert result["total"] == total
+            assert result["overlapping_block_duplicates_count"] == duplicates
+            assert "dynamic_bom_variants" not in result
+
+
+def _eval_all(verb, path, **options):
+    """`verb` with layout=all through cad_eval: MCP subprocess, then PyO3."""
+    from pathlib import Path
+
+    import cadpeek
+
+    target = Path(path).resolve()
+    args = {"layout": "all", **options}
+    code = f"return cad.{verb}({json.dumps(target.name)}, {json.dumps(args)});"
+    return (
+        _mcp(verb, path, **args),
+        cadpeek.cad_eval(code, workspace=str(target.parent))["result"],
+    )
+
+
+def _marks_dxf(tmp_path):
+    import ezdxf
+
+    doc = ezdxf.new("R2010", units=4)
+    doc.blocks.new("MARK").add_circle((0, 0), 1)
+    for x in (100, 100, 500):
+        doc.modelspace().add_blockref("MARK", (x, 200))
+    path = tmp_path / "marks.dxf"
+    doc.saveas(path)
+    return path
+
+
+def test_all_layout_query_instances_match_cli(tmp_path):
+    from pathlib import Path
+    import shutil
+
+    title = tmp_path / "title.dwg"
+    shutil.copyfile(Path(__file__).parent / "fixtures/public_dwgs/title_block-iso.dwg", title)
+    marks = _marks_dxf(tmp_path)
+    for path in (title, marks):
+        cli = _cli("query", path, "--instances", layout="all")
+        for result in _eval_all("query", path, instances=True):
+            assert result["instances"] == cli["instances"]
+            assert (result["total"], result["returned"]) == (cli["total"], cli["returned"])
+            assert result.get("dynamic_blocks") == cli.get("dynamic_blocks")
+            assert result["snapshot_version"] == cli["snapshot_version"]
+    # The title block has dynamic definitions; plain MARK inserts invent none.
+    assert _cli("query", title, "--instances", layout="all")["dynamic_blocks"]
+    assert "dynamic_blocks" not in _cli("query", marks, "--instances", layout="all")
+
+
+@pytest.mark.parametrize("loops", [False, True], ids=["stats", "loops"])
+def test_all_layout_measure_native_blocks_match_cli(tmp_path, loops):
+    from pathlib import Path
+    import shutil
+
+    title = tmp_path / "title.dwg"
+    shutil.copyfile(Path(__file__).parent / "fixtures/public_dwgs/title_block-iso.dwg", title)
+    flags = ["--loops"] if loops else []
+    cli = _cli("measure", title, *flags, layout="all")
+    assert cli["multi_layout"] is True and cli["dynamic_bom_variants"]
+    for result in _eval_all("measure", title, loops=loops):
+        assert result["multi_layout"] is True
+        assert result["dynamic_bom_variants"] == cli["dynamic_bom_variants"]
+        assert result["overlapping_block_duplicates_count"] == cli["overlapping_block_duplicates_count"]
+        assert result["layout_count"] == cli["layout_count"]
+        assert len(result["layouts_data"]) == len(cli["layouts_data"])
+
+    # Aggregate native counts cover the placements every layout's region counts, each physical
+    # placement once: a bbox keeping one copy of the stacked pair reports no duplicate.
+    marks = _marks_dxf(tmp_path)
+    for bbox, duplicates in [(None, 1), ((480, 180, 520, 220), 0)]:
+        flags_b = [*flags, "--bbox", ",".join(map(str, bbox))] if bbox else flags
+        opts = {"bbox": list(bbox)} if bbox else {}
+        cli = _cli("measure", marks, *flags_b, layout="all")
+        for result in (cli, *_eval_all("measure", marks, loops=loops, **opts)):
+            assert result["overlapping_block_duplicates_count"] == duplicates
+            assert "dynamic_bom_variants" not in result
 
 
 def test_source_identity_three_interfaces(tmp_path):

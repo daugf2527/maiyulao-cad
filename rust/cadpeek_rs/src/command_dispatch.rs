@@ -1042,6 +1042,29 @@ pub fn apply_measure_context_verified_to_loops(
     );
 }
 
+/// Attach the CLI's native block fields to a data-only single-layout stats or loops result,
+/// without adding interactive context or elicitation to compiler and SDK payloads: the
+/// placements `by_block` counts in `region` (the resolved layout and its bbox) under the same
+/// layer filter, exactly the [`PlacementScope`] CLI `measure` and PyO3 `stats_file` finalize with.
+#[cfg(feature = "agent-compiler")]
+pub(crate) fn with_measure_blocks<T: Serialize>(
+    file: &str,
+    region: (&str, Option<[f64; 4]>),
+    auto_rotate: bool,
+    layers: &[String],
+    body: T,
+) -> Result<Chain2<T, MeasureNativeEnrichments>, CadError> {
+    let native = PlacementScope {
+        layouts: &[region],
+        auto_rotate,
+        layers,
+        instances: false,
+        block: None,
+    }
+    .native_for(file)?;
+    Ok(Chain2 { a: body, b: native })
+}
+
 /// Build strongly-typed [`MeasureNativeEnrichments`] and [`ContextEnvelope`] for `measure`
 /// across CLI, MCP, and PyO3, persisting `save_context` before constructing `context_applied`.
 pub fn finalize_measure_enrichments(

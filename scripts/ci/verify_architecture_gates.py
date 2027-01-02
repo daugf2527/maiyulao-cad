@@ -1704,7 +1704,7 @@ LEGACY_MAP_ERR_TO_STRING_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/batch_frames.rs": 2,
     "rust/cadpeek_rs/src/compiler_host/doc_handle.rs": 4,
     "rust/cadpeek_rs/src/compiler_host/drawing_session.rs": 1,
-    "rust/cadpeek_rs/src/compiler_host/mod.rs": 17,
+    "rust/cadpeek_rs/src/compiler_host/mod.rs": 16,
     "rust/cadpeek_rs/src/compiler_host/pdf_import.rs": 3,
     "rust/cadpeek_rs/src/compiler_host/render_call.rs": 1,
     "rust/cadpeek_rs/src/drawing/associative.rs": 2,

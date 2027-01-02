@@ -534,6 +534,8 @@ impl CadCompilerHost {
             "measure" => {
                 let raw = req_arg_str(args, 0, "measure(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
+                // One request snapshot (as CLI, `cad.query`, `DrawingDoc.measure`): rows, loops or
+                // stats and their native block fields share one file version and PDF page(s).
                 let ws = self.workspace.as_deref();
                 in_file_layout(&p, args.get(1).and_then(Value::as_object), |p, o| {
                     call_measure_in_process(p, o, ws)
@@ -1420,9 +1422,12 @@ pub(super) fn call_query_in_process(
             include_raw_text: false,
             instances,
         };
-        let (_, page) = crate::command_dispatch::query::query_all_layouts(path, &opts, |lay| {
+        let (_, mut page) = crate::command_dispatch::query::query_all_layouts(path, &opts, |lay| {
             region.resolve(path, lay, auto_rotate)
         })?;
+        if instances {
+            with_listed_dynamic_blocks(path, &mut page)?;
+        }
         return Ok(page);
     }
     let page = crate::scene_ir::QueryPage::load_with_opts(
@@ -1430,12 +1435,29 @@ pub(super) fn call_query_in_process(
     )?
     .with_properties(path, layout, include_properties)?;
     if instances {
-        let out = page.instances()?;
-        serde_json::to_value(out).map_err(|e| e.to_string())
+        let mut out = serde_json::to_value(page.instances()?)
+            .map_err(|e| crate::CadError::runtime(format!("Serializing instance query: {e}")))?;
+        with_listed_dynamic_blocks(path, &mut out)?;
+        Ok(out)
     } else {
         let out = page.entities(include_points, include_occluded)?;
         serde_json::to_value(out).map_err(|e| e.to_string())
     }
+}
+
+/// Add the CLI's `dynamic_blocks` to a `cad.query` instance page (single layout or
+/// `layout: "all"`): the dynamic INSERTs its rows list, exactly as `query --instances` reports
+/// them, and nothing when no listed row is dynamic.
+fn with_listed_dynamic_blocks(path: &str, page: &mut Value) -> Result<(), crate::CadError> {
+    let Some(blocks) = crate::command_dispatch::query::page_dynamic_blocks(path, page) else {
+        return Ok(());
+    };
+    let blocks = serde_json::to_value(blocks)
+        .map_err(|e| crate::CadError::runtime(format!("Serializing dynamic_blocks: {e}")))?;
+    if let Some(map) = page.as_object_mut() {
+        map.insert("dynamic_blocks".to_owned(), blocks);
+    }
+    Ok(())
 }
 
 /// With a `workspace`, a `context` file path and the `.maiyulao-context.toml` discovery are
@@ -1496,16 +1518,16 @@ fn measure_all_layouts_in_process(
     let bounds = |lay: &str| region.resolve(path, lay, auto_rotate);
     let layout_names =
         crate::list_target_layouts_for_all_file(path).map_err(crate::CadError::from)?;
+    // Resolve each layout's region once so the rows, the aggregate and `PlacementScope` share
+    // the exact same `(layout, bbox)` pairs (including `norm` regions), as CLI `write_all`.
+    let regions: Vec<(&str, Option<[f64; 4]>)> = layout_names
+        .iter()
+        .map(|name| Ok((name.as_str(), bounds(name)?)))
+        .collect::<Result<_, crate::CadError>>()?;
     if instances && !loops_mode {
         let block = opts
             .and_then(|o| o.get("block").or_else(|| o.get("block_filter")))
             .and_then(Value::as_str);
-        // Resolve each layout's region once so `query_layouts_paged` and `PlacementScope` share
-        // the exact same `(layout, bbox)` pairs (including `norm` regions).
-        let regions: Vec<(&str, Option<[f64; 4]>)> = layout_names
-            .iter()
-            .map(|name| Ok((name.as_str(), bounds(name)?)))
-            .collect::<Result<_, crate::CadError>>()?;
         let by_layout: std::collections::HashMap<_, _> = regions.iter().copied().collect();
         let page = crate::scene_ir::query_layouts_paged(
             path,
@@ -1579,9 +1601,9 @@ fn measure_all_layouts_in_process(
         scale_from_context: scale_prior(opts, priors.1).from_context,
         skip_closed_loops: false,
     };
-    let mut layouts_data = Vec::with_capacity(layout_names.len());
-    for lay in &layout_names {
-        let bb_tuple = bounds(lay)?.map(|[a, b, c, d]| (a, b, c, d));
+    let mut layouts_data = Vec::with_capacity(regions.len());
+    for &(lay, bbox) in &regions {
+        let bb_tuple = bbox.map(|[a, b, c, d]| (a, b, c, d));
         let res = agg.measure_layout(&req, lay, bb_tuple)?;
         layouts_data.push(
             serde_json::to_value(res).map_err(|e| crate::CadError::runtime(e.to_string()))?,
@@ -1589,10 +1611,23 @@ fn measure_all_layouts_in_process(
     }
     // Same summary provenance as the CLI: only claim the saved unit if every layout used it.
     let from_context = priors.2 && agg.layouts_used_context;
-    serde_json::to_value(agg.into_body(layouts_data).with_measure_finalize(from_context, None))
+    // Same native block fields as CLI `measure --layout all` (stats or loops): the placements
+    // `by_block` counts in every layout's region, one physical placement counted once.
+    let native = crate::command_dispatch::PlacementScope {
+        layouts: &regions,
+        auto_rotate,
+        layers,
+        instances: false,
+        block: None,
+    }
+    .native_for(path)?;
+    serde_json::to_value(agg.into_body(layouts_data).with_measure_finalize(from_context, Some(native)))
         .map_err(|e| crate::CadError::runtime(e.to_string()))
 }
 
+/// Callers open the request snapshot (`cad.measure` through `in_file_layout`, `DrawingDoc.measure`),
+/// so every document read below, including the native block fields of
+/// [`crate::command_dispatch::PlacementScope`], is pinned to the same file version.
 /// `workspace` is the host's `--workspace`, which also bounds the rule pack `measure` reads.
 pub(super) fn call_measure_in_process(
     path: &str,
@@ -1714,6 +1749,9 @@ pub(super) fn call_measure_in_process(
         )?;
         decision.report(&mut out.degraded, &mut out.degraded_reasons);
         crate::command_dispatch::apply_measure_context_verified_to_loops(&mut out, unit_from_context);
+        let active = out.active_layout.clone();
+        let out =
+            crate::command_dispatch::with_measure_blocks(path, (active.as_str(), bbox), auto_rotate, &layers, out)?;
         return serde_json::to_value(out).map_err(|e| e.to_string());
     }
     let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
@@ -1731,6 +1769,9 @@ pub(super) fn call_measure_in_process(
     )?;
     decision.report(&mut out.degraded, &mut out.degraded_reasons);
     crate::command_dispatch::apply_measure_context_verified_to_stats(&mut out, unit_from_context);
+    let active = out.active_layout.clone();
+    let out =
+        crate::command_dispatch::with_measure_blocks(path, (active.as_str(), bbox), auto_rotate, &layers, out)?;
     serde_json::to_value(out).map_err(|e| e.to_string())
 }
 

@@ -751,22 +751,32 @@ fn loops_file(
     let bb = bbox.map(|b| [b.0, b.1, b.2, b.3]);
     let unit_owned = unit.clone();
     let out = compute(py, "loops", || {
+        // One request snapshot, as in `stats_file`: the loops and their native block fields
+        // come from the same file version, and a PDF decodes only the requested page(s).
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            scene_ir::extract_closed_loops_rs_with_all_opts(
-                &path,
-                &layout_owned,
-                auto_rotate,
-                &layer_vec,
-                bb,
-                min_area,
-                include_vertices,
-                limit,
-                unit_owned.as_deref(),
-                scale,
-                include_nonplot_layers,
-                gap_tol,
-                include_occluded,
-            )
+            crate::with_request_layout_snapshot(&path, &layout_owned, || {
+                let outcome = scene_ir::extract_closed_loops_rs_with_all_opts(
+                    &path,
+                    &layout_owned,
+                    auto_rotate,
+                    &layer_vec,
+                    bb,
+                    min_area,
+                    include_vertices,
+                    limit,
+                    unit_owned.as_deref(),
+                    scale,
+                    include_nonplot_layers,
+                    gap_tol,
+                    include_occluded,
+                )?;
+                // Same placements as `stats_file` counts: the resolved layout, bbox and layers.
+                let active = outcome.active_layout.clone();
+                crate::command_dispatch::with_measure_blocks(
+                    &path, (active.as_str(), bb), auto_rotate, &layer_vec, outcome,
+                )
+                .map_err(String::from)
+            })
         }));
         match res {
             Err(_) => Err("Rust loops_file panicked safely inside catch_unwind".to_string()),
