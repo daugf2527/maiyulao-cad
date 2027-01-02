@@ -199,7 +199,8 @@ def _image_json(dxf: Path, verb: str, *args: str) -> dict:
 @pytest.mark.parametrize(
     "mode,expected",
     [
-        ("rect", [0.5, -0.5, 20.5, 19.5]),
+        # Rows 80..100 of a 100-row image: row 100 does not exist, so the frame stops at y=0.
+        ("rect", [0.5, 0, 20.5, 19.5]),
         ("polygon", [10, 20, 40, 60]),
         # Project the three vertices, not the four corners of their unrotated box.
         ("rotated", [100 - 25 * 2**0.5, 200 + 15 * 2**0.5, 100 + 10 * 2**0.5, 200 + 35 * 2**0.5]),
@@ -226,7 +227,8 @@ def test_imageclip_scene_and_auto_frame(tmp_path: Path, mode: str, expected: lis
         assert matrix
         a, b = (float(v) for v in matrix.group(1).split()[:2])
         scale = (a * a + b * b) ** 0.5
-        extent = [expected[2] - expected[0], expected[3] - expected[1]]
+        # The clipPath keeps the raw IMAGECLIP; only its intersection with the image is drawn.
+        extent = [20, 20] if mode == "rect" else [expected[2] - expected[0], expected[3] - expected[1]]
         # SVG path positions are serialized to hundredths of a pixel.
         assert _path_extent(clip.group(1)) == pytest.approx([v * scale for v in extent], abs=0.02)
     if mode == "rect":
