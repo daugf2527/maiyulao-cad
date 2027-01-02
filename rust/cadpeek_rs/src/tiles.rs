@@ -1094,6 +1094,20 @@ pub fn detect_geographic_deg_bbox(bbox: (f64, f64, f64, f64)) -> bool {
         && (xmin.abs() > 2.0 || ymin.abs() > 2.0)
 }
 
+/// RFC 7946 WGS84 output (`crs_mode: "WGS84"`) must stay within `lon ∈ [-180, 180]` and
+/// `lat ∈ [-90, 90]`; anything else is projected metres leaking through as "degrees" (#1773).
+#[inline]
+fn is_valid_lonlat(lon: f64, lat: f64) -> bool {
+    const EPS: f64 = 1e-9;
+    lon.is_finite() && lat.is_finite() && lon.abs() <= 180.0 + EPS && lat.abs() <= 90.0 + EPS
+}
+
+/// Union of two `(xmin, ymin, xmax, ymax)` boxes; an empty `(inf, inf, -inf, -inf)` side is a no-op.
+#[inline]
+fn bbox_union(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+    (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+}
+
 fn wgs84_proj() -> Option<&'static proj4rs::Proj> {
     static WGS84: std::sync::OnceLock<Option<proj4rs::Proj>> = std::sync::OnceLock::new();
     WGS84
@@ -1299,11 +1313,7 @@ impl CrsProjector {
         proj4rs::transform::transform(&self.proj, wgs84, &mut pt).ok()?;
         let lon = pt.0.to_degrees();
         let lat = pt.1.to_degrees();
-        if lon.is_finite() && lat.is_finite() {
-            Some((lon, lat))
-        } else {
-            None
-        }
+        is_valid_lonlat(lon, lat).then_some((lon, lat))
     }
 
     #[inline]
@@ -1684,6 +1694,31 @@ impl CadGeoMapper {
                             )
                         })?;
                     let is_geo_deg = projector.is_latlong;
+                    // The override replaces the CRS of `reference_point` but not its value, so the
+                    // point must already be in the override's family: a geographic --epsg cannot
+                    // reinterpret projected metres as degrees (or vice versa) (#1773).
+                    let [rx, ry, _] = gd.reference_point;
+                    // The reference value alone cannot tell a small projected local grid value
+                    // such as (100, 50) from degrees, so also trust the CRS the drawing declares.
+                    let declared_latlong = gd
+                        .epsg
+                        .and_then(|e| CrsProjector::from_epsg(e, Some(rx)))
+                        .map(|p| p.is_latlong);
+                    if is_geo_deg && (!is_valid_lonlat(rx, ry) || declared_latlong == Some(false)) {
+                        return Err(format!(
+                            "InvalidArgs: --epsg {ep} is geographic (degrees) but the drawing's \
+                             AcDbGeoData reference point ({rx}, {ry}) is in projected units{}; \
+                             omit --epsg or pass the projected EPSG it was georeferenced in",
+                            gd.epsg.map(|e| format!(" (EPSG:{e})")).unwrap_or_default()
+                        ));
+                    }
+                    if !is_geo_deg && (gd.is_geographic_deg || declared_latlong == Some(true)) {
+                        return Err(format!(
+                            "InvalidArgs: --epsg {ep} is projected but the drawing's AcDbGeoData \
+                             reference point ({rx}, {ry}) is in geographic degrees; omit --epsg or \
+                             pass a geographic EPSG"
+                        ));
+                    }
                     return Ok(Some(Self::build_geodata_crs(
                         gd,
                         projector,
@@ -1693,9 +1728,24 @@ impl CadGeoMapper {
                     )));
                 }
             }
-            let projector = CrsProjector::from_epsg(ep, Some(inp.raw_cad_bbox.0)).ok_or_else(|| {
+            // Gauss-Kruger false eastings (zone-prefixed or plain, and which prefix) are inferred
+            // from a sample easting. Sampling only one end of the extent is wrong in one direction
+            // or the other: the minimum lets a stray origin line strip the zone prefix from a
+            // prefixed site, the maximum lets a far stray line impose a prefix (or another zone's
+            // prefix) on the site. Both ends must imply the same CRS, else fail closed (#1773).
+            let xmin = inp.raw_cad_bbox.0.min(inp.raw_cad_bbox.2);
+            let xmax = inp.raw_cad_bbox.0.max(inp.raw_cad_bbox.2);
+            let projector = CrsProjector::from_epsg(ep, Some(xmin)).ok_or_else(|| {
                 format!("UnsupportedEPSG: EPSG:{ep} is not supported in pure-Rust projection table")
             })?;
+            if epsg_to_proj4(ep, Some(xmin)) != epsg_to_proj4(ep, Some(xmax)) {
+                return Err(format!(
+                    "InvalidArgs: drawing eastings {xmin} to {xmax} mix Gauss-Kruger easting \
+                     conventions for EPSG:{ep} (zone-prefixed vs plain, or different zone prefixes), \
+                     so no single false easting fits the drawing; remove stray geometry far from the \
+                     site or pass the EPSG that matches the site's eastings"
+                ));
+            }
             let degraded_reasons: Vec<String> =
                 datum_transform_degraded_reason(ep).into_iter().collect();
             return Ok(Some(Self {
@@ -1769,12 +1819,118 @@ impl CadGeoMapper {
         Ok(None)
     }
 
+    /// CAD `(x, y)` to WGS84 `(lon, lat)`, or `(NaN, NaN)` when the point cannot be projected
+    /// or lands outside the WGS84 domain. Never falls back to the raw CAD/CRS value, which would
+    /// publish metres as degrees (#1773); callers drop non-finite points.
     #[inline]
     fn cad_to_wgs84(&self, wx: f64, wy: f64) -> (f64, f64) {
-        match &self.mode {
-            GeoMappingMode::DirectCrs { projector } => {
-                projector.to_wgs84(wx, wy).unwrap_or((wx, wy))
+        self.try_cad_to_wgs84(wx, wy)
+            .filter(|&(lon, lat)| is_valid_lonlat(lon, lat))
+            .unwrap_or((f64::NAN, f64::NAN))
+    }
+
+    /// [`Self::cad_to_wgs84`] for published extents: a finite position just past the WGS84
+    /// domain (the padded bbox of a world-wide, polar or antimeridian drawing in a degree CRS or
+    /// a degree ENU frame) is clamped onto `[-180, 180] x [-90, 90]` instead of dropped.
+    /// Unprojectable points still come back as NaN, never as raw metres (#1773).
+    fn cad_to_wgs84_clamped(&self, wx: f64, wy: f64) -> (f64, f64) {
+        let raw = match &self.mode {
+            // proj4rs returns latlong input unchanged (no `adjlon`), and `to_wgs84` rejects it
+            // outside the domain, so clamp the degree input itself.
+            GeoMappingMode::DirectCrs { projector } if projector.is_latlong => {
+                projector.to_wgs84(wx.clamp(-180.0, 180.0), wy.clamp(-90.0, 90.0))
             }
+            _ => self.try_cad_to_wgs84(wx, wy),
+        };
+        match raw {
+            Some((lon, lat)) if lon.is_finite() && lat.is_finite() => {
+                (lon.clamp(-180.0, 180.0), lat.clamp(-90.0, 90.0))
+            }
+            _ => (f64::NAN, f64::NAN),
+        }
+    }
+
+    /// Published WGS84 bounds of the padded extent `padded`, clamped to the WGS84 domain and
+    /// always covering the validated unpadded extent `unpadded`, even where padding samples
+    /// cannot be projected.
+    fn publish_bbox_wgs84(
+        &self,
+        padded: (f64, f64, f64, f64),
+        unpadded: (f64, f64, f64, f64),
+    ) -> (f64, f64, f64, f64) {
+        let project = |x: f64, y: f64| self.cad_to_wgs84_clamped(x, y);
+        bbox_union(Self::project_bbox(padded, project), Self::project_bbox(unpadded, project))
+    }
+
+    /// Web Mercator counterpart of [`Self::publish_bbox_wgs84`].
+    fn publish_bbox_mercator(
+        &self,
+        padded: (f64, f64, f64, f64),
+        unpadded: (f64, f64, f64, f64),
+    ) -> (f64, f64, f64, f64) {
+        if let GeoMappingMode::GcpMercator { .. } = self.mode {
+            return bbox_union(
+                self.bbox_cad_to_mercator(padded),
+                self.bbox_cad_to_mercator(unpadded),
+            );
+        }
+        let project = |x: f64, y: f64| {
+            let (lon, lat) = self.cad_to_wgs84_clamped(x, y);
+            lonlat_to_mercator(lon, lat)
+        };
+        bbox_union(Self::project_bbox(padded, project), Self::project_bbox(unpadded, project))
+    }
+
+    /// CAD pixel scale and rotation of a Mercator tile, linearised at the tile centre. At low
+    /// zooms the centre can fall outside the CRS's domain, where `mercator_to_cad` is NaN and
+    /// `f64::max` would silently make the scale 1e-9 and the rotation NaN (line widths, LOD,
+    /// text angles). The centre is therefore clamped into the drawing's extent first: `extent`
+    /// is the validated CAD extent and `extent_merc` its published Mercator bounds.
+    fn tile_linearisation(
+        &self,
+        tile: (f64, f64, f64, f64),
+        m_scale: f64,
+        extent: (f64, f64, f64, f64),
+        extent_merc: (f64, f64, f64, f64),
+    ) -> (f64, f64) {
+        let clamp = |v: f64, a: f64, b: f64| {
+            if a.is_finite() && b.is_finite() { v.clamp(a.min(b), a.max(b)) } else { v }
+        };
+        let cmx = clamp(0.5 * (tile.0 + tile.2), extent_merc.0, extent_merc.2);
+        let cmy = clamp(0.5 * (tile.1 + tile.3), extent_merc.1, extent_merc.3);
+        let (x0, y0) = self.mercator_to_cad(cmx, cmy);
+        let (cx, cy) = if x0.is_finite() && y0.is_finite() {
+            (clamp(x0, extent.0, extent.2), clamp(y0, extent.1, extent.3))
+        } else {
+            (0.5 * (extent.0 + extent.2), 0.5 * (extent.1 + extent.3))
+        };
+        let m_span = (tile.2 - tile.0).abs().max(1e-6);
+        let eps = (m_span / 100.0).min(10.0).max(1e-6);
+        // Step inward at the extent's east edge so the probe stays projectable.
+        let step = if cx + eps <= extent.0.max(extent.2) { eps } else { -eps };
+        let (mxc, myc) = self.cad_to_mercator(cx, cy);
+        let (mxx, myx) = self.cad_to_mercator(cx + step, cy);
+        let dmx = (mxx - mxc) / step;
+        let dmy = (myx - myc) / step;
+        let gain = dmx.hypot(dmy);
+        if gain.is_finite() && gain > 0.0 {
+            return ((gain * m_scale).max(1e-9), dmy.atan2(dmx));
+        }
+        // Last resort: the extent's mean Mercator-per-CAD scale, unrotated.
+        let cad_w = (extent.2 - extent.0).abs();
+        let merc_w = (extent_merc.2 - extent_merc.0).abs();
+        let gain = if cad_w > 0.0 && merc_w.is_finite() && merc_w > 0.0 {
+            merc_w / cad_w
+        } else {
+            1.0
+        };
+        ((gain * m_scale).max(1e-9), 0.0)
+    }
+
+    #[inline]
+    fn try_cad_to_wgs84(&self, wx: f64, wy: f64) -> Option<(f64, f64)> {
+        match &self.mode {
+            GeoMappingMode::DirectCrs { projector } => projector.to_wgs84(wx, wy),
             GeoMappingMode::GeoDataCrs {
                 projector,
                 design,
@@ -1794,11 +1950,11 @@ impl CadGeoMapper {
                     let lat = lat0 + d_north / 111_319.49;
                     let lon =
                         lon0 + d_east / (111_319.49 * lat0.to_radians().cos().abs().max(0.01));
-                    (lon, lat)
+                    Some((lon, lat))
                 } else {
                     let cx = reference[0] + d_east;
                     let cy = reference[1] + d_north;
-                    projector.to_wgs84(cx, cy).unwrap_or((cx, cy))
+                    projector.to_wgs84(cx, cy)
                 }
             }
             GeoMappingMode::GeoRssEnu {
@@ -1815,14 +1971,48 @@ impl CadGeoMapper {
                 let d_north = (dx * ux + dy * uy) * scale;
                 let lat = lat0 + d_north / 111_319.49;
                 let lon = lon0 + d_east / (111_319.49 * lat0.to_radians().cos().abs().max(0.01));
-                (lon, lat)
+                Some((lon, lat))
             }
             GeoMappingMode::GcpMercator { a, b, tx, ty } => {
                 let mx = a * wx - b * wy + tx;
                 let my = b * wx + a * wy + ty;
-                mercator_to_lonlat(mx, my)
+                Some(mercator_to_lonlat(mx, my))
             }
         }
+    }
+
+    /// Fail closed when any sample of the published CAD extent (corners, edge midpoints, centre)
+    /// cannot be projected to valid WGS84, instead of writing `crs_mode: "WGS84"` bounds and
+    /// features built from raw metres with `degraded: false` (#1773). Returns the error message.
+    fn extent_projection_error(&self, b: (f64, f64, f64, f64)) -> Option<String> {
+        let xm = 0.5 * (b.0 + b.2);
+        let ym = 0.5 * (b.1 + b.3);
+        let samples = [
+            (b.0, b.1),
+            (b.2, b.1),
+            (b.2, b.3),
+            (b.0, b.3),
+            (xm, b.1),
+            (xm, b.3),
+            (b.0, ym),
+            (b.2, ym),
+            (xm, ym),
+        ];
+        for (x, y) in samples {
+            let (lon, lat) = self.cad_to_wgs84(x, y);
+            if !lon.is_finite() || !lat.is_finite() {
+                let crs = self
+                    .epsg
+                    .map(|e| format!("EPSG:{e} ({})", self.epsg_source))
+                    .unwrap_or_else(|| self.epsg_source.to_string());
+                return Some(format!(
+                    "InvalidArgs: drawing extent point ({x}, {y}) cannot be projected from {crs} to \
+                     WGS84 longitude/latitude; the CRS does not match the drawing coordinates \
+                     (check --epsg / AcDbGeoData, or remove stray geometry far from the site)"
+                ));
+            }
+        }
+        None
     }
 
     #[inline]
@@ -1836,7 +2026,7 @@ impl CadGeoMapper {
             }
             GeoMappingMode::DirectCrs { projector } => {
                 let (clon, clat) = mercator_to_lonlat(mx, my);
-                projector.from_wgs84(clon, clat).unwrap_or((clon, clat))
+                projector.from_wgs84(clon, clat).unwrap_or((f64::NAN, f64::NAN))
             }
             GeoMappingMode::GeoDataCrs {
                 projector,
@@ -1856,7 +2046,9 @@ impl CadGeoMapper {
                         (clat - reference[1]) * 111_319.49,
                     )
                 } else {
-                    let (cx, cy) = projector.from_wgs84(clon, clat).unwrap_or((clon, clat));
+                    let Some((cx, cy)) = projector.from_wgs84(clon, clat) else {
+                        return (f64::NAN, f64::NAN);
+                    };
                     (cx - reference[0], cy - reference[1])
                 };
                 (
@@ -3196,6 +3388,13 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     } else {
         raw_cad_bbox
     };
+    // Validate the drawing's own extent, not the display padding: padding a world-wide, polar or
+    // antimeridian drawing in a degree CRS pushes it past +/-180/90 by construction. The padded
+    // box is only published, clamped to the WGS84 domain (#1773 review).
+    if let Some(err) = mapper.as_ref().and_then(|m| m.extent_projection_error(unpadded_cad_bbox)) {
+        return Err(err);
+    }
+    let publish_mbox = mapper.as_ref().map(|m| m.publish_bbox_mercator(cad_box, unpadded_cad_bbox));
     let cad_span_max = (cad_box.2 - cad_box.0)
         .abs()
         .max((cad_box.3 - cad_box.1).abs())
@@ -3252,9 +3451,10 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         let (bounds_out, wgs84_out, mercator_out) = if let Some(ref m) = mapper {
             // GeoJSON uses WGS84 coordinates directly, including latitudes
             // beyond the Web Mercator tile grid's approximately ±85° limit.
-            let (lon_min, lat_min, lon_max, lat_max) = m.bbox_cad_to_wgs84(cad_box);
+            let (lon_min, lat_min, lon_max, lat_max) =
+                m.publish_bbox_wgs84(cad_box, unpadded_cad_bbox);
             let wgs84 = [lon_min, lat_min, lon_max, lat_max];
-            let mbox = m.bbox_cad_to_mercator(cad_box);
+            let mbox = publish_mbox.unwrap_or_else(|| m.bbox_cad_to_mercator(cad_box));
             (wgs84, Some(wgs84), Some([mbox.0, mbox.1, mbox.2, mbox.3]))
         } else {
             ([cad_box.0, cad_box.1, cad_box.2, cad_box.3], None, None)
@@ -3439,7 +3639,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let mut max_candidate_zoom: Option<u32> = None;
     let (mode_str, bounds_out, tile_grid_bbox, wgs84_out, mercator_out, candidates) =
         if let Some(ref m) = mapper {
-            let mbox = m.bbox_cad_to_mercator(cad_box);
+            let mbox = publish_mbox.unwrap_or_else(|| m.bbox_cad_to_mercator(cad_box));
             let (lon_min, lat_min) = mercator_to_lonlat(mbox.0, mbox.1);
             let (lon_max, lat_max) = mercator_to_lonlat(mbox.2, mbox.3);
             let mut cands = Vec::new();
@@ -3578,14 +3778,10 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                     let (mx0, my0, mx1, my1) = job.bounds;
                     let m_span = (mx1 - mx0).abs().max(1e-6);
                     let m_scale = (tile_size as f64) / m_span;
-                    let (cwx, cwy) = m.mercator_to_cad(0.5 * (mx0 + mx1), 0.5 * (my0 + my1));
-                    let eps = (m_span / 100.0).min(10.0).max(1e-6);
-                    let (mxc, myc) = m.cad_to_mercator(cwx, cwy);
-                    let (mxx, myx) = m.cad_to_mercator(cwx + eps, cwy);
-                    let dmx = (mxx - mxc) / eps;
-                    let dmy = (myx - myc) / eps;
-                    let px_per_unit = (dmx.hypot(dmy) * m_scale).max(1e-9);
-                    let geo_rot_rad = dmy.atan2(dmx);
+                    let extent_merc =
+                        publish_mbox.unwrap_or_else(|| m.bbox_cad_to_mercator(cad_box));
+                    let (px_per_unit, geo_rot_rad) =
+                        m.tile_linearisation(job.bounds, m_scale, unpadded_cad_bbox, extent_merc);
 
                     TileProj::GeoMercator {
                         mapper: m,
@@ -4550,5 +4746,197 @@ mod tests {
         assert_eq!(mapper2.epsg_source, "geodata_wkt");
         let (got_lon2, got_lat2) = mapper2.cad_to_wgs84(0.0, 0.0);
         assert!((got_lon2 - (-71.0589)).abs() < 1e-6 && (got_lat2 - 42.3601).abs() < 1e-6);
+    }
+
+    fn override_mapper(
+        epsg: u32,
+        raw_cad_bbox: (f64, f64, f64, f64),
+        geodata: Option<&GeoDataInfo>,
+    ) -> Result<Option<CadGeoMapper>, String> {
+        CadGeoMapper::from_inputs(&GeoMapperInputs {
+            geodata,
+            georss_fallback: None,
+            wkt_definition: None,
+            epsg_override: Some(epsg),
+            raw_cad_bbox,
+            gcps: &[],
+            insunits: 6,
+        })
+    }
+
+    fn geodata_at(epsg: Option<u32>, reference: [f64; 2], is_geographic_deg: bool) -> GeoDataInfo {
+        GeoDataInfo {
+            epsg,
+            crs_name: None,
+            crs_xml_snippet: None,
+            design_point: [0.0, 0.0, 0.0],
+            reference_point: [reference[0], reference[1], 0.0],
+            north_direction: [0.0, 1.0],
+            scale_factor: 1.0,
+            is_geographic_deg,
+            source: "test",
+        }
+    }
+
+    /// #1773 case A: one stray `(0,0)-(10,0)` line must not strip the zone prefix from a
+    /// zone-prefixed CGCS2000 site; the mixed extent fails closed instead of publishing metres.
+    #[test]
+    fn stray_origin_line_keeps_gk_zone_prefix_and_fails_closed() {
+        let bbox = (0.0, 0.0, 38_500_100.0, 2_500_100.0);
+        let err = override_mapper(4526, bbox, None).unwrap_err();
+        assert!(err.starts_with("InvalidArgs:") && err.contains("EPSG:4526"), "{err}");
+        // The site alone keeps its zone prefix and projects.
+        let site = (38_500_000.0, 2_500_000.0, 38_500_100.0, 2_500_100.0);
+        let m = override_mapper(4526, site, None).unwrap().expect("EPSG:4526 mapper");
+        assert_eq!(m.extent_projection_error(site), None);
+        let (lon, lat) = m.cad_to_wgs84(38_500_050.0, 2_500_050.0);
+        assert!((lon - 114.0).abs() < 0.01, "site lon {lon}");
+        assert!((22.0..23.0).contains(&lat), "site lat {lat}");
+        let (lon0, lat0) = m.cad_to_wgs84(0.0, 0.0);
+        assert!(lon0.is_nan() && lat0.is_nan(), "origin leaked as ({lon0}, {lat0})");
+    }
+
+    /// #1773 review: the reverse direction. A far stray line must not impose a zone prefix on a
+    /// plain-easting site, nor another zone's prefix on a prefixed site (which can still land
+    /// inside the WGS84 domain, so the extent check alone would not catch the shifted site).
+    #[test]
+    fn far_stray_line_cannot_impose_gk_zone_prefix_on_site() {
+        // Zone-prefixed EPSG, plain-easting site + stray line at a prefixed easting.
+        let err = override_mapper(4526, (500_000.0, 2_500_000.0, 38_500_100.0, 2_500_100.0), None)
+            .unwrap_err();
+        assert!(err.starts_with("InvalidArgs:") && err.contains("EPSG:4526"), "{err}");
+        // CM-named EPSG (prefix read from the easting), prefixed site + stray line two zones east.
+        let err =
+            override_mapper(4547, (38_500_000.0, 2_500_000.0, 40_000_000.0, 2_500_100.0), None)
+                .unwrap_err();
+        assert!(err.starts_with("InvalidArgs:") && err.contains("EPSG:4547"), "{err}");
+        // Homogeneous extents keep working in both conventions.
+        for site in [
+            (500_000.0, 2_500_000.0, 500_100.0, 2_500_100.0),
+            (38_500_000.0, 2_500_000.0, 38_500_100.0, 2_500_100.0),
+        ] {
+            let m = override_mapper(4547, site, None).unwrap().expect("EPSG:4547 mapper");
+            assert_eq!(m.extent_projection_error(site), None, "{site:?}");
+            let (lon, lat) = m.cad_to_wgs84(site.0, site.1);
+            assert!((lon - 114.0).abs() < 0.01 && (22.0..23.0).contains(&lat), "({lon}, {lat})");
+        }
+        // Local drawings near the origin and non-GK CRSs are unaffected by the easting check.
+        assert!(override_mapper(4526, (0.0, 0.0, 100.0, 100.0), None).unwrap().is_some());
+        assert!(override_mapper(32650, (0.0, 0.0, 50_000_100.0, 100.0), None).unwrap().is_some());
+    }
+
+    /// #1773 case B: out-of-domain metres never come back as `(lon, lat)`.
+    #[test]
+    fn out_of_domain_metres_are_never_published_as_degrees() {
+        let bbox = (50_000_000.0, 50_000_000.0, 50_000_100.0, 50_000_100.0);
+        let m = override_mapper(32650, bbox, None).unwrap().expect("EPSG:32650 mapper");
+        let (lon, lat) = m.cad_to_wgs84(50_000_000.0, 50_000_000.0);
+        assert!(lon.is_nan() && lat.is_nan(), "leaked ({lon}, {lat})");
+        let (mlon, mlat) = m.cad_to_mercator(50_000_000.0, 50_000_000.0);
+        assert!(!mlon.is_finite() || !mlat.is_finite(), "mercator leaked ({mlon}, {mlat})");
+        let err = m.extent_projection_error(bbox).expect("out-of-domain extent must fail closed");
+        assert!(err.starts_with("InvalidArgs:"), "{err}");
+        // A real UTM 50N site is unaffected.
+        let ok = (440_000.0, 4_420_000.0, 440_100.0, 4_420_100.0);
+        let m = override_mapper(32650, ok, None).unwrap().expect("mapper");
+        assert_eq!(m.extent_projection_error(ok), None);
+        let (lon, lat) = m.cad_to_wgs84(440_000.0, 4_420_000.0);
+        assert!(is_valid_lonlat(lon, lat) && (110.0..120.0).contains(&lon), "({lon}, {lat})");
+    }
+
+    /// #1773 case C: a geographic --epsg cannot reinterpret a projected AcDbGeoData reference
+    /// point as degrees, and a projected --epsg cannot take a degree reference point.
+    #[test]
+    fn epsg_override_must_match_geodata_reference_family() {
+        let bbox = (0.0, 0.0, 100.0, 100.0);
+        let projected = geodata_at(Some(4547), [500_000.0, 2_500_000.0], false);
+        let err = override_mapper(4326, bbox, Some(&projected)).unwrap_err();
+        assert!(err.starts_with("InvalidArgs:") && err.contains("--epsg 4326"), "{err}");
+
+        let geographic = geodata_at(Some(4490), [114.0, 22.6], true);
+        let err = override_mapper(4547, bbox, Some(&geographic)).unwrap_err();
+        assert!(err.starts_with("InvalidArgs:") && err.contains("--epsg 4547"), "{err}");
+
+        // Matching families keep working: degree reference under a geographic override…
+        let deg_ref = geodata_at(None, [116.0, 40.0], false);
+        let m = override_mapper(4326, bbox, Some(&deg_ref)).unwrap().expect("mapper");
+        assert_eq!(m.extent_projection_error(bbox), None);
+        let (lon, lat) = m.cad_to_wgs84(0.0, 0.0);
+        assert!((lon - 116.0).abs() < 1e-9 && (lat - 40.0).abs() < 1e-9, "({lon}, {lat})");
+        // …and a projected reference under its projected override.
+        let m = override_mapper(4547, bbox, Some(&projected)).unwrap().expect("mapper");
+        assert_eq!(m.extent_projection_error(bbox), None);
+        let (lon, lat) = m.cad_to_wgs84(0.0, 0.0);
+        assert!((lon - 114.0).abs() < 1e-6 && (22.0..23.0).contains(&lat), "({lon}, {lat})");
+    }
+
+    /// #1773 review: a projected reference point with small values (a local grid such as
+    /// (100, 50)) looks like degrees, so the declared CRS decides the family too.
+    #[test]
+    fn epsg_override_family_uses_declared_geodata_crs() {
+        let bbox = (0.0, 0.0, 100.0, 100.0);
+        let local_grid = geodata_at(Some(4547), [100.0, 50.0], false);
+        let err = override_mapper(4326, bbox, Some(&local_grid)).unwrap_err();
+        assert!(err.starts_with("InvalidArgs:") && err.contains("--epsg 4326"), "{err}");
+        let declared_deg = geodata_at(Some(4490), [114.0, 22.6], false);
+        let err = override_mapper(4547, bbox, Some(&declared_deg)).unwrap_err();
+        assert!(err.starts_with("InvalidArgs:") && err.contains("--epsg 4547"), "{err}");
+        // A declared geographic CRS with degree values still takes a geographic override.
+        let ok = geodata_at(Some(4490), [114.0, 22.6], true);
+        assert!(override_mapper(4326, bbox, Some(&ok)).unwrap().is_some());
+    }
+
+    fn pad_like_tiles(b: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+        let (bw, bh) = ((b.2 - b.0).abs(), (b.3 - b.1).abs());
+        let max_d = bw.max(bh).max(1e-9);
+        let (px, py) = ((bw * 0.02).max(max_d * 0.005), (bh * 0.02).max(max_d * 0.005));
+        (b.0 - px, b.1 - py, b.2 + px, b.3 + py)
+    }
+
+    /// #1773 review: world-wide, polar and antimeridian drawings under a degree --epsg are
+    /// validated on their own extent; the display padding is published clamped to the domain.
+    #[test]
+    fn world_extent_in_degree_crs_validates_unpadded_and_clamps_published_bounds() {
+        // (epsg, extent, whether the west/south padding also crosses the domain edge)
+        for (epsg, extent, sw_clamped) in [
+            (4326, (-180.0, -90.0, 180.0, 90.0), true),
+            (4490, (-180.0, -90.0, 180.0, 90.0), true),
+            (4326, (170.0, 80.0, 180.0, 90.0), false),
+        ] {
+            let m = override_mapper(epsg, extent, None).unwrap().expect("degree mapper");
+            let padded = pad_like_tiles(extent);
+            assert_eq!(m.extent_projection_error(extent), None, "{epsg} {extent:?}");
+            assert!(m.extent_projection_error(padded).is_some(), "padding must leave the domain");
+            let b = m.publish_bbox_wgs84(padded, extent);
+            assert!((b.2 - 180.0).abs() < 1e-9 && (b.3 - 90.0).abs() < 1e-9, "{b:?}");
+            if sw_clamped {
+                assert!((b.0 + 180.0).abs() < 1e-9 && (b.1 + 90.0).abs() < 1e-9, "{b:?}");
+            } else {
+                assert!(b.0 < extent.0 && b.1 < extent.1, "west/south padding kept: {b:?}");
+            }
+            let mb = m.publish_bbox_mercator(padded, extent);
+            assert!([mb.0, mb.1, mb.2, mb.3].iter().all(|v| v.is_finite()), "{mb:?}");
+            assert!(mb.2 <= EARTH_RADIUS_M * PI + 1e-6, "{mb:?}");
+        }
+    }
+
+    /// #1773 review: a low-zoom tile whose centre lies far outside the CRS's domain still gets a
+    /// finite scale/rotation taken at the drawing, not 1e-9 / NaN.
+    #[test]
+    fn tile_linearisation_clamps_out_of_domain_tile_centre_into_extent() {
+        let site = (440_000.0, 4_420_000.0, 440_100.0, 4_420_100.0);
+        let m = override_mapper(32650, site, None).unwrap().expect("EPSG:32650 mapper");
+        let merc = m.publish_bbox_mercator(pad_like_tiles(site), site);
+        let world = tile_bounds_mercator(0, 0, 0);
+        let m_scale = 256.0 / (world.2 - world.0).abs();
+        let (ppu, rot) = m.tile_linearisation(world, m_scale, site, merc);
+        assert!(ppu.is_finite() && ppu > 1e-9 && rot.is_finite(), "({ppu}, {rot})");
+        let (ppu_site, rot_site) = m.tile_linearisation(merc, m_scale, site, merc);
+        assert!((ppu / ppu_site - 1.0).abs() < 1e-2, "{ppu} vs {ppu_site}");
+        assert!((rot - rot_site).abs() < 1e-2, "{rot} vs {rot_site}");
+        // A centre on the far side of the globe: mercator_to_cad alone is unusable there.
+        let far = (-1.0e6, -1.0e6, 1.0e6, 1.0e6);
+        let (ppu_far, rot_far) = m.tile_linearisation(far, m_scale, site, merc);
+        assert!((ppu_far / ppu_site - 1.0).abs() < 1e-2 && rot_far.is_finite());
     }
 }
