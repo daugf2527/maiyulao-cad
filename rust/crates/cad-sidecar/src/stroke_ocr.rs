@@ -216,7 +216,7 @@ pub fn detect_exploded_stroke_text(
     let gate_open = text_entity_count <= config.max_text_entities
         && total_short_strokes >= config.min_short_strokes;
 
-    if !gate_open {
+    if !gate_open || short_segments.is_empty() {
         return ExplodedStrokeDiagnosis {
             exploded_stroke_text_detected: false,
             text_entity_count,
@@ -229,9 +229,23 @@ pub fn detect_exploded_stroke_text(
     let mut short_lens: Vec<f64> = short_segments.iter().map(|s| s.len).collect();
     short_lens.sort_by(|a, b| a.total_cmp(b));
     let short_median = short_lens[short_lens.len() / 2].max(1e-4);
-    let glyph_pad = short_median * 0.45;
+    let glyphs = cluster_strokes(&short_segments, short_median, config);
+    let rois = reading_lines(&glyphs, short_median);
+    ExplodedStrokeDiagnosis {
+        exploded_stroke_text_detected: !rois.is_empty(),
+        text_entity_count,
+        total_short_strokes,
+        candidate_text_rois: rois,
+    }
+}
 
-    let stroke_tree = RTree::bulk_load(short_segments.clone());
+fn cluster_strokes(
+    short_segments: &[StrokeSegment],
+    short_median: f64,
+    config: &StrokeOcrConfig,
+) -> Vec<GlyphCluster> {
+    let glyph_pad = short_median * 0.45;
+    let mut stroke_tree = RTree::bulk_load(short_segments.to_vec());
     let mut visited = vec![false; short_segments.len()];
     let mut glyph_clusters: Vec<GlyphCluster> = Vec::new();
 
@@ -248,20 +262,27 @@ pub fn detect_exploded_stroke_text(
         let mut xmax = short_segments[i].xmax;
         let mut ymax = short_segments[i].ymax;
         let mut count = 0usize;
+        let mut stroke_length = 0.0;
 
         while let Some(cur) = queue.pop_front() {
             let seg = &short_segments[cur];
             count += 1;
+            stroke_length += seg.len;
             xmin = xmin.min(seg.xmin);
             ymin = ymin.min(seg.ymin);
             xmax = xmax.max(seg.xmax);
             ymax = ymax.max(seg.ymax);
 
+            if stroke_tree.size() == 0 {
+                continue;
+            }
             let query_env = AABB::from_corners(
                 [seg.xmin - glyph_pad, seg.ymin - glyph_pad],
                 [seg.xmax + glyph_pad, seg.ymax + glyph_pad],
             );
-            for nbr in stroke_tree.locate_in_envelope_intersecting(query_env) {
+            // Every hit joins this component. Drain it once, including the seed,
+            // so overlapping diagonal envelopes cannot keep returning queued strokes.
+            for nbr in stroke_tree.drain_in_envelope_intersecting(query_env) {
                 if !visited[nbr.idx] {
                     visited[nbr.idx] = true;
                     queue.push_back(nbr.idx);
@@ -270,6 +291,12 @@ pub fn detect_exploded_stroke_text(
         }
 
         if count < config.min_strokes_per_cluster {
+            continue;
+        }
+        // Reject dense fills only after consuming the whole component. Allow up
+        // to 64 full diagonal runs per glyph, independent of units or subdivision.
+        const MAX_GLYPH_DIAGONALS: f64 = 64.0;
+        if stroke_length > MAX_GLYPH_DIAGONALS * (xmax - xmin).hypot(ymax - ymin) {
             continue;
         }
         let w = (xmax - xmin).max(short_median * 0.1);
@@ -287,13 +314,12 @@ pub fn detect_exploded_stroke_text(
         }
     }
 
+    glyph_clusters
+}
+
+fn reading_lines(glyph_clusters: &[GlyphCluster], short_median: f64) -> Vec<TextRoiBox> {
     if glyph_clusters.is_empty() {
-        return ExplodedStrokeDiagnosis {
-            exploded_stroke_text_detected: false,
-            text_entity_count,
-            total_short_strokes,
-            candidate_text_rois: Vec::new(),
-        };
+        return Vec::new();
     }
 
     // Stage 2: Group glyph clusters into horizontal or vertical reading-line ROIs via lightweight RTree.
@@ -386,12 +412,7 @@ pub fn detect_exploded_stroke_text(
         roi.roi_id = format!("roi-{:04}", idx + 1);
     }
 
-    ExplodedStrokeDiagnosis {
-        exploded_stroke_text_detected: !rois.is_empty(),
-        text_entity_count,
-        total_short_strokes,
-        candidate_text_rois: rois,
-    }
+    rois
 }
 
 fn push_segment(out: &mut Vec<([f64; 2], [f64; 2], f64)>, a: [f64; 2], b: [f64; 2]) {

@@ -109,6 +109,66 @@ fn test_stroke_ocr_detects_exploded_text_when_text_count_zero() {
 }
 
 #[test]
+fn test_stroke_ocr_rejects_dense_diagonal_hatch_but_keeps_separate_glyph() {
+    let mut doc = CadDocument::new();
+    // 8,000 parallel strokes clipped to a square, plus the four edges.
+    let side = 4000.0;
+    for edge in [0.0, side] {
+        add_line(&mut doc, 0.0, edge, side, edge, "0", Color::ByLayer);
+        add_line(&mut doc, edge, 0.0, edge, side, "0", Color::ByLayer);
+    }
+    for i in 0..4000 {
+        let d = f64::from(i) + 0.5;
+        add_line(&mut doc, d, 0.0, side, side - d, "0", Color::ByLayer);
+        add_line(&mut doc, 0.0, d, side - d, side, "0", Color::ByLayer);
+    }
+    let cfg = StrokeOcrConfig::default();
+    let diag = detect_exploded_stroke_text(&doc, &cfg);
+    assert_eq!(diag.total_short_strokes, 8004);
+    assert!(!diag.exploded_stroke_text_detected);
+    assert!(diag.candidate_text_rois.is_empty());
+
+    add_exploded_glyph(&mut doc, 2.0 * side, 0.0, 3.5, 5.0);
+    let mixed = detect_exploded_stroke_text(&doc, &cfg);
+    assert_eq!(mixed.candidate_text_rois.len(), 1);
+    assert_eq!(mixed.candidate_text_rois[0].stroke_count, 4);
+}
+
+#[test]
+fn test_stroke_ocr_keeps_finely_subdivided_glyph() {
+    // Split each stroke of an E into 64 pieces without changing the drawn length.
+    for scale in [0.01, 100.0] {
+        let mut doc = CadDocument::new();
+        for i in 0..64 {
+            let a = f64::from(i) * scale;
+            let b = f64::from(i + 1) * scale;
+            add_line(&mut doc, 0.0, a, 0.0, b, "0", Color::ByLayer);
+            for y in [0.0, 32.0 * scale, 64.0 * scale] {
+                add_line(&mut doc, a, y, b, y, "0", Color::ByLayer);
+            }
+        }
+        let diag = detect_exploded_stroke_text(&doc, &StrokeOcrConfig::default());
+        assert_eq!(diag.candidate_text_rois.len(), 1);
+        assert_eq!(diag.candidate_text_rois[0].glyph_cluster_count, 1);
+        assert_eq!(diag.candidate_text_rois[0].stroke_count, 256);
+    }
+}
+
+#[test]
+fn test_stroke_ocr_no_candidates_after_explicit_length_cutoff() {
+    let mut doc = CadDocument::new();
+    add_exploded_glyph(&mut doc, 0.0, 0.0, 3.5, 5.0);
+    let cfg = StrokeOcrConfig {
+        min_short_strokes: 0,
+        max_stroke_length: Some(1.0),
+        ..StrokeOcrConfig::default()
+    };
+    let diag = detect_exploded_stroke_text(&doc, &cfg);
+    assert_eq!(diag.total_short_strokes, 0);
+    assert!(diag.candidate_text_rois.is_empty());
+}
+
+#[test]
 fn test_stroke_ocr_ignores_single_box_when_text_count_zero() {
     let mut doc = CadDocument::new();
     // Single 4-line 10x10 rectangle with 0 TEXT entities must NOT trigger false positive
