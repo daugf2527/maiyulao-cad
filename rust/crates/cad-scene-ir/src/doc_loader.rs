@@ -376,11 +376,13 @@ const MAX_EXEMPT_FLAT_GRID_ENTITIES: u64 =
 /// flat exemption in [`estimate_expanded_entities_breakdown`]: the single-leaf `MINSERT` grid
 /// exemption (charged 1 per insert) and the depth-1 non-nested single-cell `INSERT` linear charge
 /// ([`flat_linear_insert_amplification`]) draw on this one budget (same 160,000 as
-/// [`MAX_EXEMPT_FLAT_GRID_ENTITIES`]), so the two cannot stack past it. Each insert is judged
-/// greedily in walk order: an insert whose discount would overflow the *remaining* budget is
-/// charged its full expansion, while a later insert with a smaller discount may still fit. The
-/// total discount therefore never exceeds this budget, so a block of `M` leaves inserted `N`
-/// times cannot reach `N * M` entities from an `O(N + M)`-byte file below the absolute cap
+/// [`MAX_EXEMPT_FLAT_GRID_ENTITIES`]), so the two cannot stack past it. The grid exemption is
+/// booked first (as if no linear charge existed, so flat `INSERT`s earlier in the walk never
+/// starve it); the linear candidates are then judged greedily in walk order: an insert whose
+/// discount would overflow the *remaining* budget is charged its full expansion, while a later
+/// insert with a smaller discount may still fit. The total discount therefore never exceeds this
+/// budget, so a block of `M` leaves inserted `N` times cannot reach `N * M` entities from an
+/// `O(N + M)`-byte file below the absolute cap
 /// (e.g. ~1000 x 1000). Covers the #1829 parking-lot repro (~90k discount) with headroom.
 const MAX_FLAT_AMPLIFICATION_DISCOUNT_ENTITIES: u64 = MAX_EXEMPT_FLAT_GRID_ENTITIES;
 
@@ -605,48 +607,75 @@ impl<'a> ExpansionEstimator<'a> {
     }
 }
 
-/// Amplification-check cost of a top-level single-cell `INSERT` whose block holds no nested
-/// `INSERT`/`MINSERT` (depth-1, non-nested), or `None` when `e` is not such an insert.
+/// Leaf-only verdict cached per resolved block name by [`flat_linear_insert_amplification`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FlatBlock {
+    /// The block holds a nested `INSERT`/`MINSERT`: never charged linearly.
+    Nested,
+    /// Leaf-only block; `def_charged` once some insert's charge actually included the definition.
+    LeafOnly { def_charged: bool },
+}
+
+/// Amplification-check charge (`<= full_cost`) of a top-level single-cell `INSERT` whose block
+/// holds no nested `INSERT`/`MINSERT` (depth-1, non-nested), or `None` when `e` is not such an
+/// insert. `full_cost` is the estimator's full expansion cost of this very insert.
 ///
 /// Expanding such an insert costs one block-definition copy per `INSERT` record, so `N` records of
 /// an `M`-entity block expand to `N * M` entities (the product of two stored counts, not a
 /// nested-block tree). It is charged as `1 + attributes` for the insert record, plus the block
-/// definition's stored entity count the first time that block is seen (`flat_blocks` caches the
-/// leaf-only verdict per resolved block name), so compact encodings (DWG: ~50 B per `INSERT`) are
-/// no longer compared 1:1 against the full expansion. The caller bounds the cumulative discount by
-/// [`MAX_FLAT_AMPLIFICATION_DISCOUNT_ENTITIES`] and charges the full expansion beyond it, so the
-/// amplification this grants is bounded by that budget rather than by `N * M`. The full expansion
-/// stays charged to `DEFAULT_MAX_EXPANDED_ENTITIES` and the memory admission; `MINSERT` grids
-/// (`rows * cols > 1`) and nested blocks keep their full cost.
+/// definition's stored entity count once per block, so compact encodings (DWG: ~50 B per
+/// `INSERT`) are no longer compared 1:1 against the full expansion. The definition is booked only
+/// on an insert whose `full_cost` really covers it (`>= 1 + attributes + M`): an insert whose
+/// children are all hidden (e.g. layer-`"0"` children of an `INSERT` on an `OFF` layer, cost `1`)
+/// is charged its own `full_cost` and leaves the definition for the next visible insert, so it
+/// can never swallow the `M` and let every later insert through at `1`. The caller bounds the
+/// cumulative discount by [`MAX_FLAT_AMPLIFICATION_DISCOUNT_ENTITIES`] and charges the full
+/// expansion beyond it, so the amplification this grants is bounded by that budget rather than by
+/// `N * M`. The full expansion stays charged to `DEFAULT_MAX_EXPANDED_ENTITIES` and the memory
+/// admission; `MINSERT` grids (`rows * cols > 1`) and nested blocks keep their full cost.
 fn flat_linear_insert_amplification(
     doc: &CadDocument,
     e: &EntityType,
-    flat_blocks: &mut HashMap<String, bool>,
+    full_cost: u64,
+    flat_blocks: &mut HashMap<String, FlatBlock>,
 ) -> Option<u64> {
     let ins = cad_kernel::as_insert(e)?;
     if cad_kernel::minsert_raw_cell_count(ins) != 1 {
         return None;
     }
     let target = cad_kernel::resolve_insert_block(doc, ins)?;
-    let mut cost = 1u64.saturating_add(ins.attributes.len() as u64);
+    let record = 1u64.saturating_add(ins.attributes.len() as u64);
     // Keyed by the resolved block record's own name (one record per block, whatever case the
     // INSERT spelled), so a cache hit costs no allocation; the key is only cloned on a miss.
-    match flat_blocks.get(target.name.as_str()) {
-        Some(false) => return None,
-        Some(true) => {}
+    let state = match flat_blocks.get(target.name.as_str()) {
+        Some(&s) => s,
         None => {
             let leaf_only = !target
                 .entity_handles
                 .iter()
                 .any(|&h| doc.get_entity(h).is_some_and(cad_kernel::is_insert));
-            flat_blocks.insert(target.name.clone(), leaf_only);
-            if !leaf_only {
-                return None;
+            let s = if leaf_only {
+                FlatBlock::LeafOnly { def_charged: false }
+            } else {
+                FlatBlock::Nested
+            };
+            flat_blocks.insert(target.name.clone(), s);
+            s
+        }
+    };
+    match state {
+        FlatBlock::Nested => None,
+        FlatBlock::LeafOnly { def_charged: true } => Some(record.min(full_cost)),
+        FlatBlock::LeafOnly { def_charged: false } => {
+            let with_def = record.saturating_add(target.entity_handles.len() as u64);
+            if full_cost >= with_def {
+                flat_blocks.insert(target.name.clone(), FlatBlock::LeafOnly { def_charged: true });
+                Some(with_def)
+            } else {
+                Some(full_cost)
             }
-            cost = cost.saturating_add(target.entity_handles.len() as u64);
         }
     }
-    Some(cost)
 }
 
 /// Same as [`estimate_expanded_entities_with_clamped`], plus an amplification-check count that
@@ -655,6 +684,12 @@ fn flat_linear_insert_amplification(
 /// depth-1 non-nested single-cell `INSERT`s linearly (see [`flat_linear_insert_amplification`])
 /// while the grid exemption and the linear discount together stay within one shared
 /// [`MAX_FLAT_AMPLIFICATION_DISCOUNT_ENTITIES`] budget.
+///
+/// The grid exemption is decided exactly as before the linear charge existed (capped only by
+/// [`MAX_EXEMPT_FLAT_GRID_ENTITIES`]), so its discount never depends on where flat `INSERT`s sit
+/// in the walk order; the linear discount is settled after the walk and only gets what the grids
+/// left of the shared budget. The amplification count is therefore never above the grid-only
+/// count, whatever the entity order.
 fn estimate_expanded_entities_breakdown(doc: &CadDocument) -> (u64, u64, usize, u64) {
     let mut est = ExpansionEstimator::new(doc);
     let mut total: u64 = 0;
@@ -664,9 +699,10 @@ fn estimate_expanded_entities_breakdown(doc: &CadDocument) -> (u64, u64, usize, 
     let mut clamped_total: usize = 0;
     let mut amplification_total: u64 = 0;
     let mut exempt_flat_grid: u64 = 0;
-    let mut flat_blocks: HashMap<String, bool> = HashMap::new();
-    // One discount budget shared by the grid exemption and the linear charge.
-    let mut flat_discount: u64 = 0;
+    let mut grid_discount: u64 = 0;
+    let mut flat_blocks: HashMap<String, FlatBlock> = HashMap::new();
+    // `(full cost, linear charge)` of each linear-charge candidate, in walk order.
+    let mut linear_candidates: Vec<(u64, u64)> = Vec::new();
     for br in doc.block_records.iter() {
         let up = br.name.to_ascii_uppercase();
         let is_model = up.starts_with("*MODEL_SPACE");
@@ -682,28 +718,16 @@ fn estimate_expanded_entities_breakdown(doc: &CadDocument) -> (u64, u64, usize, 
                 total = total.saturating_add(c);
                 clamped_total = clamped_total.saturating_add(cl);
                 let single_child_grid = is_lightweight_single_leaf_insert(doc, e);
-                let grid_discount = c.saturating_sub(1);
                 if single_child_grid
                     && exempt_flat_grid.saturating_add(c) <= MAX_EXEMPT_FLAT_GRID_ENTITIES
-                    && flat_discount.saturating_add(grid_discount)
-                        <= MAX_FLAT_AMPLIFICATION_DISCOUNT_ENTITIES
                 {
                     exempt_flat_grid = exempt_flat_grid.saturating_add(c);
-                    flat_discount = flat_discount.saturating_add(grid_discount);
+                    grid_discount = grid_discount.saturating_add(c.saturating_sub(1));
                     amplification_total = amplification_total.saturating_add(1);
                 } else if let Some(linear) =
-                    flat_linear_insert_amplification(doc, e, &mut flat_blocks)
+                    flat_linear_insert_amplification(doc, e, c, &mut flat_blocks)
                 {
-                    let charged = linear.min(c);
-                    let discount = c - charged;
-                    if flat_discount.saturating_add(discount)
-                        <= MAX_FLAT_AMPLIFICATION_DISCOUNT_ENTITIES
-                    {
-                        flat_discount = flat_discount.saturating_add(discount);
-                        amplification_total = amplification_total.saturating_add(charged);
-                    } else {
-                        amplification_total = amplification_total.saturating_add(c);
-                    }
+                    linear_candidates.push((c, linear.min(c)));
                 } else {
                     amplification_total = amplification_total.saturating_add(c);
                 }
@@ -715,6 +739,19 @@ fn estimate_expanded_entities_breakdown(doc: &CadDocument) -> (u64, u64, usize, 
                     }
                 }
             }
+        }
+    }
+    // The grids' discount (< exempt_flat_grid <= MAX_EXEMPT_FLAT_GRID_ENTITIES) is booked first;
+    // each linear candidate then takes its discount greedily in walk order while the shared budget
+    // has room, otherwise it pays its full expansion.
+    let mut flat_discount = grid_discount;
+    for (c, charged) in linear_candidates {
+        let discount = c - charged;
+        if flat_discount.saturating_add(discount) <= MAX_FLAT_AMPLIFICATION_DISCOUNT_ENTITIES {
+            flat_discount = flat_discount.saturating_add(discount);
+            amplification_total = amplification_total.saturating_add(charged);
+        } else {
+            amplification_total = amplification_total.saturating_add(c);
         }
     }
     let non_pageable_model = if model_has_entities
@@ -3769,10 +3806,79 @@ mod tests {
         assert_eq!(amp, 3 + (1 + M) + discounted + (N - 1 - discounted) * (1 + M));
         assert!(total - amp <= MAX_FLAT_AMPLIFICATION_DISCOUNT_ENTITIES);
         assert!(amp > size && amp > MIN_AMPLIFICATION_CHECK_ENTITIES, "amp={amp} size={size}");
+        // Reverse walk order (flat INSERTs first) must not starve the grids: identical charge.
+        let reversed = format!("{cars}{grids}");
+        let (_, _, (r_total, _, _, r_amp)) = read("reversed.dxf", reversed.as_str());
+        assert_eq!((r_total, r_amp), (total, amp), "grid exemption must not depend on walk order");
         let err = load_cad_doc(&p).err().expect("stacked flat exemptions must stay refused");
         assert!(
             err.contains("ExpansionBudgetExceeded") && err.contains("amplification"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn flat_inserts_before_minsert_grids_never_raise_amplification_above_grid_only_charge() {
+        // #1829 review: 301 flat INSERTs of a 100-LINE block walked *before* 4 single-leaf
+        // 195x200 MINSERT grids. The linear discount must not spend the budget the grids need:
+        // every grid stays exempt, and the count is never above charging the INSERTs in full.
+        const M: u64 = 100;
+        const N: u64 = 301;
+        const GRIDS: u64 = 4;
+        let dot = "0\nBLOCK\n8\n0\n2\nDOT\n70\n0\n10\n0\n20\n0\n\
+                   0\nLINE\n8\n0\n10\n0\n20\n0\n11\n1\n21\n0\n0\nENDBLK\n";
+        let mut top = String::new();
+        for i in 0..N {
+            top.push_str(&format!("0\nINSERT\n8\n0\n2\nCAR\n10\n{}\n20\n{}\n", i % 40, i / 40));
+        }
+        for i in 0..GRIDS {
+            top.push_str(&format!(
+                "0\nINSERT\n8\n0\n2\nDOT\n10\n{i}\n20\n-5\n70\n195\n71\n200\n44\n1\n45\n1\n"
+            ));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("inserts_then_grids.dxf");
+        fs::write(&p, heavy_block_dxf(&top, dot)).unwrap();
+        let doc = acadrust::DxfReader::from_file(&p).unwrap().read().unwrap();
+        let (total, _, _, amp) = estimate_expanded_entities_breakdown(&doc);
+        let grid_cost = 1 + 195 * 200;
+        assert_eq!(total, N * (1 + M) + GRIDS * grid_cost);
+        assert!(GRIDS * grid_cost <= MAX_EXEMPT_FLAT_GRID_ENTITIES, "every grid must be exemptable");
+        // Grids exempt (1 each) regardless of order; the INSERTs share what the grids left.
+        let grid_discount = GRIDS * (grid_cost - 1);
+        let discounted = (MAX_FLAT_AMPLIFICATION_DISCOUNT_ENTITIES - grid_discount) / M;
+        assert!(discounted < N - 1, "fixture must exhaust the shared budget");
+        assert_eq!(amp, GRIDS + (1 + M) + discounted + (N - 1 - discounted) * (1 + M));
+        assert!(amp <= GRIDS + N * (1 + M), "never above the grid-only (pre-#1829) charge");
+        assert!(total - amp <= MAX_FLAT_AMPLIFICATION_DISCOUNT_ENTITIES);
+    }
+
+    #[test]
+    fn hidden_first_flat_insert_does_not_swallow_the_block_definition_charge() {
+        // #1829 review: the block definition's one-time charge must land on an insert whose
+        // expansion really covers it. A first CAR INSERT on an OFF layer expands its layer-"0"
+        // LINEs to nothing (cost 1); it must not mark CAR as charged, or the visible INSERTs
+        // after it would all go through at 1 and the count would be M too low.
+        const M: u64 = 100;
+        const N: u64 = 900;
+        let mut top = String::from("0\nINSERT\n8\nOFFL\n2\nCAR\n10\n0\n20\n-10\n");
+        for i in 0..N {
+            top.push_str(&format!("0\nINSERT\n8\n0\n2\nCAR\n10\n{}\n20\n{}\n", i % 30, i / 30));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("off_first.dxf");
+        fs::write(&p, heavy_block_dxf(&top, "")).unwrap();
+        let mut doc = acadrust::DxfReader::from_file(&p).unwrap().read().unwrap();
+        if doc.layers.get("OFFL").is_none() {
+            doc.layers.add(acadrust::tables::Layer::new("OFFL")).unwrap();
+        }
+        doc.layers.get_mut("OFFL").unwrap().flags.off = true;
+        let (total, _, _, amp) = estimate_expanded_entities_breakdown(&doc);
+        assert_eq!(total, 1 + N * (1 + M), "the OFF INSERT keeps only its own record");
+        assert_eq!(
+            amp,
+            1 + (1 + M) + (N - 1),
+            "block definition charged once, on the first INSERT that expands it"
         );
     }
 
