@@ -776,6 +776,57 @@ impl<'a> BuildCtx<'a> {
     }
 }
 
+/// Annotation scale a PaperSpace `VIEWPORT` shows ModelSpace annotative objects at: its own
+/// `AcDbScale` (`ASDK_XREC_ANNOTATION_SCALE_INFO`), else the drawing's `$CANNOSCALE`. Rich IR
+/// and the frame-viewport pipeline resolve the same scale, so `query` / `inspect` keep the
+/// annotative representations `render` draws inside each viewport (#1748).
+fn viewport_anno_scale_name(doc: &CadDocument, vp: &Viewport, default: &str) -> String {
+    let vp_h = vp.common.handle;
+    if vp_h.is_null() {
+        return default.to_string();
+    }
+    doc.viewport_annotation_scale(vp_h)
+        .and_then(|sc_h| doc.objects.get(&sc_h))
+        .and_then(|obj| match obj {
+            ObjectType::Scale(sc) if !sc.name.trim().is_empty() => Some(sc.name.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| default.to_string())
+}
+
+/// A renderable PaperSpace viewport planned before ModelSpace is expanded into it.
+struct PlannedVp<'v> {
+    vp: &'v Viewport,
+    vp_frozen: HashSet<String>,
+    vp_mat: Mat4,
+    vp_scale: f64,
+    vp_space: String,
+    vp_clip_poly: Option<Vec<[f64; 2]>>,
+    vp_box: [f64; 4],
+    planar_2d: bool,
+    /// The viewport's own annotation scale ([`viewport_anno_scale_name`]).
+    anno_scale: String,
+    sig: Option<model_vp_cache::VpExpandSignature>,
+}
+
+/// One conservative ModelSpace bounds index per annotation scale a planar viewport uses:
+/// annotative bounds depend on the active representation, so viewports at different scales
+/// must not share one index (#1748).
+fn bbox_indices_by_scale<'m, 'v: 'm>(
+    doc: &CadDocument,
+    layer_states: &HashMap<String, crate::LayerState>,
+    planned: impl Iterator<Item = &'m PlannedVp<'v>>,
+) -> HashMap<String, model_vp_cache::ModelBBoxIndex> {
+    let mut out = HashMap::new();
+    for pvp in planned.filter(|p| p.planar_2d) {
+        if !out.contains_key(&pvp.anno_scale) {
+            let idx = model_vp_cache::ModelBBoxIndex::build(doc, layer_states, &pvp.anno_scale);
+            out.insert(pvp.anno_scale.clone(), idx);
+        }
+    }
+    out
+}
+
 /// Read-only [`cad_kernel::expander::WalkHooks`] bridge driving `scene_ir` traversal through
 /// the single workspace [`cad_kernel::expander::SceneWalker`].
 struct SceneIrWalkHooks<'a, 'b> {
@@ -1419,17 +1470,6 @@ fn build_scene_with_diagnostics(
     } else {
         // Pre-plan all renderable PaperSpace viewports to enable Layer 1 conservative ModelSpace
         // spatial pruning and Layer 2 same-signature multi-viewport snapshot sharing (B9).
-        struct PlannedVp<'v> {
-            vp: &'v Viewport,
-            vp_frozen: HashSet<String>,
-            vp_mat: Mat4,
-            vp_scale: f64,
-            vp_space: String,
-            vp_clip_poly: Option<Vec<[f64; 2]>>,
-            vp_box: [f64; 4],
-            planar_2d: bool,
-            sig: Option<model_vp_cache::VpExpandSignature>,
-        }
         let mut planned_vps: HashMap<usize, PlannedVp<'_>> = HashMap::new();
         let mut sig_members: HashMap<model_vp_cache::VpExpandSignature, Vec<usize>> =
             HashMap::new();
@@ -1465,10 +1505,11 @@ fn build_scene_with_diagnostics(
             };
             let planar_2d = model_vp_cache::is_planar_2d_viewport(&vp_mat);
             any_planar_vp |= planar_2d;
+            let anno_scale = viewport_anno_scale_name(doc, vp, &root_anno_scale);
             let sig = if planar_2d {
                 model_vp_cache::VpExpandSignature::from_viewport(
                     &vp_frozen,
-                    &root_anno_scale,
+                    &anno_scale,
                     &vp_mat,
                 )
             } else {
@@ -1488,14 +1529,15 @@ fn build_scene_with_diagnostics(
                     vp_clip_poly,
                     vp_box,
                     planar_2d,
+                    anno_scale,
                     sig,
                 },
             );
         }
 
-        let model_bbox_index = (any_planar_vp && !include_hidden_layers).then(|| {
-            model_vp_cache::ModelBBoxIndex::build(doc, &canonical_layer_states, &root_anno_scale)
-        });
+        let model_bbox_indices = (any_planar_vp && !include_hidden_layers)
+            .then(|| bbox_indices_by_scale(doc, &canonical_layer_states, planned_vps.values()))
+            .unwrap_or_default();
         let mut vp_snapshots: HashMap<
             model_vp_cache::VpExpandSignature,
             model_vp_cache::CachedViewportModelSnapshot,
@@ -1557,14 +1599,14 @@ fn build_scene_with_diagnostics(
                                     root_sort_index: &sort_index,
                                     root_style_fonts: &style_fonts,
                                     root_xrefs: &prepared_xrefs,
-                                    root_anno_scale: &root_anno_scale,
+                                    root_anno_scale: &pvp.anno_scale,
                                     xref_by_id: &xref_by_id,
                                     active_prep: &active_prep,
                                     clip_depth: &clip_depth,
                                     in_viewport: true,
                                     window: None,
                                     page_cells: None,
-                                    model_bbox_index: model_bbox_index.as_ref(),
+                                    model_bbox_index: model_bbox_indices.get(&pvp.anno_scale),
                                     cull_boxes: group_cull.as_ref(),
                                 };
                                 let saved_diag = model_vp_cache::WalkDiagnostics::begin(&mut ctx);
@@ -1643,14 +1685,14 @@ fn build_scene_with_diagnostics(
                                 root_sort_index: &sort_index,
                                 root_style_fonts: &style_fonts,
                                 root_xrefs: &prepared_xrefs,
-                                root_anno_scale: &root_anno_scale,
+                                root_anno_scale: &pvp.anno_scale,
                                 xref_by_id: &xref_by_id,
                                 active_prep: &active_prep,
                                 clip_depth: &clip_depth,
                                 in_viewport: true,
                                 window: None,
                                 page_cells: None,
-                                model_bbox_index: model_bbox_index.as_ref(),
+                                model_bbox_index: model_bbox_indices.get(&pvp.anno_scale),
                                 cull_boxes: single_cull.as_ref(),
                             };
                             let mut sink = model_vp_cache::SceneIrWalkSink::new(
