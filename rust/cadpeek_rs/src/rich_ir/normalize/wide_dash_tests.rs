@@ -345,3 +345,181 @@ fn classic_default_widths_follow_the_same_rules_as_vertex_widths() {
         "{contours:?}"
     );
 }
+
+/// A block's accumulated `INSERT` scale scales its linetype dashes like its geometry:
+/// AutoCAD generates dashes in block coordinates and transforms the block as a whole (#1815).
+#[test]
+fn insert_scale_scales_the_dashes_of_block_members() {
+    use acadrust::entities::{Insert, Line};
+    use acadrust::tables::BlockRecord;
+
+    let mut doc = CadDocument::new();
+    let mut lt = LineType::new("TEST_DASH");
+    for length in [10.0, -5.0] {
+        lt.elements.push(LineTypeElement {
+            length,
+            complex: None,
+        });
+    }
+    doc.line_types.add(lt).unwrap();
+    let dashed_line = |x1: f64, y: f64, owner: Option<Handle>| {
+        let mut line = EntityType::Line(Line::from_coords(0., y, 0., x1, y, 0.));
+        line.common_mut().linetype = "TEST_DASH".into();
+        if let Some(owner) = owner {
+            line.common_mut().owner_handle = owner;
+        }
+        line
+    };
+    let insert = |name: &str, y: f64, (sx, sy): (f64, f64), owner: Option<Handle>| {
+        let mut ins = Insert::new(name, Vector3::new(0., y, 0.));
+        ins.set_x_scale(sx);
+        ins.set_y_scale(sy);
+        if let Some(owner) = owner {
+            ins.common.owner_handle = owner;
+        }
+        EntityType::Insert(Box::new(ins))
+    };
+    let mut block = BlockRecord::new("DASHBLK");
+    block.handle = doc.allocate_handle();
+    let dash_block = block.handle;
+    doc.block_records.add(block).unwrap();
+    doc.add_entity(dashed_line(30., 0., Some(dash_block))).unwrap();
+    let mut outer = BlockRecord::new("OUTER");
+    outer.handle = doc.allocate_handle();
+    let outer_block = outer.handle;
+    doc.block_records.add(outer).unwrap();
+    doc.add_entity(insert("DASHBLK", 0., (2., 2.), Some(outer_block))).unwrap();
+
+    // Model-space reference, 10x, unevenly scaled and nested 2x inside 5x.
+    doc.add_entity(dashed_line(300., 0., None)).unwrap();
+    doc.add_entity(insert("DASHBLK", 50., (10., 10.), None)).unwrap();
+    doc.add_entity(insert("DASHBLK", 100., (2., 3.), None)).unwrap();
+    doc.add_entity(insert("OUTER", 150., (5., 5.), None)).unwrap();
+
+    let ir = build_rich_scene_ir(&doc, Path::new("scaled_dash.dxf"), "Model", false, None).unwrap();
+    let mut got = Vec::new();
+    for primitive in &ir.primitives {
+        if let RichPrimitive::StrokePolyline {
+            pts,
+            style,
+            force_solid,
+            explicit_dash_px,
+            ..
+        } = primitive
+        {
+            let entry = ir.styles.get(*style).unwrap();
+            let dash = crate::render::resolve_ir_dash_vec(
+                &ir,
+                entry,
+                *force_solid,
+                *explicit_dash_px,
+                1.,
+                5.,
+            );
+            got.push((pts[0][1].round(), entry.world_lt_scale(), dash));
+        }
+    }
+    got.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // A non-uniform INSERT is a known approximation, not AutoCAD's semantics: AutoCAD stretches
+    // the dashes along each member's own direction (this horizontal line would dash at 2x), while
+    // one style scale can only carry a single factor (the mean of the axes today). Pin only what
+    // any faithful model keeps: the factor lies between the smallest and the largest axis scale.
+    let uneven = got.iter().position(|g| g.0 == 100.).expect("the unevenly scaled block");
+    let (_, uneven_scale, uneven_dash) = got.remove(uneven);
+    assert!((2.0..=3.0).contains(&uneven_scale), "{uneven_scale}");
+    let uneven_dash = uneven_dash.expect("still dashed");
+    assert!((20.0..=30.0).contains(&uneven_dash[0]), "{uneven_dash:?}");
+    assert_eq!(
+        got,
+        vec![
+            (0., 1., Some(vec![10., 5.])),
+            (50., 10., Some(vec![100., 50.])),
+            (150., 10., Some(vec![100., 50.])),
+        ],
+        "{:?}",
+        ir.primitives
+    );
+}
+/// #1815 review: the `INSERT` scale only reaches linetypes that can draw a gap. Solid members
+/// (`CONTINUOUS`, or an `LTYPE` pattern with no gap) of blocks inserted at different scales keep
+/// sharing the one style of an unscaled solid line instead of splitting it per block scale,
+/// while a dashed member still takes one style per scale.
+#[test]
+fn insert_scale_leaves_solid_block_members_on_one_style() {
+    use acadrust::entities::{Insert, Line};
+    use acadrust::tables::BlockRecord;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut doc = CadDocument::new();
+    for (name, lengths) in [("TEST_DASH", &[10.0, -5.0][..]), ("TEST_NOGAP", &[10.0][..])] {
+        let mut lt = LineType::new(name);
+        for &length in lengths {
+            lt.elements.push(LineTypeElement {
+                length,
+                complex: None,
+            });
+        }
+        doc.line_types.add(lt).unwrap();
+    }
+    let line = |y: f64, linetype: &str, owner: Option<Handle>| {
+        let mut line = EntityType::Line(Line::from_coords(0., y, 0., 30., y, 0.));
+        line.common_mut().linetype = linetype.into();
+        if let Some(owner) = owner {
+            line.common_mut().owner_handle = owner;
+        }
+        line
+    };
+    let insert = |name: &str, y: f64, s: f64, owner: Option<Handle>| {
+        let mut ins = Insert::new(name, Vector3::new(0., y, 0.));
+        ins.set_x_scale(s);
+        ins.set_y_scale(s);
+        if let Some(owner) = owner {
+            ins.common.owner_handle = owner;
+        }
+        EntityType::Insert(Box::new(ins))
+    };
+    let mut block = BlockRecord::new("MIXBLK");
+    block.handle = doc.allocate_handle();
+    let mix_block = block.handle;
+    doc.block_records.add(block).unwrap();
+    for (y, lt) in [(0., "CONTINUOUS"), (1., "TEST_NOGAP"), (2., "TEST_DASH")] {
+        doc.add_entity(line(y, lt, Some(mix_block))).unwrap();
+    }
+    let mut outer = BlockRecord::new("OUTER");
+    outer.handle = doc.allocate_handle();
+    let outer_block = outer.handle;
+    doc.block_records.add(outer).unwrap();
+    doc.add_entity(insert("MIXBLK", 0., 2., Some(outer_block))).unwrap();
+
+    // Unscaled model-space solid lines, then the block at 2x, 10x and nested 2x inside 5x.
+    doc.add_entity(line(-50., "CONTINUOUS", None)).unwrap();
+    doc.add_entity(line(-60., "TEST_NOGAP", None)).unwrap();
+    doc.add_entity(insert("MIXBLK", 50., 2., None)).unwrap();
+    doc.add_entity(insert("MIXBLK", 100., 10., None)).unwrap();
+    doc.add_entity(insert("OUTER", 200., 5., None)).unwrap();
+
+    let ir = build_rich_scene_ir(&doc, Path::new("solid_members.dxf"), "Model", false, None).unwrap();
+    let mut styles: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    let mut scales: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    let mut strokes = 0;
+    for primitive in &ir.primitives {
+        if let RichPrimitive::StrokePolyline { style, .. } = primitive {
+            let entry = ir.styles.get(*style).unwrap();
+            styles.entry(entry.linetype_name.clone()).or_default().insert(style.0);
+            scales
+                .entry(entry.linetype_name.clone())
+                .or_default()
+                .insert(entry.world_lt_scale().to_bits());
+            strokes += 1;
+        }
+    }
+    assert_eq!(strokes, 2 + 3 * 3, "{:?}", ir.primitives);
+    for solid in ["continuous", "test_nogap"] {
+        assert_eq!(styles[solid].len(), 1, "{solid}: {styles:?}");
+        assert_eq!(scales[solid], BTreeSet::from([1.0f64.to_bits()]), "{solid}");
+    }
+    // 2x and the nested 5 * 2 = 10x share a scale with the 10x block: two styles.
+    let dash: BTreeSet<u64> = [2.0f64, 10.0].iter().map(|s| s.to_bits()).collect();
+    assert_eq!(scales["test_dash"], dash, "{scales:?}");
+    assert_eq!(styles["test_dash"].len(), 2, "{styles:?}");
+}
