@@ -3430,6 +3430,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 let layers = parse_csv_list(&layer);
                 let native_opts = AuditNativeOpts {
                     dwg_path: Some(Path::new(&file)),
+                    layout: None,
                     standards_path: standards.as_deref(),
                     layer_state_path: layer_state.as_deref(),
                     accore_plugin_path: accore_plugin.as_deref(),
@@ -3525,7 +3526,10 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                                 &file,
                                 &prepared.signals,
                                 &prepared.metrics,
-                                &native_opts,
+                                &AuditNativeOpts {
+                                    layout: Some(&eff_audit_layout),
+                                    ..native_opts
+                                },
                                 &env_opts,
                                 json,
                             )?;

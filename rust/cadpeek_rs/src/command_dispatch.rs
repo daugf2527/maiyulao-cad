@@ -1936,6 +1936,7 @@ pub fn pyo3_audit_json_with_spec(
             &prepared.metrics,
             &AuditNativeOpts {
                 dwg_path: Some(file_path),
+                layout: Some(&ctx.audit.active_layout),
                 ..AuditNativeOpts::default()
             },
             &EnvelopeFinalizeOpts {
