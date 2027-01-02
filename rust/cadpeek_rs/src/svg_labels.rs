@@ -2057,11 +2057,13 @@ impl<'a> SvgEmitter<'a> {
         } else {
             String::new()
         };
-        let mut image_clip_id: Option<String> = None;
+        let parent_attr = self.clip_attr(clip_id, None);
+        let mut image_clip_attr = String::new();
         if !image_clip_d.is_empty() {
             self.clip_seq += 1;
             let cid = format!("ic_{}", self.clip_seq);
-            let parent_attr = self.clip_attr(clip_id, None);
+            // Never nest `clip-path` on `<clipPath>` itself (Inkscape 1.4.3 ignores it); apply
+            // parent XCLIP/VPCLIP and IMAGECLIP as nested wrapper `<g>` elements instead.
             if spec.clip_inverted {
                 let outer = format!(
                     "M0 0 H{} V{} H0 Z ",
@@ -2070,28 +2072,29 @@ impl<'a> SvgEmitter<'a> {
                 );
                 let _ = writeln!(
                     self.defs_buf,
-                    "  <clipPath id=\"{cid}\"{parent_attr} clip-rule=\"evenodd\"><path clip-rule=\"evenodd\" fill-rule=\"evenodd\" d=\"{outer}{image_clip_d}\"/></clipPath>"
+                    "  <clipPath id=\"{cid}\" clip-rule=\"evenodd\"><path clip-rule=\"evenodd\" fill-rule=\"evenodd\" d=\"{outer}{image_clip_d}\"/></clipPath>"
                 );
             } else {
                 let _ = writeln!(
                     self.defs_buf,
-                    "  <clipPath id=\"{cid}\"{parent_attr}><path d=\"{image_clip_d}\"/></clipPath>"
+                    "  <clipPath id=\"{cid}\"><path d=\"{image_clip_d}\"/></clipPath>"
                 );
             }
-            image_clip_id = Some(cid);
+            image_clip_attr = format!(" clip-path=\"url(#{cid})\"");
         }
-        let clip_attr = self.clip_attr(clip_id, image_clip_id.as_deref());
-        // Apply `clip-path` on a wrapper `<g>` so `userSpaceOnUse` clip paths (in canvas pixels)
-        // are not shifted by the `<image>` element's own `transform="matrix(...)"` (SVG 2 §15.3).
-        let inner = format!(
+        // Apply `clip-path` on wrapper `<g>` elements so `userSpaceOnUse` clip paths (in canvas
+        // pixels) are not transformed by `<image>`'s `transform="matrix(...)"` (SVG 2 §15.3).
+        let mut body = format!(
             "<image width=\"{}\" height=\"{}\" transform=\"matrix({a:.6} {ky:.6} {kx:.6} {d:.6} {tl_px:.2} {tl_py:.2})\" href=\"data:{mime};base64,{encoded}\"{op_attr}/>",
             decoded.width, decoded.height
         );
-        let elem = if clip_attr.is_empty() {
-            format!("  {inner}\n")
-        } else {
-            format!("  <g{clip_attr}>{inner}</g>\n")
-        };
+        if !image_clip_attr.is_empty() {
+            body = format!("<g{image_clip_attr}>{body}</g>");
+        }
+        if !parent_attr.is_empty() {
+            body = format!("<g{parent_attr}>{body}</g>");
+        }
+        let elem = format!("  {body}\n");
         self.layer_buf_mut(layer).push_str(&elem);
         self.elements_written += 1;
     }

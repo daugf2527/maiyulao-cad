@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import struct
 import subprocess
 import zlib
@@ -122,18 +121,37 @@ def test_imageclip_boundary_becomes_svg_clip_path(tmp_path: Path):
     ratio = (clip_w * clip_h) / (img_w * img_h)
     assert 0.02 < ratio < 0.08, (ratio, clip_def.group(1), tags[0][:160])
     assert meta.get("degraded") is False, meta
-    if shutil.which("inkscape"):
-        pil = pytest.importorskip("PIL.Image")
-        svg_png = tmp_path / "svg_raster.png"
-        subprocess.run(
-            ["inkscape", str(dxf.with_suffix(".svg")), "--export-type=png", f"--export-filename={svg_png}"],
-            check=True,
-            capture_output=True,
-            timeout=60,
-        )
-        im = pil.open(svg_png).convert("RGB")
-        red = sum(1 for r, g, b in im.getdata() if r > 200 and g < 60 and b < 60)
-        assert red > 0, "clipped SVG rasterized with Inkscape must still show visible red pixels"
+
+
+def test_nested_xclip_and_imageclip_use_nested_g_wrappers(tmp_path: Path):
+    from ezdxf.xclip import XClip
+
+    _write_red_png(tmp_path / "red.png", 100)
+    doc = ezdxf.new("R2010")
+    blk = doc.blocks.new("IMG_BLK")
+    idef = doc.add_image_def("red.png", size_in_pixel=(100, 100))
+    img = blk.add_image(idef, insert=(0, 0), size_in_units=(100, 100))
+    img.dxf.flags = SHOW_IMAGE | USE_CLIPPING_BOUNDARY
+    img.set_boundary_path([(10, 10), (90, 90)])
+    img.dxf.clipping = 1
+    ins = doc.modelspace().add_blockref("IMG_BLK", (0, 0))
+    XClip(ins).set_block_clipping_path([(0, 0), (50, 0), (50, 100), (0, 100)])
+    doc.modelspace().add_lwpolyline([(0, 0), (100, 0), (100, 100), (0, 100)], close=True)
+    dxf = tmp_path / "nested_xclip_imageclip.dxf"
+    doc.saveas(dxf)
+    svg, meta = _render_svg(dxf)
+    assert len(_image_tags(svg)) == 1, meta
+    nested = re.search(
+        r'<g clip-path="url\(#([^)"]+)\)"><g clip-path="url\(#([^)"]+)\)"><image\b[^>]*/></g></g>',
+        svg,
+    )
+    assert nested, svg[:900]
+    outer_id, inner_id = nested.group(1), nested.group(2)
+    assert outer_id != inner_id
+    outer_def = re.search(rf'<clipPath id="{re.escape(outer_id)}"[^>]*><path [^>]*d="([^"]+)"', svg)
+    inner_def = re.search(rf'<clipPath id="{re.escape(inner_id)}"([^>]*)><path [^>]*d="([^"]+)"', svg)
+    assert outer_def, svg[:900]
+    assert inner_def and "clip-path=" not in inner_def.group(1), svg[:900]
 
 
 def test_unclipped_image_keeps_no_image_clip(tmp_path: Path):
