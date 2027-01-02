@@ -7,8 +7,10 @@ hidden image must not count as a raster underlay (so the default import does not
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import ezdxf
@@ -100,3 +102,53 @@ def test_partly_visible_image_counts_only_its_visible_area(tmp_path):
     assert report["raster_images"] == 1
     assert report["raster_coverage_ratio"] == pytest.approx((40 * 40 - 20 * 20) / (300 * 300), abs=1e-6)
     assert report["has_raster_underlay"] is False
+
+
+def _wavy(n: int, r: float, amp: float, waves: int) -> list[tuple[float, float]]:
+    pts = []
+    for i in range(n):
+        a = 2 * math.pi * i / n
+        rr = r + amp * math.sin(waves * a)
+        # Round as written to the content stream so the expected area uses the same vertices.
+        pts.append((float(f"{300 + rr * math.cos(a):.4f}"), float(f"{300 + rr * math.sin(a):.4f}")))
+    return pts
+
+
+def _shoelace(pts: list[tuple[float, float]]) -> float:
+    return abs(sum(x0 * y1 - x1 * y0 for (x0, y0), (x1, y1) in zip(pts, pts[1:] + pts[:1]))) / 2
+
+
+def _ring_ops(pts: list[tuple[float, float]]) -> str:
+    head, *rest = pts
+    return " ".join([f"{head[0]:.4f} {head[1]:.4f} m", *(f"{x:.4f} {y:.4f} l" for x, y in rest), "h"])
+
+
+def test_many_image_tiles_under_a_detailed_even_odd_clip_stay_fast_and_exact(tmp_path):
+    # golden:giant_latency (#1720 review): a 50 x 50 tile raster under one ~28k-vertex W* frame.
+    # Each crossing tile used to run a full boolean sweep over the whole clip region.
+    outer, inner = _wavy(20_000, 280.0, 8.0, 40), _wavy(8_000, 262.0, 0.0, 1)
+    tiles, side = 50, 600 / 50
+    body = [f"1 w 5 5 m 595 5 l S q {_ring_ops(outer)} {_ring_ops(inner)} W* n"]
+    body += [f"q {side:.4f} 0 0 {side:.4f} {i * side:.4f} {j * side:.4f} cm /Im0 Do Q" for i in range(tiles) for j in range(tiles)]
+    pdf = _pdf([
+        CATALOG,
+        PAGES,
+        _stream("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+                bytes([255, 0, 0] * 4)),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 600] /Resources << /XObject << /Im0 3 0 R >> >> /Contents 5 0 R >>",
+        _stream("", (" ".join(body) + " Q\n").encode()),
+    ])
+    (tmp_path / "tiles.pdf").write_bytes(pdf)
+    start = time.perf_counter()
+    done = _run(tmp_path, "import-pdf", "tiles.pdf", "-o", "tiles.dxf", "--json")
+    elapsed = time.perf_counter() - start
+    assert done.returncode == 0, done.stderr
+    report = json.loads(done.stdout)
+    assert report["approximate_clips"] == 0
+    # Tiles inside the frame's hole or outside the frame are hidden; only the band is covered.
+    assert 0 < report["raster_images"] < tiles * tiles
+    want = (_shoelace(outer) - _shoelace(inner)) / (600 * 600)
+    assert report["raster_coverage_ratio"] == pytest.approx(want, rel=1e-6)
+    assert report["has_raster_underlay"] is False
+    # Generous for slow runners: the linear per-tile path finishes in well under a second.
+    assert elapsed < 8.0, f"import-pdf took {elapsed:.2f}s"
