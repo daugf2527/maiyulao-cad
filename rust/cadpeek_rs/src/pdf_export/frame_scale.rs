@@ -93,6 +93,21 @@ pub(super) fn resolve(
     }
 }
 
+/// The paper area a page shows, in the (rotated) paper frame its viewports are clipped in: a
+/// --plot draws the layout's plot window onto the media, so this, not the drawing bbox, bounds
+/// which views the page carries (#1719).
+///
+/// This is the exact inverse of `PdfViewport::world_to_pt_f64` after its rotation: x runs
+/// `pad + (rx - xmin) * scale`, y is flipped, `height_pt - pad - (ry - ymin) * scale`, so each
+/// axis is inverted on its own and the two page edges are ordered afterwards, whatever the pad.
+pub(super) fn page_paper_bounds(page: PdfViewport) -> [f64; 4] {
+    let (w, h) = (f64::from(page.width_pt), f64::from(page.height_pt));
+    let x = |pt: f64| page.xmin + (pt - page.pad) / page.scale;
+    let y = |pt: f64| page.ymin + (h - page.pad - pt) / page.scale;
+    let (x0, x1, y0, y1) = (x(0.), x(w), y(0.), y(h));
+    [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
+}
+
 /// Preserve independent ISO /Measure dictionaries without assigning a
 /// page-wide scale. A title-block label cannot supply units for several views.
 fn mixed_measures(model_mm: Option<f64>, page: PdfViewport, views: Vec<([f64; 4], f64)>) -> FrameScale {
@@ -123,10 +138,12 @@ fn mixed_measures(model_mm: Option<f64>, page: PdfViewport, views: Vec<([f64; 4]
 /// Neither a viewport ratio nor a metric drawing convention establishes millimetres.
 ///
 /// Sheet-bound alternatives (`SCALE 1:100 @ A1 / 1:200 @ A3`) pick their ratio by the original
-/// unrotated sheet frame in paper millimetres: the PDF page is fitted (A3 whatever the sheet)
-/// and the layout's paper is the plot media, which an A1 sheet plotted half-size onto A3 does not
-/// share with its paper space. User `--bbox` crops pass `sheet_frame: None`, and rotated frames
-/// omit `sheet_mm`, so neither can accidentally masquerade as an ISO sheet.
+/// unrotated sheet frame in paper millimetres, never by the PDF page or the plot media: a fitted
+/// page is A3 whatever the sheet, and a --plot page is the plot media at the layout's plot scale
+/// (an A1 sheet plotted half-size onto A3), so the frame is the fitted sheet's bbox, or for a
+/// layout plot the paper the page shows (`page_paper_bounds`, 840 x 594 paper mm in that case).
+/// User `--bbox` crops and window, limits or extents plots pass `sheet_frame: None`, and rotated
+/// frames omit `sheet_mm`, so none of them can accidentally masquerade as an ISO sheet.
 fn unitless_witness(ctx: &UnitlessWitnessCtx<'_>) -> Option<f64> {
     if ctx.doc.header.insertion_units != 0 {
         return None;

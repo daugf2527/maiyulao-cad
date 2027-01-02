@@ -1854,9 +1854,11 @@ fn page_options(
     }
 }
 
+/// The page's target bbox and viewport, and whether a --plot page shows the layout's whole
+/// sheet (always false without --plot).
 fn resolve_pdf_page_target(
     ctx: &PdfPageRenderCtx<'_, '_>,
-) -> Result<((f64, f64, f64, f64), PdfViewport), crate::CadError> {
+) -> Result<((f64, f64, f64, f64), PdfViewport, bool), crate::CadError> {
     let target_bbox = if let Some((x0, y0, x1, y1)) = ctx.bbox_opt {
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
             return Err(crate::CadError::InvalidBBox(
@@ -1871,13 +1873,15 @@ fn resolve_pdf_page_target(
             "Empty drawing: no drawable bounding box".to_string(),
         ));
     };
-    let vp = if let Some(p) = ctx.plot {
-        p.viewport(ctx.doc, ctx.prepared)
-            .map_err(|e| crate::CadError::from_message(&e))?
+    let (vp, plot_whole_sheet) = if let Some(p) = ctx.plot {
+        let page = p
+            .viewport(ctx.doc, ctx.prepared)
+            .map_err(|e| crate::CadError::from_message(&e))?;
+        (page.vp, page.whole_sheet)
     } else {
-        PdfViewport::from_bbox(target_bbox, ctx.prepared.ucs_deg)
+        (PdfViewport::from_bbox(target_bbox, ctx.prepared.ucs_deg), false)
     };
-    Ok((target_bbox, vp))
+    Ok((target_bbox, vp, plot_whole_sheet))
 }
 
 fn draw_pdf_revcloud_boxes(
@@ -1913,7 +1917,8 @@ fn render_prepared_into_pdf_doc(
     ctx: PdfPageRenderCtx<'_, '_>,
     layers: &mut Layers,
 ) -> Result<PdfPageInfo, String> {
-    let (target_bbox, vp) = resolve_pdf_page_target(&ctx).map_err(|e| e.message().to_string())?;
+    let (target_bbox, vp, plot_whole_sheet) =
+        resolve_pdf_page_target(&ctx).map_err(|e| e.message().to_string())?;
     let PdfPageRenderCtx {
         doc,
         parent_path,
@@ -2029,17 +2034,30 @@ fn render_prepared_into_pdf_doc(
     surface.finish();
     geo_links::attach_page_links(&mut page, pending_links);
     page.finish();
-    // Only a plot keeps the sheet's paper size. Every other sheet page, a --bbox crop as much as
-    // the whole layout or each page of --layout all, is fitted to the PDF page, so the printed
-    // 1:N no longer holds and the viewports must calibrate the page or mark it uncalibrated (#1308).
-    // Model pages carry no viewports (`PreparedLayout::ps_viewports` is paper-only), so they keep
-    // their own unit scale.
-    let frame_scale = if plot.is_none() && !prepared.ps_viewports.is_empty() {
-        let bounds = scale_bbox_opt.unwrap_or(target_bbox).into();
-        let sheet_frame = scale_bbox_opt.or_else(|| ctx.bbox_opt.is_none().then_some(target_bbox)).map(Into::into);
-        frame_scale::resolve(doc, model_units, prepared, vp, frame_scale::FrameRegion { bounds, sheet_frame }, &ir)
-    } else {
+    // A sheet page, fitted (a --bbox crop, the whole layout, each page of --layout all) or a
+    // --plot, is calibrated by its viewports or marked uncalibrated (#1308). A printed 1:N does
+    // not survive either: a fit rescales the sheet, and a plot applies the layout's own plot
+    // scale (a half-size 1:2) and may show several view scales or no title text at all (#1719).
+    // `vp.scale` already carries that plot scale, so both share one invariant. Model pages carry
+    // no viewports (`PreparedLayout::ps_viewports` is paper-only), so they keep their own scale.
+    let frame_scale = if prepared.ps_viewports.is_empty() {
         frame_scale::FrameScale::NoViewport
+    } else {
+        let region = if plot.is_some() {
+            // The plotted paper is what the page shows, so it bounds the views (a plot is never
+            // --bbox cropped: `validate_pdf_export_mem_opts` rejects the pair). It is the sheet
+            // frame only for a layout plot; a window, limits or extents plot is a region of the
+            // sheet and passes `None`, like a crop, so it cannot pick a sheet-bound scale.
+            debug_assert!(ctx.bbox_opt.is_none(), "--plot cannot be combined with --bbox");
+            let paper = frame_scale::page_paper_bounds(vp);
+            frame_scale::FrameRegion { bounds: paper, sheet_frame: plot_whole_sheet.then_some(paper) }
+        } else {
+            frame_scale::FrameRegion {
+                bounds: scale_bbox_opt.unwrap_or(target_bbox).into(),
+                sheet_frame: scale_bbox_opt.or_else(|| ctx.bbox_opt.is_none().then_some(target_bbox)).map(Into::into),
+            }
+        };
+        frame_scale::resolve(doc, model_units, prepared, vp, region, &ir)
     };
     let (vp_mm_per_pt, model_mm_per_paper_mm) =
         page_measure(&frame_scale, model_units, &prepared.raw_layout, vp);

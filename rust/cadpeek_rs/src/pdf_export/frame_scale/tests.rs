@@ -1,7 +1,7 @@
 use crate::pdf_curves::PdfCurveMode;
 use crate::pdf_ingest::{load_single_pdf_page_for_export, PdfScaleMode};
 use acadrust::entities::{Circle, Line, LwPolyline, Text, Viewport};
-use acadrust::objects::ObjectType;
+use acadrust::objects::{Layout, ObjectType};
 use acadrust::{CadDocument, DxfWriter, EntityType, Vector2, Vector3};
 
 fn sheets() -> CadDocument {
@@ -766,3 +766,315 @@ fn model_page_ignores_a_viewport_stored_in_model() {
     }
 }
 
+/// #1719: a paper layout set up for a physical --plot on 420 x 297 mm media at
+/// `numerator:denominator` paper units per millimetre (1:2 is a half-size plot).
+fn plot_sheet(plot_scale: (f64, f64), views: &[((f64, f64), (f64, f64), f64)], label: Option<&str>) -> CadDocument {
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 4;
+    for (x0, x1) in [(18000., 22000.), (42000., 43000.)] {
+        doc.add_entity(EntityType::Line(Line::from_coords(x0, 20000., 0., x1, 20000., 0.)))
+            .unwrap();
+    }
+    for (i, &(center, view_center, view_height)) in views.iter().enumerate() {
+        let mut vp = Viewport::with_size(Vector3::new(center.0, center.1, 0.), 180., 200.);
+        vp.id = if i == 0 { 2 } else { 3 };
+        vp.view_center = Vector3::new(view_center.0, view_center.1, 0.);
+        vp.view_height = view_height;
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+            .unwrap();
+    }
+    if let Some(label) = label {
+        let text = Text::with_value(label.to_string(), Vector3::new(20., 20., 0.)).with_height(5.);
+        doc.add_entity_to_layout(EntityType::Text(Box::new(text)), "Layout1")
+            .unwrap();
+    }
+    set_plot(&mut doc, plot_scale, |_| ());
+    doc
+}
+
+/// Set `Layout1` up for a physical --plot on 420 x 297 mm media at `plot_scale`, exact layout
+/// extents from the paper origin (no margins, offset or centring) unless `tweak` changes them.
+fn set_plot(doc: &mut CadDocument, plot_scale: (f64, f64), tweak: impl FnOnce(&mut Layout)) {
+    let key = doc
+        .objects
+        .iter()
+        .find_map(|(k, o)| match o {
+            ObjectType::Layout(l) if l.name.eq_ignore_ascii_case("Layout1") => Some(*k),
+            _ => None,
+        })
+        .expect("Layout1");
+    let Some(ObjectType::Layout(layout)) = doc.objects.get_mut(&key) else {
+        unreachable!("Layout1 is a layout");
+    };
+    layout.paper_width = 420.;
+    layout.paper_height = 297.;
+    layout.plot_paper_units = 1;
+    layout.plot_type = 5;
+    layout.plot_rotation = 0;
+    layout.plot_margin_left = 0.;
+    layout.plot_margin_right = 0.;
+    layout.plot_margin_top = 0.;
+    layout.plot_margin_bottom = 0.;
+    layout.plot_origin_x = 0.;
+    layout.plot_origin_y = 0.;
+    layout.plot_flags.plot_centered = false;
+    layout.plot_flags.plot_plot_styles = false;
+    layout.plot_style_sheet = String::new();
+    layout.plot_scale_numerator = plot_scale.0;
+    layout.plot_scale_denominator = plot_scale.1;
+    tweak(layout);
+}
+
+/// Export `Layout1` as a fitted page or as a physical --plot.
+fn export_page(
+    tmp: &tempfile::TempDir,
+    name: &str,
+    doc: &CadDocument,
+    physical: bool,
+) -> (std::path::PathBuf, super::super::PdfPageInfo) {
+    let src = tmp.path().join(format!("{name}.dxf"));
+    DxfWriter::new(doc).write_to_file(&src).unwrap();
+    let pdf = tmp.path().join(format!("{name}-{}.pdf", if physical { "plot" } else { "fit" }));
+    let outcome = super::super::export_pdf(&super::super::PdfExportOpts {
+        path: src.to_str().unwrap(),
+        out_path: pdf.to_str().unwrap(),
+        layout: "Layout1",
+        auto_rotate: false,
+        theme: "color",
+        bbox_opt: None,
+        font_path: None,
+        ctb_path: None,
+        coord_grid: false,
+        layers: None,
+        physical,
+        stb_layers: None,
+        shx_dir: None,
+        lines_merge: false,
+    })
+    .unwrap();
+    assert_eq!(outcome.pages.len(), 1, "{name}");
+    assert_eq!(outcome.pages[0].physical_plot, physical, "{name}");
+    (pdf, outcome.pages[0].clone())
+}
+
+/// Export `Layout1` as a fitted page and as a physical --plot.
+fn export_fit_and_plot(
+    tmp: &tempfile::TempDir,
+    name: &str,
+    doc: &CadDocument,
+) -> [(std::path::PathBuf, super::super::PdfPageInfo); 2] {
+    [false, true].map(|physical| export_page(tmp, name, doc, physical))
+}
+
+/// Round-trip page 1 through import-pdf: line lengths, scale ratio, scale source, $INSUNITS.
+fn import_page(pdf: &std::path::Path) -> (Vec<f64>, Option<f64>, &'static str, i16) {
+    let back = load_single_pdf_page_for_export(pdf, 1, PdfScaleMode::Auto, PdfCurveMode::Native).unwrap();
+    let lines = back
+        .doc
+        .entities()
+        .filter_map(|e| match e {
+            EntityType::Line(l) => Some((l.end.x - l.start.x).hypot(l.end.y - l.start.y)),
+            _ => None,
+        })
+        .collect();
+    (lines, back.scale_ratio, back.scale_source, back.doc.header.insertion_units)
+}
+
+#[test]
+fn plot_pages_are_calibrated_by_their_views_like_fitted_pages() {
+    let tmp = tempfile::tempdir().unwrap();
+    // A half-size plot of a 1:50 sheet: the page is 1:100, so the printed 1:50 would halve
+    // the 4 m line. An exact-size 1:50 sheet without a printed scale has no witness at all.
+    let half = plot_sheet((1., 2.), &[((420., 300.), (20000., 20000.), 10000.)], Some("SCALE 1:50"));
+    let bare = plot_sheet((1., 1.), &[((200., 150.), (20000., 20000.), 10000.)], None);
+    for (name, doc) in [("half-size", half), ("no-label", bare)] {
+        for (pdf, info) in export_fit_and_plot(&tmp, name, &doc) {
+            let mode = if info.physical_plot { "plot" } else { "fit" };
+            assert!(!info.ambiguous_frame_scale, "{name} {mode}");
+            assert!(info.model_mm_per_paper_mm.is_some(), "{name} {mode}");
+            assert!(page_dict_has(&pdf, 1, b"VP"), "{name} {mode}");
+            let (lines, _, source, units) = import_page(&pdf);
+            assert_eq!(source, "pdf_vp_measure", "{name} {mode}");
+            assert_eq!(units, 4, "{name} {mode}");
+            assert!(lines.iter().any(|l| (l - 4000.).abs() < 1.), "{name} {mode}: {lines:?}");
+        }
+    }
+}
+
+#[test]
+fn mixed_scale_plot_page_drops_the_printed_scale_like_a_fitted_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    // An exact-size plot with a 1:50 plan and a 1:20 detail under a title block reading 1:50:
+    // applying it to the whole page would enlarge the detail 2.5 times.
+    let doc = plot_sheet(
+        (1., 1.),
+        &[((110., 150.), (20000., 20000.), 10000.), ((310., 150.), (42500., 20000.), 4000.)],
+        Some("SCALE 1:50"),
+    );
+    for (pdf, info) in export_fit_and_plot(&tmp, "mixed", &doc) {
+        let mode = if info.physical_plot { "plot" } else { "fit" };
+        assert!(info.ambiguous_frame_scale, "{mode}");
+        assert_eq!(info.detail_measures.len(), 2, "{mode}");
+        assert_eq!(info.model_mm_per_paper_mm, None, "{mode}");
+        assert!(page_dict_has(&pdf, 1, b"MaiyulaoUncalibratedFrame"), "{mode}");
+        let (_, ratio, source, units) = import_page(&pdf);
+        assert_eq!(ratio, None, "{mode}");
+        assert_eq!(source, "frame_viewport_uncalibrated", "{mode}");
+        assert_eq!(units, 0, "{mode}");
+    }
+}
+
+#[test]
+fn page_paper_bounds_inverts_world_to_pt_on_both_axes() {
+    // A fitted page's pad is non-zero: each corner of the bounds must land on the page corner
+    // `world_to_pt_f64` puts it at, with y flipped (PDF y grows upwards from the bottom edge).
+    let page = super::super::PdfViewport {
+        lineweights: false,
+        to_scale: false,
+        xmin: 100.,
+        ymin: -50.,
+        scale: 2.5,
+        pad: 22.,
+        width_pt: 600.,
+        height_pt: 400.,
+        do_rot: false,
+        cos_a: 1.,
+        sin_a: 0.,
+    };
+    let [l, b, r, t] = super::page_paper_bounds(page);
+    assert!(l < r && b < t, "{:?}", [l, b, r, t]);
+    for ((wx, wy), (px, py)) in [
+        ((l, b), (0., 400.)),
+        ((r, b), (600., 400.)),
+        ((l, t), (0., 0.)),
+        ((r, t), (600., 0.)),
+    ] {
+        let (qx, qy) = page.world_to_pt_f64(wx, wy);
+        assert!((qx - px).abs() < 1e-9 && (qy - py).abs() < 1e-9, "({wx}, {wy}) -> ({qx}, {qy})");
+    }
+}
+
+#[test]
+fn unitless_plot_page_reads_a_sheet_bound_label_on_the_plotted_sheet() {
+    let tmp = tempfile::tempdir().unwrap();
+    // An unitless A1 sheet plotted half-size onto A3 media: the page shows 840 x 594 paper mm,
+    // so `SCALE 1:100 @ A1 / 1:200 @ A3` binds 1:100, which the 1:100 view agrees with.
+    let mut a1 = sheet_bound_label(40000.);
+    set_plot(&mut a1, (1., 2.), |_| ());
+    let (pdf, info) = export_page(&tmp, "unitless-a1", &a1, true);
+    assert!(!info.ambiguous_frame_scale);
+    assert!(info.model_mm_per_paper_mm.is_some());
+    assert!(page_dict_has(&pdf, 1, b"VP"));
+    let (lines, _, source, units) = import_page(&pdf);
+    assert_eq!(source, "pdf_vp_measure");
+    assert_eq!(units, 4);
+    assert!(lines.iter().any(|l| (l - 20000.).abs() < 1.), "{lines:?}");
+
+    // A 1:200 view matches only the A3 alternative. A3 is the plot media, not the plotted
+    // sheet, so the label is no witness and the page stays uncalibrated.
+    let mut a3 = sheet_bound_label(80000.);
+    set_plot(&mut a3, (1., 2.), |_| ());
+    let (pdf, info) = export_page(&tmp, "unitless-a3", &a3, true);
+    assert!(info.ambiguous_frame_scale);
+    assert_eq!(info.model_mm_per_paper_mm, None);
+    assert!(page_dict_has(&pdf, 1, b"MaiyulaoUncalibratedFrame"));
+    let (_, ratio, source, units) = import_page(&pdf);
+    assert_eq!(ratio, None);
+    assert_eq!(source, "frame_viewport_uncalibrated");
+    assert_eq!(units, 0);
+}
+
+#[test]
+fn rotated_plot_pages_clip_views_in_the_rotated_paper_frame() {
+    let tmp = tempfile::tempdir().unwrap();
+    // A 1:50 view on the paper and a 1:20 view past its right edge: only the rotated paper
+    // frame keeps the first and drops the second, so the page is calibrated, not mixed or bare.
+    // Rotation 2 (cos = -1) keeps the paper's shape but flips both axes through the same
+    // min/max ordering, so it must drop the off-paper view just the same.
+    for rotation in [1, 2, 3] {
+        let mut doc = plot_sheet(
+            (1., 1.),
+            &[((200., 150.), (20000., 20000.), 10000.), ((700., 150.), (42500., 20000.), 4000.)],
+            None,
+        );
+        set_plot(&mut doc, (1., 1.), |l| l.plot_rotation = rotation);
+        let (pdf, info) = export_page(&tmp, &format!("rot{rotation}"), &doc, true);
+        let w_mm = info.width_pt as f64 * 25.4 / 72.;
+        let want_w_mm = if rotation == 2 { 420. } else { 297. };
+        assert!((w_mm - want_w_mm).abs() < 0.5, "rotation {rotation}: {w_mm} mm wide");
+        assert!(!info.ambiguous_frame_scale, "rotation {rotation}");
+        assert!(info.detail_measures.is_empty(), "rotation {rotation}");
+        assert!(info.model_mm_per_paper_mm.is_some(), "rotation {rotation}");
+        assert!(page_dict_has(&pdf, 1, b"VP"), "rotation {rotation}");
+        let (lines, _, source, units) = import_page(&pdf);
+        assert_eq!(source, "pdf_vp_measure", "rotation {rotation}");
+        assert_eq!(units, 4, "rotation {rotation}");
+        assert!(lines.iter().any(|l| (l - 4000.).abs() < 1.), "rotation {rotation}: {lines:?}");
+    }
+}
+
+#[test]
+fn window_plot_page_is_calibrated_by_the_views_on_its_paper_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    // The mixed 1:50 + 1:20 sheet plotted through a window inside the 1:20 detail: the paper
+    // starts at the window, so the 1:50 plan falls off it and the detail calibrates the page.
+    let mut doc = plot_sheet(
+        (1., 1.),
+        &[((110., 150.), (20000., 20000.), 10000.), ((310., 150.), (42500., 20000.), 4000.)],
+        Some("SCALE 1:50"),
+    );
+    set_plot(&mut doc, (1., 1.), |l| {
+        l.plot_type = 4;
+        l.plot_window_min_x = 230.;
+        l.plot_window_min_y = 60.;
+        l.plot_window_max_x = 390.;
+        l.plot_window_max_y = 240.;
+    });
+    let [(_, fit), (pdf, plot)] = export_fit_and_plot(&tmp, "window", &doc);
+    assert!(fit.ambiguous_frame_scale, "the fitted sheet still shows both views");
+    assert!(!plot.ambiguous_frame_scale);
+    assert!(plot.detail_measures.is_empty());
+    assert!(plot.model_mm_per_paper_mm.is_some());
+    assert!(page_dict_has(&pdf, 1, b"VP"));
+    let (lines, _, source, units) = import_page(&pdf);
+    assert_eq!(source, "pdf_vp_measure");
+    assert_eq!(units, 4);
+    assert!(lines.iter().any(|l| (l - 1000.).abs() < 1.), "{lines:?}");
+}
+
+#[test]
+fn unitless_region_plots_do_not_pass_their_paper_off_as_the_sheet() {
+    let tmp = tempfile::tempdir().unwrap();
+    // The unitless A1 sheet whose layout plot is calibrated above, plotted half-size through a
+    // window, then through limits, covering exactly the 841 x 594 frame. The page then shows the
+    // same 840 x 594 paper mm as the layout plot, but a region is no sheet frame: the
+    // `@ A1` alternative has no witness and the page stays uncalibrated.
+    let region_plots: [(&str, fn(&mut Layout)); 2] = [
+        ("window", |l| {
+            l.plot_type = 4;
+            l.plot_window_min_x = 0.;
+            l.plot_window_min_y = 0.;
+            l.plot_window_max_x = 841.;
+            l.plot_window_max_y = 594.;
+        }),
+        ("limits", |l| {
+            l.plot_type = 2;
+            l.min_limits.0 = 0.;
+            l.min_limits.1 = 0.;
+            l.max_limits.0 = 841.;
+            l.max_limits.1 = 594.;
+        }),
+    ];
+    for (name, region) in region_plots {
+        let mut doc = sheet_bound_label(40000.);
+        set_plot(&mut doc, (1., 2.), region);
+        let (pdf, info) = export_page(&tmp, &format!("unitless-{name}"), &doc, true);
+        assert!(info.ambiguous_frame_scale, "{name}");
+        assert_eq!(info.model_mm_per_paper_mm, None, "{name}");
+        assert!(page_dict_has(&pdf, 1, b"MaiyulaoUncalibratedFrame"), "{name}");
+        let (_, ratio, source, units) = import_page(&pdf);
+        assert_eq!(ratio, None, "{name}");
+        assert_eq!(source, "frame_viewport_uncalibrated", "{name}");
+        assert_eq!(units, 0, "{name}");
+    }
+}
