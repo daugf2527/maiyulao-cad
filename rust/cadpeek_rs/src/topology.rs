@@ -2054,27 +2054,6 @@ impl Similarity2D {
         (self.a * x - self.b * y, self.b * x + self.a * y)
     }
 
-    #[inline]
-    fn apply_bbox(&self, bb: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
-        let corners = [
-            self.apply_pt(bb.0, bb.1),
-            self.apply_pt(bb.2, bb.1),
-            self.apply_pt(bb.2, bb.3),
-            self.apply_pt(bb.0, bb.3),
-        ];
-        let mut x0 = f64::INFINITY;
-        let mut y0 = f64::INFINITY;
-        let mut x1 = f64::NEG_INFINITY;
-        let mut y1 = f64::NEG_INFINITY;
-        for (cx, cy) in corners {
-            x0 = x0.min(cx);
-            y0 = y0.min(cy);
-            x1 = x1.max(cx);
-            y1 = y1.max(cy);
-        }
-        (x0, y0, x1, y1)
-    }
-
     fn is_near_identity(&self, span_ref: f64, unchanged_tol: f64) -> bool {
         let scale = cad_kernel::ScaleContext::new(span_ref, span_ref, &[], 0, None);
         let trans_tol = scale.near_identity_trans_tol(unchanged_tol).value();
@@ -4074,6 +4053,21 @@ fn att_offset_quantizer(
     }
 }
 
+/// Box `e` for the diff under the whole turn `(cos, sin)` (UCS, then alignment), then apply the
+/// alignment's scale and shift, which carry an axis-aligned box exactly. Boxing the unturned box
+/// again after a non-right-angle turn would grow it by up to √2 (#1723).
+fn turned_diff_bbox(
+    doc: &CadDocument,
+    e: &EntityType,
+    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    layer_states: &HashMap<String, crate::LayerState>,
+    (cos, sin, rot): (f64, f64, bool),
+    (scale, tx, ty): (f64, f64, f64),
+) -> Option<(f64, f64, f64, f64)> {
+    let bb = entity_bbox_rotated_indexed_with_layers(doc, e, blk_bboxes, Some(layer_states), None, cos, sin, rot)?;
+    Some((scale * bb.0 + tx, scale * bb.1 + ty, scale * bb.2 + tx, scale * bb.3 + ty))
+}
+
 fn extract_diff_entities_aligned(
     doc: &CadDocument,
     source_path: Option<&Path>,
@@ -4126,19 +4120,16 @@ fn extract_diff_entities_aligned(
 
     let q = |v: f64| quantize(v, q_step);
     let q_att = att_offset_quantizer(do_rot.then_some((cos_a, sin_a)), align, q_step);
+    let bb_turn = (wc, ws, do_rot || align.is_some());
     for &e in &ents {
         if blk_hashes.hides_top_level(doc, e, &layer_states) {
             continue;
         }
-        let Some(raw_bb) = entity_bbox_rotated_indexed_with_layers(doc, e, &blk_bboxes, Some(&layer_states), None, cos_a, sin_a, do_rot) else {
+        let Some(bb) = turned_diff_bbox(doc, e, &blk_bboxes, &layer_states, bb_turn, (align_scale, wtx, wty)) else {
             if matches!(e, EntityType::Spline(_) | EntityType::Arc(_) | EntityType::Circle(_) | EntityType::Ellipse(_)) {
                 unresolved += 1;
             }
             continue;
-        };
-        let bb = match align {
-            Some(sim) => sim.apply_bbox(raw_bb),
-            None => raw_bb,
         };
         let dt = dxftype_name(e);
         let raw_ly = cad_kernel::effective_child_layer(&e.common().layer, "", 0);
@@ -5127,6 +5118,7 @@ pub fn diff_impl_opts_with_theme(
 mod tests {
     use super::*;
 
+    mod auto_align_turn;
     mod redundant_vertices;
 
     #[test]
