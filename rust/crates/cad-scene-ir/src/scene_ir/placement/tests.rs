@@ -227,3 +227,131 @@ fn total_hole_budget_precedes_pairwise_validation() {
     let err = place_points(&region, &[], GRID).unwrap_err();
     assert!(err.to_string().contains("hole limit"));
 }
+
+#[test]
+fn boundary_keeps_clearance_and_spacing_after_translation() {
+    let opts = PlacementOptions {
+        mode: PlacementMode::Boundary,
+        margin: 1.0,
+        ..GRID
+    };
+    // Exercise mixed coordinate precision as well as equal shifts on both axes.
+    let shifts = [
+        0.0,
+        -5.0,
+        5.0,
+        0.125,
+        1e3,
+        1e4,
+        5e5,
+        4.5e6,
+        1e6,
+        1e7,
+        1e8,
+        1e9,
+        1e10,
+        -1e10,
+        1e11,
+        1e12 - 10.0,
+        -1e12,
+    ];
+    for x in shifts {
+        for y in shifts {
+            let mut diamond = OverlayPolygon {
+                exterior: vec![
+                    [x + 5.0, y],
+                    [x + 10.0, y + 5.0],
+                    [x + 5.0, y + 10.0],
+                    [x, y + 5.0],
+                ],
+                holes: vec![],
+            };
+            for _ in 0..2 {
+                let points = place_points(&diamond, &[], opts).unwrap();
+                assert_eq!(points.len(), 20, "{x} {y}: {points:?}");
+                for (i, &[a, b]) in points.iter().enumerate() {
+                    let radius = (a - x - 5.0).abs() + (b - y - 5.0).abs();
+                    assert!(
+                        radius <= 5.0 - std::f64::consts::SQRT_2,
+                        "{x} {y}: {a} {b} radius {radius}"
+                    );
+                    assert!(points[..i]
+                        .iter()
+                        .all(|&p| distance([a, b], p) >= opts.min_spacing));
+                }
+                diamond.exterior.reverse();
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_diagonal_steps_keep_every_lattice_point() {
+    for (k, margin, expected) in [(25.0, 0.0, 100), (3.0, 5.0, 4)] {
+        let region = OverlayPolygon {
+            exterior: vec![
+                [0.0, 0.0],
+                [3.0 * k, 4.0 * k],
+                [-k, 7.0 * k],
+                [-4.0 * k, 3.0 * k],
+            ],
+            holes: vec![],
+        };
+        let opts = PlacementOptions {
+            mode: PlacementMode::Boundary,
+            margin,
+            min_spacing: 5.0,
+            count: None,
+        };
+        let points = place_points(&region, &[], opts).unwrap();
+        assert_eq!(points.len(), expected, "margin {margin}");
+        for [x, y] in points {
+            assert_eq!([x, y], [x.round(), y.round()]);
+        }
+    }
+}
+
+#[test]
+fn nearby_diagonal_obstacle_uses_the_actual_world_clearance() {
+    let u = 1e12_f64.next_up() - 1e12;
+    let c = 1e12 - 10.0 + u;
+    let region = rect(c - 1.0, c - 1.0, c + 7.0, c + 7.0);
+    // The foot on the hypotenuse rounds away from c in both world coordinates.
+    let s = (std::f64::consts::SQRT_2 / u).floor() * u;
+    assert!(s < std::f64::consts::SQRT_2);
+    let obstacle = OverlayPolygon {
+        exterior: vec![[c + s, c], [c + 3.0, c + 3.0], [c, c + s]],
+        holes: vec![],
+    };
+    let opts = PlacementOptions {
+        mode: PlacementMode::Boundary,
+        min_spacing: 2.0,
+        margin: 1.0,
+        count: None,
+    };
+    let points = place_points(&region, &[obstacle], opts).unwrap();
+    assert!(!points.is_empty());
+    assert!(!points.contains(&[c, c]));
+}
+
+#[test]
+fn sub_ulp_spacing_cannot_extend_an_edge_into_a_concavity() {
+    let x = 1e12_f64 - 1.0;
+    let u = x.next_up() - x;
+    let region = OverlayPolygon {
+        exterior: [[0, 0], [8, 0], [8, -8], [32, -8], [32, 16], [0, 16]]
+            .map(|[a, b]| [x + f64::from(a) * u, f64::from(b) * u])
+            .to_vec(),
+        holes: vec![],
+    };
+    let opts = PlacementOptions {
+        mode: PlacementMode::Boundary,
+        min_spacing: u / 2.0,
+        ..GRID
+    };
+    let points = place_points(&region, &[], opts).unwrap();
+    assert!(points.contains(&[x, 0.0]));
+    assert!(points
+        .iter()
+        .all(|&[a, b]| b != 0.0 || a <= x + 8.0 * u || a == x + 32.0 * u));
+}

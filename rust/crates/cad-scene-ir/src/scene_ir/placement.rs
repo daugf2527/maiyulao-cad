@@ -69,8 +69,36 @@ fn checked_polygon(input: &OverlayPolygon, budget: &mut usize) -> Result<Polygon
     Ok(polygon)
 }
 
+fn relative(p: XY, origin: XY) -> XY {
+    [p[0] - origin[0], p[1] - origin[1]]
+}
+
 fn distance(a: XY, b: XY) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+// Rank in the same point-local frame used to enforce clearance. Computing
+// a closest point in world space first can round a diagonal past a nearer edge.
+struct Edge(Line<XY>);
+
+impl Edge {
+    fn delta(&self, p: XY) -> XY {
+        Line::new(relative(self.0.from, p), relative(self.0.to, p)).nearest_point(&[0.0, 0.0])
+    }
+}
+
+impl rstar::RTreeObject for Edge {
+    type Envelope = AABB<XY>;
+    fn envelope(&self) -> Self::Envelope {
+        self.0.envelope()
+    }
+}
+
+impl rstar::PointDistance for Edge {
+    fn distance_2(&self, p: &XY) -> f64 {
+        let [x, y] = self.delta(*p);
+        x * x + y * y
+    }
 }
 
 type Blocker = GeomWithData<Rectangle<XY>, IntervalTreeMultiPolygon<f64>>;
@@ -80,7 +108,7 @@ type Blocker = GeomWithData<Rectangle<XY>, IntervalTreeMultiPolygon<f64>>;
 struct FreeSpace {
     shell: IntervalTreeMultiPolygon<f64>,
     blocked: RTree<Blocker>,
-    edges: RTree<Line<XY>>,
+    edges: RTree<Edge>,
     snap: f64,
 }
 
@@ -108,7 +136,7 @@ impl FreeSpace {
             .chain(&blocked)
             .flat_map(|poly| poly.lines_iter())
             .filter(|line| line.start != line.end)
-            .map(|line| Line::new(line.start.into(), line.end.into()))
+            .map(|line| Edge(Line::new(line.start.into(), line.end.into())))
             .collect();
         let mut indexed = Vec::with_capacity(blocked.len());
         for poly in blocked {
@@ -137,45 +165,13 @@ impl FreeSpace {
                 .any(|poly| poly.data.intersects(&point))
     }
 
-    fn accepts(&self, xy: &mut XY, opts: PlacementOptions) -> bool {
-        if !self.inside(*xy) {
-            return false;
-        }
-        if opts.margin == 0.0 {
-            return true;
-        }
-        // The integer offset adapter can round an inset toward the source
-        // edge. Project back to the requested clearance, at most once per
-        // side of a corner. Only the strict final distance can admit a point.
-        for attempt in 0..=2 {
-            let Some(edge) = self.edges.nearest_neighbor(*xy) else {
-                return false;
-            };
-            let q = edge.nearest_point(xy);
-            let d = distance(*xy, q);
-            if d >= opts.margin {
-                return attempt == 0 || self.inside(*xy);
-            }
-            if opts.mode == PlacementMode::Grid
-                || attempt == 2
-                || d == 0.0
-                || opts.margin - d > self.snap
-            {
-                return false;
-            }
-            for (v, base) in xy.iter_mut().zip(q) {
-                let delta = *v - base;
-                let projected = (delta / d).mul_add(opts.margin, base);
-                *v = if delta > 0.0 {
-                    projected.next_up()
-                } else if delta < 0.0 {
-                    projected.next_down()
-                } else {
-                    base
-                };
-            }
-        }
-        false
+    fn accepts_grid(&self, p: XY, margin: f64) -> bool {
+        self.inside(p)
+            && (margin == 0.0
+                || self
+                    .edges
+                    .nearest_neighbor(p)
+                    .is_some_and(|edge| distance([0.0, 0.0], edge.delta(p)) >= margin))
     }
 }
 
@@ -233,8 +229,119 @@ fn grid(region: &Polygon, opts: PlacementOptions) -> Result<Vec<XY>, CadError> {
     Ok(points)
 }
 
-fn boundary(region: &OverlayPolygon, opts: PlacementOptions) -> Result<Vec<XY>, CadError> {
+fn advance(v: f64, delta: f64) -> f64 {
+    if delta > 0.0 {
+        v.next_up()
+    } else if delta < 0.0 {
+        v.next_down()
+    } else {
+        v
+    }
+}
+
+impl FreeSpace {
+    // The integer offset can move a miter by a fraction of a grid cell.
+    // Recover the intersection of its two supporting offsets when the source
+    // edges share a corner. For directions u, v the bisector reaches clearance
+    // m after a displacement m * (|u| v + |v| u) / |cross(u, v)|.
+    fn miter(&self, sample: XY, origin: XY, margin: f64) -> Option<XY> {
+        let world = std::array::from_fn(|j| origin[j] + sample[j]);
+        let mut it = self.edges.nearest_neighbor_iter(world);
+        let (a, b) = (&it.next()?.0, &it.next()?.0);
+        let (corner, left, right) = if a.from == b.to {
+            (a.from, a.to, b.from)
+        } else if a.to == b.from {
+            (a.to, a.from, b.to)
+        } else {
+            return None;
+        };
+        let u = relative(left, corner);
+        let v = relative(right, corner);
+        let cross = (u[0] * v[1] - u[1] * v[0]).abs();
+        if cross == 0.0 {
+            return None;
+        }
+        let base = relative(corner, origin);
+        let (lu, lv) = (distance(left, corner), distance(right, corner));
+        let exact = std::array::from_fn(|j| base[j] + (lu * v[j] + lv * u[j]) * margin / cross);
+        (distance(exact, sample) <= self.snap).then_some(exact)
+    }
+
+    // Advance along the edge far enough that even the coarser coordinate
+    // can represent its part of the step. Keep the two components coupled.
+    fn next_on_edge(&self, prev: XY, step: XY, end: XY, opts: PlacementOptions) -> Option<XY> {
+        let mut scale = 1.0_f64;
+        for (p, v) in prev.into_iter().zip(step) {
+            if v == 0.0 {
+                continue;
+            }
+            let mut q = p + v;
+            if (q - p).abs() < v.abs() {
+                q = advance(q, v);
+            }
+            scale = scale.max((q - p) / v);
+        }
+        if !scale.is_finite() {
+            return None;
+        }
+        let next: XY = std::array::from_fn(|j| step[j].mul_add(scale, prev[j]));
+        let [x, y] = std::array::from_fn(|j| advance(next[j], step[j]));
+        // Consider the adjacent roundings at this step. All still have to
+        // pass the geometric checks and lie before the end of this edge.
+        [next, [x, y], [next[0], y], [x, next[1]]]
+            .into_iter()
+            .find_map(|target| {
+                let p = self.boundary_point(target, [0.0, 0.0], opts.margin)?;
+                let remaining = relative(end, p);
+                (distance(prev, p) >= opts.min_spacing
+                    && remaining[0] * step[0] + remaining[1] * step[1] > 0.0)
+                    .then_some(p)
+            })
+    }
+
+    // Keep the unrounded sample for the offset adapter's snap check. Test the
+    // actual returned coordinates in the same frame, including after a repair.
+    fn boundary_point(&self, sample: XY, origin: XY, margin: f64) -> Option<XY> {
+        let mut p = [origin[0] + sample[0], origin[1] + sample[1]];
+        if !self.inside(p) {
+            return None;
+        }
+        if margin == 0.0 {
+            return Some(p);
+        }
+        for attempt in 0..=2 {
+            let edge = self.edges.nearest_neighbor(p)?;
+            let q = edge.delta(p);
+            let d = q[0].hypot(q[1]);
+            if d >= margin {
+                return (attempt == 0 || self.inside(p)).then_some(p);
+            }
+            let local = Line::new(relative(edge.0.from, origin), relative(edge.0.to, origin));
+            if attempt == 2
+                || d == 0.0
+                || margin - distance(sample, local.nearest_point(&sample)) > self.snap
+            {
+                return None;
+            }
+            // Round away from this edge, then check again at the other side of a corner.
+            for j in 0..2 {
+                let delta = -q[j];
+                let projected = (delta / d).mul_add(margin - d, p[j]);
+                p[j] = advance(projected, delta);
+            }
+        }
+        None
+    }
+}
+
+fn boundary(
+    region: &OverlayPolygon,
+    origin: XY,
+    space: &FreeSpace,
+    opts: PlacementOptions,
+) -> Result<Vec<XY>, CadError> {
     let mut points = Vec::new();
+    let mut budget = MAX_CANDIDATES;
     let mut sample = |ring: &[XY]| -> Result<(), CadError> {
         // Each nonempty edge owns its start, never its end.
         for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
@@ -243,12 +350,31 @@ fn boundary(region: &OverlayPolygon, opts: PlacementOptions) -> Result<Vec<XY>, 
                 continue;
             }
             let n = (len / opts.min_spacing).ceil().max(1.0) as usize;
-            if n > MAX_CANDIDATES - points.len() {
-                return Err(too_dense());
-            }
+            budget = budget.checked_sub(n).ok_or_else(too_dense)?;
+            let step = if n == 1 {
+                [0.0; 2]
+            } else {
+                relative(*b, *a).map(|v| v * opts.min_spacing / len)
+            };
+            let mut previous = None;
             for i in 0..n {
-                let t = i as f64 * opts.min_spacing / len;
-                points.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+                let nominal = std::array::from_fn(|j| (i as f64).mul_add(step[j], a[j]));
+                let Some(mut p) = space.boundary_point(nominal, origin, opts.margin) else {
+                    previous = None;
+                    continue;
+                };
+                // A rounded sample may fall just short of the previous step.
+                // Restart at the previous representable point, staying within
+                // this sampling interval even on a nearly axis-aligned edge.
+                if let Some(prev) = previous.filter(|&v| distance(v, p) < opts.min_spacing) {
+                    let end = std::array::from_fn(|j| origin[j] + b[j]);
+                    p = space
+                        .next_on_edge(prev, step, end, opts)
+                        .filter(|&q| distance(p, q) < opts.min_spacing)
+                        .unwrap_or(p);
+                }
+                previous = Some(p);
+                points.push(p);
             }
         }
         Ok(())
@@ -256,12 +382,22 @@ fn boundary(region: &OverlayPolygon, opts: PlacementOptions) -> Result<Vec<XY>, 
     if opts.margin == 0.0 {
         sample(&region.exterior)?;
     } else {
+        let local: Vec<_> = region
+            .exterior
+            .iter()
+            .map(|&p| relative(p, origin))
+            .collect();
         let inset = offset_closed_polygon_i_overlay(
-            &region.exterior,
+            &local,
             -opts.margin,
             &PolygonOffsetOptions::default(),
         )?;
-        for polygon in inset.polygons {
+        for mut polygon in inset.polygons {
+            for p in &mut polygon.exterior {
+                if let Some(exact) = space.miter(*p, origin, opts.margin) {
+                    *p = exact;
+                }
+            }
             sample(&polygon.exterior)?;
         }
     }
@@ -341,11 +477,23 @@ pub fn place_points(
     let mut budget = MAX_VERTICES;
     let polygon = checked_polygon(region, &mut budget)?;
     let space = FreeSpace::new(&polygon, obstacles, &mut budget)?;
-    let mut candidates = match opts.mode {
-        PlacementMode::Grid => grid(&polygon, opts)?,
-        PlacementMode::Boundary => boundary(region, opts)?,
+    let candidates = match opts.mode {
+        PlacementMode::Grid => {
+            let mut candidates = grid(&polygon, opts)?;
+            candidates.retain(|&p| space.accepts_grid(p, opts.margin));
+            candidates
+        }
+        PlacementMode::Boundary => boundary(
+            region,
+            if opts.margin == 0.0 {
+                [0.0, 0.0]
+            } else {
+                bounds(&polygon)?.center().into()
+            },
+            &space,
+            opts,
+        )?,
     };
-    candidates.retain_mut(|p| space.accepts(p, opts));
     Ok(select(candidates, opts))
 }
 
