@@ -203,6 +203,8 @@ struct ParsedMark {
     stirrups: Vec<RebarStirrup>,
     /// `(segment, group)`: `segment` counts the `;` separators before the group.
     groups: Vec<(usize, RebarBarGroup)>,
+    /// A stirrup sits before the first `;` (segment 0).
+    lead_stirrup: bool,
     unparsed: Vec<String>,
     reasons: Vec<&'static str>,
 }
@@ -509,7 +511,10 @@ fn parse_mark_text(text: &str) -> Option<ParsedMark> {
         if let Some(items) = parse_bar_token(tok, &mut out.reasons) {
             for item in items {
                 match item {
-                    BarItem::Stirrup(s) => out.stirrups.push(s),
+                    BarItem::Stirrup(s) => {
+                        out.lead_stirrup |= segment == 0;
+                        out.stirrups.push(s);
+                    }
                     BarItem::Group(g) => out.groups.push((segment, g)),
                 }
             }
@@ -595,16 +600,32 @@ fn member_headers(parsed: &[(&SceneEntity, ParsedMark)]) -> Vec<Option<usize>> {
 fn build_mark(e: &SceneEntity, p: &ParsedMark, family: Option<&'static str>, member_handle: Option<String>) -> RebarMark {
     let mut reasons = p.reasons.clone();
     let plain_count = p.groups.iter().filter(|(_, g)| g.role.is_none()).count();
+    // A stirrup split off by its own `;` with top and bottom bars in the next two segments
+    // (non-standard `Φ10@100(4);2Φ25;4Φ25`) shifts the top/bottom split by one segment. A single
+    // segment after it (`Φ8@200(2);3Φ18`) keeps the 22G101-1 `;3Φ18` reading: bottom bars.
+    let max_plain_segment = p.groups.iter().filter(|(_, g)| g.role.is_none()).map(|(s, _)| *s).max();
+    let lead = usize::from(
+        family == Some("beam")
+            && p.lead_stirrup
+            && max_plain_segment == Some(2)
+            && p.groups.iter().all(|(s, _)| *s > 0),
+    );
     let longitudinal = p
         .groups
         .iter()
         .map(|(segment, g)| {
             let mut g = g.clone();
+            let segment = segment - lead;
+            // An erection group belongs with the top bars; after `;` it is not 22G101 notation,
+            // so it keeps its role without a position and asks for review.
+            if family == Some("beam") && g.role == Some("erection") && segment > 0 {
+                reasons.push("erection_in_bottom_segment");
+            }
             if g.role.is_none() {
                 // 22G101-1: `;` splits top bars (segment 0) from bottom bars (segment 1), even
                 // when segment 0 holds only erection/side bars or nothing at all (`;3Φ18`).
                 g.position = match family {
-                    Some("beam") => match *segment {
+                    Some("beam") => match segment {
                         0 => Some("top"),
                         1 => Some("bottom"),
                         _ => {
@@ -884,11 +905,15 @@ mod tests {
             assert_eq!(got, vec![(0, 2, 12)], "{s:?}");
         }
         assert_eq!(parse_mark_text("(2Φ12)").unwrap().groups[0].1.role, Some("erection"));
-        // After `;` a parenthesised group stays an erection bar with no position, never `bottom`.
+        // After `;` a parenthesised group stays an erection bar with no position, never `bottom`,
+        // and the non-standard placement is flagged for review.
         let e = text("1", "", [0.0, 0.0], 1.0);
         let m = build_mark(&e, &parse_mark_text("KL1(2) 250x500 2Φ20;(2Φ12)").unwrap(), Some("beam"), None);
         let got: Vec<_> = m.longitudinal.iter().map(|g| (g.count, g.bar.diameter_mm, g.position, g.role)).collect();
         assert_eq!(got, vec![(2, 20, Some("top"), None), (2, 12, None, Some("erection"))]);
+        assert_eq!(m.degraded_reasons, vec!["erection_in_bottom_segment"]);
+        let m = build_mark(&e, &parse_mark_text("KL1(2) 250x500 2Φ20;4Φ22+(2Φ12)").unwrap(), Some("beam"), None);
+        assert_eq!(m.degraded_reasons, vec!["erection_in_bottom_segment"]);
         // Non-standard diameters, missing counts or bars and unbalanced parentheses stay prose.
         for s in ["(2Φ100)", "(Φ12)", "(2)", "(2Φ12", "2Φ12)", "(DN100)", "(4Φ)"] {
             assert!(parse_mark_text(s).is_none(), "false positive on {s:?}");
@@ -926,6 +951,23 @@ mod tests {
             assert!(!m.degraded, "{s:?}: {:?} {:?}", m.degraded_reasons, m.unparsed_tokens);
             let got: Vec<_> = m.longitudinal.iter().map(|g| (g.count, g.bar.diameter_mm, g.position, g.role)).collect();
             assert_eq!(got, want, "{s:?}");
+        }
+        // A stirrup split off by its own `;` shifts the split only when two segments follow it.
+        let shifted: [(&str, Vec<(u32, u32, Option<&str>, Option<&str>)>); 3] = [
+            ("KL3(2) 300x700 Φ10@100(4);2Φ25;4Φ25", vec![(2, 25, Some("top"), None), (4, 25, Some("bottom"), None)]),
+            ("KL3(2) 300x700 Φ10@100(4);(2Φ12);4Φ25", vec![(2, 12, None, Some("erection")), (4, 25, Some("bottom"), None)]),
+            ("L2(1) 200x400 Φ8@200(2);3Φ18", vec![(3, 18, Some("bottom"), None)]),
+        ];
+        for (s, want) in shifted {
+            let m = build_mark(&e, &parse_mark_text(s).unwrap(), Some("beam"), None);
+            assert!(!m.degraded, "{s:?}: {:?}", m.degraded_reasons);
+            let got: Vec<_> = m.longitudinal.iter().map(|g| (g.count, g.bar.diameter_mm, g.position, g.role)).collect();
+            assert_eq!(got, want, "{s:?}");
+        }
+        // Without a lead stirrup, or with bars before the first `;`, a third segment stays unpaired.
+        for s in ["KL3(2) 300x700 ;2Φ25;4Φ25", "KL3(2) 300x700 Φ10@100(4) 2Φ20;2Φ25;4Φ25", "KL3(2) 300x700 Φ10@100(4);2Φ25;4Φ25;2Φ20"] {
+            let m = build_mark(&e, &parse_mark_text(s).unwrap(), Some("beam"), None);
+            assert!(m.degraded_reasons.contains(&"unpaired_segment"), "{s:?}: {:?}", m.degraded_reasons);
         }
         // The reversed `(2Φ12)+2Φ20` is tolerated on purpose; canonical 22G101 is `2Φ20+(2Φ12)`.
         let p = parse_mark_text("(2Φ12)+2Φ20;4Φ22").unwrap();
