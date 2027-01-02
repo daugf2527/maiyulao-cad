@@ -43,7 +43,8 @@ use crate::{
     build_layer_states, build_text_style_map, cad_text_has_underline,
     detect_ucs_deg, entity_bbox_rotated_indexed, entity_is_visible,
     is_finite_box,
-    resolve_active_layout, resolve_style_wf_h, resolve_table_cell_text,
+    resolve_active_layout, resolve_style_wf_h, resolve_table_cell_cached_text_with_ctx,
+    resolve_table_cell_text_with_ctx,
     rot_xy, text_anchor_ocs, LayerState, SmartBBoxResult,
 };
 use crate::geometry_core::{
@@ -5055,6 +5056,46 @@ impl<'a> RichBuildCtx<'a> {
         cad_scene_ir::dimension_graphics_budget(self.doc, &self.layer_states, e, d).is_err()
     }
 
+/// True when any `ACAD_TABLE` cell FIELD evaluates live to text differing from its cached value
+/// and the table's pre-rendered `*T*` block has no overriding xdictionary field producing that text.
+fn table_blk_stale_for_live_field(
+    doc: &CadDocument,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    tb: &acadrust::entities::Table,
+) -> bool {
+    tb.rows.iter().any(|row| {
+        row.cells.iter().any(|cell| {
+            let cached = resolve_table_cell_cached_text_with_ctx(doc, decode_ctx, cell);
+            let live = resolve_table_cell_text_with_ctx(doc, decode_ctx, tb.common.handle, cell);
+            if live == cached {
+                return false;
+            }
+            let blk_covers_live = doc.block_records.get(&tb.block_name).is_some_and(|br| {
+                br.entity_handles.iter().any(|&bh| match doc.get_entity(bh) {
+                    Some(EntityType::MText(m)) => decode_ctx
+                        .resolve_entity_field_text(
+                            doc,
+                            m.common.xdictionary_handle,
+                            "",
+                            crate::decode_ctx::HostTextSyntax::MText,
+                        )
+                        .is_some_and(|v| v.replace('\n', " ").trim() == live),
+                    Some(EntityType::Text(t)) => decode_ctx
+                        .resolve_entity_field_text(
+                            doc,
+                            t.common.xdictionary_handle,
+                            "",
+                            crate::decode_ctx::HostTextSyntax::SingleLine,
+                        )
+                        .is_some_and(|v| v.trim() == live),
+                    _ => false,
+                })
+            });
+            !blk_covers_live
+        })
+    })
+}
+
     fn emit_dimension_or_table(&mut self, ctx: &EmitCtx<'_>, stack: &mut Vec<String>) {
         let &EmitCtx {
             e,
@@ -5169,7 +5210,9 @@ impl<'a> RichBuildCtx<'a> {
                         .get(&tb.block_name)
                         .map(|br| !br.entity_handles.is_empty())
                         .unwrap_or(false);
-                if has_blk {
+                let blk_stale_for_live_field = has_blk
+                    && Self::table_blk_stale_for_live_field(self.doc, &self.decode_ctx, tb);
+                if has_blk && !blk_stale_for_live_field {
                     let p = tb.insertion_point;
                     let tmat = world.mul(&Mat4::translation(p.x, p.y, p.z));
                     let prev_alpha = self.parent_alpha;
@@ -5225,7 +5268,9 @@ impl<'a> RichBuildCtx<'a> {
                             let Some((rx0, ry_top, rx1, ry_bot)) = layout.anchor_rect(ri, ci) else {
                                 continue;
                             };
-                            let ctxt = resolve_table_cell_text(self.doc, cell);
+                            let ctxt = resolve_table_cell_text_with_ctx(
+                                self.doc, &self.decode_ctx, tb.common.handle, cell,
+                            );
                             if !ctxt.is_empty() {
                                 let cw = (rx1 - rx0).abs().max(1e-9);
                                 let rh = (ry_top - ry_bot).abs().max(1e-9);

@@ -43,9 +43,9 @@ pub use dynamic_blocks::{
 pub use native_engines::{
     evaluate_diesel_expression, evaluate_document_fields,
     evaluate_document_fields_with_context, evaluate_field_handle,
-    extract_document_upstream_metadata, extract_underlays_and_gis, run_db_integrity_audit,
-    run_smart_block_count, run_smart_block_count_in_area, AssocVariableSummary, BlockCountBucket,
-    BlockCountSummary, DbAuditFinding, DbIntegrityAuditReport, DocumentUpstreamMetadata,
+    extract_document_upstream_metadata, extract_underlays_and_gis, overlapping_insert_duplicates,
+    run_db_integrity_audit, run_smart_block_count, run_smart_block_count_in_area,
+    AssocVariableSummary, BlockCountBucket, BlockCountSummary, DbAuditFinding, DbIntegrityAuditReport, DocumentUpstreamMetadata,
     DuplicateBlockAnomaly, EnablerFieldContext, EntityObjectDataSummary, EvaluatedFieldEntry,
     FileDependencySummary, GeoDataSummary, ObjectDataFieldSummary, ObjectDataTableSummary,
     SmartBlockCountReport, UnderlaySummary, UnderlaysAndGisReport, VbaModuleAudit,

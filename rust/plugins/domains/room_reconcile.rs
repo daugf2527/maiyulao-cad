@@ -912,6 +912,93 @@ fn point_in_virtual_room(x: f64, y: f64, room: &VirtualRoom) -> bool {
     room.contains([x, y])
 }
 
+/// An unnumbered descriptive row (e.g. `"卧室"`), whose name [`split_room_code_and_name`]
+/// also stored as its code. Several such rows in one table are distinct rooms.
+fn is_unnumbered_schedule_row(row: &ScheduledRoomRow) -> bool {
+    row.name.as_deref() == Some(row.code.as_str()) && !looks_like_room_code_token(&row.code)
+}
+
+/// Drop scheduled rows that repeat a code already listed by an *earlier* extracted table
+/// (the same schedule read both as a native table and as a line-grid fallback), plus repeated
+/// numbered codes within one table. Same-name unnumbered rows of one table (two `"卧室"` rows
+/// of 12 m² and 16 m²) are separate rooms and are all kept, so the schedule total is
+/// conserved and does not depend on row order (#1769).
+fn dedup_scheduled_rows(
+    rows: Vec<ScheduledRoomRow>,
+    src: Vec<usize>,
+) -> (Vec<ScheduledRoomRow>, Vec<usize>) {
+    let mut code_owner: HashMap<String, usize> = HashMap::new();
+    let mut seen_in_table: HashSet<(usize, String)> = HashSet::new();
+    rows.into_iter()
+        .zip(src)
+        .filter(|(row, table)| {
+            let key = row.code.to_ascii_uppercase();
+            let owner = *code_owner.entry(key.clone()).or_insert(*table);
+            let first_in_table = seen_in_table.insert((*table, key));
+            owner == *table && (first_in_table || is_unnumbered_schedule_row(row))
+        })
+        .unzip()
+}
+
+/// Same-name unnumbered rows of one table (#1769): when `k` such rows all match exactly the
+/// same `k` plan rooms and no other row competes for those rooms, pair rows and rooms by
+/// ascending area (the assignment minimising total |scheduled - measured|, independent of
+/// row order) so each room is checked one-to-one instead of through one merged zone.
+/// Anything less clear-cut keeps its edges and is reconciled as a merged component.
+fn pair_same_name_unnumbered_rows(
+    sched_rows: &[ScheduledRoomRow],
+    sched_src: &[usize],
+    plan_rooms: &[&VirtualRoom],
+    s_to_r: &mut [Vec<usize>],
+    r_to_s: &mut [Vec<usize>],
+) {
+    let mut groups: BTreeMap<(usize, String), Vec<usize>> = BTreeMap::new();
+    for (si, row) in sched_rows.iter().enumerate() {
+        if is_unnumbered_schedule_row(row) {
+            let key = (sched_src[si], row.code.to_ascii_uppercase());
+            groups.entry(key).or_default().push(si);
+        }
+    }
+    let sorted = |v: &[usize]| {
+        let mut v = v.to_vec();
+        v.sort_unstable();
+        v
+    };
+    for group in groups.into_values().filter(|g| g.len() >= 2) {
+        let rooms = sorted(&s_to_r[group[0]]);
+        let clear_cut = rooms.len() == group.len()
+            && group.iter().all(|&si| sorted(&s_to_r[si]) == rooms)
+            && rooms.iter().all(|&ri| sorted(&r_to_s[ri]) == group)
+            && group.iter().all(|&si| sched_rows[si].scheduled_area_m2.is_some())
+            && rooms.iter().all(|&ri| plan_rooms[ri].area_m2.is_some());
+        if !clear_cut {
+            continue;
+        }
+        let mut rows_by_area = group.clone();
+        rows_by_area.sort_by(|&a, &b| {
+            let (aa, ab) = (sched_rows[a].scheduled_area_m2, sched_rows[b].scheduled_area_m2);
+            aa.unwrap_or(0.0).total_cmp(&ab.unwrap_or(0.0)).then(a.cmp(&b))
+        });
+        let mut rooms_by_area = rooms.clone();
+        rooms_by_area.sort_by(|&a, &b| {
+            let (aa, ab) = (plan_rooms[a].area_m2, plan_rooms[b].area_m2);
+            aa.unwrap_or(0.0)
+                .total_cmp(&ab.unwrap_or(0.0))
+                .then(plan_rooms[a].id.cmp(&plan_rooms[b].id))
+        });
+        for &si in &group {
+            s_to_r[si].clear();
+        }
+        for &ri in &rooms {
+            r_to_s[ri].clear();
+        }
+        for (&si, &ri) in rows_by_area.iter().zip(&rooms_by_area) {
+            s_to_r[si].push(ri);
+            r_to_s[ri].push(si);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Public reconciliation engine (pure graph theory + RulePack-driven rules)
 // ---------------------------------------------------------------------------
@@ -935,20 +1022,19 @@ pub fn reconcile_rooms_with_pack(
     let mut schedule_tables_found = 0usize;
     let mut schedule_bboxes: Vec<[f64; 4]> = Vec::new();
     let mut sched_rows: Vec<ScheduledRoomRow> = Vec::new();
+    // Source schedule table (index into `schedule_bboxes`) of each entry in `sched_rows`.
+    let mut sched_src: Vec<usize> = Vec::new();
 
-    for nt in native_tables {
-        let rows = parse_room_schedule_with_schemas(&nt.grid, nt.bbox, &schemas);
+    for (grid, bbox) in native_tables
+        .iter()
+        .map(|nt| (&nt.grid, nt.bbox))
+        .chain(grid_tables.iter().map(|gt| (&gt.grid, gt.bbox)))
+    {
+        let rows = parse_room_schedule_with_schemas(grid, bbox, &schemas);
         if !rows.is_empty() {
+            sched_src.resize(sched_src.len() + rows.len(), schedule_tables_found);
             schedule_tables_found += 1;
-            schedule_bboxes.push(nt.bbox);
-            sched_rows.extend(rows);
-        }
-    }
-    for gt in grid_tables {
-        let rows = parse_room_schedule_with_schemas(&gt.grid, gt.bbox, &schemas);
-        if !rows.is_empty() {
-            schedule_tables_found += 1;
-            schedule_bboxes.push(gt.bbox);
+            schedule_bboxes.push(bbox);
             sched_rows.extend(rows);
         }
     }
@@ -972,9 +1058,7 @@ pub fn reconcile_rooms_with_pack(
         };
     }
 
-    // Deduplicate scheduled rows by normalized code (first occurrence wins)
-    let mut seen_codes: HashSet<String> = HashSet::new();
-    sched_rows.retain(|r| seen_codes.insert(r.code.to_ascii_uppercase()));
+    let (sched_rows, sched_src) = dedup_scheduled_rows(sched_rows, sched_src);
 
     // Exclude any virtual room whose centroid falls inside a detected schedule table bbox
     let plan_rooms: Vec<&VirtualRoom> = rooms
@@ -1015,6 +1099,13 @@ pub fn reconcile_rooms_with_pack(
             clean_r_to_s[ri].push(si);
         }
     }
+    pair_same_name_unnumbered_rows(
+        &sched_rows,
+        &sched_src,
+        &plan_rooms,
+        &mut clean_s_to_r,
+        &mut clean_r_to_s,
+    );
 
     // Pure-structural split-chamber association (ZERO lexicons):
     // When an architect places a room's code (e.g. "126") in one sub-chamber of a divided suite/bath
@@ -1843,5 +1934,80 @@ exclude_block_tokens = ["rollstuhl"]
         assert!(boxes.contains(&[600.0, 100.0, 1200.0, 400.0]));
         assert!(!boxes.contains(&[100.0, 100.0, 500.0, 400.0]));
         assert!(!boxes.contains(&[2000.0, 0.0, 10000.0, 8000.0]));
+    }
+
+    fn same_name_rooms() -> Vec<VirtualRoom> {
+        vec![
+            make_vroom(1, Some("卧室"), &["卧室"], 12.0, [0.0, 0.0, 3000.0, 4000.0]),
+            make_vroom(2, Some("卧室"), &["卧室"], 16.0, [4000.0, 0.0, 8000.0, 4000.0]),
+            make_vroom(3, Some("客厅"), &["客厅"], 30.0, [9000.0, 0.0, 15000.0, 5000.0]),
+        ]
+    }
+
+    fn same_name_table(rows: &[(&'static str, &'static str)]) -> GridTableItem {
+        let mut grid = vec![vec!["房间名称", "面积(m2)"]];
+        grid.extend(rows.iter().map(|&(n, a)| vec![n, a]));
+        make_grid_table(grid, [20000.0, 0.0, 26000.0, 4000.0])
+    }
+
+    #[test]
+    fn test_same_name_unnumbered_rows_are_kept_and_order_independent_1769() {
+        let rooms = same_name_rooms();
+        let orders = [
+            [("卧室", "12.0"), ("卧室", "16.0"), ("客厅", "30.0")],
+            [("卧室", "16.0"), ("卧室", "12.0"), ("客厅", "30.0")],
+        ];
+        for order in orders {
+            let rec = reconcile_rooms_with_tables(&rooms, &[], &[same_name_table(&order)], &[]);
+            assert_eq!(rec.scheduled_rooms_total, 3, "order={order:?}");
+            assert_eq!(rec.total_scheduled_area_m2, Some(58.0), "order={order:?}");
+            assert_eq!(rec.total_matched_measured_area_m2, Some(58.0), "order={order:?}");
+            assert_eq!(rec.rooms_mismatched, 0, "checks={:?}", rec.area_checks);
+            assert_eq!(rec.rooms_within_2_pct, 3, "checks={:?}", rec.area_checks);
+            assert_eq!(rec.standalone_one_to_one_matched, 3, "checks={:?}", rec.area_checks);
+            let mut bedrooms: Vec<(f64, Vec<usize>)> = rec
+                .area_checks
+                .iter()
+                .filter(|c| c.room_codes == vec!["卧室".to_string()])
+                .map(|c| (c.scheduled_area_m2, c.virtual_room_ids.clone()))
+                .collect();
+            bedrooms.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert_eq!(bedrooms, vec![(12.0, vec![1]), (16.0, vec![2])], "order={order:?}");
+        }
+    }
+
+    #[test]
+    fn test_same_schedule_extracted_twice_is_still_deduplicated_1769() {
+        let rooms = same_name_rooms();
+        let rows = [("卧室", "12.0"), ("卧室", "16.0"), ("客厅", "30.0")];
+        // The same schedule read by two extractors (e.g. native table + line-grid fallback).
+        let rec = reconcile_rooms_with_tables(
+            &rooms,
+            &[],
+            &[same_name_table(&rows), same_name_table(&rows)],
+            &[],
+        );
+        assert_eq!(rec.scheduled_rooms_total, 3);
+        assert_eq!(rec.total_scheduled_area_m2, Some(58.0));
+        assert_eq!(rec.rooms_mismatched, 0, "checks={:?}", rec.area_checks);
+    }
+
+    #[test]
+    fn test_same_name_rows_without_clear_pairing_merge_into_one_zone_1769() {
+        let mut rooms = same_name_rooms();
+        rooms.push(make_vroom(4, Some("卧室"), &["卧室"], 10.0, [0.0, 5000.0, 3000.0, 8000.0]));
+        let rows = [("卧室", "22.0"), ("卧室", "16.0"), ("客厅", "30.0")];
+        let rec = reconcile_rooms_with_tables(&rooms, &[], &[same_name_table(&rows)], &[]);
+        assert_eq!(rec.scheduled_rooms_total, 3);
+        assert_eq!(rec.total_scheduled_area_m2, Some(68.0));
+        let zone = rec
+            .area_checks
+            .iter()
+            .find(|c| c.match_kind == "many_to_many_zone")
+            .expect("merged bedroom zone");
+        assert_eq!(zone.virtual_room_ids, vec![1, 2, 4]);
+        assert_eq!(zone.scheduled_area_m2, 38.0);
+        assert_eq!(zone.measured_area_m2, Some(38.0));
+        assert_eq!(zone.status, "ok");
     }
 }

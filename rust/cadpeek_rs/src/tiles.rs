@@ -3429,10 +3429,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             .map_err(|e| format!("mkdir tile dir failed: {e}"))?;
     }
 
-    let shx_registry = crate::render::cached_shx_registry_for_drawing(
-        shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
-        Some(path),
-    );
+    let shx_registry = crate::render::shx_registry_for_render(shx_dir, path, &doc);
     let transparent_bg = is_geo && fmt == "png";
 
     let request = cad_kernel::request_ctx::RequestContext::capture();

@@ -640,6 +640,46 @@ fn render_modes_without_a_region_refuse_one() {
     }
 }
 
+/// #1757: `--layer` on a render mode that draws every layer exits 2 before writing anything,
+/// instead of exiting 0 with the excluded layers in its frame images or split CAD sheets.
+#[test]
+fn render_modes_that_ignore_layers_refuse_a_layer_filter() {
+    let tmp = hermetic_tempdir();
+    let dwg = stage_fixture(tmp.path(), "lineweights.dwg");
+    let dwg_s = dwg.to_str().unwrap();
+    let dir = tmp.path().join("out_dir");
+    let cad = tmp.path().join("cad_dir");
+    let pdf = tmp.path().join("frames.pdf");
+    let thumb = tmp.path().join("thumb.png");
+    let (dir_s, cad_s, pdf_s, thumb_s) = (
+        dir.to_str().unwrap(),
+        cad.to_str().unwrap(),
+        pdf.to_str().unwrap(),
+        thumb.to_str().unwrap(),
+    );
+
+    for (out, flags) in [
+        (dir_s, vec!["--split-frames"]),
+        (dir_s, vec!["--split-frames", "--format", "png"]),
+        (dir_s, vec!["--split-frames", "--format", "pdf"]),
+        (dir_s, vec!["--split-frames", "--export-cad-dir", cad_s, "--cad-format", "dxf"]),
+        (pdf_s, vec!["--export-cad-dir", cad_s, "--cad-format", "dxf"]),
+        (dir_s, vec!["--export-cad-dir", cad_s]),
+        (thumb_s, vec!["--preview"]),
+    ] {
+        let mut args = vec!["render", dwg_s, "-o", out, "--layer", "L1", "--json"];
+        args.extend(&flags);
+        let (rc, cli) = run_cli_json(&args);
+        assert_eq!(rc, 2, "{args:?}: {cli}");
+        assert_eq!(cli["error_code"], "INVALID_ARGS", "{args:?}: {cli}");
+        let text = cli.to_string();
+        assert!(text.contains("does not apply the layer filter"), "{args:?}: {text}");
+    }
+    for path in [&dir, &cad, &pdf, &thumb] {
+        assert!(!path.exists(), "{path:?} was written");
+    }
+}
+
 #[test]
 fn cli_and_mcp_parity_on_measure_rooms_and_reconciliation() {
     let tmp = hermetic_tempdir();

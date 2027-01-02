@@ -1,0 +1,43 @@
+# 文档身份证门禁（scripts/ci/verify_docs_identity.py，Refs #1209）的存量基线。
+#
+# 这里登记的是门禁上线时尚未补“文档身份证”的活跃文档。只减不增：
+# * 给下列文档补上身份证后，必须同时把它从本文件删掉；
+# * 新增的 .md 不得登记在这里，必须直接带身份证；
+# * 文档删除、移入 archive/ 或落入豁免范围时，同步删除对应行。
+AGENTS.md
+CODE_OF_CONDUCT.md
+CONTRIBUTING.md
+README.md
+README_ZH.md
+SECURITY.md
+docs/ENTITY_REPLAY.md
+docs/README.md
+docs/RUST_ENGINEERING_STANDARDS.md
+docs/WORKSPACE_ARCHITECTURE.md
+docs/agent_requirements.md
+docs/ai-qto-playbook.md
+docs/benchmark_public_dwg_suite.md
+docs/distribution_channels_status.md
+docs/drawing-edit-plan.md
+docs/engine_eval.md
+docs/heuristic_governance.md
+docs/layer_review.md
+docs/release_and_marketplace_sync.md
+docs/roadmap.md
+docs/scale_adaptive_tolerances.md
+docs/scene_ir_worklist.md
+docs/takeoff-architecture-and-benchmark.md
+examples/drawing.md
+examples/gallery/README.md
+llms-install.md
+rust/crates/cad-vm/examples/wasm_probe/README.md
+scripts/eval/README.md
+scripts/eval/agent_ab/README.md
+scripts/eval/cad_regression.md
+scripts/eval/pdf_entity_audit.md
+skills/maiyulao-cad/SKILL.md
+skills/maiyulao-cad/references/qto-workflow.md
+web/AGENTS.md
+web/README.md
+web/docs/design-system.md
+web/docs/roadmap.md

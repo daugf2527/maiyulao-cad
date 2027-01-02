@@ -1556,3 +1556,68 @@ fn dynamic_block_lookup_comma_choice_lists_and_paperspace_entity_iterators() {
         group_dynamic_bom_variants_from_entities(&doc, doc.entities_in_block("*Paper_Space"));
     assert_eq!(ps_bom.len(), 2);
 }
+
+/// #1752: duplicates are found in the space a caller names, paper sheets included, and a
+/// stack of one evaluated dynamic variant (`*U1`) counts; other anonymous blocks stay out.
+#[test]
+fn overlapping_insert_duplicates_checks_each_space_and_dynamic_variants() {
+    let (mut doc, first, second, third) = build_dynamic_door_doc();
+    // The second 900 mm door moved onto the first: the same `*U1` at the same transform.
+    if let Some(EntityType::Insert(door)) = doc.get_entity_mut(second) {
+        door.insert_point = Vector3::new(0.0, 0.0, 0.0);
+    }
+    for name in ["VALVE", "*X9"] {
+        let mut record = BlockRecord::new(name);
+        record.handle = doc.allocate_handle();
+        record.flags.anonymous = name.starts_with('*');
+        doc.block_records.add(record).unwrap();
+    }
+    let place = |doc: &mut CadDocument, name: &str, x: f64, paper: bool| -> Handle {
+        let insert = EntityType::Insert(Box::new(Insert::new(name, Vector3::new(x, x, 0.0))));
+        if paper {
+            doc.add_entity_to_layout(insert, "Layout1").unwrap()
+        } else {
+            doc.add_entity(insert).unwrap()
+        }
+    };
+    let hex = |h: Handle| format!("{:X}", h.value());
+    let model_valves = [10.0, 10.0].map(|x| place(&mut doc, "VALVE", x, false));
+    let paper_valves = [20.0, 20.0].map(|x| place(&mut doc, "VALVE", x, true));
+    // A stacked anonymous block that is no dynamic variant, and a lone VALVE on the sheet.
+    place(&mut doc, "*X9", 70.0, false);
+    place(&mut doc, "*X9", 70.0, false);
+    place(&mut doc, "VALVE", 10.0, true);
+
+    let model = cad_enablers::overlapping_insert_duplicates(&doc, doc.model_space_entities());
+    let pairs: Vec<(&str, String, String)> = model
+        .iter()
+        .map(|d| (d.block_name.as_str(), d.original_handle.clone(), d.duplicate_handle.clone()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("DOOR_DYN", hex(first), hex(second)),
+            ("VALVE", hex(model_valves[0]), hex(model_valves[1])),
+        ],
+        "{model:?}"
+    );
+    // The third door is another variant (`*U2`) elsewhere: never a copy of the pair.
+    assert!(model.iter().all(|d| d.duplicate_handle != hex(third)));
+    // acadrust's Model scan agrees on the named block and never sees the `*U1` pair.
+    let acad = run_smart_block_count(&doc).overlapping_duplicates;
+    assert_eq!(acad.len(), 1);
+    assert_eq!(acad[0].duplicate_handle, hex(model_valves[1]));
+    assert_eq!(acad[0].original_handle, hex(model_valves[0]));
+
+    // The sheet's own pair, and nothing paired with the Model copies at (10, 10).
+    let paper = cad_enablers::overlapping_insert_duplicates(
+        &doc,
+        doc.entities_in_block("*Paper_Space"),
+    );
+    assert_eq!(paper.len(), 1, "{paper:?}");
+    assert_eq!(paper[0].block_name, "VALVE");
+    assert_eq!(paper[0].original_handle, hex(paper_valves[0]));
+    assert_eq!(paper[0].duplicate_handle, hex(paper_valves[1]));
+    assert_eq!(paper[0].insertion_point, [20.0, 20.0, 0.0]);
+    assert!(cad_enablers::overlapping_insert_duplicates(&doc, std::iter::empty()).is_empty());
+}

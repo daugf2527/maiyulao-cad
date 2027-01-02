@@ -123,8 +123,10 @@ def plan_reuse(artifacts: list[dict], *, skip_macos: bool = False) -> dict[str, 
     build_android = "bin-android-aarch64" not in valid
     build_sdist = "sdist" not in valid
 
-    has_macos_arm = (not skip_macos) and ("bin-darwin-arm64" in valid) and ("wheels-macos-aarch64" in valid)
-    has_macos_intel = (not skip_macos) and ("bin-darwin-x86_64" in valid) and ("wheels-macos-x86_64" in valid)
+    has_bin_macos_arm = (not skip_macos) and ("bin-darwin-arm64" in valid)
+    has_wheel_macos_arm = (not skip_macos) and ("wheels-macos-aarch64" in valid)
+    has_bin_macos_intel = (not skip_macos) and ("bin-darwin-x86_64" in valid)
+    has_wheel_macos_intel = (not skip_macos) and ("wheels-macos-x86_64" in valid)
 
     reusable: list[str] = []
     for m in LINUX_MATRIX:
@@ -138,10 +140,14 @@ def plan_reuse(artifacts: list[dict], *, skip_macos: bool = False) -> dict[str, 
     for name in ("bin-windows-x86_64", "bin-windows-x86_64-win7", "bin-android-aarch64", "sdist"):
         if name in valid:
             reusable.append(name)
-    if has_macos_arm:
-        reusable.extend(["bin-darwin-arm64", "wheels-macos-aarch64"])
-    if has_macos_intel:
-        reusable.extend(["bin-darwin-x86_64", "wheels-macos-x86_64"])
+    if has_bin_macos_arm:
+        reusable.append("bin-darwin-arm64")
+    if has_wheel_macos_arm:
+        reusable.append("wheels-macos-aarch64")
+    if has_bin_macos_intel:
+        reusable.append("bin-darwin-x86_64")
+    if has_wheel_macos_intel:
+        reusable.append("wheels-macos-x86_64")
 
     reusable_ids = [
         str(valid_by_name[name]["id"])
@@ -158,11 +164,13 @@ def plan_reuse(artifacts: list[dict], *, skip_macos: bool = False) -> dict[str, 
         "build_windows_win7": str(build_windows_win7).lower(),
         "build_android": str(build_android).lower(),
         "build_sdist": str(build_sdist).lower(),
-        "build_macos_arm64": str((not skip_macos) and (not has_macos_arm)).lower(),
-        "build_macos_intel": str((not skip_macos) and (not has_macos_intel)).lower(),
+        "build_macos_arm64": str((not skip_macos) and (not has_bin_macos_arm)).lower(),
+        "build_wheels_macos_arm64": str((not skip_macos) and (not has_wheel_macos_arm)).lower(),
+        "build_macos_intel": str((not skip_macos) and (not has_bin_macos_intel)).lower(),
+        "build_wheels_macos_intel": str((not skip_macos) and (not has_wheel_macos_intel)).lower(),
         "reuse_sdist": str(not build_sdist).lower(),
         "reuse_wheels": str(
-            len(missing_wheels) < len(WHEEL_MATRIX) or has_macos_arm or has_macos_intel
+            len(missing_wheels) < len(WHEEL_MATRIX) or has_wheel_macos_arm or has_wheel_macos_intel
         ).lower(),
         "reuse_bins": str(
             any(n.startswith("bin-") for n in reusable)

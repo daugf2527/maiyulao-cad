@@ -846,9 +846,9 @@ pub fn export_labels_json(label_opts: &SvgLabelOpts<'_>) -> Result<LabelsExportO
         rendered_dims: (vp.width, vp.height),
         rendered_bbox: scene_bbox,
         font,
-        shx_registry: crate::render::cached_shx_registry_for_drawing(
-            shx_dir.map(Path::new),
-            Some(Path::new(path_str)),
+        shx_registry: crate::shx_font::ShxFontRegistry::for_code_page(
+            &crate::render::cached_shx_registry_for_drawing(shx_dir.map(Path::new), Some(Path::new(path_str))),
+            &doc.header.code_page,
         ),
         allow_overwrite: false,
     })

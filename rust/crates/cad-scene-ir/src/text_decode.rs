@@ -468,27 +468,80 @@ pub fn collect_dynamic_fields_rs(doc: &CadDocument) -> Vec<DynamicFieldItem> {
     out
 }
 
+/// Text an `ACAD_TABLE` cell shows. `host` is the table's own handle, the host its
+/// cell FIELDs are evaluated against.
 pub fn resolve_table_cell_text(
     doc: &CadDocument,
+    host: Handle,
     cell: &acadrust::entities::TableCell,
 ) -> String {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
-    resolve_table_cell_text_with_ctx(doc, &decode_ctx, cell)
+    resolve_table_cell_text_with_ctx(doc, &decode_ctx, host, cell)
 }
 
+/// Whether `h` names a FIELD, in either the typed field table or the raw objects.
+fn is_field_handle(doc: &CadDocument, h: Handle) -> bool {
+    !h.is_null()
+        && (doc.fields.contains_key(&h)
+            || matches!(doc.objects.get(&h), Some(ObjectType::Field(_))))
+}
+
+/// [`resolve_table_cell_text`] with a caller-owned decode context.
+///
+/// A cell content linked to a FIELD, or a legacy cell whose `value_handle` is one, shows
+/// that field's live value whenever `DocDecodeCtx::resolve_table_field_text` prefers it
+/// to the cached text, the same rule TEXT/MTEXT/ATTRIB fields and
+/// `inspect.evaluated_fields` follow.
 pub fn resolve_table_cell_text_with_ctx(
+    doc: &CadDocument,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    host: Handle,
+    cell: &acadrust::entities::TableCell,
+) -> String {
+    resolve_table_cell_text_inner(doc, decode_ctx, host, cell, true)
+}
+
+/// Cached-only text of an `ACAD_TABLE` cell (without live FIELD override), used to deduplicate
+/// stale pre-rendered `*T*` block text copies and detect when a `*T*` block is out of date.
+pub fn resolve_table_cell_cached_text_with_ctx(
     doc: &CadDocument,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     cell: &acadrust::entities::TableCell,
 ) -> String {
+    resolve_table_cell_text_inner(doc, decode_ctx, Handle::NULL, cell, false)
+}
+
+fn resolve_table_cell_text_inner(
+    doc: &CadDocument,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    host: Handle,
+    cell: &acadrust::entities::TableCell,
+    live_fields: bool,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
+    let mut content_has_field = false;
     for content in &cell.contents {
-        let mut piece = decode_ctx.strip_mtext(content.value.display(), "");
-        if piece.is_empty() {
-            if let Some(fh) = content.field_handle {
-                piece = resolve_field_object_text_with_ctx(doc, decode_ctx, fh, 0);
+        let field_h = content.field_handle.filter(|h| !h.is_null());
+        let cached = || {
+            let piece = decode_ctx.strip_mtext(content.value.display(), "");
+            match field_h {
+                Some(fh) if piece.is_empty() => {
+                    resolve_field_object_text_with_ctx(doc, decode_ctx, fh, 0)
+                }
+                _ => piece,
             }
-        }
+        };
+        let mut piece = match field_h {
+            Some(fh) if live_fields => {
+                content_has_field = true;
+                decode_ctx.resolve_table_field_text(doc, fh, host, cached)
+            }
+            Some(_) => {
+                content_has_field = true;
+                cached()
+            }
+            None => cached(),
+        };
         if piece.is_empty()
             && matches!(
                 content.value.value_type,
@@ -502,15 +555,17 @@ pub fn resolve_table_cell_text_with_ctx(
             parts.push(piece);
         }
     }
-    if parts.is_empty() {
-        if let Some(vh) = cell.value_handle {
-            let s = resolve_field_object_text(doc, vh, 0);
-            if !s.is_empty() {
-                parts.push(s);
-            }
+    let cached = || match cell.value_handle {
+        Some(vh) if parts.is_empty() => resolve_field_object_text_with_ctx(doc, decode_ctx, vh, 0),
+        _ => parts.join(" "),
+    };
+    let text = match cell.value_handle {
+        Some(vh) if live_fields && !content_has_field && is_field_handle(doc, vh) => {
+            decode_ctx.resolve_table_field_text(doc, vh, host, cached)
         }
-    }
-    parts.join(" ").replace('\n', " ").trim().to_string()
+        _ => cached(),
+    };
+    text.replace('\n', " ").trim().to_string()
 }
 
 pub enum DwgPercentCodePage {

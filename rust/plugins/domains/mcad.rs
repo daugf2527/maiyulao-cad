@@ -1436,11 +1436,11 @@ fn collect_mcad_space_from_scene(
                     .text_items
                     .push((txt.clone(), xy, ent.layer.clone(), true, false));
             }
-            let is_angular = matches!(*dimension_type, "angular_2ln" | "angular_3pt");
+            let is_angular = dim_geom.is_angular();
             let mut dim_kind = match *dimension_type {
                 "diameter" => "diameter",
                 "radius" | "large_radial" => "radius",
-                "angular_2ln" | "angular_3pt" => "angular",
+                _ if is_angular => "angular",
                 _ => "linear",
             };
             let chamfer_override_sz = is_chamfer_dim_override(&txt);

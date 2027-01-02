@@ -44,19 +44,9 @@ jobs:
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
         run: |
           set -euo pipefail
-          python3 scripts/ci/sync_versions.py --check
-          python3 scripts/ci/verify_architecture_gates.py --phase p2
-          python3 scripts/ci/verify_ci_path_filters.py
-          python3 scripts/ci/pack_web_ui.py --check
-          python3 scripts/ci/verify_api_stability.py
-          python3 -m unittest tests/test_api_stability_gate.py
-          python3 -m unittest tests/test_visual_audit.py
-          python3 -m unittest tests/test_ci_install_deps.py
-          python3 -m unittest tests/test_ci_path_filters.py
-          python3 -m unittest tests/test_ratchet_propose.py
-          python3 -m unittest tests/test_architecture_gates_standards.py
-          python3 -m unittest tests/test_reason_codes_frozen.py
-          # Base to compare published FROZEN_V* reason-code snapshots against.
+          # Base the docs-identity baseline and published FROZEN_V* reason-code snapshots
+          # are compared against: the PR base branch, or the merge group's base commit.
+          # Fetched once and pinned to a SHA so both gates read the same commit.
           BASE=""
           if [[ "${EVENT_NAME}" == "pull_request" ]]; then
             # `pull_request: branches: [main]` never starts this workflow for a stacked PR,
@@ -69,9 +59,29 @@ jobs:
           elif [[ "${EVENT_NAME}" == "merge_group" ]]; then
             BASE="${MERGE_GROUP_BASE_SHA}"
           fi
+          BASE_SHA=""
+          docs_id_args=()
           if [[ -n "${BASE}" ]]; then
             git fetch --no-tags --depth=1 origin "${BASE}"
-            python3 scripts/ci/verify_reason_codes_frozen.py --base-ref FETCH_HEAD
+            BASE_SHA="$(git rev-parse --verify FETCH_HEAD^{commit})"
+            docs_id_args=(--base-ref "${BASE_SHA}")
+          fi
+          python3 scripts/ci/sync_versions.py --check
+          python3 scripts/ci/verify_architecture_gates.py --phase p2
+          python3 scripts/ci/verify_ci_path_filters.py
+          python3 scripts/ci/verify_docs_identity.py "${docs_id_args[@]}"
+          python3 scripts/ci/pack_web_ui.py --check
+          python3 scripts/ci/verify_api_stability.py
+          python3 -m unittest tests/test_api_stability_gate.py
+          python3 -m unittest tests/test_visual_audit.py
+          python3 -m unittest tests/test_ci_install_deps.py
+          python3 -m unittest tests/test_ci_path_filters.py
+          python3 -m unittest tests/test_docs_identity.py
+          python3 -m unittest tests/test_ratchet_propose.py
+          python3 -m unittest tests/test_architecture_gates_standards.py
+          python3 -m unittest tests/test_reason_codes_frozen.py
+          if [[ -n "${BASE_SHA}" ]]; then
+            python3 scripts/ci/verify_reason_codes_frozen.py --base-ref "${BASE_SHA}"
           fi
 
   changes:
