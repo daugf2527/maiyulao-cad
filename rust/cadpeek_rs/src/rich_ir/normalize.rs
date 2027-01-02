@@ -4100,14 +4100,14 @@ impl<'a> RichBuildCtx<'a> {
             }
             None => (width_factor, height),
         };
-        let (align_x, align_y) = match label.horizontal_alignment {
-            AttHAlign::Center => (0.5f32, v_align),
-            AttHAlign::Middle => (0.5f32, 0.5f32),
-            AttHAlign::Right => (1.0f32, v_align),
-            _ => (0.0f32, v_align),
-        };
-        // The same anchor query and extents use: an explicit origin alignment point is a
-        // real anchor, not a missing one (#1233).
+        // Share the exact DXF 72/74 justification and anchor rule with scene geometry,
+        // inspect, title-block join, and viewport culling (#1233, #980).
+        let justification = crate::geometry_core::attrib_justification(
+            label.horizontal_alignment,
+            label.vertical_alignment,
+        );
+        let _ = v_align;
+        let (align_x, align_y) = (justification.align_x as f32, justification.align_y as f32);
         let pt = crate::geometry_core::attribute_anchor_ocs_point(
             label.horizontal_alignment,
             label.vertical_alignment,

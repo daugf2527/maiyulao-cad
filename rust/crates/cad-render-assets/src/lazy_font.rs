@@ -212,8 +212,41 @@ impl LazyFont {
 
     /// Parse raw OpenType/TrueType font bytes and compute cap-height / `unitsPerEm`.
     pub fn cap_height_ratio_from_bytes(data: &[u8]) -> Option<f64> {
-        let face = Face::parse(data, 0).ok()?;
-        Self::face_cap_height_ratio(&face)
+        Face::parse(data, 0).ok().and_then(|f| Self::face_cap_height_ratio(&f))
+    }
+
+    /// Exact horizontal ink span `(min_x, max_x)` of a single-line string at `cap_height`
+    /// (`unitsPerEm` scaled by `cap_height / cap_height_ratio`) using `ttf-parser` outlines
+    /// and horizontal advances. Returns `None` if `cap_height` is invalid, `cap_height_ratio`
+    /// is unavailable, or any non-whitespace glyph is missing (`.notdef`), so callers never
+    /// mistake fallback glyph metrics for the requested font.
+    pub fn text_box_x_span(&self, text: &str, cap_height: f64) -> Option<(f64, f64)> {
+        if !cap_height.is_finite() || cap_height <= 0.0 || text.is_empty() {
+            return None;
+        }
+        let ratio = self.cap_height_ratio()?;
+        let face = self.face();
+        let upem = f64::from(face.units_per_em());
+        let scale = cap_height / (ratio * upem);
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let mut pen_x = 0.0_f64;
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        for ch in text.chars() {
+            let gid = face.glyph_index(ch).filter(|g| g.0 != 0)?;
+            if let Some(bb) = face.glyph_bounding_box(gid) {
+                min_x = min_x.min(pen_x + f64::from(bb.x_min));
+                max_x = max_x.max(pen_x + f64::from(bb.x_max));
+            }
+            pen_x += f64::from(face.glyph_hor_advance(gid).unwrap_or(0));
+        }
+        if min_x.is_finite() && max_x.is_finite() {
+            Some((min_x * scale, max_x * scale))
+        } else {
+            Some((0.0, pen_x * scale))
+        }
     }
 
     fn face_cap_height_ratio(face: &Face<'_>) -> Option<f64> {

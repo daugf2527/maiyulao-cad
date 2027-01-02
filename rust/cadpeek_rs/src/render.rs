@@ -440,6 +440,34 @@ pub(crate) fn load_font(font_path: Option<&str>) -> Option<Arc<Font>> {
     load_font_with_source(font_path).map(|(f, _)| f)
 }
 
+/// Load a TTF/OTF font matching `style_font` by exact path or case-insensitive basename under
+/// configured font scan roots. Never substitutes a fallback font, so callers measuring real
+/// DXF text-style widths never mistake another typeface's metrics for the requested style.
+pub(crate) fn load_exact_style_font(style_font: &str) -> Option<Arc<Font>> {
+    let req = style_font.trim();
+    if req.is_empty() {
+        return None;
+    }
+    let req_path = Path::new(req);
+    let exact_path = if req_path.is_file() {
+        Some(req.to_owned())
+    } else {
+        let wanted = req_path.file_name()?.to_str()?.to_ascii_lowercase();
+        let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
+        let roots = font_scan_roots(&cfg);
+        discover_fonts_in_dirs(&roots).into_iter().find(|p| {
+            Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase() == wanted)
+        })
+    }?;
+    let (font, used) = load_font_with_source(Some(&exact_path))?;
+    let matched = used == exact_path
+        || Path::new(&used).canonicalize().ok() == Path::new(&exact_path).canonicalize().ok();
+    matched.then_some(font)
+}
+
 // ---------------------------------------------------------------------------
 // WCAG 255-ACI & TrueColor Real-Time Contrast LUT (zero doc mutation!)
 // ---------------------------------------------------------------------------

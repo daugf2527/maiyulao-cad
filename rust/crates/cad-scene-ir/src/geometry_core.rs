@@ -893,6 +893,101 @@ pub fn attrib_fit_span(
     Some(if unset || !span.is_finite() { 0.0 } else { span })
 }
 
+/// Where a single-line ATTRIB or ATTDEF sits relative to its anchor, from its DXF
+/// justification (group 72 horizontal, group 74 vertical; group 73 is field length).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttribJustification {
+    /// Share of the text advance before the anchor: 0 for Left, Aligned and Fit,
+    /// 0.5 for Center and Middle, 1 for Right.
+    pub align_x: f64,
+    /// Share of the text height below the anchor: 1 for Top, 0.5 for Middle (both
+    /// group 74 = 2 and group 72 = 4), 0 for Baseline and Bottom.
+    pub align_y: f64,
+    /// Group 11 holds a point: every justification other than Left/Baseline.
+    pub stores_alignment_point: bool,
+    /// Group 11 is the anchor the text is placed by. Aligned and Fit store group 11
+    /// as the end of the baseline, so their text still starts at group 10.
+    pub anchor_is_alignment_point: bool,
+}
+
+/// The single DXF justification rule shared by preview, scene geometry, viewport
+/// bounds, title-block join and `cad.edit`. A finite group 11 is the anchor whenever
+/// this says so, at the block origin too: the origin is a real coordinate (#1233).
+pub fn attrib_justification(
+    horizontal: acadrust::entities::HorizontalAlignment,
+    vertical: acadrust::entities::VerticalAlignment,
+) -> AttribJustification {
+    use acadrust::entities::{HorizontalAlignment as H, VerticalAlignment as V};
+    let stores_alignment_point = horizontal != H::Left || vertical != V::Baseline;
+    let v_share = match vertical {
+        V::Top => 1.0,
+        V::Middle => 0.5,
+        V::Baseline | V::Bottom => 0.0,
+    };
+    let (align_x, align_y, anchor_is_alignment_point) = match horizontal {
+        H::Left => (0.0, v_share, stores_alignment_point),
+        H::Center => (0.5, v_share, true),
+        H::Right => (1.0, v_share, true),
+        H::Middle => (0.5, 0.5, true),
+        H::Aligned | H::Fit => (0.0, 0.0, false),
+    };
+    AttribJustification { align_x, align_y, stores_alignment_point, anchor_is_alignment_point }
+}
+
+/// Placement view shared by ATTRIB and ATTDEF (DXF groups 10, 11, 40, 41, 50, 72, 74 and 210).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttribPlacement {
+    pub insertion_point: acadrust::types::Vector3,
+    pub alignment_point: acadrust::types::Vector3,
+    pub normal: acadrust::types::Vector3,
+    pub horizontal: acadrust::entities::HorizontalAlignment,
+    pub vertical: acadrust::entities::VerticalAlignment,
+}
+
+impl From<&acadrust::entities::AttributeEntity> for AttribPlacement {
+    fn from(att: &acadrust::entities::AttributeEntity) -> Self {
+        Self {
+            insertion_point: att.insertion_point,
+            alignment_point: att.alignment_point,
+            normal: att.normal,
+            horizontal: att.horizontal_alignment,
+            vertical: att.vertical_alignment,
+        }
+    }
+}
+
+impl From<&acadrust::entities::AttributeDefinition> for AttribPlacement {
+    fn from(def: &acadrust::entities::AttributeDefinition) -> Self {
+        Self {
+            insertion_point: def.insertion_point,
+            alignment_point: def.alignment_point,
+            normal: def.normal,
+            horizontal: def.horizontal_alignment,
+            vertical: def.vertical_alignment,
+        }
+    }
+}
+
+impl AttribPlacement {
+    pub fn justification(&self) -> AttribJustification {
+        attrib_justification(self.horizontal, self.vertical)
+    }
+
+    pub fn anchor_ocs(&self) -> acadrust::types::Vector3 {
+        attribute_anchor_ocs_point(
+            self.horizontal,
+            self.vertical,
+            self.insertion_point,
+            self.alignment_point,
+        )
+    }
+
+    pub fn anchor_xy(&self) -> (f64, f64) {
+        let pt = self.anchor_ocs();
+        cad_kernel::transform::ocs_to_wcs_2d(self.normal, pt.x, pt.y, pt.z)
+    }
+}
+
 /// OCS point an ATTRIB or ATTDEF is anchored at, shared by query, extents, render and the
 /// viewport clip so they can never disagree (#1233).
 ///
@@ -906,9 +1001,8 @@ pub fn attribute_anchor_ocs_point(
     insertion: acadrust::types::Vector3,
     alignment: acadrust::types::Vector3,
 ) -> acadrust::types::Vector3 {
-    let use_align = attrib_fit_span(h_align, insertion, alignment).is_none()
-        && (h_align != acadrust::entities::HorizontalAlignment::Left
-            || v_align != acadrust::entities::VerticalAlignment::Baseline)
+    let justification = attrib_justification(h_align, v_align);
+    let use_align = justification.anchor_is_alignment_point
         && alignment.x.is_finite()
         && alignment.y.is_finite()
         && alignment.z.is_finite();
@@ -1010,18 +1104,8 @@ pub fn attrib_visual_corners_2d_with_font(
         Some(span) if span > h * 0.05 => span,
         _ => est_w,
     };
-    let vertical = match att.vertical_alignment {
-        acadrust::entities::VerticalAlignment::Top => 1.0,
-        acadrust::entities::VerticalAlignment::Middle => 0.5,
-        _ => 0.0,
-    };
-    // Middle (DXF 72 = 4) centers both axes even with the default vertical alignment.
-    let (align_x, align_y) = match att.horizontal_alignment {
-        acadrust::entities::HorizontalAlignment::Middle => (0.5, 0.5),
-        acadrust::entities::HorizontalAlignment::Center => (0.5, vertical),
-        acadrust::entities::HorizontalAlignment::Right => (1.0, vertical),
-        _ => (0.0, vertical),
-    };
+    let justification = attrib_justification(att.horizontal_alignment, att.vertical_alignment);
+    let (align_x, align_y) = (justification.align_x, justification.align_y);
     let baseline = cad_kernel::ReadableTextBaseline::of_ocs(att.normal, att.rotation);
     Some(baseline.box_corners(attrib_anchor_xy(att), (align_x, align_y), (w, h)))
 }

@@ -118,6 +118,48 @@ impl ShxTextFonts<'_> {
         }
         self.glyph(ch, height, width_factor).map(|g| g.advance)
     }
+
+    /// Ink-tight horizontal stroke span `(min_x, max_x)` of `text` laid out left-to-right at
+    /// `height` and `width_factor`, matching CAD `textbox` / justification bounds without the
+    /// final character's trailing inter-character advance gap.
+    ///
+    /// Returns `None` for invalid inputs, control separators (`\t`, `\r`, `\n`), or any missing
+    /// non-space glyph. Space-only text returns `(0.0, total_space_advance)`.
+    pub fn text_box_x_span(&self, text: &str, height: f64, width_factor: f64) -> Option<(f64, f64)> {
+        if !height.is_finite() || height <= 0.0 || text.is_empty() {
+            return None;
+        }
+        let wf = shx_width_factor(width_factor);
+        let mut pen_x = 0.0_f64;
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        for ch in text.chars() {
+            if matches!(ch, '\t' | '\r' | '\n') {
+                return None;
+            }
+            if ch == ' ' {
+                pen_x += self.space_advance(height, wf);
+                continue;
+            }
+            let glyph = self.glyph(ch, height, wf)?;
+            for poly in &glyph.polylines {
+                for &(x, _y) in poly {
+                    if x.is_finite() {
+                        min_x = min_x.min(pen_x + x);
+                        max_x = max_x.max(pen_x + x);
+                    }
+                }
+            }
+            pen_x += glyph.advance;
+        }
+        if min_x.is_finite() && max_x.is_finite() {
+            Some((min_x, max_x))
+        } else if pen_x.is_finite() {
+            Some((0.0, pen_x))
+        } else {
+            None
+        }
+    }
 }
 
 /// Width factor SHX glyphs are scaled by: unset or tiny factors draw at 1.
