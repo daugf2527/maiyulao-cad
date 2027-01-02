@@ -1,4 +1,4 @@
-import type { ChatEvent, DraftStep } from '../../shared/chat.ts'
+import type { ChatEvent, DraftStep, ProgramId } from '../../shared/chat.ts'
 import type { Box, ChangeAction, Edge, EditTarget, Entity, NoteText, Settings, Vec } from '../../shared/types.ts'
 
 export type { Doc, Entity } from '../../shared/types.ts'
@@ -132,7 +132,7 @@ export type SetStep = { handles: string[]; settings: Settings }
 export type LiveStep = DraftStep & { isRefused?: true }
 /** What happens to the draft of the AI. `over` is the end of the answer, `isStopped` when the person ended it, and `gone` the end of the draft. */
 export type DraftNews =
-  | { type: 'begin'; chat: string; docId: string; title?: string }
+  | { type: 'begin'; chat: string; docId: string; title?: string; program?: ProgramId }
   | { type: 'steps'; chat: string; docId: string; event: Extract<ChatEvent, { type: 'draw' | 'draw-gone' }> }
   | { type: 'over'; isStopped?: true }
   | { type: 'gone' }

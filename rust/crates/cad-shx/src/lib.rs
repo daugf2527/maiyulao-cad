@@ -25,6 +25,29 @@ use std::sync::{
 
 const ARC_CIRCLE_SPAN: f64 = PI / 18.0; // 10-degree tessellation step
 
+/// Encoding big-font glyph codes are looked up in first when the drawing names no CJK code page.
+fn default_bigfont_encoding() -> &'static encoding_rs::Encoding {
+    encoding_rs::GB18030
+}
+
+/// Double-byte encoding of a `$DWGCODEPAGE` (`ANSI_932`, `ANSI_936`, `ANSI_949`, `ANSI_950`
+/// and their aliases), in which a big font of that drawing numbers its glyphs. `None` for
+/// single-byte and unknown code pages, whose drawings carry no code-page big font.
+pub fn bigfont_encoding_for_code_page(code_page: &str) -> Option<&'static encoding_rs::Encoding> {
+    let cp = code_page.trim().to_ascii_uppercase();
+    if cp.contains("932") || cp.contains("SJIS") || cp.contains("SHIFT") {
+        Some(encoding_rs::SHIFT_JIS)
+    } else if cp.contains("950") || cp.contains("BIG5") {
+        Some(encoding_rs::BIG5)
+    } else if cp.contains("949") || cp.contains("KSC") || cp.contains("EUC-KR") || cp.contains("EUC_KR") {
+        Some(encoding_rs::EUC_KR)
+    } else if cp.contains("936") || cp.contains("GB") {
+        Some(encoding_rs::GB18030)
+    } else {
+        None
+    }
+}
+
 /// Binary container variant of an AutoCAD `.shx` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShxFontKind {
@@ -84,13 +107,19 @@ pub struct ShxGlyphStrokes {
 pub struct ShxTextFonts<'a> {
     primary: Option<&'a ShxFont>,
     bigfont: Option<&'a ShxFont>,
+    /// Encoding big-font glyph codes are looked up in first: the drawing's `$DWGCODEPAGE`
+    /// when it names a CJK code page (see [`ShxFontRegistry::for_code_page`]).
+    bigfont_encoding: &'static encoding_rs::Encoding,
 }
 
 impl ShxTextFonts<'_> {
     /// Glyph of `ch`: ASCII from the primary font first, everything else from the big font first.
     pub fn glyph(&self, ch: char, height: f64, width_factor: f64) -> Option<ShxGlyphStrokes> {
         let decode = |font: Option<&ShxFont>| {
-            font.and_then(|f| f.encode_char(ch).and_then(|c| f.decode_glyph(c, height, width_factor)))
+            font.and_then(|f| {
+                f.encode_char_with_encoding(ch, self.bigfont_encoding)
+                    .and_then(|c| f.decode_glyph(c, height, width_factor))
+            })
         };
         if ch.is_ascii() {
             decode(self.primary).or_else(|| decode(self.bigfont))
@@ -430,9 +459,11 @@ impl ShxFont {
         None
     }
 
-    /// Map a Unicode scalar `char` to the native 16-bit glyph code in this font.
+    /// Map a Unicode scalar `char` to the native 16-bit glyph code in this font, looking big-font
+    /// codes up in GB18030 first. Drawing code reads codes through
+    /// [`ShxFontRegistry::encode_char`], which honors the drawing's `$DWGCODEPAGE` instead.
     pub fn encode_char(&self, ch: char) -> Option<u16> {
-        self.encode_char_with_encoding(ch, encoding_rs::GB18030)
+        self.encode_char_with_encoding(ch, default_bigfont_encoding())
     }
 
     /// Decode a glyph by raw code into polylines scaled to `height` and `width_factor`.
@@ -612,6 +643,9 @@ pub struct ShxFontRegistry {
     /// index only local drawing folders instead of duplicating global `.shx` tables.
     parent: Option<Arc<ShxFontRegistry>>,
     loaded_bytes: AtomicUsize,
+    /// Encoding big-font codes are looked up in first, set by [`Self::for_code_page`]; `None`
+    /// takes the parent's (GB18030 at the root).
+    bigfont_encoding: Option<&'static encoding_rs::Encoding>,
 }
 
 impl ShxFontRegistry {
@@ -764,11 +798,62 @@ impl ShxFontRegistry {
             .and_then(|parent| parent.get_by_normalized_key(key))
     }
 
+    /// Encoding big-font glyph codes are looked up in first: the one the nearest layer took from
+    /// [`Self::for_code_page`], else GB18030.
+    pub fn bigfont_encoding(&self) -> &'static encoding_rs::Encoding {
+        match (self.bigfont_encoding, self.parent.as_deref()) {
+            (Some(enc), _) => enc,
+            (None, Some(parent)) => parent.bigfont_encoding(),
+            (None, None) => default_bigfont_encoding(),
+        }
+    }
+
+    /// `registry` reading big-font glyph codes in the encoding of the drawing's `code_page`
+    /// (`$DWGCODEPAGE`) first, so a Big5, Shift-JIS or EUC-KR big font is not read at the
+    /// GB18030 code of the character, which there numbers another glyph (#1758).
+    ///
+    /// Returns `registry` itself when it already reads that encoding, otherwise a layer
+    /// without fonts of its own over the same fonts: nothing is indexed or parsed again.
+    /// Single-byte and unknown code pages read GB18030 first, as before.
+    pub fn for_code_page(registry: &Arc<Self>, code_page: &str) -> Arc<Self> {
+        let wanted = bigfont_encoding_for_code_page(code_page).unwrap_or_else(default_bigfont_encoding);
+        if std::ptr::eq(registry.bigfont_encoding(), wanted) {
+            return Arc::clone(registry);
+        }
+        // Re-layer an encoding-only layer over its parent instead of stacking layers.
+        let base = match registry.parent.as_ref() {
+            Some(parent) if registry.is_encoding_layer() => Arc::clone(parent),
+            _ => Arc::clone(registry),
+        };
+        if std::ptr::eq(base.bigfont_encoding(), wanted) {
+            return base;
+        }
+        Arc::new(Self {
+            parent: Some(base),
+            bigfont_encoding: Some(wanted),
+            ..Self::default()
+        })
+    }
+
+    fn is_encoding_layer(&self) -> bool {
+        self.bigfont_encoding.is_some() && self.slots.is_empty() && self.search_dirs.is_empty()
+    }
+
+    /// Native glyph code of `ch` in `font`, reading big-font codes in
+    /// [`Self::bigfont_encoding`] first.
+    pub fn encode_char(&self, font: &ShxFont, ch: char) -> Option<u16> {
+        font.encode_char_with_encoding(ch, self.bigfont_encoding())
+    }
+
     /// The loaded fonts of a `(primary, big font)` pair, `None` when neither is loaded here.
     /// An empty name is no font.
     pub fn text_fonts(&self, fonts: (&str, &str)) -> Option<ShxTextFonts<'_>> {
         let load = |name: &str| (!name.is_empty()).then(|| self.get(name)).flatten();
-        let text_fonts = ShxTextFonts { primary: load(fonts.0), bigfont: load(fonts.1) };
+        let text_fonts = ShxTextFonts {
+            primary: load(fonts.0),
+            bigfont: load(fonts.1),
+            bigfont_encoding: self.bigfont_encoding(),
+        };
         (text_fonts.primary.is_some() || text_fonts.bigfont.is_some()).then_some(text_fonts)
     }
 
@@ -1052,7 +1137,7 @@ impl ShxFontRegistry {
         width_factor: f64,
     ) -> Option<ShxGlyphStrokes> {
         if let Some(font) = self.get(font_name) {
-            if let Some(code) = font.encode_char(ch) {
+            if let Some(code) = self.encode_char(font, ch) {
                 if let Some(strokes) = font.decode_glyph(code, height, width_factor) {
                     return Some(strokes);
                 }
@@ -2228,6 +2313,90 @@ mod tests {
         assert_eq!(layout.missing_glyphs, 1);
         assert_eq!(layout.missing_chars, vec!['四']);
         assert_eq!(layout.total_width, 46.0);
+    }
+
+    /// `(x extent, y extent)` of a glyph's strokes.
+    fn stroke_extent(polylines: &[Vec<(f64, f64)>]) -> (f64, f64) {
+        let pts = || polylines.iter().flatten();
+        let span = |v: Vec<f64>| {
+            v.iter().copied().fold(f64::NEG_INFINITY, f64::max) - v.iter().copied().fold(f64::INFINITY, f64::min)
+        };
+        (span(pts().map(|p| p.0).collect()), span(pts().map(|p| p.1).collect()))
+    }
+
+    #[test]
+    fn bigfont_codes_follow_the_drawing_code_page() {
+        // #1758: a Big5 / Shift-JIS / EUC-KR big font numbers its glyphs in its own code page.
+        // The GB18030 code of the same character is another glyph of that font; reading it
+        // first drew that glyph (here a wide bar) in place of the character (an upright).
+        let upright: &[u8] = &[0x00, 0x01, 0x84, 0x02, 0x08, 6, (-8i8) as u8, 0x00];
+        let bar: &[u8] = &[0x00, 0x02, 0x08, 0, 4, 0x01, 0x08, 40, 0, 0x02, 0x08, 10, (-4i8) as u8, 0x00];
+        let code_in = |enc: &'static encoding_rs::Encoding, ch: char| {
+            let mut utf8 = [0u8; 4];
+            let (bytes, _, unmappable) = enc.encode(ch.encode_utf8(&mut utf8));
+            assert!(!unmappable && bytes.len() == 2, "{ch} in {}", enc.name());
+            u16::from_be_bytes([bytes[0], bytes[1]])
+        };
+        for (code_page, enc, ch) in [
+            ("ANSI_950", encoding_rs::BIG5, '中'),
+            ("ANSI_932", encoding_rs::SHIFT_JIS, '門'),
+            ("ANSI_949", encoding_rs::EUC_KR, '中'),
+        ] {
+            let native = code_in(enc, ch);
+            let gb = code_in(encoding_rs::GB18030, ch);
+            assert_ne!(native, gb, "{code_page}");
+            let bytes = build_bigfont_shx("Synthetic CJK", 8, 0, 0, &[(native, upright), (gb, bar)]);
+            let mut reg = ShxFontRegistry::default();
+            reg.register_font(ShxFont::parse("bf_t", &bytes).expect("parse big font"));
+            let base = Arc::new(reg);
+            let text = ch.to_string();
+
+            let drawing = ShxFontRegistry::for_code_page(&base, code_page);
+            assert!(std::ptr::eq(drawing.bigfont_encoding(), enc), "{code_page}");
+            let font = drawing.get("bf_t").expect("big font through the code-page layer");
+            assert_eq!(drawing.encode_char(font, ch), Some(native), "{code_page}");
+            let glyph = drawing
+                .text_fonts(("", "bf_t"))
+                .and_then(|fonts| fonts.glyph(ch, 8.0, 1.0))
+                .expect("glyph");
+            assert_eq!(stroke_extent(&glyph.polylines), (0.0, 8.0), "{code_page} strokes");
+            assert_eq!(glyph.advance, 6.0, "{code_page} advance");
+            let layout = drawing.layout_shx_text_ex(&text, "", "bf_t", 8.0, 1.0).expect("layout");
+            assert_eq!(stroke_extent(&layout.polylines), (0.0, 8.0), "{code_page} layout");
+            assert_eq!(layout.total_width, 6.0, "{code_page} width");
+            let builtin = drawing.decode_glyph_with_builtin("bf_t", ch, 8.0, 1.0).expect("glyph");
+            assert_eq!(stroke_extent(&builtin.polylines), (0.0, 8.0), "{code_page} builtin path");
+
+            // A drawing without a CJK code page keeps reading GB18030 first.
+            for plain in ["ANSI_1252", "", "UTF-8"] {
+                assert!(Arc::ptr_eq(&ShxFontRegistry::for_code_page(&base, plain), &base), "{plain:?}");
+            }
+            assert_eq!(base.encode_char(font, ch), Some(gb));
+            assert_eq!(font.encode_char(ch), Some(gb));
+            // Switching code page re-layers over the same fonts instead of stacking layers.
+            assert!(Arc::ptr_eq(&ShxFontRegistry::for_code_page(&drawing, "ANSI_1252"), &base));
+            assert!(Arc::ptr_eq(&ShxFontRegistry::for_code_page(&drawing, code_page), &drawing));
+            let other = ShxFontRegistry::for_code_page(&drawing, "ANSI_936");
+            assert!(std::ptr::eq(other.bigfont_encoding(), encoding_rs::GB18030));
+            assert!(Arc::ptr_eq(&other, &base), "GB18030 is the base's own encoding");
+        }
+    }
+
+    #[test]
+    fn code_page_names_map_to_their_big_font_encoding() {
+        for (page, enc) in [
+            ("ANSI_932", Some(encoding_rs::SHIFT_JIS)),
+            (" ansi_950 ", Some(encoding_rs::BIG5)),
+            ("ANSI_949", Some(encoding_rs::EUC_KR)),
+            ("ANSI_936", Some(encoding_rs::GB18030)),
+            ("GB2312", Some(encoding_rs::GB18030)),
+            ("BIG5", Some(encoding_rs::BIG5)),
+            ("ANSI_1252", None),
+            ("ANSI_1251", None),
+            ("", None),
+        ] {
+            assert_eq!(bigfont_encoding_for_code_page(page).map(encoding_rs::Encoding::name), enc.map(encoding_rs::Encoding::name), "{page:?}");
+        }
     }
 
     #[test]

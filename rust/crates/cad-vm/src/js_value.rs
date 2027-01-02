@@ -165,12 +165,49 @@ pub(super) fn string_to_number(s: &str) -> f64 {
 /// bounded here, as `Heap::export_json` bounds JSON export, and a deeper one
 /// is a catchable RangeError instead of a thread stack overflow.
 pub(super) const MAX_TO_STRING_DEPTH: usize = 128;
+/// Total value visits and leaf output bytes `ToString` may traverse in one
+/// conversion so shared acyclic DAGs (`for (i=0; i<30; i++) x = [x, x]; String(x)`)
+/// terminate as a RangeError without rejecting valid strings up to 4 MiB.
+pub(super) const MAX_TO_STRING_VISITS: usize = 262_144;
+pub(super) const MAX_TO_STRING_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct ToStringBudget {
+    visits: usize,
+    bytes: usize,
+}
+
+impl ToStringBudget {
+    pub(super) fn charge_visit(&mut self) -> Result<()> {
+        self.visits = self.visits.saturating_add(1);
+        ensure!(
+            self.visits <= MAX_TO_STRING_VISITS,
+            "RangeError: Maximum call stack size exceeded (ToString work limit)"
+        );
+        Ok(())
+    }
+
+    pub(super) fn charge_bytes(&mut self, amount: usize) -> Result<()> {
+        self.bytes = self.bytes.saturating_add(amount);
+        ensure!(
+            self.bytes <= MAX_TO_STRING_BYTES,
+            "RangeError: string result exceeds 4 MiB"
+        );
+        Ok(())
+    }
+}
 
 /// Error.prototype.toString for objects created by an Error constructor.
-/// `name` and `message` are converted within the same cycle set and depth as
-/// the value holding the error, so an error reachable from its own `name` or
-/// `message` ends instead of recursing without bound.
-fn error_string(heap: &Heap, id: HeapId, active: &mut BTreeSet<HeapId>, depth: usize) -> Result<Option<String>> {
+/// `name` and `message` are converted within the same cycle set, depth and work
+/// budget as the value holding the error, so an error reachable from its own
+/// `name` or `message` ends instead of recursing without bound.
+fn error_string(
+    heap: &Heap,
+    id: HeapId,
+    active: &mut BTreeSet<HeapId>,
+    depth: usize,
+    budget: &mut ToStringBudget,
+) -> Result<Option<String>> {
     let Some(class) = heap.class_of(id) else {
         return Ok(None);
     };
@@ -179,34 +216,48 @@ fn error_string(heap: &Heap, id: HeapId, active: &mut BTreeSet<HeapId>, depth: u
     ensure!(active.insert(id), "RangeError: Maximum call stack size exceeded (cyclic Error name or message)");
     let converted = (|| -> Result<String> {
         let name = match heap.property(id, "name")? {
-            VmValue::Undefined => class.to_owned(),
-            value => to_string_inner(heap, &value, active, depth + 1)?,
+            VmValue::Undefined => {
+                budget.charge_bytes(class.len())?;
+                class.to_owned()
+            }
+            value => to_string_inner(heap, &value, active, depth + 1, budget)?,
         };
         let message = match heap.property(id, "message")? {
             VmValue::Undefined => String::new(),
-            value => to_string_inner(heap, &value, active, depth + 1)?,
+            value => to_string_inner(heap, &value, active, depth + 1, budget)?,
         };
         Ok(match (name.is_empty(), message.is_empty()) {
             (true, _) => message,
             (false, true) => name,
-            (false, false) => format!("{name}: {message}"),
+            (false, false) => {
+                budget.charge_bytes(2)?;
+                format!("{name}: {message}")
+            }
         })
     })();
     active.remove(&id);
     converted.map(Some)
 }
 
-fn to_string_inner(heap: &Heap, value: &VmValue, active: &mut BTreeSet<HeapId>, depth: usize) -> Result<String> {
+fn to_string_inner(
+    heap: &Heap,
+    value: &VmValue,
+    active: &mut BTreeSet<HeapId>,
+    depth: usize,
+    budget: &mut ToStringBudget,
+) -> Result<String> {
     ensure!(
         depth <= MAX_TO_STRING_DEPTH,
         "RangeError: Maximum call stack size exceeded (value nesting exceeds {MAX_TO_STRING_DEPTH} levels)"
     );
+    budget.charge_visit()?;
     if let VmValue::Reference(id) = value {
         if let Some(value) = heap.boxed_value(*id) {
-            return to_string_inner(heap, value, active, depth + 1);
+            return to_string_inner(heap, value, active, depth + 1, budget);
         }
     }
-    Ok(match value {
+    let mut already_charged = false;
+    let out = match value {
         VmValue::Symbol(_) => anyhow::bail!("TypeError: Cannot convert a Symbol value to a string"),
         VmValue::Undefined => "undefined".into(),
         VmValue::Null => "null".into(),
@@ -222,14 +273,16 @@ fn to_string_inner(heap: &Heap, value: &VmValue, active: &mut BTreeSet<HeapId>, 
                 if !active.insert(*id) {
                     return Ok(String::new());
                 }
-                let joined = join_elements(heap, *id, items, ",", active, depth);
+                let joined = join_elements(heap, *id, items, ",", active, depth, budget);
                 active.remove(id);
+                already_charged = true;
                 joined?
             }
             HeapNode::Object(_) => {
                 if let Some(ms) = heap.date_value(*id) {
                     super::js_date::display(ms)
-                } else if let Some(text) = error_string(heap, *id, active, depth)? {
+                } else if let Some(text) = error_string(heap, *id, active, depth, budget)? {
+                    already_charged = true;
                     text
                 } else if let Some((pattern, flags)) = heap.regex_parts(*id) {
                     format!("/{pattern}/{flags}")
@@ -249,7 +302,11 @@ fn to_string_inner(heap: &Heap, value: &VmValue, active: &mut BTreeSet<HeapId>, 
             HeapNode::Promise { .. } => "[object Promise]".into(),
             HeapNode::Environment { .. } => "[object Object]".into(),
         },
-    })
+    };
+    if !already_charged {
+        budget.charge_bytes(out.len())?;
+    }
+    Ok(out)
 }
 
 /// The elements of the array `id` joined by `separator`, each converted one
@@ -261,13 +318,18 @@ fn join_elements(
     separator: &str,
     active: &mut BTreeSet<HeapId>,
     depth: usize,
+    budget: &mut ToStringBudget,
 ) -> Result<String> {
     let mut parts = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            budget.charge_bytes(separator.len())?;
+        }
         if !heap.has_array_index(id, index)? || matches!(item, VmValue::Null | VmValue::Undefined) {
+            budget.charge_visit()?;
             parts.push(String::new());
         } else {
-            parts.push(to_string_inner(heap, item, active, depth + 1)?);
+            parts.push(to_string_inner(heap, item, active, depth + 1, budget)?);
         }
     }
     Ok(parts.join(separator))
@@ -277,9 +339,14 @@ fn join_elements(
 /// element being joined, a property of an Error being printed). `owner` is
 /// already being converted, so it counts as the outer level: reaching it
 /// again is a cycle, not a fresh conversion.
-pub(super) fn to_string_within(heap: &Heap, value: &VmValue, owner: HeapId) -> Result<String> {
+pub(super) fn to_string_within(
+    heap: &Heap,
+    value: &VmValue,
+    owner: HeapId,
+    budget: &mut ToStringBudget,
+) -> Result<String> {
     let mut active = BTreeSet::from([owner]);
-    to_string_inner(heap, value, &mut active, 1)
+    to_string_inner(heap, value, &mut active, 1, budget)
 }
 
 /// The `name` of a function value: "outer/inner@3:5" is "inner", "Math.max"
@@ -295,7 +362,8 @@ pub(super) fn function_name(id: &str) -> &str {
 
 /// ToString, including ToPrimitive for objects and arrays.
 pub(super) fn to_string(heap: &Heap, value: &VmValue) -> Result<String> {
-    to_string_inner(heap, value, &mut BTreeSet::new(), 0)
+    let mut budget = ToStringBudget::default();
+    to_string_inner(heap, value, &mut BTreeSet::new(), 0, &mut budget)
 }
 
 /// Bounded inspection options for the ordinary `console.dir` compatibility
@@ -400,7 +468,7 @@ fn preview_reference(
         HeapNode::Object(props) => {
             if let Some(ms) = heap.date_value(id) {
                 format!("Date({})", super::js_date::display(ms))
-            } else if let Ok(Some(err)) = error_string(heap, id, &mut BTreeSet::new(), 0) {
+            } else if let Ok(Some(err)) = error_string(heap, id, &mut BTreeSet::new(), 0, &mut ToStringBudget::default()) {
                 // The preview already holds `id` in its own `active` set, so the
                 // error text gets a fresh cycle set; `error_string` still bounds
                 // it by cycle and by MAX_TO_STRING_DEPTH.

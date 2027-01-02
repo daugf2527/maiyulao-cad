@@ -299,7 +299,8 @@ pub fn wipeout_space_covers(mask_space: &str, entity_space: &str) -> bool {
     mask_space == entity_space
         || entity_space
             .strip_prefix(mask_space)
-            .is_some_and(|rest| rest.starts_with(":VP"))
+            .and_then(|rest| rest.strip_prefix(":VP"))
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Original ranks preserve draw order and allow binary search without copying geometry.

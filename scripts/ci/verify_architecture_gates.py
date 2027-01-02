@@ -1840,7 +1840,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-enablers/src/native_engines.rs", "extract_underlays_and_gis"): 180,
     ("rust/crates/cad-enablers/src/vertical_classes.rs", "inspect_vertical_classes"): 421,
     ("rust/crates/cad-kernel/src/entity_geom/leader.rs", "extract_multileader_with_decoder"): 223,
-    ("rust/crates/cad-kernel/src/expander.rs", "visit_entity_rec"): 158,
     ("rust/crates/cad-kernel/src/expander.rs", "visit_insert_rec"): 320,
     ("rust/crates/cad-kernel/src/format_units.rs", "detect_declared_unit_vote_from_texts"): 232,
     ("rust/crates/cad-plugin-api/src/elicitation.rs", "collect_scene_ambiguities_into"): 985,
@@ -3148,12 +3147,9 @@ def check_wasm_portable_vm(repo_root: Path = REPO) -> list[str]:
     return errors
 
 
-# Lock direct `.layer == "0"` checks outside `cad-kernel/src/expander.rs` (use `effective_child_layer`).
+# Forbid direct `.layer == "0"` checks outside `cad-kernel/src/expander.rs` (use `cad_kernel::{effective_child_layer, inherits_parent_layer, is_zero_or_empty_layer}`).
 LAYER_ZERO_BYPASS_RE = re.compile(r'\.layer(?:\.as_str\(\))?\s*==\s*"0"')
-LEGACY_LAYER_ZERO_BYPASS_FILES: dict[str, int] = {
-    "rust/cadpeek_rs/src/rich_ir/normalize.rs": 3,
-    "rust/crates/cad-scene-ir/src/scene_ir/model_vp_cache.rs": 1,
-}
+LEGACY_LAYER_ZERO_BYPASS_FILES: dict[str, int] = {}
 
 
 def check_no_new_layer_zero_bypass(
