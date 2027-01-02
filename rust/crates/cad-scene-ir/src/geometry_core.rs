@@ -1247,10 +1247,15 @@ fn leaf_exploded_acis_bbox(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
 
 fn leaf_custom_or_proxy_bbox(
     e: &EntityType,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    source: TextSource<'_>,
     dim_scale: f64,
 ) -> Option<(f64, f64, f64, f64)> {
-    if let Some(dec) = crate::protocol::decode_single_tarch_dxf_entity_scaled(e, dim_scale) {
+    let decode_ctx = source.decode;
+    let unit_scale =
+        cad_plugin_api::rule_pack::mm_to_drawing_units_from_insunits(source.doc.header.insertion_units);
+    if let Some(dec) =
+        crate::protocol::decode_single_custom_dxf_entity_with_units(e, dim_scale, unit_scale)
+    {
         if let Some(b) = dec.bbox_2d() {
             return Some(b);
         }
@@ -1441,7 +1446,7 @@ pub fn leaf_entity_bbox_mat4_scaled(
         | EntityType::Body(_)
         | EntityType::MLine(_) => leaf_exploded_acis_bbox(e).and_then(transform_raw_box),
         EntityType::Unknown(_) | EntityType::Extended(_) => {
-            leaf_custom_or_proxy_bbox(e, decode_ctx, dim_scale).and_then(transform_raw_box)
+            leaf_custom_or_proxy_bbox(e, source, dim_scale).and_then(transform_raw_box)
         }
         // Block content is drawn wherever the leader is, nested or not, so frame it by its
         // block here too. The block walk handles leaders nested in that block itself, with
@@ -5107,6 +5112,47 @@ mod leaf_bbox_tests {
             .err()
             .expect("ambiguous decoded name must fail loudly");
         assert!(err.contains("ambiguous"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod outlier_cluster_tests {
+    //! The cluster ejector only drops remote inflators (> 3x the main diagonal away and > 10x
+    //! area growth) and extreme 1-2 entity islands; nearby small annotations stay in the extents.
+    use super::{mark_outlier_clusters, CompBox};
+    use std::collections::BTreeMap;
+
+    fn comp(seed_count: usize, raw_count: usize, bb: (f64, f64, f64, f64)) -> CompBox {
+        CompBox { seed_count, raw_count, bb, all_text: false }
+    }
+
+    #[test]
+    fn small_annotations_outside_the_frame_stay_while_remote_inflators_go() {
+        // 420 x 297 sheet (diagonal ~514): a north arrow 300 above the frame, a scale bar
+        // beside it, a lone note 1400 above (still < 3x diagonal), and a stray 5000 away.
+        let comps: BTreeMap<usize, CompBox> = [
+            (0, comp(1000, 1000, (0.0, 0.0, 420.0, 297.0))),
+            (1, comp(1, 3, (200.0, 597.0, 220.0, 617.0))),
+            (2, comp(1, 4, (440.0, 0.0, 500.0, 5.0))),
+            (3, comp(1, 1, (100.0, 1697.0, 104.0, 1701.0))),
+            (4, comp(1, 1, (0.0, 5297.0, 10.0, 5307.0))),
+        ]
+        .into_iter()
+        .collect();
+        let ejected = mark_outlier_clusters(&comps, 0, 1004);
+        assert_eq!(ejected.into_iter().collect::<Vec<_>>(), vec![4]);
+    }
+
+    #[test]
+    fn remote_cluster_without_area_inflation_is_kept() {
+        // 3.2x the diagonal away but in line with a long strip sheet: the union grows < 10x.
+        let comps: BTreeMap<usize, CompBox> = [
+            (0, comp(500, 500, (0.0, 0.0, 1000.0, 10.0))),
+            (1, comp(1, 2, (4200.0, 0.0, 4210.0, 10.0))),
+        ]
+        .into_iter()
+        .collect();
+        assert!(mark_outlier_clusters(&comps, 0, 501).is_empty());
     }
 }
 

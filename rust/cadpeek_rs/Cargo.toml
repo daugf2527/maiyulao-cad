@@ -121,6 +121,8 @@ clap = { version = "4", default-features = false, features = ["std", "derive", "
 encoding_rs = "0.8"
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp"] }
+zune-core = "0.5.6"
+zune-jpeg = { version = "0.5.19", default-features = false, features = ["std", "scaled", "x86", "neon"] }
 krilla = { version = "0.8.2", features = ["rayon"] }
 hayro-interpret = "0.10.0"
 lopdf = { version = "0.48", default-features = false }

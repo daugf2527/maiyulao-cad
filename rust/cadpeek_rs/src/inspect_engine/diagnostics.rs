@@ -461,12 +461,7 @@ pub(crate) fn collect_inspect_diagnostics(
                 .insert("invalid_coordinates".to_string(), invalid_samples);
         }
     }
-    let unresolved_br = input.probe.unresolved_block_records();
-    if unresolved_br > 0 {
-        accum
-            .warning_counts
-            .insert("unresolved_block_records".to_string(), unresolved_br);
-    }
+    record_block_owner_warnings(&mut accum.warning_counts, input.probe);
     let degen_dropped = input.probe.degenerate_entities_dropped();
     if degen_dropped > 0 {
         accum
@@ -647,9 +642,52 @@ pub(crate) fn collect_inspect_diagnostics(
     }
 }
 
+/// Block-owner tallies from the loader. `unresolved_block_records` is a real ownership failure
+/// (it also degrades the output). `superseded_block_geometry` — entities a live named block
+/// still owns but its BLOCK_HEADER member chain excludes — is intentionally not drawn and not a
+/// degradation, but it is surfaced here so that classifying geometry as superseded instead of
+/// unresolved never hides it from `warning_counts`.
+fn record_block_owner_warnings(warning_counts: &mut BTreeMap<String, usize>, probe: &ProbeInfo) {
+    let unresolved_br = probe.unresolved_block_records();
+    if unresolved_br > 0 {
+        warning_counts.insert("unresolved_block_records".to_string(), unresolved_br);
+    }
+    let superseded = probe.superseded_block_geometry();
+    if superseded > 0 {
+        warning_counts.insert("superseded_block_geometry".to_string(), superseded);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn superseded_block_geometry_is_counted_not_hidden() {
+        let mut counts = BTreeMap::new();
+        record_block_owner_warnings(&mut counts, &ProbeInfo::default());
+        assert!(counts.is_empty());
+
+        let mut probe = ProbeInfo::default();
+        probe.attach_extra(crate::doc_loader::ProbeExtra {
+            unresolved_block_records: 1,
+            superseded_block_geometry: 3,
+            ..Default::default()
+        });
+        record_block_owner_warnings(&mut counts, &probe);
+        assert_eq!(counts.get("unresolved_block_records"), Some(&1));
+        assert_eq!(counts.get("superseded_block_geometry"), Some(&3));
+
+        let mut only_superseded = ProbeInfo::default();
+        only_superseded.attach_extra(crate::doc_loader::ProbeExtra {
+            superseded_block_geometry: 2,
+            ..Default::default()
+        });
+        let mut counts = BTreeMap::new();
+        record_block_owner_warnings(&mut counts, &only_superseded);
+        assert_eq!(counts.len(), 1);
+        assert_eq!(counts.get("superseded_block_geometry"), Some(&2));
+    }
 
     #[test]
     fn fully_decoded_tarch_clears_oda_fallback_and_degraded_flags() {

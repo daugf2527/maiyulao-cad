@@ -613,6 +613,33 @@ pub fn decode_single_custom_dxf_entity_scaled(
     ent: &EntityType,
     dim_scale: f64,
 ) -> Option<DecodedCustomEntity> {
+    decode_single_custom_dxf_entity_with_units(ent, dim_scale, None)
+}
+
+/// Document-aware variant used by every render / inspect / scene path that holds the host
+/// drawing: passes its `$DIMSCALE` and its `$INSUNITS` millimetre-to-drawing-unit factor
+/// ([`cad_plugin_api::rule_pack::mm_to_drawing_units_from_insunits`]), so plugin length windows
+/// written in millimetres follow the drawing's real units on the render path exactly as they do
+/// on the document-level report path.
+pub fn decode_single_custom_dxf_entity_in_doc(
+    ent: &EntityType,
+    doc: &acadrust::CadDocument,
+) -> Option<DecodedCustomEntity> {
+    decode_single_custom_dxf_entity_with_units(
+        ent,
+        doc.header.dim_scale,
+        cad_plugin_api::rule_pack::mm_to_drawing_units_from_insunits(doc.header.insertion_units),
+    )
+}
+
+/// `dim_scale` is the host `$DIMSCALE` (see [`decode_single_custom_dxf_entity_scaled`]);
+/// `unit_scale` is the host's drawing units per millimetre, `None` when unknown (the plugin then
+/// keeps its millimetre assumption).
+pub fn decode_single_custom_dxf_entity_with_units(
+    ent: &EntityType,
+    dim_scale: f64,
+    unit_scale: Option<f64>,
+) -> Option<DecodedCustomEntity> {
     let reg = enabler_registry()?;
     let handle = format!("{:X}", ent.common().handle.value());
     let layer = ent.common().layer.clone();
@@ -629,6 +656,7 @@ pub fn decode_single_custom_dxf_entity_scaled(
                 entity_mode: u.common.entity_mode,
                 dwg_source_version: u.dwg_source_version.map(|v| v.as_str().to_string()),
                 dwg_handle_bits: u.dwg_handle_bits,
+                unit_scale,
                 ..Default::default()
             };
             (u.dxf_name.clone(), view)
@@ -649,6 +677,7 @@ pub fn decode_single_custom_dxf_entity_scaled(
                 dxf_codes: p.dxf_data.clone(),
                 dim_scale: Some(dim_scale),
                 entity_mode: ext.common.entity_mode,
+                unit_scale,
                 ..Default::default()
             };
             (p.dxf_subclass.clone(), view)

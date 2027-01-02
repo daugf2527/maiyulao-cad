@@ -165,12 +165,41 @@ fn sheet_bounds(
     box_is_text: &[bool],
     viewports: &[&acadrust::entities::Viewport],
 ) -> Option<(f64, f64, f64, f64)> {
-    let mut sheet = compute_smart_bbox_unrounded_with_kinds(boxes, Some(box_is_text));
+    // A PaperSpace sheet is fenced to the region around its viewports first, so clutter far
+    // outside them does not inflate the plotted sheet (see `smart_bbox_within_viewport_sheet`).
+    let mut sheet = if viewports.is_empty() {
+        compute_smart_bbox_unrounded_with_kinds(boxes, Some(box_is_text))
+    } else {
+        smart_bbox_within_viewport_sheet(viewports, boxes, box_is_text).map(|r| r.sheet)
+    };
     // PaperSpace viewports are the sheet, even when the outlier filter drops them.
     for vp in viewports {
         sheet = Some(union_box_opt(sheet, viewport_box_2d(vp)));
     }
     sheet
+}
+
+/// Sheet bbox of one PaperSpace layout as inspect's multi-layout summary
+/// (`paper_layouts_summary`) frames it before grid-table and title-block extraction.
+///
+/// It goes through the same [`sheet_bounds`] as `PreparedLayout` (render and `--layout X`
+/// inspect), so a layout reads the same fenced sheet whether it is inspected alone or listed
+/// in the summary: clutter far outside the viewports (a ~1e6-away XREF inflator) is dropped
+/// from the sheet there too. `ps_ents` are the layout block's own entities.
+pub(crate) fn paper_summary_sheet_bbox(
+    ps_ents: &[&EntityType],
+    boxes: &[(f64, f64, f64, f64)],
+    box_is_text: &[bool],
+) -> Option<crate::geometry_core::BBoxDict> {
+    let viewports: Vec<&acadrust::entities::Viewport> = ps_ents
+        .iter()
+        .filter_map(|e| match e {
+            EntityType::Viewport(vpe) if is_renderable_ps_viewport(vpe) => Some(vpe.as_ref()),
+            _ => None,
+        })
+        .collect();
+    sheet_bounds(boxes, box_is_text, &viewports)
+        .map(|(x0, y0, x1, y1)| crate::geometry_core::BBoxDict::from_bounds(x0, y0, x1, y1))
 }
 
 fn layout_xrefs(doc: &CadDocument, path: &Path) -> Result<Vec<ResolvedXref>, crate::CadError> {
@@ -679,6 +708,69 @@ fn append_ps_viewport_boxes(
             box_is_text.push(false);
         }
     }
+}
+
+/// Smart sheet bbox of a PaperSpace layout fenced to the region around its viewports.
+///
+/// PaperSpace sheets are defined by their viewports. Stale or exploded layout clutter far
+/// outside the viewport(s) — e.g. a title-block XREF accidentally inserted with a 240x scale
+/// landing ~1e6 units away, or leftover geometry from another sheet — must not inflate the
+/// plotted sheet. Boxes that do not intersect the viewport union grown by 75% of its span on
+/// every side are left out of the `sheet`, but never out of the report: `extents` stays the
+/// raw union of every box, each fenced box counts in `outliers_excluded` and the fenced set
+/// counts as one more excluded cluster, so this exclusion is as auditable as the cluster
+/// ejector's. The caller's boxes are not modified.
+///
+/// The margin is relative to the viewport span only: paper units (mm or inches) are not known
+/// here, so there is no absolute drawing-unit floor. A degenerate or non-finite viewport union,
+/// or a fence that would keep no box, leaves the boxes unfenced.
+fn smart_bbox_within_viewport_sheet(
+    ps_viewports: &[&acadrust::entities::Viewport],
+    boxes: &[(f64, f64, f64, f64)],
+    box_is_text: &[bool],
+) -> Option<SmartBBoxResult> {
+    let vp_boxes: Vec<(f64, f64, f64, f64)> = ps_viewports.iter().map(|vp| viewport_box_2d(vp)).collect();
+    smart_bbox_within_sheet_region(&vp_boxes, boxes, box_is_text)
+}
+
+/// Core of [`smart_bbox_within_viewport_sheet`] over plain viewport boxes.
+fn smart_bbox_within_sheet_region(
+    vp_boxes: &[(f64, f64, f64, f64)],
+    boxes: &[(f64, f64, f64, f64)],
+    box_is_text: &[bool],
+) -> Option<SmartBBoxResult> {
+    let unfenced = || compute_smart_bbox_with_stats_and_kinds(boxes, Some(box_is_text));
+    let Some((x0, y0, x1, y1)) = vp_boxes.iter().fold(None, |acc, b| Some(union_box_opt(acc, *b))) else {
+        return unfenced();
+    };
+    let span = (x1 - x0).max(y1 - y0);
+    if !(span.is_finite() && span > 0.0) {
+        return unfenced();
+    }
+    let margin = span * 0.75;
+    let region = (x0 - margin, y0 - margin, x1 + margin, y1 + margin);
+    let mut kept_boxes = Vec::with_capacity(boxes.len());
+    let mut kept_text = Vec::with_capacity(boxes.len());
+    let mut fenced = 0usize;
+    for (i, b) in boxes.iter().enumerate() {
+        if b.2 >= region.0 && b.0 <= region.2 && b.3 >= region.1 && b.1 <= region.3 {
+            kept_boxes.push(*b);
+            kept_text.push(box_is_text.get(i).copied().unwrap_or(false));
+        } else {
+            fenced += 1;
+        }
+    }
+    if fenced == 0 || kept_boxes.is_empty() {
+        return unfenced();
+    }
+    let raw_extents = boxes
+        .iter()
+        .fold(None, |acc, b| Some(union_box_opt(acc, *b)))?;
+    let mut res = compute_smart_bbox_with_stats_and_kinds(&kept_boxes, Some(&kept_text))?;
+    res.extents = union_box_opt(Some(res.extents), raw_extents);
+    res.outliers_excluded += fenced;
+    res.excluded_outlier_clusters += 1;
+    Some(res)
 }
 
 #[derive(Clone, Copy)]
@@ -1228,7 +1320,11 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
         );
     }
 
-    let mut res_opt = compute_smart_bbox_with_stats_and_kinds(boxes, Some(box_is_text));
+    let mut res_opt = if is_ps && !ps_viewports.is_empty() {
+        smart_bbox_within_viewport_sheet(&ps_viewports, boxes, box_is_text)
+    } else {
+        compute_smart_bbox_with_stats_and_kinds(boxes, Some(box_is_text))
+    };
     if is_ps {
         for vpe in &ps_viewports {
             let vb = viewport_box_2d(vpe);
@@ -3001,8 +3097,8 @@ impl<'a> RichBuildCtx<'a> {
         e: &EntityType,
         ctx: &CustomEmitCtx,
     ) -> (bool, bool) {
-        use crate::protocol::decode_single_custom_dxf_entity_scaled;
-        let Some(dec) = decode_single_custom_dxf_entity_scaled(e, self.doc.header.dim_scale) else {
+        use crate::protocol::decode_single_custom_dxf_entity_in_doc;
+        let Some(dec) = decode_single_custom_dxf_entity_in_doc(e, self.doc) else {
             return (false, false);
         };
         let renderable = dec.renderable(self.doc.header.dim_scale, self.is_paper_space);
@@ -8306,6 +8402,97 @@ mod tests {
     };
 
     mod leader_block;
+
+    #[test]
+    fn viewport_sheet_fence_is_reported_not_hidden() {
+        // A 420x297 sheet viewport, a title block frame around it, notes just outside it, and
+        // an XREF inflator ~1e6 away: the sheet drops the inflator, but extents keep it and
+        // the exclusion is counted. The caller's boxes are untouched.
+        let vp = (10.0, 10.0, 410.0, 287.0);
+        let boxes = vec![
+            vp,
+            (0.0, 0.0, 420.0, 297.0),
+            (300.0, 5.0, 415.0, 40.0),
+            (430.0, 100.0, 470.0, 110.0),
+            (1.0e6, 1.0e6, 1.0e6 + 50.0, 1.0e6 + 20.0),
+        ];
+        let text = vec![false, false, false, true, false];
+        let before = boxes.clone();
+        let res = smart_bbox_within_sheet_region(&[vp], &boxes, &text).expect("fenced bbox");
+        assert_eq!(boxes, before);
+        assert!(res.sheet.2 < 1.0e5 && res.sheet.3 < 1.0e5, "sheet {:?}", res.sheet);
+        assert!(res.sheet.2 >= 470.0, "notes beside the viewport stay on the sheet: {:?}", res.sheet);
+        assert_eq!(res.extents, (0.0, 0.0, 1.0e6 + 50.0, 1.0e6 + 20.0));
+        let unfenced = compute_smart_bbox_with_stats_and_kinds(&boxes[..4], Some(&text[..4])).unwrap();
+        assert_eq!(res.outliers_excluded, unfenced.outliers_excluded + 1);
+        assert_eq!(res.excluded_outlier_clusters, unfenced.excluded_outlier_clusters + 1);
+    }
+
+    #[test]
+    fn paper_summary_sheet_bbox_fences_like_the_layout_path() {
+        // The multi-layout summary must frame a PaperSpace layout exactly like `--layout X`
+        // (`sheet_bounds`): the 1e6-away inflator leaves the sheet, the viewport stays on it.
+        use acadrust::entities::Viewport;
+        let mut vp = Viewport::with_size(Vector3::new(210.0, 148.5, 0.0), 400.0, 277.0);
+        vp.id = 2;
+        let vp_ent = EntityType::Viewport(Box::new(vp));
+        let ents: Vec<&EntityType> = vec![&vp_ent];
+        let boxes = vec![
+            (0.0, 0.0, 420.0, 297.0),
+            (300.0, 5.0, 415.0, 40.0),
+            (430.0, 100.0, 470.0, 110.0),
+            (1.0e6, 1.0e6, 1.0e6 + 50.0, 1.0e6 + 20.0),
+        ];
+        let text = vec![false, false, true, false];
+        let viewports: Vec<&Viewport> = match &vp_ent {
+            EntityType::Viewport(v) => vec![v.as_ref()],
+            _ => unreachable!(),
+        };
+        assert!(is_renderable_ps_viewport(viewports[0]));
+        let want = sheet_bounds(&boxes, &text, &viewports).expect("layout-path sheet");
+        assert!(want.2 < 1.0e5 && want.3 < 1.0e5, "fenced sheet {want:?}");
+        let got = paper_summary_sheet_bbox(&ents, &boxes, &text).expect("summary sheet");
+        let w = crate::geometry_core::BBoxDict::from_bounds(want.0, want.1, want.2, want.3);
+        assert_eq!(format!("{got:?}"), format!("{w:?}"));
+        // No viewport in the layout: unfenced, exactly the kind-aware smart bbox.
+        let none = paper_summary_sheet_bbox(&[], &boxes, &text).expect("unfenced sheet");
+        let plain = compute_smart_bbox_unrounded_with_kinds(&boxes, Some(&text)).unwrap();
+        let p = crate::geometry_core::BBoxDict::from_bounds(plain.0, plain.1, plain.2, plain.3);
+        assert_eq!(format!("{none:?}"), format!("{p:?}"));
+        assert!(paper_summary_sheet_bbox(&[], &[], &[]).is_none());
+    }
+
+    #[test]
+    fn viewport_sheet_fence_is_relative_to_viewport_span_only() {
+        // Inch paper: a 10x8 viewport fences at 7.5 in; a note 14 in away leaves the sheet
+        // (no absolute 20-unit floor), one 5 in away stays.
+        let vp = (0.0, 0.0, 10.0, 8.0);
+        let boxes = vec![vp, (15.0, 2.0, 16.0, 3.0), (24.0, 2.0, 25.0, 3.0)];
+        let text = vec![false, true, true];
+        let res = smart_bbox_within_sheet_region(&[vp], &boxes, &text).unwrap();
+        assert_eq!(res.sheet, (0.0, 0.0, 16.0, 8.0));
+        assert_eq!(res.extents, (0.0, 0.0, 25.0, 8.0));
+        assert_eq!(res.outliers_excluded, 1);
+    }
+
+    #[test]
+    fn viewport_sheet_fence_degenerate_inputs_stay_unfenced() {
+        let boxes = vec![(0.0, 0.0, 10.0, 10.0), (5.0e5, 5.0e5, 5.0e5 + 1.0, 5.0e5 + 1.0)];
+        let text = vec![false, false];
+        let plain = compute_smart_bbox_with_stats_and_kinds(&boxes, Some(&text)).unwrap();
+        let same = |r: Option<SmartBBoxResult>| {
+            let r = r.unwrap();
+            assert_eq!((r.sheet, r.extents, r.outliers_excluded), (plain.sheet, plain.extents, plain.outliers_excluded));
+        };
+        // No viewport, a zero-span viewport, a non-finite one, and a fence that keeps nothing.
+        same(smart_bbox_within_sheet_region(&[], &boxes, &text));
+        same(smart_bbox_within_sheet_region(&[(3.0, 3.0, 3.0, 3.0)], &boxes, &text));
+        same(smart_bbox_within_sheet_region(&[(0.0, 0.0, f64::INFINITY, 1.0)], &boxes, &text));
+        same(smart_bbox_within_sheet_region(&[(-1.0e8, -1.0e8, -1.0e8 + 1.0, -1.0e8 + 1.0)], &boxes, &text));
+        // Every box inside the fence: identical to the unfenced result.
+        same(smart_bbox_within_sheet_region(&[(0.0, 0.0, 6.0e5, 6.0e5)], &boxes, &text));
+        assert_eq!(smart_bbox_within_sheet_region(&[(0.0, 0.0, 1.0, 1.0)], &[], &[]).map(|r| r.sheet), None);
+    }
 
     #[test]
     fn hatch_limit_tracks_accepted_paths_and_whole_hatch_skips() {

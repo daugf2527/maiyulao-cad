@@ -74,9 +74,15 @@ pub fn viewport_placement(vp: &Viewport) -> Mat4 {
         0., 0., 0., 1.,
     ]);
     let target = vp.view_target;
+    // DXF stores a PaperSpace viewport's view center (group 12) in the *rotated* view frame
+    // (`DCS = R(twist) * WCS`): for a twisted viewport the stored center is rotated by
+    // `twist_angle` relative to the model point it actually centers. Model geometry must
+    // therefore be rotated by `+twist_angle` into that frame before subtracting `view_center`.
+    // (Using `-twist_angle` mirrored the projection for any viewport with a non-zero twist,
+    // pushing the whole plan far outside the viewport clip and rendering the sheet empty.)
     Mat4::translation(vp.center.x - scale * vp.view_center.x, vp.center.y - scale * vp.view_center.y, 0.)
         .mul(&Mat4::scale(scale, scale, 1.))
-        .mul(&Mat4::rotation_z(-vp.twist_angle))
+        .mul(&Mat4::rotation_z(vp.twist_angle))
         .mul(&dcs)
         .mul(&Mat4::translation(-target.x, -target.y, -target.z))
 }
@@ -677,6 +683,23 @@ mod tests {
             assert!(poly.len() >= 3, "defined #{i}: {poly:?}");
             assert!(poly.iter().flatten().all(|v| v.is_finite()), "defined #{i}: {poly:?}");
         }
+    }
+
+    #[test]
+    fn twisted_viewport_rotates_model_into_the_dcs_view_center_frame() {
+        // DXF group 12 (view_center) is stored in the rotated view frame: a model point
+        // (target.x, target.y + 5) rotated by +90deg lands 5 units to the left of the
+        // stored center, so on paper it sits 5 units left of the viewport centre.
+        let mut vp = Viewport::default();
+        vp.center = acadrust::types::Vector3::new(100.0, 200.0, 0.0);
+        vp.height = 50.0;
+        vp.view_height = 50.0;
+        vp.view_target = acadrust::types::Vector3::new(10.0, 0.0, 0.0);
+        vp.view_center = acadrust::types::Vector3::new(5.0, 0.0, 0.0);
+        vp.twist_angle = std::f64::consts::FRAC_PI_2;
+        let m = viewport_model_to_paper_mat(&vp);
+        let (px, py) = m.apply(10.0, 5.0);
+        assert!((px - 90.0).abs() < 1e-6 && (py - 200.0).abs() < 1e-6, "got ({px}, {py})");
     }
 }
 

@@ -10,7 +10,7 @@ use crate::dimensions_scale::{
 };
 use crate::doc_loader::{entity_is_visible, CachedCadDoc, ProbeInfo};
 use crate::geometry_core::{
-    compute_smart_bbox_rs, detect_ucs_deg, layout_entities, BBoxDict, LayoutSummary, TextItem,
+    detect_ucs_deg, layout_entities, BBoxDict, LayoutSummary, TextItem,
 };
 use crate::titleblock_tables::{
     extract_design_notes_rs, extract_grid_tables_rs, extract_title_block_layered_with_aliases_rs,
@@ -522,6 +522,7 @@ fn collect_paper_layouts_summary(
         let ps_texts = ps.texts;
         let ps_native_tables = ps.native_tables;
         let ps_boxes = ps.boxes;
+        let ps_box_is_text = ps.box_is_text;
         if hybrid {
             accum.proxy_banners_filtered.add(ps_banners_filtered);
             // Hybrid output merges this layout's content, so its dangling references degrade it
@@ -532,7 +533,10 @@ fn collect_paper_layouts_summary(
             continue;
         }
         let ps_texts = dedup_and_stitch_texts_rs(ps_texts);
-        let ps_bbox = compute_smart_bbox_rs(&ps_boxes);
+        // Same fenced sheet as `--layout X` / render (`sheet_bounds`), so far-off clutter such
+        // as a 1e6-away XREF cannot inflate the bbox fed to grid-table / title-block extraction.
+        let ps_bbox =
+            rich_ir::normalize::paper_summary_sheet_bbox(&ps_ents, &ps_boxes, &ps_box_is_text);
         let (mut ps_grid_tables, ps_gt_tot, ps_gt_trunc, _) = extract_grid_tables_rs(
             ctx.doc,
             &ps_ents,

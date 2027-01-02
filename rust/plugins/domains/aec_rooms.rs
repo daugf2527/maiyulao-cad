@@ -6364,6 +6364,7 @@ mod tests {
 
     fn make_tarch_report(entities: Vec<TarchDecodedEntity>) -> crate::domains::tarch::TarchDecodeReport {
         crate::domains::tarch::TarchDecodeReport {
+            undecoded: Vec::new(),
             total_tarch_entities: entities.len(),
             proxy_graphics_missing: entities.len(),
             decoded_count: entities.len(),

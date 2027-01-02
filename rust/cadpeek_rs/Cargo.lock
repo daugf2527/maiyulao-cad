@@ -2199,6 +2199,8 @@ dependencies = [
  "vello_cpu",
  "xxhash-rust",
  "zip",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

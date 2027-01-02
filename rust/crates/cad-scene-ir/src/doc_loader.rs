@@ -30,12 +30,18 @@ pub struct ProbeExtra {
     pub degenerate_entities_dropped: usize,
     pub degenerate_entity_samples: Vec<String>,
     pub unresolved_block_records: usize,
+    /// Entities whose `owner_handle` points to a live named block definition but which were
+    /// excluded by the DWG BLOCK_HEADER member chain (superseded geometry left by CAD edits).
+    /// They are intentionally not drawable block members and are not an ownership failure.
+    pub superseded_block_geometry: usize,
 }
 
 impl ProbeExtra {
     #[inline]
     fn is_empty(&self) -> bool {
-        self.degenerate_entities_dropped == 0 && self.unresolved_block_records == 0
+        self.degenerate_entities_dropped == 0
+            && self.unresolved_block_records == 0
+            && self.superseded_block_geometry == 0
     }
 }
 
@@ -50,6 +56,10 @@ pub struct ProbeInfo {
     /// Raw auxiliary records retained by the reader, with no skipped geometry.
     pub preserved_auxiliary_records: Option<usize>,
     pub unknown_entities: usize,
+    /// Proprietary custom objects recognised by a domain enabler (e.g. `TCH_*` via
+    /// `TarchEnabler`). Tracked separately from `unknown_entities` so that a
+    /// recognised Tianzheng entity is not misreported as an undecodable unknown.
+    pub tianzheng_custom_entities: usize,
     pub extended_entities: usize,
     pub diag_count: usize,
     pub invalid_entities: usize,
@@ -137,26 +147,28 @@ impl ProbeInfo {
                 .push(format!("{PROBE_DEGEN_SAMPLE_PREFIX}{sample}"));
         }
         self.invalid_entity_samples.push(format!(
-            "{PROBE_EXTRA_PREFIX}{}:{}",
-            extra.degenerate_entities_dropped, extra.unresolved_block_records
+            "{PROBE_EXTRA_PREFIX}{}:{}:{}",
+            extra.degenerate_entities_dropped,
+            extra.unresolved_block_records,
+            extra.superseded_block_geometry
         ));
     }
 
     #[inline]
-    fn parse_extra_counts(&self) -> (usize, usize) {
+    fn parse_extra_counts(&self) -> (usize, usize, usize) {
         for s in self.invalid_entity_samples.iter().rev() {
             if let Some(rest) = s.strip_prefix(PROBE_EXTRA_PREFIX) {
-                if let Some((d, u)) = rest.split_once(':') {
-                    let deg = d.parse::<usize>().unwrap_or(0);
-                    let unr = u.parse::<usize>().unwrap_or(0);
-                    return (deg, unr);
-                }
+                let mut parts = rest.split(':');
+                let deg = parts.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                let unr = parts.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                let sup = parts.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                return (deg, unr, sup);
             }
             if !s.starts_with('\0') {
                 break;
             }
         }
-        (0, 0)
+        (0, 0, 0)
     }
 
     #[inline]
@@ -185,6 +197,11 @@ impl ProbeInfo {
     pub fn unresolved_block_records(&self) -> usize {
         self.parse_extra_counts().1
     }
+
+    #[inline]
+    pub fn superseded_block_geometry(&self) -> usize {
+        self.parse_extra_counts().2
+    }
 }
 
 impl Serialize for ProbeInfo {
@@ -200,6 +217,8 @@ impl Serialize for ProbeInfo {
             #[serde(skip_serializing_if = "Option::is_none")]
             preserved_auxiliary_records: &'a Option<usize>,
             unknown_entities: usize,
+            #[serde(skip_serializing_if = "is_zero_usize")]
+            tianzheng_custom_entities: usize,
             extended_entities: usize,
             diag_count: usize,
             invalid_entities: usize,
@@ -214,6 +233,8 @@ impl Serialize for ProbeInfo {
             #[serde(skip_serializing_if = "is_zero_usize")]
             unresolved_block_records: usize,
             #[serde(skip_serializing_if = "is_zero_usize")]
+            superseded_block_geometry: usize,
+            #[serde(skip_serializing_if = "is_zero_usize")]
             pdf_page_count: usize,
             #[serde(skip_serializing_if = "is_zero_usize")]
             pdf_raster_images: usize,
@@ -227,7 +248,7 @@ impl Serialize for ProbeInfo {
             pdf_scale_source: Option<&'static str>,
         }
         let clean_invalid = self.clean_invalid_entity_samples();
-        let (degen_cnt, unres_cnt) = self.parse_extra_counts();
+        let (degen_cnt, unres_cnt, sup_cnt) = self.parse_extra_counts();
         let degen_samples = if degen_cnt > 0 {
             self.degenerate_entity_samples()
         } else {
@@ -242,6 +263,7 @@ impl Serialize for ProbeInfo {
             recovered_errors: self.recovered_errors,
             preserved_auxiliary_records: &self.preserved_auxiliary_records,
             unknown_entities: self.unknown_entities,
+            tianzheng_custom_entities: self.tianzheng_custom_entities,
             extended_entities: self.extended_entities,
             diag_count: self.diag_count,
             invalid_entities: self.invalid_entities,
@@ -250,6 +272,7 @@ impl Serialize for ProbeInfo {
             degenerate_entities_dropped: degen_cnt,
             degenerate_entity_samples: &degen_samples,
             unresolved_block_records: unres_cnt,
+            superseded_block_geometry: sup_cnt,
             pdf_page_count: self.pdf_page_count,
             pdf_raster_images: self.pdf_raster_images,
             pdf_is_raster_only: self.pdf_is_raster_only,
@@ -1157,7 +1180,7 @@ pub fn entity_is_degenerate_dropped(e: &EntityType) -> bool {
 fn reconcile_block_record_owners(
     doc: &mut CadDocument,
     dxf_preflight: Option<&DxfPreflightInfo>,
-) -> usize {
+) -> BlockOwnerCounts {
     let mut raw_true_names: HashMap<Handle, String> = HashMap::new();
     if let Some(pf) = dxf_preflight {
         for (&h, name) in &pf.dynamic_block_true_names {
@@ -1324,12 +1347,53 @@ fn reconcile_block_record_owners(
         }
     }
 
-    // Count top-level drawable entities that remain unattached to any BlockRecord, or DXF
-    // ENTITIES-section space entities trapped inside a non-space anonymous/unresolved BlockRecord.
+    count_unowned_entities(doc, dxf_preflight)
+}
+
+/// Ownership tally left after [`reconcile_block_record_owners`] rewires indirect owners.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BlockOwnerCounts {
+    /// Drawable entities with no live space/layout owner (a real ownership failure).
+    unresolved: usize,
+    /// Entities still owned by a live named block definition but left out of its
+    /// BLOCK_HEADER member chain (superseded CAD edit residue, intentionally not drawn).
+    superseded: usize,
+}
+
+/// A DWG named block definition may retain superseded geometry: its `owner_handle` still
+/// points to the live block record, but the BLOCK_HEADER first/last member chain deliberately
+/// excludes it, so `rebuild_block_membership` leaves it out of `entity_handles`. Only a *live
+/// named* block definition (has members, non-space, non-anonymous, non-layout, non-xref)
+/// qualifies; dangling owners, `*U` anonymous records and space records never do.
+fn is_live_named_block_record(br: &acadrust::tables::BlockRecord) -> bool {
+    dynamic_space_name(&br.name).is_none()
+        && !br.handle.is_null()
+        && !br.entity_handles.is_empty()
+        && br.layout.is_null()
+        && !br.flags.anonymous
+        && !br.name.starts_with('*')
+        && !br.flags.is_xref
+        && !br.flags.is_xref_overlay
+}
+
+#[inline]
+fn is_block_frame_entity(e: &EntityType) -> bool {
+    matches!(e, EntityType::AttributeEntity(_) | EntityType::Block(_) | EntityType::BlockEnd(_))
+}
+
+/// Count top-level drawable entities that remain unattached to any BlockRecord, or DXF
+/// ENTITIES-section space entities trapped inside a non-space anonymous/unresolved BlockRecord.
+/// Superseded named-block geometry is classified separately and never re-attached (doing so
+/// would duplicate block geometry such as a title block).
+fn count_unowned_entities(doc: &CadDocument, dxf_preflight: Option<&DxfPreflightInfo>) -> BlockOwnerCounts {
     let mut owned_in_any_br: HashSet<Handle> = HashSet::new();
     let mut owned_in_space_br: HashSet<Handle> = HashSet::new();
+    let mut live_named_block_handles: HashSet<Handle> = HashSet::new();
     for br in doc.block_records.iter() {
         let is_space = dynamic_space_name(&br.name).is_some();
+        if is_live_named_block_record(br) {
+            live_named_block_handles.insert(br.handle);
+        }
         for &eh in &br.entity_handles {
             owned_in_any_br.insert(eh);
             if is_space {
@@ -1338,35 +1402,36 @@ fn reconcile_block_record_owners(
         }
     }
     let mut unresolved_handles: HashSet<Handle> = HashSet::new();
+    let mut superseded_handles: HashSet<Handle> = HashSet::new();
     for e in doc.entities() {
-        if matches!(
-            e,
-            EntityType::AttributeEntity(_) | EntityType::Block(_) | EntityType::BlockEnd(_)
-        ) {
+        if is_block_frame_entity(e) {
             continue;
         }
-        let eh = e.common().handle;
-        if !eh.is_null() && !owned_in_any_br.contains(&eh) {
-            unresolved_handles.insert(eh);
+        let c = e.common();
+        if c.handle.is_null() || owned_in_any_br.contains(&c.handle) {
+            continue;
+        }
+        if live_named_block_handles.contains(&c.owner_handle) {
+            superseded_handles.insert(c.handle);
+        } else {
+            unresolved_handles.insert(c.handle);
         }
     }
     if let Some(pf) = dxf_preflight {
         for &(eh, _) in &pf.entities_section_owners {
             let h = Handle::new(eh);
-            if let Some(e) = doc.get_entity(h) {
-                if !matches!(
-                    e,
-                    EntityType::AttributeEntity(_)
-                        | EntityType::Block(_)
-                        | EntityType::BlockEnd(_)
-                ) && !owned_in_space_br.contains(&h)
-                {
-                    unresolved_handles.insert(h);
-                }
+            let trapped = doc
+                .get_entity(h)
+                .is_some_and(|e| !is_block_frame_entity(e) && !owned_in_space_br.contains(&h));
+            if trapped && !superseded_handles.contains(&h) {
+                unresolved_handles.insert(h);
             }
         }
     }
-    unresolved_handles.len()
+    BlockOwnerCounts {
+        unresolved: unresolved_handles.len(),
+        superseded: superseded_handles.len(),
+    }
 }
 
 pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
@@ -1540,6 +1605,7 @@ fn load_pdf_cad_doc_typed(
         degenerate_entities_dropped,
         degenerate_entity_samples,
         unresolved_block_records: 0,
+        superseded_block_geometry: 0,
     });
     if size >= TRIM_EVICT_THRESHOLD_BYTES as u64 {
         crate::maybe_trim_heap(60_000);
@@ -1670,8 +1736,7 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
         )),
         Ok(Err(e)) => Err(e),
         Ok(Ok((mut doc, skipped, recovered, diag_count))) => {
-            let unresolved_block_records =
-                reconcile_block_record_owners(&mut doc, dxf_preflight.as_ref());
+            let owner_counts = reconcile_block_record_owners(&mut doc, dxf_preflight.as_ref());
             let mut markers = header_markers;
             // A class directory is not an active custom entity. Discard its zero-instance
             // name fields from signature evidence only after a complete, unambiguous ASCII
@@ -1707,6 +1772,7 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
             let mut tz = !markers.is_empty();
             let mut seen_markers: HashSet<String> = markers.iter().cloned().collect();
             let mut unknown_entities = 0usize;
+            let mut tianzheng_custom_entities = 0usize;
             let mut extended_entities = 0usize;
             let mut invalid_entities = 0usize;
             let mut invalid_entity_samples: Vec<String> = Vec::new();
@@ -1748,8 +1814,11 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
                         }
                     }
                     EntityType::Unknown(u) => {
+                        // `unknown_entities` stays the total (writeback completeness and ODA
+                        // fallback gates read it); recognised TCH_* objects are a subset.
                         unknown_entities += 1;
                         if is_proprietary_class_name_via_hook(&u.dxf_name) {
+                            tianzheng_custom_entities += 1;
                             tz = true;
                             if seen_markers.insert(u.dxf_name.clone()) && markers.len() < 16 {
                                 markers.push(u.dxf_name.clone());
@@ -1782,6 +1851,7 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
                 recovered_errors: recovered,
                 preserved_auxiliary_records,
                 unknown_entities,
+                tianzheng_custom_entities,
                 extended_entities,
                 diag_count,
                 invalid_entities,
@@ -1793,7 +1863,8 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
             probe.attach_extra(ProbeExtra {
                 degenerate_entities_dropped,
                 degenerate_entity_samples,
-                unresolved_block_records,
+                unresolved_block_records: owner_counts.unresolved,
+                superseded_block_geometry: owner_counts.superseded,
             });
             check_ole_budget_typed(&doc)?;
             if size >= TRIM_EVICT_THRESHOLD_BYTES as u64 {
@@ -3307,6 +3378,45 @@ mod tests {
         fs::write(&bad_path, r14_unresolved).unwrap();
         let (_, probe_bad) = load_cad_doc(&bad_path).unwrap();
         assert_eq!(probe_bad.unresolved_block_records(), 2);
+    }
+
+    #[test]
+    fn superseded_named_block_geometry_is_not_reported_as_unresolved() {
+        use acadrust::tables::BlockRecord;
+        let mut doc = CadDocument::new();
+        let mut br = BlockRecord::new("TITLE_A2");
+        let br_h = doc.allocate_handle();
+        br.handle = br_h;
+        doc.block_records.add(br).unwrap();
+        let mut live = acadrust::entities::Circle::new();
+        live.common.owner_handle = br_h;
+        let live_h = doc.add_entity(EntityType::Circle(live)).unwrap();
+
+        // Superseded geometry: owner still points to the live named block, but the
+        // BLOCK_HEADER member chain excludes it. Must be classified separately, not as
+        // an ownership failure and not re-attached to the block.
+        let mut stale = acadrust::entities::Circle::new();
+        stale.common.owner_handle = br_h;
+        let stale_h = doc.add_entity(EntityType::Circle(stale)).unwrap();
+        // A genuinely dangling owner must still be reported as unresolved.
+        let orphan = acadrust::entities::Circle::new();
+        let _orphan_h = doc.add_entity(EntityType::Circle(orphan)).unwrap();
+        doc.get_entity_mut(_orphan_h).unwrap().common_mut().owner_handle = Handle::new(0xDEAD);
+        // Model the explicit BLOCK_HEADER member chain: only `live_h` is a drawable member,
+        // and drop the auto-added model-space membership of the dangling-owner entity.
+        doc.block_records.get_mut("TITLE_A2").unwrap().entity_handles = vec![live_h];
+        doc.block_records.get_mut("*Model_Space").unwrap().entity_handles.clear();
+
+        let counts = reconcile_block_record_owners(&mut doc, None);
+        assert_eq!(counts, BlockOwnerCounts { unresolved: 1, superseded: 1 });
+        assert_eq!(
+            doc.block_records.get("TITLE_A2").unwrap().entity_handles,
+            vec![live_h]
+        );
+        assert_eq!(
+            doc.get_entity(stale_h).unwrap().common().owner_handle,
+            br_h
+        );
     }
 
     #[test]

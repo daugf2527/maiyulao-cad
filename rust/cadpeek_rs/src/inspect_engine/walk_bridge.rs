@@ -508,6 +508,9 @@ pub(crate) struct PaperSummaryAccum {
     pub dims: Vec<DimItem>,
     pub native_tables: Vec<NativeTableItem>,
     pub boxes: Vec<(f64, f64, f64, f64)>,
+    /// Parallel to `boxes`: whether each box is a text-like entity, as `PreparedLayout` keeps
+    /// it, so the summary's sheet bbox uses the same kind-aware framing as `--layout`.
+    pub box_is_text: Vec<bool>,
     pub unresolved_blocks: cad_kernel::expander::UnresolvedBlocks,
 }
 
@@ -519,6 +522,7 @@ impl PaperSummaryAccum {
             dims: Vec::new(),
             native_tables: Vec::new(),
             boxes: Vec::new(),
+            box_is_text: Vec::new(),
             unresolved_blocks: Default::default(),
         }
     }
@@ -545,6 +549,7 @@ impl<'ctx, 'doc> PaperSummaryInspectSink<'ctx, 'doc> {
         let view = BboxViewCtx { doc: self.ctx.doc, blk_bboxes: &self.ctx.blk_bboxes, layer_states: &self.ctx.layer_states, xclip_index: &self.ctx.xclip_index };
         if let Some(eb) = annotated_entity_bbox_with_decode(&view, e, &anno_mat, (1.0, 0.0, false), Some(&*self.ctx.decode_ctx))? {
             self.ps.boxes.push(eb);
+            self.ps.box_is_text.push(crate::geometry_core::is_text_like_entity(e));
         }
         Ok(())
     }
