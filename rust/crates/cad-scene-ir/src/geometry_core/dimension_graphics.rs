@@ -3,7 +3,7 @@
 //! The renderer draws the same block with its own walker, so it asks
 //! [`dimension_graphics_budget`] first: both refuse the same drawings, neither truncates.
 use super::{
-    attdef_corners, attribute_corners_2d, build_layer_states, doc_style_primary_font,
+    attdef_corners, build_layer_states, checked_attribute_corners_2d, doc_style_primary_font,
     leaf_entity_bbox_mat4_scaled, mtext_visual_corners_2d_with_font, projected_line_endpoints,
     text_visual_corners_2d_with_font, EntityType, Handle, LayerState, TextSource,
 };
@@ -137,6 +137,9 @@ struct Bounds<'doc, 'out> {
 
 impl<'a> SceneSink<'a> for Bounds<'_, '_> {
     fn on_entity(&mut self, visit: &EntityVisit<'a, '_>) -> WalkControl {
+        if self.status.is_err() {
+            return WalkControl::Stop;
+        }
         if let Err(error) = collect_leaf(self.source, visit.entity, visit.world_mat, self.push) {
             self.status = Err(error);
             return WalkControl::Stop;
@@ -144,14 +147,23 @@ impl<'a> SceneSink<'a> for Bounds<'_, '_> {
         WalkControl::Continue
     }
 
-    /// Measured like every other placed ATTRIB (style font, then the shared layout), never by
-    /// a private estimate: the walker has already applied `$ATTMODE` and layer visibility.
+    /// Measured like every other placed ATTRIB (style font, then the shared layout, a
+    /// multiline label as its MTEXT), never by a private estimate: the walker has already
+    /// applied `$ATTMODE` and layer visibility. A label that cannot be laid out fails the
+    /// dimension like an MTEXT member; the callback has no `WalkControl`, so the first error
+    /// is kept until the walk returns.
     fn on_insert_attrib(&mut self, visit: &AttribVisit<'a, '_>) {
-        if let Some(corners) = attribute_corners_2d(visit.attrib, self.source) {
-            for (cx, cy) in corners {
-                let (x, y) = visit.world_mat.apply_xy(cx, cy);
-                (self.push)(x, y);
+        if self.status.is_err() {
+            return;
+        }
+        match checked_attribute_corners_2d(visit.attrib, self.source) {
+            Ok(corners) => {
+                for (cx, cy) in corners.into_iter().flatten() {
+                    let (x, y) = visit.world_mat.apply_xy(cx, cy);
+                    (self.push)(x, y);
+                }
             }
+            Err(error) => self.status = Err(error),
         }
     }
 }
@@ -174,7 +186,7 @@ fn collect_leaf(
         }
         // A member of the dimension block (direct or reached through an INSERT) has instance
         // semantics: only a visible constant default is drawn, never the tag.
-        EntityType::AttributeDefinition(def) => attdef_corners(def, source, true),
+        EntityType::AttributeDefinition(def) => attdef_corners(def, source, true)?,
         EntityType::Line(line) => {
             if let Some([(x0, y0), (x1, y1)]) = projected_line_endpoints(line, &placement) {
                 push_valid(x0, y0);

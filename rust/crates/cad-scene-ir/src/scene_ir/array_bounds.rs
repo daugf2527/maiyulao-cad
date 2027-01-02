@@ -1,7 +1,7 @@
 //! Bound a whole nested definition once, without creating any placed rows.
 //! Instance queries prune only outer grids to keep each public bbox complete.
 use super::{BuildCtx, CadDocument, EntityType, Insert, Mat4};
-use crate::decode_ctx::DocDecodeCtx;
+use crate::decode_ctx::{DocDecodeCtx, HostTextSyntax};
 use acadrust::entities::BoundaryEdge;
 use acadrust::tables::BlockRecord;
 use acadrust::Vector3;
@@ -20,10 +20,13 @@ pub(super) fn independent(doc: &CadDocument) -> bool {
                 || t.common.xdictionary_handle.is_some()
         }
         EntityType::AttributeDefinition(t) => t.flags.constant,
-        EntityType::AttributeEntity(t) => crate::is_single_numeric_token_char(t.value.trim()),
+        EntityType::AttributeEntity(t) => {
+            HostTextSyntax::of_attrib(t) == HostTextSyntax::MText
+                || crate::is_single_numeric_token_char(t.value.trim())
+        }
         _ => cad_kernel::as_insert(e).is_some_and(|i| {
             i.attributes.iter().any(|a| {
-                a.is_multiline
+                HostTextSyntax::of_attrib(a) == HostTextSyntax::MText
                     || a.common.xdictionary_handle.is_some()
                     || crate::is_single_numeric_token_char(a.value.trim())
             })
@@ -142,7 +145,9 @@ impl Envelope {
                     if !cad_kernel::attrib_display_visible(a, doc.header.attribute_visibility) {
                         continue;
                     }
-                    if a.common.xdictionary_handle.is_some() || a.is_multiline {
+                    if a.common.xdictionary_handle.is_some()
+                        || HostTextSyntax::of_attrib(a) == HostTextSyntax::MText
+                    {
                         return None;
                     }
                     let corners = crate::attrib_visual_corners_2d(a, decode)?;
@@ -281,7 +286,16 @@ fn attrib_points(doc: &CadDocument, decode: &DocDecodeCtx, ins: &Insert) -> Opti
     let first = Mat4::from_insert_cell(ins, base, 0, 0, None);
     let inv = cad_kernel::KernelMat2D::projected(first).try_inverse()?;
     for a in &ins.attributes {
-        if !cad_kernel::attrib_display_visible(a, doc.header.attribute_visibility) || a.value.is_empty() {
+        if !cad_kernel::attrib_display_visible(a, doc.header.attribute_visibility) {
+            continue;
+        }
+        // A multiline label is laid out as its MTEXT (an embedded one even over an empty host
+        // value) and a field label can change its text, so neither has the single-line box
+        // below, as in [`Envelope`]: keep every cell.
+        if a.common.xdictionary_handle.is_some() || HostTextSyntax::of_attrib(a) == HostTextSyntax::MText {
+            return None;
+        }
+        if a.value.is_empty() {
             continue;
         }
         let font = crate::geometry_core::doc_style_primary_font(doc, &a.text_style);

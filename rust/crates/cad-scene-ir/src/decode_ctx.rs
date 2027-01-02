@@ -73,6 +73,17 @@ impl HostTextSyntax {
     }
 }
 
+/// The ATTRIB an ATTDEF draws as, showing `value` (see [`crate::scene_ir::attdef_value`]).
+/// It keeps the ATTDEF's handle and extension dictionary, so a multiline one resolves
+/// its field and identity through [`DocDecodeCtx::attrib_mtext`] exactly as render,
+/// scene IR, query and extents each expect.
+pub fn attdef_as_attrib(def: &AttributeDefinition, value: &str) -> AttributeEntity {
+    let mut att = AttributeEntity::from_definition(def, Some(value.to_owned()));
+    att.common.handle = def.common.handle;
+    att.common.xdictionary_handle = def.common.xdictionary_handle;
+    att
+}
+
 /// Optional domain-registered hook for translating private-use font escape codes
 /// (e.g. structural rebar `.shx` glyphs `%%130..134`) without kernel-to-domain imports.
 pub type PrivatePuaDecoderFn = fn(
@@ -405,6 +416,13 @@ impl DocDecodeCtx {
         font_name: &str,
         syntax: HostTextSyntax,
     ) -> Option<String> {
+        let raw = Self::entity_field_value(doc, xdict)?;
+        let cleaned = self.decode_host_text(&raw, font_name, syntax);
+        let trimmed = cleaned.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    fn entity_field_value(doc: &CadDocument, xdict: Option<Handle>) -> Option<String> {
         let xd_h = xdict.filter(|h| !h.is_null())?;
         let ObjectType::Dictionary(xd) = doc.objects.get(&xd_h)? else {
             return None;
@@ -427,9 +445,115 @@ impl DocDecodeCtx {
         if raw.trim().is_empty() {
             return None;
         }
-        let cleaned = self.decode_host_text(&raw, font_name, syntax);
-        let trimmed = cleaned.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
+        Some(raw)
+    }
+
+    /// The embedded MTEXT already lives in the INSERT's parent coordinates. Only
+    /// legacy flag-only records need an anchor and baseline reconstructed from OCS.
+    pub fn attrib_mtext(
+        &self,
+        doc: &CadDocument,
+        att: &AttributeEntity,
+        font_name: &str,
+    ) -> Option<acadrust::entities::MText> {
+        if HostTextSyntax::of_attrib(att) != HostTextSyntax::MText {
+            return None;
+        }
+        let flag_only = att.embedded_mtext.is_none();
+        let mut m = if let Some(embedded) = att.embedded_mtext.as_deref() {
+            embedded.clone()
+        } else {
+            // AutoCAD offers no Aligned/Fit for multiline attributes. Such a
+            // record keeps the single-line text stretched between its two points.
+            use acadrust::entities::HorizontalAlignment as H;
+            if matches!(att.horizontal_alignment, H::Aligned | H::Fit) {
+                return None;
+            }
+            Self::flag_only_attrib_mtext(att)
+        };
+        // Keep the raw field for layout: reparsing the decoded text would turn
+        // escaped literals back into MTEXT controls. A stale cache must not win.
+        m.common.handle = att.common.handle;
+        m.common.xdictionary_handle = None;
+        let field = Self::entity_field_value(doc, att.common.xdictionary_handle)
+            .filter(|raw| !matches!(self.strip_mtext(raw, font_name).trim(), "" | "####"));
+        if let Some(raw) = field {
+            m.value = raw;
+        } else if self.strip_mtext(&m.value, embedded_mtext_font(doc, &m, font_name)).trim().is_empty() {
+            // Same emptiness test as `extract_attrib_text`: an embedded value of bare
+            // control codes (`{}`, `\P`) draws nothing, so labels and layout both
+            // fall back to the host value instead of disagreeing.
+            m.value.clone_from(&att.value);
+        }
+        // MTEXT has no entity width factor: the ATTRIB's own one (which wins over
+        // its style's, as for the single-line text) becomes the opening `\W`.
+        if flag_only {
+            if let Some(wf) = Self::flag_only_width_factor(doc, att) {
+                m.value.insert_str(0, &format!("\\W{wf};"));
+            }
+        }
+        Some(m)
+    }
+
+    /// The `\W` a flag-only multiline ATTRIB opens with, or `None` when its
+    /// MTEXT frame already lays out at that width. Resolved and clamped by the
+    /// rule of the single-line text ([`crate::text_decode::resolve_wf_h`]), so
+    /// an out-of-range factor is no wider or narrower than that text would be;
+    /// the MTEXT base is what the layout resolves for the same style.
+    fn flag_only_width_factor(doc: &CadDocument, att: &AttributeEntity) -> Option<f64> {
+        use crate::mtext_layout::MTEXT_DEFAULT_WIDTH;
+        use crate::text_decode::{entity_text_style_name, resolve_wf_h, text_style_wf_h};
+        let style = doc.text_styles.get(entity_text_style_name(&att.text_style)).map(text_style_wf_h);
+        let (own, _) = resolve_wf_h(style, Some(att.width_factor), att.height, MTEXT_DEFAULT_WIDTH);
+        let (base, _) = resolve_wf_h(style, None, att.height, MTEXT_DEFAULT_WIDTH);
+        (own != base).then_some(own)
+    }
+
+    /// The MTEXT frame of a flag-only multiline ATTRIB (no embedded MTEXT): the
+    /// single-line layout it stands for, read through the same readable baseline
+    /// as [`crate::geometry_core::attrib_visual_corners_2d_with_font`]. So no
+    /// wrapping box (`MText::new` defaults to a 10-unit one), the baseline turned
+    /// readable under a mirroring OCS with the justification swapped to match,
+    /// and the first baseline where the single-line text puts it.
+    fn flag_only_attrib_mtext(att: &AttributeEntity) -> acadrust::entities::MText {
+        use acadrust::entities::AttachmentPoint as A;
+        let (x, y) = crate::geometry_core::attrib_anchor_xy(att);
+        let justification =
+            crate::geometry_core::attrib_justification(att.horizontal_alignment, att.vertical_alignment);
+        let (align_x, align_y) = (justification.align_x, justification.align_y);
+        let baseline = cad_kernel::ReadableTextBaseline::of_ocs(att.normal, att.rotation);
+        let align_x = baseline.align_x(align_x);
+        let mut m = acadrust::entities::MText::new();
+        m.rectangle_width = 0.0;
+        m.attachment_point = if align_x >= 1.0 {
+            A::TopRight
+        } else if align_x > 0.0 {
+            A::TopCenter
+        } else {
+            A::TopLeft
+        };
+        m.style.clone_from(&att.text_style);
+        m.height = att.height;
+        m.rotation = baseline.rotation_rad();
+        // `Top*` hangs the first baseline one line height below the insertion
+        // point (single spacing); the single-line anchor already sits `align_y`
+        // of that height above its baseline. Glyph up is the baseline's left normal.
+        let lift = (1.0 - align_y) * att.height.abs();
+        let (c, s) = baseline.dir;
+        m.insertion_point = acadrust::Vector3::new(x - lift * s, y + lift * c, 0.);
+        m
+    }
+
+    /// Where a multiline ATTRIB is anchored: an embedded MTEXT's own insertion
+    /// point, else the justification point of the single-line text it stands
+    /// for. The flag-only frame from [`Self::attrib_mtext`] moves its insertion
+    /// point to lay out the first row, so that point is never the anchor.
+    pub fn attrib_mtext_anchor_xy(att: &AttributeEntity, m: &acadrust::entities::MText) -> (f64, f64) {
+        if att.embedded_mtext.is_some() {
+            (m.insertion_point.x, m.insertion_point.y)
+        } else {
+            crate::geometry_core::attrib_anchor_xy(att)
+        }
     }
 
     /// Text of the FIELD `field_h` that an `ACAD_TABLE` `host` links from one of its cells.
@@ -479,13 +603,7 @@ impl DocDecodeCtx {
         }
         if let Some(mt) = att.embedded_mtext.as_deref() {
             if !mt.value.trim().is_empty() {
-                let mt_font = doc
-                    .text_styles
-                    .get(&mt.style)
-                    .map(|s| s.font_file.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(font_name);
-                let s = self.strip_mtext(&mt.value, mt_font);
+                let s = self.strip_mtext(&mt.value, embedded_mtext_font(doc, mt, font_name));
                 if !s.trim().is_empty() {
                     return s.trim().to_string();
                 }
@@ -754,6 +872,15 @@ pub fn preprocess_mtext_for_acadrust(raw: &str, legacy_encoding: LegacyEncoding)
     cad_kernel::mtext::preprocess_mtext_for_acadrust(raw, legacy_encoding)
 }
 
+/// The font an embedded MTEXT is decoded with: its own style's, else the host's.
+fn embedded_mtext_font<'a>(doc: &'a CadDocument, mt: &acadrust::entities::MText, host: &'a str) -> &'a str {
+    doc.text_styles
+        .get(&mt.style)
+        .map(|s| s.font_file.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(host)
+}
+
 #[cfg(test)]
 mod host_text_syntax_tests {
     use super::*;
@@ -825,6 +952,96 @@ mod host_text_syntax_tests {
         let ad = AttributeDefinition::new("PATH".into(), String::new(), PATH.into());
         assert_eq!(HostTextSyntax::of_attdef(&ad), HostTextSyntax::SingleLine);
         assert_eq!(c.extract_attdef_text(&doc, &ad, "", &ad.default_value), PATH);
+    }
+
+    /// A flag-only record is laid out along its readable baseline. Under normal
+    /// `(0, 0, -1)` the true advance runs toward -X, so the rows read toward +X
+    /// and a Left record ends at its anchor, which is still its ATTRIB anchor.
+    #[test]
+    fn flag_only_multiline_attrib_frame_reads_the_readable_baseline() {
+        use acadrust::entities::AttachmentPoint;
+        use acadrust::types::Vector3;
+        let doc = CadDocument::new();
+        let c = ctx(&doc);
+        let mut att = AttributeEntity::simple("NOTE", r"A\PB");
+        att.is_multiline = true;
+        att.height = 2.0;
+        att.normal = Vector3::new(0., 0., -1.);
+        att.insertion_point = Vector3::new(1., 7., 0.);
+        let m = c.attrib_mtext(&doc, &att, "").unwrap();
+        assert_eq!(m.rotation, 0.0);
+        assert_eq!(m.attachment_point, AttachmentPoint::TopRight);
+        // The first baseline lands on the anchor: `Top*` hangs it one height lower.
+        assert_eq!((m.insertion_point.x, m.insertion_point.y), (-1., 9.));
+        assert_eq!(DocDecodeCtx::attrib_mtext_anchor_xy(&att, &m), (-1., 7.));
+        assert_eq!(m.value, r"A\PB");
+
+        // The ATTRIB's own width factor; the default one leaves the style's.
+        att.width_factor = 0.7;
+        let m = c.attrib_mtext(&doc, &att, "").unwrap();
+        assert_eq!(m.value, r"\W0.7;A\PB");
+        assert_eq!(c.strip_mtext(&m.value, ""), c.extract_attrib_text(&doc, &att, ""));
+        // Out of range it is clamped as the single-line text clamps it
+        // (`resolve_wf_h`); an unusable one leaves the style's, as there.
+        for (wf, want) in [
+            (5.0, r"\W2;A\PB"),
+            (0.2, r"\W0.3;A\PB"),
+            (0.05, r"A\PB"),
+            (-0.7, r"A\PB"),
+            (f64::NAN, r"A\PB"),
+            (1.0, r"A\PB"),
+        ] {
+            att.width_factor = wf;
+            assert_eq!(c.attrib_mtext(&doc, &att, "").unwrap().value, want, "{wf}");
+        }
+        att.width_factor = 0.7;
+
+        // An embedded MTEXT keeps its own frame, value and anchor.
+        let embedded = acadrust::entities::MText::with_value(r"C\PD", Vector3::new(10., 20., 0.));
+        att.embedded_mtext = Some(Box::new(embedded.clone()));
+        let m = c.attrib_mtext(&doc, &att, "").unwrap();
+        assert_eq!(m.value, embedded.value);
+        assert_eq!(m.attachment_point, embedded.attachment_point);
+        assert_eq!(DocDecodeCtx::attrib_mtext_anchor_xy(&att, &m), (10., 20.));
+    }
+
+    #[test]
+    fn multiline_attrib_keeps_field_precedence_and_embedded_formatting() {
+        let mut doc = CadDocument::new();
+        let good = field_xdict(&mut doc, r"A\PB");
+        let stale = field_xdict(&mut doc, "####");
+        let mut att = AttributeEntity::simple("NOTE", "first");
+        let mut m = acadrust::entities::MText::new();
+        m.value = r"first\P{\C1;second}".into();
+        att.embedded_mtext = Some(Box::new(m));
+        let c = ctx(&doc);
+        for (dict, expected) in [(good, r"A\PB"), (stale, r"first\P{\C1;second}")] {
+            att.common.xdictionary_handle = Some(dict);
+            let note = c.attrib_mtext(&doc, &att, "").unwrap();
+            assert_eq!(note.value, expected);
+            assert_eq!(c.strip_mtext(&note.value, ""), c.extract_attrib_text(&doc, &att, ""));
+        }
+    }
+
+    #[test]
+    fn control_code_only_embedded_value_falls_back_like_the_labels() {
+        let doc = CadDocument::new();
+        let c = ctx(&doc);
+        for empty in ["{}", r"\P", r"{\C1;}\P"] {
+            let mut att = AttributeEntity::simple("NOTE", "HOST");
+            let mut m = acadrust::entities::MText::new();
+            m.value = empty.into();
+            att.embedded_mtext = Some(Box::new(m));
+            let note = c.attrib_mtext(&doc, &att, "").unwrap();
+            assert_eq!(note.value, "HOST", "{empty:?}");
+            assert_eq!(c.strip_mtext(&note.value, "").trim(), c.extract_attrib_text(&doc, &att, ""));
+        }
+        // A real embedded value still wins over the host value.
+        let mut att = AttributeEntity::simple("NOTE", "HOST");
+        let mut m = acadrust::entities::MText::new();
+        m.value = r"{\C1;X}".into();
+        att.embedded_mtext = Some(Box::new(m));
+        assert_eq!(c.attrib_mtext(&doc, &att, "").unwrap().value, r"{\C1;X}");
     }
 
     /// Attach a table-cell style field tree to a new xdictionary: an `ACAD_FIELD`

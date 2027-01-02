@@ -105,17 +105,31 @@ pub(crate) fn extract_text_entity(
     });
 }
 
+pub(crate) enum MTextHost<'a> {
+    Standalone(&'a acadrust::entities::MText),
+    /// The laid-out MTEXT of a multiline ATTRIB and the ATTRIB's anchor
+    /// ([`crate::decode_ctx::DocDecodeCtx::attrib_mtext_anchor_xy`]).
+    Attribute(&'a acadrust::entities::MText, (f64, f64)),
+}
+
 pub(crate) fn extract_mtext_entity(
     ctx: &DocViewContext<'_>,
-    m: &acadrust::entities::MText,
+    host: MTextHost<'_>,
     meta: EntityStyleMeta,
     placement: &EntityPlacement<'_>,
-    target: &mut TextExtractTarget<'_>,
+    texts: &mut Vec<TextItem>,
 ) -> Result<(), crate::CadError> {
+    let (m, etype, xdict, (ax, ay)) = match host {
+        MTextHost::Standalone(m) => {
+            (m, "MTEXT", m.common.xdictionary_handle, (m.insertion_point.x, m.insertion_point.y))
+        }
+        // attrib_mtext already resolved the field on the owning ATTRIB.
+        MTextHost::Attribute(m, anchor) => (m, "ATTRIB", None, anchor),
+    };
     let sfont = ctx.primary_decode_font(&m.style);
     let field = ctx.decode_ctx.resolve_entity_field_text(
         ctx.doc,
-        m.common.xdictionary_handle,
+        xdict,
         sfont,
         crate::decode_ctx::HostTextSyntax::MText,
     );
@@ -125,12 +139,12 @@ pub(crate) fn extract_mtext_entity(
     if txt.is_empty() {
         return Ok(());
     }
-    let (wx, wy) = placement.mat.apply(m.insertion_point.x, m.insertion_point.y);
+    let (wx, wy) = placement.mat.apply(ax, ay);
     if !placement.in_clip(wx, wy) {
         return Ok(());
     }
     let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
-    let (cox, coy) = corners.map_or((m.insertion_point.x, m.insertion_point.y), |[a, _, c, _]| {
+    let (cox, coy) = corners.map_or((ax, ay), |[a, _, c, _]| {
         (0.5 * (a.0 + c.0), 0.5 * (a.1 + c.1))
     });
     let (cwx, cwy) = placement.mat.apply(cox, coy);
@@ -142,13 +156,13 @@ pub(crate) fn extract_mtext_entity(
         placement.rotation.cos_a,
         placement.rotation.sin_a,
     );
-    target.texts.push(TextItem {
+    texts.push(TextItem {
         x: norm_coord(rx),
         y: norm_coord(ry),
         cx: norm_coord(rcx),
         cy: norm_coord(rcy),
         text: txt,
-        etype: "MTEXT".to_string(),
+        etype: etype.to_string(),
         layer: meta.layer,
         aci: meta.aci,
         rgb: meta.rgb,
@@ -170,20 +184,24 @@ pub(crate) fn extract_attrib_entity(
     att: &acadrust::entities::AttributeEntity,
     meta: EntityStyleMeta,
     placement: &EntityPlacement<'_>,
-    target: &mut TextExtractTarget<'_>,
-) {
+    texts: &mut Vec<TextItem>,
+) -> Result<(), crate::CadError> {
     if !cad_kernel::attrib_display_visible(att, ctx.doc.header.attribute_visibility) {
-        return;
+        return Ok(());
     }
     let sfont = ctx.primary_decode_font(&att.text_style);
+    if let Some(m) = ctx.decode_ctx.attrib_mtext(ctx.doc, att, sfont) {
+        let anchor = crate::decode_ctx::DocDecodeCtx::attrib_mtext_anchor_xy(att, &m);
+        return extract_mtext_entity(ctx, MTextHost::Attribute(&m, anchor), meta, placement, texts);
+    }
     let txt = ctx.decode_ctx.extract_attrib_text(ctx.doc, att, sfont);
     if txt.is_empty() {
-        return;
+        return Ok(());
     }
     let (ox, oy) = attrib_anchor_xy(att);
     let (wx, wy) = placement.mat.apply(ox, oy);
     if !placement.in_clip(wx, wy) {
-        return;
+        return Ok(());
     }
     let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
     let vb = visual_corners_aabb_xf(
@@ -193,12 +211,7 @@ pub(crate) fn extract_attrib_entity(
         placement.rotation.cos_a,
         placement.rotation.sin_a,
     );
-    let att_h = if !att.common.handle.is_null() {
-        Some(format!("{:X}", att.common.handle.value()))
-    } else {
-        meta.handle
-    };
-    target.texts.push(TextItem {
+    texts.push(TextItem {
         x: norm_coord(rx),
         y: norm_coord(ry),
         cx: norm_coord(rx),
@@ -214,9 +227,10 @@ pub(crate) fn extract_attrib_entity(
             att.rotation,
             att.height,
         )),
-        handle: att_h,
+        handle: meta.handle,
         visual_bbox: vb,
     });
+    Ok(())
 }
 
 pub(crate) fn extract_block_const_attdef(
@@ -225,34 +239,34 @@ pub(crate) fn extract_block_const_attdef(
     meta: EntityStyleMeta,
     placement: &EntityPlacement<'_>,
     target: &mut TextExtractTarget<'_>,
-) {
+) -> Result<(), crate::CadError> {
     let sc = placement.mat.scale_est();
     // AutoCAD protocol: constant ATTDEF inside a block definition (depth > 0) renders
     // once per INSERT (no companion ATTRIB entity is emitted by AutoCAD for constant attributes).
     if !(placement.depth > 0 && attdef.flags.constant && !attdef.flags.invisible) {
-        return;
+        return Ok(());
     }
-    let txt = ctx.decode_ctx.extract_attdef_text(
-        ctx.doc,
-        attdef,
-        ctx.primary_decode_font(&attdef.text_style),
-        &attdef.default_value,
-    );
-    if txt.is_empty() {
-        return;
-    }
+    let sfont = ctx.primary_decode_font(&attdef.text_style);
     // A constant ATTDEF draws as the ATTRIB AutoCAD would make from it: anchor it with the
-    // same OCS rule render and query use, an explicit origin alignment point included (#1233).
-    let placed =
-        acadrust::entities::AttributeEntity::from_definition(attdef, Some(attdef.default_value.clone()));
+    // same OCS rule render and query use, an explicit origin alignment point included (#1233),
+    // and lay a multiline one out as that ATTRIB's MTEXT, as render and scene IR do.
+    let placed = crate::decode_ctx::attdef_as_attrib(attdef, &attdef.default_value);
+    if let Some(m) = ctx.decode_ctx.attrib_mtext(ctx.doc, &placed, sfont) {
+        let anchor = crate::decode_ctx::DocDecodeCtx::attrib_mtext_anchor_xy(&placed, &m);
+        return extract_mtext_entity(ctx, MTextHost::Attribute(&m, anchor), meta, placement, target.texts);
+    }
+    let txt = ctx.decode_ctx.extract_attdef_text(ctx.doc, attdef, sfont, &attdef.default_value);
+    if txt.is_empty() {
+        return Ok(());
+    }
     let (ox, oy) = attrib_anchor_xy(&placed);
     let (wx, wy) = placement.mat.apply(ox, oy);
     if !placement.in_clip(wx, wy) {
-        return;
+        return Ok(());
     }
     let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
     let vb = visual_corners_aabb_xf(
-        attrib_visual_corners_2d_with_font(&placed, &ctx.decode_ctx, ctx.primary_decode_font(&attdef.text_style)),
+        attrib_visual_corners_2d_with_font(&placed, &ctx.decode_ctx, sfont),
         placement.mat_opt(),
         placement.rotation.do_rot,
         placement.rotation.cos_a,
@@ -283,6 +297,7 @@ pub(crate) fn extract_block_const_attdef(
         handle: meta.handle,
         visual_bbox: Some(vb),
     });
+    Ok(())
 }
 
 /// Extract `MULTILEADER` text & anchor through the single canonical
@@ -676,5 +691,101 @@ pub(crate) fn extract_top_proxy_or_tarch(
         if samples.len() < 5 {
             samples.push(format!("layer={}, handle={}", meta.layer, h_hex_str));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::{AttributeEntity, HorizontalAlignment as H, MText, VerticalAlignment as V};
+    use acadrust::types::Vector3;
+
+    /// Inspect `x, y` of a multiline ATTRIB is its anchor: the single-line
+    /// justification point of a flag-only record (not the point its rows are laid
+    /// out from), the insertion point of an embedded MTEXT.
+    #[test]
+    fn multiline_attrib_text_item_reports_the_attribute_anchor() {
+        let doc = acadrust::CadDocument::new();
+        let ctx = DocViewContext::new(&doc, None);
+        let placement = EntityPlacement {
+            mat: SceneMat2D::identity(),
+            rotation: Rotation2D::identity(),
+            clips: &[],
+            depth: 0,
+        };
+        let item = |att: &AttributeEntity| {
+            let meta = EntityStyleMeta { layer: "0".into(), aci: 7, rgb: None, handle: None };
+            let mut texts = Vec::new();
+            extract_attrib_entity(&ctx, att, meta, &placement, &mut texts).unwrap();
+            assert_eq!(texts.len(), 1);
+            texts.pop().unwrap()
+        };
+        for normal in [Vector3::new(0., 0., 1.), Vector3::new(0., 0., -1.)] {
+            for (h, v) in [
+                (H::Left, V::Baseline),
+                (H::Center, V::Top),
+                (H::Right, V::Middle),
+                (H::Middle, V::Baseline),
+                (H::Left, V::Top),
+            ] {
+                let case = format!("{h:?}/{v:?} normal {normal:?}");
+                let mut att = AttributeEntity::simple("NOTE", "AB");
+                att.height = 2.5;
+                att.normal = normal;
+                att.insertion_point = Vector3::new(1., 7., 0.);
+                att.alignment_point = Vector3::new(5., 9., 0.);
+                att.horizontal_alignment = h;
+                att.vertical_alignment = v;
+                let single = item(&att);
+                att.is_multiline = true;
+                att.value = r"AB\PCD".into();
+                let multi = item(&att);
+                assert_eq!(multi.etype, "ATTRIB", "{case}");
+                assert_eq!((multi.x, multi.y), (single.x, single.y), "{case}");
+            }
+        }
+        let mut att = AttributeEntity::simple("NOTE", "AB");
+        att.insertion_point = Vector3::new(1., 7., 0.);
+        att.embedded_mtext = Some(Box::new(MText::with_value(r"C\PD", Vector3::new(10., 20., 0.))));
+        let embedded = item(&att);
+        assert_eq!((embedded.x, embedded.y), (10., 20.));
+    }
+
+    /// A constant multiline ATTDEF is the text item of the ATTRIB it makes: its
+    /// rows laid out as that MTEXT, not the single-line box of its value.
+    #[test]
+    fn constant_multiline_attdef_text_item_matches_its_attrib() {
+        let doc = acadrust::CadDocument::new();
+        let ctx = DocViewContext::new(&doc, None);
+        let placement = EntityPlacement {
+            mat: SceneMat2D::identity(),
+            rotation: Rotation2D::identity(),
+            clips: &[],
+            depth: 1,
+        };
+        let meta = || EntityStyleMeta { layer: "0".into(), aci: 7, rgb: None, handle: None };
+        let mut def = acadrust::entities::AttributeDefinition::constant("NOTE", r"AB\PCD");
+        def.height = 2.5;
+        def.insertion_point = Vector3::new(1., 7., 0.);
+        let extract = |def: &acadrust::entities::AttributeDefinition| {
+            let mut texts = Vec::new();
+            let mut banners = ProxyBanners::default();
+            let mut target = TextExtractTarget { texts: &mut texts, proxy_banners_filtered: &mut banners };
+            extract_block_const_attdef(&ctx, def, meta(), &placement, &mut target).unwrap();
+            assert_eq!(texts.len(), 1);
+            texts.pop().unwrap()
+        };
+        let single = extract(&def);
+        def.is_multiline = true;
+        let got = extract(&def);
+        let att = crate::decode_ctx::attdef_as_attrib(&def, &def.default_value);
+        let mut want = Vec::new();
+        extract_attrib_entity(&ctx, &att, meta(), &placement, &mut want).unwrap();
+        let want = want.pop().unwrap();
+        assert_eq!(got.text, "AB\nCD");
+        assert_eq!(got.etype, "ATTRIB");
+        assert_eq!((got.x, got.y, got.cx, got.cy), (want.x, want.y, want.cx, want.cy));
+        assert_eq!(got.visual_bbox, want.visual_bbox);
+        assert_ne!(got.visual_bbox, single.visual_bbox, "two rows, not the one-line box");
     }
 }

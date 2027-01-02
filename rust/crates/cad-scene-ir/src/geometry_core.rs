@@ -10,6 +10,7 @@ use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use crate::decode_ctx::HostTextSyntax;
 use crate::doc_loader::{entity_is_visible, load_cad_doc_cached, rot_xy};
 use crate::mtext_layout::{layout_mtext, mtext_rotation, LayoutOpts, StyleShx, MTEXT_DEFAULT_WIDTH};
 use crate::text_decode::{entity_text_style_name, iter_objects_deterministic, resolve_wf_h, text_style_wf_h};
@@ -1031,21 +1032,25 @@ pub fn attrib_visual_corners_2d(
 }
 
 /// A standalone ATTDEF can show its tag. An INSERT only shows constant defaults.
+/// A multiline ATTDEF is laid out like the ATTRIB it makes, so a label over the
+/// MTEXT run limit is an error here too, never a missing box.
 fn attdef_corners(
     def: &acadrust::entities::AttributeDefinition,
     source: TextSource<'_>,
     nested: bool,
-) -> Option<[(f64, f64); 4]> {
-    let value = crate::scene_ir::attdef_value(def, nested).ok()?;
-    let att = acadrust::entities::AttributeEntity::from_definition(def, Some(value.to_owned()));
-    attribute_corners_2d(&att, source)
+) -> Result<Option<[(f64, f64); 4]>, crate::CadError> {
+    let Ok(value) = crate::scene_ir::attdef_value(def, nested) else {
+        return Ok(None);
+    };
+    let att = crate::decode_ctx::attdef_as_attrib(def, value);
+    checked_attribute_corners_2d(&att, source)
 }
 
 fn attdef_entity_corners(
     e: &EntityType,
     source: TextSource<'_>,
     nested: bool,
-) -> Option<Option<[(f64, f64); 4]>> {
+) -> Option<Result<Option<[(f64, f64); 4]>, crate::CadError>> {
     let EntityType::AttributeDefinition(def) = e else {
         return None;
     };
@@ -1070,8 +1075,24 @@ pub fn attribute_corners_2d(
     att: &acadrust::entities::AttributeEntity,
     source: TextSource<'_>,
 ) -> Option<[(f64, f64); 4]> {
+    optional_estimate(checked_attribute_corners_2d(att, source)).flatten()
+}
+
+/// An embedded MTEXT has its own style, attachment and WCS insertion point.
+/// Its host's single-line value and OCS anchor cannot bound the laid-out rows.
+/// Like [`attrib_visual_corners_2d_with_font`] this measures the value as if shown:
+/// display policy (`$ATTMODE`, group 70/60 flags, layers) belongs to the caller,
+/// since editing still measures hidden values.
+pub fn checked_attribute_corners_2d(
+    att: &acadrust::entities::AttributeEntity,
+    source: TextSource<'_>,
+) -> Result<Option<[(f64, f64); 4]>, crate::CadError> {
     let font = doc_style_primary_font(source.doc, &att.text_style);
-    attrib_visual_corners_2d_with_font(att, source.decode, font)
+    if let Some(m) = source.decode.attrib_mtext(source.doc, att, font) {
+        let mfont = doc_style_primary_font(source.doc, &m.style);
+        return mtext_visual_corners_2d_with_font(&m, source, mfont);
+    }
+    Ok(attrib_visual_corners_2d_with_font(att, source.decode, font))
 }
 
 /// Estimate glyph bounds after the caller has applied display policy. Editing also
@@ -1301,8 +1322,12 @@ pub fn leaf_entity_bbox_mat4(
 /// Optional rendering estimates have no error channel. Never use a partial
 /// rectangle for culling. The visible leaf walk reports the layout failure.
 pub fn estimated_bounds(bounds: Result<Option<(f64, f64, f64, f64)>, crate::CadError>) -> Option<(f64, f64, f64, f64)> {
+    optional_estimate(bounds).flatten()
+}
+
+fn optional_estimate<T>(bounds: Result<T, crate::CadError>) -> Option<T> {
     match bounds {
-        Ok(bounds) => bounds,
+        Ok(bounds) => Some(bounds),
         Err(error) => {
             crate::cad_trace::emit("bounds.unavailable", serde_json::json!({"reason": error.to_string()}));
             None
@@ -1364,7 +1389,7 @@ pub fn leaf_entity_bbox_mat4_scaled(
         EntityType::Ray(_)
         | EntityType::XLine(_)
         | EntityType::Viewport(_) => None,
-        EntityType::AttributeDefinition(def) => attdef_corners(def, source, false).and_then(box_of_4),
+        EntityType::AttributeDefinition(def) => attdef_corners(def, source, false)?.and_then(box_of_4),
         EntityType::Point(p) => {
             let (wx, wy) = world.apply_xyz_xy(p.location.x, p.location.y, p.location.z);
             let b = (wx, wy, wx, wy);
@@ -1385,7 +1410,12 @@ pub fn leaf_entity_bbox_mat4_scaled(
             if !attrib_display_visible(att, source.doc.header.attribute_visibility) {
                 return Ok(None);
             }
-            attrib_visual_corners_2d(att, decode_ctx).and_then(|pts| box_of_4(pts))
+            let corners = if HostTextSyntax::of_attrib(att) == HostTextSyntax::MText {
+                checked_attribute_corners_2d(att, source)?
+            } else {
+                attrib_visual_corners_2d(att, decode_ctx)
+            };
+            corners.and_then(box_of_4)
         }
         other if cad_kernel::is_insert(other) => {
             let Some(ins) = cad_kernel::as_insert(other) else { return Ok(None) };
@@ -1947,11 +1977,10 @@ pub fn transform_insert_local_box_rotated_with_layers(
                 {
                     continue;
                 }
-                if let Some(pts) = attrib_visual_corners_2d_with_font(
-                    att,
-                    decode_ctx,
-                    doc_style_primary_font(doc, &att.text_style),
-                ) {
+                // Laid out as shown (a multiline label as its MTEXT); an unmeasurable
+                // label leaves the whole box unknown rather than shrinking it.
+                let source = TextSource { doc, decode: decode_ctx };
+                if let Some(pts) = optional_estimate(checked_attribute_corners_2d(att, source))? {
                     let shown = pts
                         .iter()
                         .flat_map(|&(ax, ay)| offsets.iter().map(move |&(dx, dy)| (ax + dx, ay + dy)));
@@ -2006,7 +2035,7 @@ impl BlockLeafBounds<'_> {
     /// attribute definition contributes only a visible constant default.
     pub fn member(&self, doc: &CadDocument, e: &EntityType) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
         if let Some(corners) = attdef_entity_corners(e, TextSource { doc, decode: self.decode }, true) {
-            return Ok(corners.and_then(|pts| aabb_of_4(&pts)));
+            return Ok(corners?.and_then(|pts| aabb_of_4(&pts)));
         }
         self.leaf(doc, e)
     }
@@ -2572,11 +2601,8 @@ impl InsertBoxWalk<'_> {
             if !self.shown(att_ly) {
                 continue;
             }
-            if let Some(corners) = attrib_visual_corners_2d_with_font(
-                att,
-                self.leaders.leaf.decode,
-                doc_style_primary_font(doc, &att.text_style),
-            ) {
+            let source = TextSource { doc, decode: self.leaders.leaf.decode };
+            if let Some(corners) = attribute_corners_2d(att, source) {
                 // One box per (corner) cell showing the attribute (#1371).
                 for &(dx, dy) in &attrib_offsets {
                     self.push_placed(corners.map(|(cx, cy)| (cx + dx, cy + dy)), &parent_mat, out);
@@ -2691,7 +2717,7 @@ pub fn annotated_entity_bbox_with_decode(
             mtext_visual_corners_2d_with_font(m, source, font)?
         }
         _ => match attdef_entity_corners(e, TextSource { doc: view.doc, decode: ctx }, false) {
-            Some(corners) => corners,
+            Some(corners) => corners?,
             None => raw(false)?.map(|(l, b, r, t)| [(l, b), (r, b), (r, t), (l, t)]),
         },
     };
@@ -3389,19 +3415,20 @@ pub enum ExactInsertBbox {
 /// Boxes of the visible attached `ATTRIB`s of `ins` placed by `parent_mat`, one per displayed
 /// grid cell at its MINSERT offset (#1371), so clipping each box matches what each cell shows.
 /// Each copy keeps the shared attached/constant attribute rules: the style font of
-/// [`attribute_corners_2d`] and the finite-pair rule of [`placed_attribute_bbox`]; `ins_off`
-/// (`ins` hands an OFF layer to its layer-`"0"` children) hides layer-`"0"` copies
-/// ([`block_child_shown`]).
+/// [`checked_attribute_corners_2d`] and the finite-pair rule of [`placed_attribute_bbox`];
+/// `ins_off` (`ins` hands an OFF layer to its layer-`"0"` children) hides layer-`"0"` copies
+/// ([`block_child_shown`]). `None` when a shown label cannot be laid out (a multiline one past
+/// the MTEXT run limit), so the caller falls back instead of shrinking the box.
 fn attached_attrib_cell_boxes<'a>(
     ins: &acadrust::entities::Insert,
     parent_mat: &crate::transform::Mat4,
     layer_states: Option<&HashMap<String, LayerState>>,
     ins_off: bool,
     source: impl Fn() -> TextSource<'a>,
-) -> Vec<(f64, f64, f64, f64)> {
+) -> Option<Vec<(f64, f64, f64, f64)>> {
     let mut out = Vec::new();
     if ins.attributes.is_empty() {
-        return out;
+        return Some(out);
     }
     let (cells, _) = cad_kernel::expand_insert_cells_se3(
         ins,
@@ -3417,7 +3444,9 @@ fn attached_attrib_cell_boxes<'a>(
         {
             continue;
         }
-        let Some(pts) = attribute_corners_2d(att, src) else {
+        // A label that cannot be measured (a multiline one past the MTEXT run limit) is
+        // `None` for the caller to fall back on; an empty label is skipped.
+        let Some(pts) = optional_estimate(checked_attribute_corners_2d(att, src))? else {
             continue;
         };
         for &(dx, dy) in &offsets {
@@ -3427,7 +3456,7 @@ fn attached_attrib_cell_boxes<'a>(
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// Exact leaf-level 3D `Mat4` bounding-box evaluator for `INSERT` hierarchies within a leaf budget.
@@ -3563,10 +3592,13 @@ pub fn exact_insert_bbox_mat4_with_clips(
                         continue;
                     }
                     *leaf_budget = leaf_budget.saturating_sub(1);
-                    if let Some(pts) = attdef_corners(def, text_source(), true) {
-                        if let Some(b) = placed_attribute_bbox(pts, &cell_m) {
-                            push_clipped_box!(b, &cell_clips);
-                        }
+                    // An unmeasurable label falls back, like an attached ATTRIB below.
+                    let Some(corners) = optional_estimate(attdef_corners(def, text_source(), true)) else {
+                        stack.pop();
+                        return ExactInsertBbox::Fallback;
+                    };
+                    if let Some(b) = corners.and_then(|pts| placed_attribute_bbox(pts, &cell_m)) {
+                        push_clipped_box!(b, &cell_clips);
                     }
                 }
                 other if cad_kernel::is_insert(other) => {
@@ -3639,7 +3671,12 @@ pub fn exact_insert_bbox_mat4_with_clips(
     }
     // Include attached attributes in every cell (in parent space OCS; NOT clipped by local_clip,
     // only ancestor `clips`), inheriting an off insert layer via `ins_off` (#1371, #1452).
-    for b in attached_attrib_cell_boxes(ins, parent_mat, layer_states, ins_off, text_source) {
+    // An unmeasurable one falls back rather than shrinking the box.
+    let Some(attrib_boxes) = attached_attrib_cell_boxes(ins, parent_mat, layer_states, ins_off, text_source)
+    else {
+        return ExactInsertBbox::Fallback;
+    };
+    for b in attrib_boxes {
         push_clipped_box!(b, clips);
     }
 
@@ -4944,6 +4981,59 @@ mod leaf_bbox_tests {
         assert!(error.to_string().contains("MTEXT"), "{what}: {error}");
     }
 
+    /// A multiline ATTDEF is laid out like the ATTRIB it makes, so one run past
+    /// `MAX_RUNS` is a resource limit on every ATTDEF bounds path rather than a
+    /// missing box, and the exact INSERT walk falls back instead of shrinking.
+    #[test]
+    fn multiline_attdef_bounds_report_the_run_limit() {
+        use crate::mtext_layout::MAX_RUNS;
+        use acadrust::entities::{AttributeDefinition, Insert};
+        let identity = crate::transform::Mat4::IDENTITY;
+        for (runs, complete) in [(MAX_RUNS, true), (MAX_RUNS + 1, false)] {
+            let label = styled_runs(runs);
+            let mut def = AttributeDefinition::constant("KEY", label.value.as_str());
+            def.insertion_point = Vector3::new(0.0, 10.0, 0.0);
+            def.height = 1.0;
+            def.is_multiline = true;
+            def.embedded_mtext = Some(Box::new(label));
+            let mut doc = CadDocument::new();
+            let h = doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+            let mut br = BlockRecord::new("LABEL");
+            br.entity_handles.push(h);
+            doc.block_records.add(br).unwrap();
+            let decode = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
+            let source = TextSource { doc: &doc, decode: &decode };
+            let e = doc.get_entity(h).unwrap();
+            let case = format!("runs = {runs}");
+
+            let standalone = leaf_entity_bbox_mat4_scaled(e, &identity, true, source, 1.0);
+            let member = BlockLeafBounds { decode: &decode, shown: None }.member(&doc, e);
+            let layers = build_layer_states(&doc);
+            let ins = Insert::new("LABEL", Vector3::new(20.0, 30.0, 0.0));
+            let mut budget = 8;
+            let exact = exact_insert_bbox_mat4_with_clips(
+                &doc, &ins, &identity, Some(&layers), None, &[], &mut Vec::new(), &mut budget, 0,
+            );
+            if !complete {
+                assert_run_limit(standalone, &case);
+                assert_run_limit(member, &case);
+                assert_eq!(exact, ExactInsertBbox::Fallback, "{case}");
+                continue;
+            }
+            let local = standalone.expect(&case).expect(&case);
+            assert_eq!(member.expect(&case), Some(local), "{case}");
+            let ExactInsertBbox::Computed(Some(placed)) = exact else {
+                panic!("{case}: {exact:?}");
+            };
+            let want = (local.0 + 20.0, local.1 + 30.0, local.2 + 20.0, local.3 + 30.0);
+            let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * (1.0 + b.abs());
+            assert!(
+                close(placed.0, want.0) && close(placed.1, want.1) && close(placed.2, want.2) && close(placed.3, want.3),
+                "{case}: {placed:?} vs {want:?}"
+            );
+        }
+    }
+
     #[test]
     fn mtext_corners_report_an_exhausted_run_budget_instead_of_a_prefix_extent() {
         use crate::mtext_layout::MAX_RUNS;
@@ -4975,6 +5065,164 @@ mod leaf_bbox_tests {
             // The estimate has no error channel: it must withhold the box, never shrink it.
             let identity = crate::transform::Mat4::IDENTITY;
             assert_eq!(leaf_entity_bbox_mat4(&entity, &identity, true, source), None, "{count} runs");
+        }
+    }
+
+    /// A multiline ATTRIB is measured as if shown; only bounds apply `$ATTMODE`.
+    /// With `MAX_RUNS` runs its label is complete, one run more is a resource
+    /// limit wherever the label is measured, but a label `$ATTMODE` hides is
+    /// never laid out, so it cannot fail its owner's bounds.
+    #[test]
+    fn multiline_attrib_measurement_ignores_display_and_bounds_apply_attmode() {
+        use crate::mtext_layout::MAX_RUNS;
+        let label = |runs: &acadrust::entities::MText, hidden: bool| {
+            let mut att = acadrust::entities::AttributeEntity::simple("NOTE", "A");
+            att.flags.invisible = hidden;
+            att.embedded_mtext = Some(Box::new(runs.clone()));
+            att
+        };
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let identity = crate::transform::Mat4::IDENTITY;
+        let mut doc = CadDocument::new();
+        let at_limit = styled_runs(MAX_RUNS);
+        let over = styled_runs(MAX_RUNS + 1);
+        for mode in 0..=2_i16 {
+            doc.header.attribute_visibility = mode;
+            let source = TextSource { doc: &doc, decode: &decode };
+            for runs in [&at_limit, &over] {
+                let complete = runs.value == at_limit.value;
+                for hidden in [false, true] {
+                    let att = label(runs, hidden);
+                    let shown = mode == 2 || (mode == 1 && !hidden);
+                    let measured = checked_attribute_corners_2d(&att, source);
+                    let bounds = leaf_entity_bbox_mat4_scaled(
+                        &EntityType::AttributeEntity(att.clone()),
+                        &identity,
+                        true,
+                        source,
+                        1.0,
+                    );
+                    let case = format!("mode {mode}, hidden {hidden}, complete {complete}");
+                    if !complete {
+                        assert_run_limit(measured, &case);
+                        if shown {
+                            assert_run_limit(bounds, &case);
+                        } else {
+                            assert_eq!(bounds.expect(&case), None, "{case}");
+                        }
+                        continue;
+                    }
+                    let corners = measured.expect(&case).expect("non-empty label");
+                    let font = doc_style_primary_font(&doc, &runs.style);
+                    let mtext = mtext_visual_corners_2d_with_font(runs, source, font)
+                        .expect(&case)
+                        .expect(&case);
+                    assert_eq!(corners, mtext, "{case}");
+                    assert_eq!(attribute_corners_2d(&att, source), Some(corners), "{case}");
+                    // Identity world: the leaf box is the plain AABB of the label corners.
+                    let expected = shown.then(|| aabb_of_4(&corners).expect("finite label"));
+                    assert_eq!(bounds.expect(&case), expected, "{case}");
+                }
+            }
+        }
+    }
+
+    /// A flag-only multiline ATTRIB (no embedded MTEXT) keeps the box of the
+    /// single-line ATTRIB it stands for: one line, the same baseline and height
+    /// band, and the anchor at the same fraction of its width, rotated or not,
+    /// in a mirroring OCS too (readable baseline, Left and Right swapped).
+    #[test]
+    fn flag_only_multiline_attrib_measures_like_its_single_line_text() {
+        use acadrust::entities::{HorizontalAlignment as H, VerticalAlignment as V};
+        use acadrust::types::Vector3;
+        let doc = CadDocument::new();
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let source = TextSource { doc: &doc, decode: &decode };
+        // Positions along and across the baseline, relative to the anchor.
+        let frame = |corners: [(f64, f64); 4], (ax, ay): (f64, f64), angle: f64| {
+            let (s, c) = angle.sin_cos();
+            let along = corners.map(|(x, y)| (x - ax) * c + (y - ay) * s);
+            let across = corners.map(|(x, y)| (y - ay) * c - (x - ax) * s);
+            let span = |v: [f64; 4]| (v.iter().copied().fold(f64::INFINITY, f64::min), v.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+            (span(along), span(across))
+        };
+        for normal in [Vector3::new(0., 0., 1.), Vector3::new(0., 0., -1.)] {
+            for angle in [0., std::f64::consts::FRAC_PI_6] {
+                for (h, v) in [
+                    (H::Left, V::Baseline),
+                    (H::Center, V::Baseline),
+                    (H::Right, V::Baseline),
+                    (H::Middle, V::Baseline),
+                    (H::Center, V::Top),
+                    (H::Right, V::Middle),
+                    (H::Left, V::Top),
+                ] {
+                    let mut att = acadrust::entities::AttributeEntity::simple("NOTE", "A LONG ATTRIBUTE VALUE WIDER THAN TEN UNITS");
+                    att.height = 2.5;
+                    att.normal = normal;
+                    att.rotation = angle;
+                    att.insertion_point = Vector3::new(3., 4., 0.);
+                    att.alignment_point = Vector3::new(40., 9., 0.);
+                    att.horizontal_alignment = h;
+                    att.vertical_alignment = v;
+                    let anchor = attrib_anchor_xy(&att);
+                    let baseline = cad_kernel::ReadableTextBaseline::of_ocs(normal, angle);
+                    let fx = baseline.align_x(attrib_justification(h, v).align_x);
+                    let single = checked_attribute_corners_2d(&att, source).unwrap().unwrap();
+                    att.is_multiline = true;
+                    let multi = checked_attribute_corners_2d(&att, source).unwrap().unwrap();
+                    let case = format!("{h:?}/{v:?} at {angle} normal {normal:?}");
+                    let readable = baseline.rotation_rad();
+                    let ((s0, s1), s_across) = frame(single, anchor, readable);
+                    let ((m0, m1), m_across) = frame(multi, anchor, readable);
+                    let tol = 1e-9 * (1. + s1.abs().max(m1.abs()));
+                    assert!((s_across.0 - m_across.0).abs() < tol, "{case}: baseline {s_across:?} vs {m_across:?}");
+                    assert!((s_across.1 - m_across.1).abs() < tol, "{case}: top {s_across:?} vs {m_across:?}");
+                    assert!((s0 + fx * (s1 - s0)).abs() < tol, "{case}: single {s0}..{s1}");
+                    assert!((m0 + fx * (m1 - m0)).abs() < tol, "{case}: multi {m0}..{m1}");
+                    // Far wider than the 10-unit box `MText::new` starts with.
+                    assert!(m1 - m0 > 10., "{case}: wrapped to {}", m1 - m0);
+
+                    // The ATTRIB's own width factor narrows the rows about the same
+                    // anchor fraction; without it they keep the MTEXT fallback width.
+                    att.width_factor = 0.7;
+                    let narrow = checked_attribute_corners_2d(&att, source).unwrap().unwrap();
+                    let ((n0, n1), n_across) = frame(narrow, anchor, readable);
+                    let ratio = (n1 - n0) / (m1 - m0);
+                    let expected = 0.7 / crate::mtext_layout::MTEXT_DEFAULT_WIDTH;
+                    assert!((ratio - expected).abs() < 1e-6, "{case}: width ratio {ratio} vs {expected}");
+                    assert!((n0 + fx * (n1 - n0)).abs() < tol, "{case}: narrow {n0}..{n1}");
+                    assert!((n_across.0 - m_across.0).abs() < tol && (n_across.1 - m_across.1).abs() < tol, "{case}");
+                }
+            }
+        }
+    }
+
+    /// AutoCAD has no Aligned/Fit multiline attribute: a flag-only record with one
+    /// keeps the single-line box stretched between its insertion and alignment points.
+    #[test]
+    fn flag_only_multiline_attrib_keeps_the_aligned_and_fit_span() {
+        use acadrust::entities::HorizontalAlignment as H;
+        use acadrust::types::Vector3;
+        let doc = CadDocument::new();
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let source = TextSource { doc: &doc, decode: &decode };
+        for normal in [Vector3::new(0., 0., 1.), Vector3::new(0., 0., -1.)] {
+            for h in [H::Aligned, H::Fit] {
+                let mut att = acadrust::entities::AttributeEntity::simple("NOTE", "AB");
+                att.height = 2.5;
+                att.normal = normal;
+                att.insertion_point = Vector3::new(3., 4., 0.);
+                att.alignment_point = Vector3::new(40., 4., 0.);
+                att.horizontal_alignment = h;
+                let single = checked_attribute_corners_2d(&att, source).unwrap().unwrap();
+                att.is_multiline = true;
+                assert!(decode.attrib_mtext(&doc, &att, "").is_none(), "{h:?}");
+                let multi = checked_attribute_corners_2d(&att, source).unwrap().unwrap();
+                assert_eq!(multi, single, "{h:?} normal {normal:?}");
+                let (x0, x1) = (multi[0].0.min(multi[1].0), multi[0].0.max(multi[1].0));
+                assert!((x1 - x0 - 37.).abs() < 1e-9, "{h:?}: spans {x0}..{x1}");
+            }
         }
     }
 

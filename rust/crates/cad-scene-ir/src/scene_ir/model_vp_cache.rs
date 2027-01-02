@@ -20,6 +20,7 @@
 //!    `VPCLIP` and Jacobian rescaling.
 
 use super::*;
+use crate::decode_ctx::HostTextSyntax;
 use acadrust::entities::BoundaryEdge;
 use cad_kernel::expander::{
     as_insert, block_base_point, check_block_expand, expand_insert_corner_cells_se3,
@@ -871,6 +872,10 @@ fn conservative_attrib_bounds(
     att: &acadrust::entities::AttributeEntity,
     mat: &Mat4,
 ) -> ConservativeBounds {
+    // An embedded label can be anywhere relative to the single-line OCS anchor.
+    if HostTextSyntax::of_attrib(att) == HostTextSyntax::MText {
+        return ConservativeBounds::Unbounded;
+    }
     conservative_attribute_text_bounds(
         &AttributeTextBoundsInput {
             insertion: att.insertion_point,
@@ -1164,6 +1169,10 @@ fn conservative_leaf_bounds(entity: &EntityType, mat: &Mat4) -> ConservativeBoun
             }
         }
         EntityType::AttributeEntity(att) => conservative_attrib_bounds(att, mat),
+        // A multiline ATTDEF draws as the MTEXT of its ATTRIB, as unbounded as that one.
+        EntityType::AttributeDefinition(def) if HostTextSyntax::of_attdef(def) == HostTextSyntax::MText => {
+            ConservativeBounds::Unbounded
+        }
         // Render draws a justified ATTDEF at its alignment point, so cull with both points
         // whenever groups 72/74 make the alignment point meaningful.
         EntityType::AttributeDefinition(def) => conservative_attribute_text_bounds(
