@@ -72,6 +72,35 @@ pub struct DimensionGeometry {
     pub graphics: Option<DimensionGraphics>,
 }
 
+impl DimensionGeometry {
+    /// True when this dimension measures an angle (degrees) rather than a length.
+    ///
+    /// An angle is dimensionless under uniform scaling: its shown value over its
+    /// measured value is a constant ratio with no CAD-unit-to-metre information.
+    pub fn is_angular(&self) -> bool {
+        matches!(self.dimension_type, "angular_2ln" | "angular_3pt")
+    }
+
+    /// True when this dimension's measured value is a length in drawing units and may
+    /// therefore witness a linear scale.
+    ///
+    /// This is an allowlist on purpose: a subtype not named here (an angular one, or a
+    /// future dimensionless subtype) fails closed and never votes on scale.
+    pub fn bears_length(&self) -> bool {
+        matches!(
+            self.dimension_type,
+            "linear"
+                | "aligned"
+                | "radius"
+                | "diameter"
+                | "ordinate_x"
+                | "ordinate_y"
+                | "arc"
+                | "large_radial"
+        )
+    }
+}
+
 /// Where the text of a dimension sits by default, in WCS: on its dimension line or arc.
 fn default_text_point(d: &Dimension) -> Vector3 {
     // Middle of the dimension line: the span `a`-`b` projected onto the line through `on`.
@@ -694,6 +723,8 @@ mod tests {
             },
         );
         assert_eq!(geom.dimension_type, "linear");
+        assert!(!geom.is_angular());
+        assert!(geom.bears_length());
         assert_eq!(geom.text_middle_point, Some([25.0, 5.0]));
         assert_eq!(geom.dimlfac, Some(1.0));
         let g = geom.graphics.expect("graphics");
@@ -743,6 +774,8 @@ mod tests {
             |_, _| None,
         );
         assert_eq!(ang_geom.dimension_type, "angular_2ln");
+        assert!(ang_geom.is_angular());
+        assert!(!ang_geom.bears_length());
         assert_eq!(ang_geom.dimlfac, None);
         assert_eq!(ang_geom.angle_deg, Some(90.0));
         assert_eq!(ang_geom.angle_vertex, Some([1.0, 2.0]));
@@ -765,8 +798,45 @@ mod tests {
             |_, _| None,
         );
         assert_eq!(ang3_geom.dimension_type, "angular_3pt");
+        assert!(ang3_geom.is_angular());
         assert_eq!(ang3_geom.angle_vertex, Some([13.0, 0.0]));
         assert_eq!(ang3_geom.defpoint3, None);
         assert_eq!(ang3_geom.style_name.as_deref(), Some("Standard"));
+    }
+
+    #[test]
+    fn bears_length_is_an_allowlist_that_rejects_angular_and_unknown_subtypes() {
+        let with_type = |dimension_type: &'static str| DimensionGeometry {
+            dimension_type,
+            defpoint1: None,
+            defpoint2: None,
+            angle_vertex: None,
+            defpoint3: None,
+            dim_line_point: None,
+            text_middle_point: None,
+            direction: None,
+            angle_deg: None,
+            measured_cad: None,
+            override_text: None,
+            dimlfac: None,
+            style_name: None,
+            graphics: None,
+        };
+        for t in [
+            "linear",
+            "aligned",
+            "radius",
+            "diameter",
+            "ordinate_x",
+            "ordinate_y",
+            "arc",
+            "large_radial",
+        ] {
+            assert!(with_type(t).bears_length(), "{t}");
+        }
+        // Fails closed: angular subtypes and any future dimensionless subtype never vote.
+        for t in ["angular_2ln", "angular_3pt", "angle_future", ""] {
+            assert!(!with_type(t).bears_length(), "{t}");
+        }
     }
 }
