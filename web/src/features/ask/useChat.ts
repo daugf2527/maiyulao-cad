@@ -1,10 +1,12 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
-import { MAX_KEPT, type Reply, type Shown } from '../../../shared/chat.ts'
+import { MAX_KEPT, type ProgramId, type Reply, type Shown } from '../../../shared/chat.ts'
 import { api, ApiError } from '../../lib/api.ts'
 import type { DraftNews } from '../../lib/types.ts'
 import { resend, settle, trimFileMemory, withEvent, type About, type Message, type Written } from './messages.ts'
 
 type Options = {
+  /** Which AI program answers. Absent defaults to Claude Code. */
+  program?: ProgramId
   /** Absent until the person agrees. */
   service?: string
   about: About
@@ -27,8 +29,8 @@ type Options = {
 }
 
 /** One chat about one drawing. It lives as long as the drawing is open, or until the person starts a new one. */
-export function useChat({ about, service, model, effort, search, changing, shown, onUndone, onFollow, onStart, onDraft }: Options) {
-  const choice = service ? { service, model, effort, search } : undefined
+export function useChat({ about, program, service, model, effort, search, changing, shown, onUndone, onFollow, onStart, onDraft }: Options) {
+  const choice = service ? { ...(program && { program }), service, model, effort, search } : undefined
   const [chat, setChat] = useState<string>(() => crypto.randomUUID())
   const [messages, setMessages] = useState<Message[]>([])
   /** The same list, for what happens before the page is drawn again. */
@@ -62,7 +64,7 @@ export function useChat({ about, service, model, effort, search, changing, shown
   const run = useEffectEvent(async (next: Message) => {
     // React can run an effect of an older render after a stop, a new chat or the whole answer. A question that began is another object by then.
     if (!now.current.includes(next)) return
-    const { turn, question, service, model, effort, search, files, about: first } = next
+    const { turn, question, program: turnProgram, service, model, effort, search, files, about: first } = next
     const stop = new AbortController()
     answer.current = stop
     isKnown.current = true
@@ -78,11 +80,16 @@ export function useChat({ about, service, model, effort, search, changing, shown
       if (ended) finish({ ...ended, ...more })
     }
     const after = now.current.map((one) => one.turn)
+    /** So that it is told in the words of the program. */
+    const of = (problem: unknown) => {
+      if (problem instanceof ApiError) problem.program = turnProgram
+      return problem
+    }
     // Again means the same question, also when something else is selected now. After a change the new version counts, without what an answer showed.
     const { docId, layout, selected } = !first || first.docId === about.docId ? first ?? about : { ...about, selected: about.isPointed ? [] : about.selected }
     change(() => ({ about: { docId, layout, selected } }))
     try {
-      for await (const event of api.ask(docId, { chat, turn, after: after.slice(0, after.indexOf(turn)).slice(-MAX_KEPT), question, layout, selected, service, model, effort, search, draws: true, files: files.filter(({ data }) => data.length > 0).map(({ name, type, data }) => ({ name, type, data })) }, stop.signal)) {
+      for await (const event of api.ask(docId, { chat, turn, after: after.slice(0, after.indexOf(turn)).slice(-MAX_KEPT), ...(turnProgram && { program: turnProgram }), question, layout, selected, service, model, effort, search, draws: true, files: files.filter(({ data }) => data.length > 0).map(({ name, type, data }) => ({ name, type, data })) }, stop.signal)) {
         if (event.type === 'request-end') posting.current.delete(event.id)
         if (event.type !== 'end') {
           change(({ parts: before, replaced }) => {
@@ -93,11 +100,11 @@ export function useChat({ about, service, model, effort, search, changing, shown
           update(trimFileMemory(now.current))
           if (event.type === 'step-end' && event.shown && message()) followNow(event.shown, turn)
           if (!message()) continue
-          if (event.type === 'step' && event.step.tool === 'draw') draftNow({ type: 'begin', chat, docId, title: event.step.title })
+          if (event.type === 'step' && event.step.tool === 'draw') draftNow({ type: 'begin', chat, docId, title: event.step.title, ...(turnProgram && { program: turnProgram }) })
           if (event.type === 'draw' || event.type === 'draw-gone') draftNow({ type: 'steps', chat, docId, event })
         } else {
           const { problem, cost } = event
-          end(problem ? { state: 'failed', cost, problem: new ApiError(problem.code, problem.message), resetsAt: problem.resetsAt } : { state: 'done', cost })
+          end(problem ? { state: 'failed', cost, problem: of(new ApiError(problem.code, problem.message)), resetsAt: problem.resetsAt } : { state: 'done', cost })
           return
         }
       }
@@ -105,7 +112,7 @@ export function useChat({ about, service, model, effort, search, changing, shown
       throw new ApiError('HELPER_DOWN', 'The local helper did not answer.')
     } catch (problem) {
       // After a stop the message already says so, and this changes nothing.
-      end({ state: 'failed', problem })
+      end({ state: 'failed', problem: of(problem) })
     } finally {
       if (answer.current === stop) answer.current = null
     }

@@ -6,9 +6,9 @@ import { useFiles } from './useFiles.ts'
 type Open = { id: number; text: string; mentions: Mention[]; /** Older files on this question were cleared from memory and must be attached again if needed. */ filesCleared?: true; /** It was sent and did not begin. It must not take the keyboard from what the person does now. */ isBack: boolean; problem?: unknown; resetsAt?: number }
 
 /** The question that the person changes in the chat, one at a time. It lives beside the chat, so closing the panel loses nothing. */
-export function useEdit() {
+export function useEdit({ pdf = true } = {}) {
   const [open, setOpen] = useState<Open | null>(null)
-  const files = useFiles()
+  const files = useFiles({ pdf })
   const change = (more: Partial<Open>) => setOpen((now) => now && { ...now, ...more })
   return {
     open,

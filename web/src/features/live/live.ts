@@ -1,3 +1,4 @@
+import type { ProgramId } from '../../../shared/chat.ts'
 import type { AddAction, Shape } from '../../../shared/types.ts'
 import type { DraftNews, LiveStep } from '../../lib/types.ts'
 
@@ -10,6 +11,8 @@ export type Live = {
   /** The version of the drawing that it is for. */
   docId: string
   phase: 'drawing' | 'ready' | 'keeping' | 'kept'
+  /** The AI program that draws it. */
+  program?: ProgramId
   /** What the AI draws now, in its own words. */
   title?: string
   /** The page shows all of it at once, without the pen. The person ended the answer, or pressed Keep before the pen was done. */
@@ -33,7 +36,7 @@ export function withNews(live: Live | null, news: DraftNews): Live | null {
   }
   const { chat, docId } = news
   const now: Live = live?.phase === 'drawing' ? live : { chat, docId, phase: 'drawing', steps: [] }
-  if (news.type === 'begin') return { ...now, title: news.title }
+  if (news.type === 'begin') return { ...now, title: news.title, ...(news.program && { program: news.program }) }
   const { event } = news
   if (event.type === 'draw') return { ...now, id: event.draft, steps: [...now.steps, ...event.steps] }
   const gone = new Set(event.steps)

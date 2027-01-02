@@ -790,7 +790,7 @@ impl<'a> BuildCtx<'a> {
         for (r_idx, row) in tbl.rows.iter().enumerate() {
             let rh = (layout.ys[r_idx + 1] - layout.ys[r_idx]).abs();
             for (c_idx, cell) in row.cells.iter().enumerate() {
-                let ctxt = crate::resolve_table_cell_text(self.doc, cell);
+                let ctxt = crate::resolve_table_cell_text(self.doc, tbl.common.handle, cell);
                 if !ctxt.is_empty() {
                     let cell_bb = layout.cell_bounds(r_idx, c_idx, |x, y| mat.apply(x, y));
                     let cx = 0.5 * (cell_bb[0] + cell_bb[2]);
