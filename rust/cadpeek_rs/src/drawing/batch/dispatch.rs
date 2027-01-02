@@ -23,6 +23,28 @@ pub(super) struct OpContext<'a> {
     pub seen: &'a mut HashSet<Handle>,
 }
 
+/// Dimension references to earlier operations share the input index space
+/// with entities. Keep the operation's local index for reporting failures.
+pub(super) fn rebase_operation_refs(raw: &mut Value, base: usize) -> Result<(), CadError> {
+    let Some(obj) = raw.as_object_mut() else { return Ok(()) };
+    for (op_key, idx_key) in [
+        ("continue_from_op", "continue_from"),
+        ("baseline_from_op", "baseline_from"),
+    ] {
+        let Some(v) = obj.remove(op_key) else { continue };
+        if obj.contains_key(idx_key) {
+            return Err(CadError::invalid_args(format!("use {idx_key} or {op_key}, not both")));
+        }
+        let index = v.as_u64().ok_or_else(|| {
+            CadError::invalid_args(format!("{op_key} must be an earlier operation index"))
+        })?;
+        let index = usize::try_from(index)
+            .map_err(|_| CadError::invalid_args(format!("invalid {op_key} index")))?;
+        obj.insert(idx_key.into(), json!(base.saturating_add(index)));
+    }
+    Ok(())
+}
+
 impl Batch {
     /// Run one operation. An operation whose `ref` names a group, such as a center mark,
     /// runs once on each member.
