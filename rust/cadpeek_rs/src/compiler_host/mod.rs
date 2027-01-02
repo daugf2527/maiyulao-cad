@@ -1438,6 +1438,42 @@ impl<'a> ValidatedMeasureOpts<'a> {
     }
 }
 
+/// Modes of the `measure` command that `cad.measure` does not run. Dropping one would answer
+/// whole-drawing stats in place of the report asked for (#1725).
+const MEASURE_COMMAND_ONLY: [&str; 4] = ["only", "symbols", "line_faces", "mixed_faces"];
+
+/// The same flag contract as the CLI `measure` (`MeasureFlagSpec`), applied before any file is
+/// read, so `loops` with `instances` or a `block` outside `instances` is refused, not dropped.
+fn validate_measure_route(
+    opts: Option<&Map<String, Value>>,
+    m_opts: &ValidatedMeasureOpts<'_>,
+) -> Result<(), crate::CadError> {
+    let given = |name: &str| opts.and_then(|o| o.get(name)).is_some_and(|v| !v.is_null());
+    let set = |name: &str| {
+        opts.and_then(|o| o.get(name)).is_some_and(|v| !v.is_null() && *v != Value::Bool(false))
+    };
+    if let Some(name) = MEASURE_COMMAND_ONLY.into_iter().find(|name| set(name)) {
+        return Err(crate::CadError::invalid_args(format!(
+            "measure in a script does not support '{name}'; use the measure command for it"
+        )));
+    }
+    crate::command_dispatch::MeasureFlagSpec {
+        layout: m_opts.layout,
+        loops: m_opts.loops_mode,
+        instances: m_opts.instances,
+        has_gap_tol: m_opts.gap_tol.is_some(),
+        has_block: m_opts.block.is_some(),
+        has_source: given("source"),
+        unit: m_opts.explicit_unit,
+        scale: m_opts.explicit_scale,
+        gap_tol: m_opts.gap_tol,
+        min_area: Some(m_opts.min_area),
+        ..Default::default()
+    }
+    .validate()
+    .map(drop)
+}
+
 /// With a `workspace`, a `context` file path and the `.maiyulao-context.toml` discovery are
 /// both confined to it before any rule pack is read.
 fn resolve_measure_priors_opt(
@@ -1582,6 +1618,7 @@ pub(super) fn call_measure_in_process(
         }
     }
     let m_opts = ValidatedMeasureOpts::parse(opts)?;
+    validate_measure_route(opts, &m_opts).map_err(String::from)?;
     if let Some(args) = opts.filter(|o| o.get("source").is_some_and(|v| !v.is_null())) {
         use crate::scene_ir::source::{from_options, Action};
         return from_options(path, args, Action::Measure).map_err(String::from);

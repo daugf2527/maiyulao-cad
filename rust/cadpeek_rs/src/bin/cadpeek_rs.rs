@@ -448,7 +448,11 @@ struct MeasureArgs {
     #[arg(long)]
     loops: bool,
     /// Extract semantic enclosed rooms (excluding Axes/grid seams, bridging open doorways) with schedule reconciliation
-    #[arg(long, conflicts_with_all = ["source", "loops", "symbols", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "xlsx", "block"])]
+    // Room detection reads none of the loop filters or the instance offset, so they are refused (#1725).
+    #[arg(long, conflicts_with_all = [
+        "source", "loops", "symbols", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "xlsx", "block",
+        "min_area", "offset", "gap_tol", "include_occluded", "include_nonplot_layers",
+    ])]
     rooms: bool,
     /// Create a new DWG/DXF in millimeters with replayable net areas and source instances.
     #[arg(long, requires_all = ["rooms", "json"], conflicts_with_all = ["no_vertices", "save_context"])]
@@ -4369,6 +4373,24 @@ mod tests {
             ]).unwrap().command,
             Commands::Measure(ref a) if a.instances && a.csv_dir.is_some() && a.block.is_some()
         ));
+        // #1725: `--rooms` refuses the loop filters and the offset it would drop, while their
+        // defaults and the options rooms reads still parse.
+        assert!(matches!(
+            Cli::try_parse_from([
+                "maiyulao-cad", "measure", "a.dwg", "--rooms", "--limit", "5", "--no-vertices", "--json",
+            ]).unwrap().command,
+            Commands::Measure(ref a) if a.rooms && a.offset == 0 && a.limit == 5
+        ));
+        let extras: [&[&str]; 5] = [
+            &["--min-area", "9e12"], &["--offset", "99"], &["--gap-tol", "5.0"],
+            &["--include-occluded"], &["--include-nonplot-layers"],
+        ];
+        for extra in extras {
+            let mut argv = vec!["maiyulao-cad", "measure", "a.dwg", "--rooms", "--json"];
+            argv.extend_from_slice(extra);
+            let err = Cli::try_parse_from(argv).err().unwrap_or_else(|| panic!("accepted {extra:?}"));
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict, "{extra:?}");
+        }
         assert!(matches!(
             Cli::try_parse_from([
                 "maiyulao-cad", "import-pdf", "sheet.pdf", "-o", "out.dwg",
