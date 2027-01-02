@@ -2397,3 +2397,23 @@ fn nesting_scan_counts_code_brackets_only() {
     assert_eq!(nesting_overflow(")))(((", 3), None);
     assert_eq!(nesting_overflow(")))((((", 3), Some(6));
 }
+
+#[test]
+fn console_dir_previews_errors_as_their_to_string_text() {
+    // console.dir marks the value it is inspecting as open before it asks for
+    // the Error's text; that inspection set must not be mistaken for a cycle
+    // in Error.prototype.toString.
+    let script = r#"
+console.dir([new Error("a")]);
+const e = new Error("x");
+e.name = e;
+console.dir(e);
+console.dir(new TypeError("bad"));
+return 1;
+"#;
+    let out = CadVm::default().eval(script, &mut NoopHost).expect("console.dir script must not abort");
+    assert_eq!(out.value, json!(1));
+    assert_eq!(out.logs.len(), 3, "{:?}", out.logs);
+    assert_eq!(out.logs[0], "Array(1) [Error: a]");
+    assert_eq!(out.logs[2], "TypeError: bad");
+}
