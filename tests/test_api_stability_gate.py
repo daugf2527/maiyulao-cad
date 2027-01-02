@@ -197,10 +197,10 @@ class ApiStabilityGateTest(unittest.TestCase):
         self.assertTrue(any("[API-DTS-DEPRECATED]" in e and "cad.help" in e for e in errors), errors)
 
     def test_future_deprecation_must_be_in_unreleased(self) -> None:
-        self._deprecate_export("help", since="14.1.0")
+        self._deprecate_export("help", since="14.2.0")
         help_doc = "  /** Return a compact (<= 2 KiB) 4-module directory when called with no topic, or slice `compiler.d.ts` by module (`'view' | 'draw' | 'pdf' | 'qa'`), symbol (`'importPdf'`), or member (`'Drawing.circle'`). */"
         self._replace(gate.DTS, help_doc,
-                      f"{help_doc[:-3]} @deprecated since 14.1.0, removal 15.0.0; use cad.dts() */")
+                      f"{help_doc[:-3]} @deprecated since 14.2.0, removal 15.0.0; use cad.dts() */")
         cl = self.root / gate.CHANGELOG
         cl.write_text(cl.read_text(encoding="utf-8").replace("cad.help()", "progressive help"), encoding="utf-8")
         self._assert_rule("API-CHANGELOG", "[Unreleased]")
