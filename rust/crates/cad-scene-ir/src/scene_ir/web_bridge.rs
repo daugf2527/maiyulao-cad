@@ -1300,6 +1300,38 @@ mod tests {
         assert!(partial.entities.is_empty());
     }
 
+    /// #1775: `/at` window (`inside=1`) needs every block part inside; crossing (`inside=0`) tests exact segments.
+    #[test]
+    fn query_at_window_needs_all_block_parts_and_crossing_uses_exact_segments() {
+        let mut doc = CadDocument::new();
+        let (mut br, br_h) = (BlockRecord::new("BIG_BLK"), doc.allocate_handle());
+        br.handle = br_h;
+        doc.block_records.add(br).unwrap();
+        for (x0, y0, x1, y1) in [(5.0, 5.0, 15.0, 15.0), (900.0, 900.0, 1000.0, 1000.0)] {
+            let mut part = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            (part.common.owner_handle, part.common.layer) = (br_h, "0".to_owned());
+            doc.add_entity(EntityType::Line(part)).unwrap();
+        }
+        let h_ins = doc.add_entity(EntityType::Insert(Box::new(Insert::new("BIG_BLK", Vector3::ZERO)))).unwrap();
+        let h_short = doc.add_entity(EntityType::Line(Line::from_coords(5.0, 10.0, 0.0, 15.0, 10.0, 0.0))).unwrap();
+        let h_diag = doc.add_entity(EntityType::Line(Line::from_coords(0.0, 100.0, 0.0, 100.0, 0.0, 0.0))).unwrap();
+        let scene = crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+        let idx = build_web_sheet_index(&scene).unwrap();
+        let hex = |h: acadrust::Handle| format!("{:X}", h.value());
+        let picked = |bbox: [f64; 4], inside_only: bool| -> Vec<String> {
+            let mut hs: Vec<String> =
+                idx.query_at_with_mode(bbox, 10, inside_only).unwrap().entities.into_iter().map(|e| e.handle_hex).collect();
+            hs.sort();
+            hs
+        };
+        assert_eq!(picked([0.0, 0.0, 20.0, 20.0], true), vec![hex(h_short)]);
+        let mut crossing = vec![hex(h_ins), hex(h_short)];
+        crossing.sort();
+        assert_eq!(picked([0.0, 0.0, 10.0, 10.0], false), crossing);
+        assert_eq!(picked([45.0, 45.0, 55.0, 55.0], false), vec![hex(h_diag)]);
+        assert!(picked([20.0, 20.0, 30.0, 30.0], false).is_empty());
+    }
+
     #[test]
     fn canonical_hex_handle_and_snap_decode_guards() {
         assert_eq!(parse_canonical_hex_handle("0"), Some(0));
