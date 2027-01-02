@@ -293,6 +293,7 @@ fn edit_impl(
     apply_edit_prelude(&mut working, &mut batch, &mut request)?;
     batch.targets = super::lineage::Targets::prepare(original, version, &mut request.operations)?;
     batch.apply_edit(original, &mut working, request.operations, dwg)?;
+    batch.refuse_losses()?;
     super::lineage::append(&mut working, Some(version), std::mem::take(&mut batch.lineage))?;
     // Re-check encoding on the mutated working document so edits introducing non-ASCII
     // text into legacy (< AC1021) drawings or unencodable records cannot bypass preflight.

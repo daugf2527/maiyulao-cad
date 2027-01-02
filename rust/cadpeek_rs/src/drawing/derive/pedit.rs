@@ -1,7 +1,8 @@
-//! `set` on an existing polyline (AutoCAD PEDIT): close, open, widths, bulges, vertices and
-//! direction. Everything not named stays, and vertex numbers count from 0 in the order the
-//! object has before the request.
+//! `set` on an existing polyline or spline (AutoCAD PEDIT and SPLINEDIT): close, open, widths,
+//! bulges, vertices, fit and control points, direction. Everything not named stays, and vertex
+//! numbers count from 0 in the order the object has before the request.
 mod polyline;
+mod spline;
 
 use super::{replace, Appearance, Applied};
 use crate::drawing::{
@@ -16,22 +17,22 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-const FIELDS: [&str; 5] = [
+const FIELDS: [&str; 8] = [
     "closed",
     "reverse",
     "constant_width",
     "plinegen",
     "vertex_edits",
-];
-
-/// PEDIT options that are not built.
-const UNSUPPORTED: [&str; 3] = ["smooth", "curve_fit", "spline_fit"];
-
-/// SPLINEDIT is not built.
-const SPLINE_FIELDS: [&str; 5] = [
     "fit_point_edits",
     "control_point_edits",
     "fit_tolerance",
+];
+
+/// PEDIT and SPLINEDIT options that are not built.
+const UNSUPPORTED: [&str; 5] = [
+    "smooth",
+    "curve_fit",
+    "spline_fit",
     "to_polyline",
     "precision",
 ];
@@ -54,6 +55,26 @@ struct VertexEdit {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct FitEdit {
+    index: usize,
+    #[serde(rename = "move")]
+    moved: Option<Point>,
+    insert: Option<Point>,
+    #[serde(default)]
+    remove: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlEdit {
+    index: usize,
+    #[serde(rename = "move")]
+    moved: Option<Point>,
+    weight: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Request {
     #[serde(rename = "op")]
     _op: String,
@@ -71,6 +92,11 @@ struct Request {
     plinegen: Option<bool>,
     #[serde(default)]
     vertex_edits: Vec<VertexEdit>,
+    #[serde(default)]
+    fit_point_edits: Vec<FitEdit>,
+    #[serde(default)]
+    control_point_edits: Vec<ControlEdit>,
+    fit_tolerance: Option<f64>,
 }
 
 /// What an edit did besides the values it was given.
@@ -79,6 +105,9 @@ struct Outcome {
     /// The curve or the order of its points changed, so linked objects have to follow.
     reshaped: bool,
     removed_closing_vertex: bool,
+    fit_data_dropped: bool,
+    /// A new curve from the fit points took the place of a stored curve that differed.
+    replaced_stored_curve: bool,
 }
 
 fn invalid(why: impl Into<String>) -> CadError {
@@ -103,13 +132,12 @@ pub(in crate::drawing) fn only_widths(edits: &Value) -> bool {
     })
 }
 
-/// Whether this `set` names a field of a polyline shape, or of a spline shape to refuse it.
+/// Whether this `set` names a field that only a polyline or a spline has.
 pub(super) fn requested(raw: &Value) -> bool {
     raw["op"] == "set"
         && FIELDS
             .iter()
             .chain(&UNSUPPORTED)
-            .chain(&SPLINE_FIELDS)
             .any(|field| raw.get(field).is_some())
 }
 
@@ -125,12 +153,7 @@ fn has_null(v: &Value) -> bool {
 fn request(raw: Value) -> Result<Request, CadError> {
     if let Some(field) = UNSUPPORTED.iter().find(|f| raw.get(**f).is_some()) {
         return Err(invalid(format!(
-            "{field} is not supported: PEDIT fit and spline smoothing are not available"
-        )));
-    }
-    if let Some(field) = SPLINE_FIELDS.iter().find(|f| raw.get(**f).is_some()) {
-        return Err(invalid(format!(
-            "{field} is not supported: editing a SPLINE (SPLINEDIT) is not available"
+            "{field} is not supported: PEDIT fit and spline smoothing and SPLINEDIT convert to polyline are not available"
         )));
     }
     // JSON.stringify writes NaN and Infinity as null, which would read as "not given".
@@ -140,7 +163,7 @@ fn request(raw: Value) -> Result<Request, CadError> {
         )));
     }
     if raw.get("expected_old").is_some() {
-        return Err(invalid("a polyline geometry set takes no expected_old (it guards value, text_override and attributes); snapshot_version guards the drawing"));
+        return Err(invalid("a polyline or spline geometry set takes no expected_old (it guards value, text_override and attributes); snapshot_version guards the drawing"));
     }
     serde_json::from_value(raw).map_err(|e| invalid(e.to_string()))
 }
@@ -152,7 +175,7 @@ struct Splice<T> {
     inserts: BTreeMap<usize, Vec<T>>,
 }
 
-/// One entry of `vertex_edits`.
+/// One entry of `vertex_edits` or `fit_point_edits`.
 struct Action {
     index: usize,
     moved: bool,
@@ -200,6 +223,16 @@ fn editable(doc: &CadDocument, e: &EntityType, reshaped: bool) -> Result<(), Cad
 }
 
 impl Request {
+    fn for_polyline(&self) -> bool {
+        self.constant_width.is_some() || self.plinegen.is_some() || !self.vertex_edits.is_empty()
+    }
+
+    fn for_spline(&self) -> bool {
+        self.fit_tolerance.is_some()
+            || !self.fit_point_edits.is_empty()
+            || !self.control_point_edits.is_empty()
+    }
+
     fn appearance(&mut self) -> Appearance {
         Appearance {
             layer: self.layer.take(),
@@ -212,11 +245,19 @@ impl Request {
     }
 
     fn edit(&self, doc: &mut CadDocument, e: &mut EntityType) -> Result<Outcome, CadError> {
+        let kind = e.as_entity().entity_type();
         match e {
-            EntityType::LwPolyline(_) | EntityType::Polyline2D(_) => polyline::apply(doc, e, self),
+            EntityType::LwPolyline(_) | EntityType::Polyline2D(_) if !self.for_spline() => {
+                polyline::apply(doc, e, self)
+            }
+            EntityType::Spline(sp) if !self.for_polyline() => spline::apply(sp, self),
+            EntityType::LwPolyline(_) | EntityType::Polyline2D(_) | EntityType::Spline(_) => Err(
+                invalid(format!(
+                    "some of these fields do not apply to {kind}: vertex and width fields need a polyline, fit and control point fields a SPLINE"
+                )),
+            ),
             _ => Err(invalid(format!(
-                "these fields require an LWPOLYLINE or a 2D POLYLINE, not {}",
-                e.as_entity().entity_type()
+                "these fields require an LWPOLYLINE, a 2D POLYLINE or a SPLINE, not {kind}"
             ))),
         }
     }
@@ -246,9 +287,17 @@ pub(super) fn apply(
             batch.geometry_kept.insert(id);
         }
     }
+    if outcome.replaced_stored_curve {
+        batch
+            .losses
+            .push(format!("spline_refit_replaced_stored_curve({})", hex(id)));
+    }
     let mut receipt = json!({"op":"set","handle_hex":hex(id)});
     if outcome.removed_closing_vertex {
         receipt["removed_closing_vertex"] = json!(true);
+    }
+    if outcome.fit_data_dropped {
+        receipt["fit_data_dropped"] = json!(true);
     }
     Ok(Applied {
         receipt,
@@ -262,7 +311,7 @@ fn listed<T>(items: &[T], row: impl Fn(&T) -> Value) -> Value {
     items.iter().take(FACT_LIMIT).map(row).collect()
 }
 
-/// The before and after values of a polyline in the impact report.
+/// The before and after values of a polyline or a spline in the impact report.
 pub(in crate::drawing) fn facts(e: &EntityType, v: &mut Value) {
     match e {
         EntityType::LwPolyline(p) => {
@@ -292,6 +341,15 @@ pub(in crate::drawing) fn facts(e: &EntityType, v: &mut Value) {
                     u.end_width
                 ])
             });
+        }
+        EntityType::Spline(s) => {
+            v["closed"] = json!(s.flags.closed || s.flags.periodic);
+            v["control_point_count"] = json!(s.control_points.len());
+            v["fit_point_count"] = json!(s.fit_points.len());
+            v["control_points"] = listed(&s.control_points, |p| json!([p.x, p.y, p.z]));
+            v["fit_points"] = listed(&s.fit_points, |p| json!([p.x, p.y, p.z]));
+            v["weights"] = listed(&s.weights, |w| json!(w));
+            v["fit_tolerance"] = json!(s.fit_tolerance);
         }
         _ => {}
     }

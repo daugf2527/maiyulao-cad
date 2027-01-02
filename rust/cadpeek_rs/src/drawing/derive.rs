@@ -534,7 +534,9 @@ pub(super) fn apply(
 ) -> Result<Applied, String> {
     match (hatch_edit::requested(&raw), pedit::requested(&raw)) {
         (true, true) => {
-            return Err("one set takes HATCH fields or polyline fields, not both".to_owned())
+            return Err(
+                "one set takes HATCH fields or polyline and spline fields, not both".to_owned(),
+            )
         }
         (true, false) => {
             return hatch_edit::apply(doc, batch, raw).map_err(|e| e.message().to_owned());

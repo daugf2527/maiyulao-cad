@@ -212,7 +212,7 @@ not editable targets.
 | `draw_order` | `refs` or `handles`, and either `to` (`"back"` or `"front"`) or `below`, a list of objects to place them just behind. See [Draw order](#draw-order). |
 | `bind_parameter` | Bind a named `parameter` on a linear dimension to explicit `targets` (see example below). |
 | `set_parameter` | Address the driver by `handle_hex` and supply `parameter` and positive `value` in Model units. |
-| `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT, MTEXT or MULTILEADER value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. `attributes` of an INSERT need their own `set`. A `set` with only layer, color, lineweight or linetype also accepts objects linked by constraints, hatches, groups or dimensions, any DIMENSION and any block reference: geometry and links stay as they are. A DIMENSION that shares its graphics block with another one cannot change layer. A HATCH also takes new fill and boundary fields, see [Edit a hatch](#edit-a-hatch). A polyline also takes shape fields, see [Edit a polyline](#edit-a-polyline). |
+| `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT, MTEXT or MULTILEADER value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. `attributes` of an INSERT need their own `set`. A `set` with only layer, color, lineweight or linetype also accepts objects linked by constraints, hatches, groups or dimensions, any DIMENSION and any block reference: geometry and links stay as they are. A DIMENSION that shares its graphics block with another one cannot change layer. A HATCH also takes new fill and boundary fields, see [Edit a hatch](#edit-a-hatch). A polyline or a spline also takes shape fields, see [Edit a polyline or a spline](#edit-a-polyline-or-a-spline). |
 
 To read the values a `set` changes, add `--include-properties` to `query`
 (`cad.query(path, {include_properties: true})` in a script or `include_properties=True` in Python). Each row then has
@@ -327,9 +327,10 @@ of that size between ends, but no bend.
 Without `result` a join gives an LWPOLYLINE. `result` cannot be used with
 `on_association: "preserve"`, which already keeps the first LINE.
 
-### Edit a polyline
+### Edit a polyline or a spline
 
-`set` edits an existing LWPOLYLINE or 2D POLYLINE in place, like PEDIT. Points
+`set` edits an existing LWPOLYLINE, 2D POLYLINE or SPLINE in place, like PEDIT
+and SPLINEDIT. Points
 are `[x, y]` in the coordinates the object stores (for a polyline with normal
 `(0,0,-1)` X is mirrored). Point numbers count from 0 in the order before the
 operation, so an earlier operation in the same request
@@ -337,10 +338,13 @@ changes what they name.
 
 | Field | Meaning |
 | --- | --- |
-| `closed` | Close (`true`) or open (`false`). |
-| `reverse` | `true` reverses the direction. |
-| `constant_width`, `plinegen` | One width for all segments; linetype generation on or off. |
-| `vertex_edits` | A list of `{"index":n}` with `move`, `bulge`, `width` (`[start,end]`), or with `remove:true`, or with `insert:[x,y]` (before vertex `n`; `n` = vertex count appends). `bulge` and `width` belong to the segment that starts at the vertex; in an insert entry, to the new vertex. |
+| `closed` | Close (`true`) or open (`false`). Both kinds. |
+| `reverse` | `true` reverses the direction. Both kinds. |
+| `constant_width`, `plinegen` | Polyline: one width for all segments; linetype generation on or off. |
+| `vertex_edits` | Polyline: a list of `{"index":n}` with `move`, `bulge`, `width` (`[start,end]`), or with `remove:true`, or with `insert:[x,y]` (before vertex `n`; `n` = vertex count appends). `bulge` and `width` belong to the segment that starts at the vertex; in an insert entry, to the new vertex. |
+| `fit_point_edits` | Fit spline: a list of `{"index":n}` with `move`, `insert` or `remove`. |
+| `control_point_edits` | Spline: a list of `{"index":n}` with `move` and/or `weight`. |
+| `fit_tolerance` | Fit spline: the stored tolerance. The curve still passes through the fit points. |
 
 ```json
 {"op":"set","handle_hex":"32","closed":true,"vertex_edits":[
@@ -356,7 +360,7 @@ tx.commit("edited.dwg");
 ```
 
 One operation moves first, then removes and inserts, then sets bulges and widths,
-then closes or opens, then reverses. Moves, widths, bulges and `closed` are
+then closes or opens, then reverses. Moves, widths, bulges, `closed` and `fit_tolerance` are
 final values: sending them again changes nothing, unless closing dropped a
 repeated vertex and an entry still names it. `insert`, `remove` and `reverse`
 act each time they are sent.
@@ -383,7 +387,26 @@ associative hatch along where possible; a link that cannot follow, such as a
 dimension on a polyline, is detached and reported in `degraded_reasons`, and
 `commit(out, { strict: true })` refuses instead. Objects in blocks or on locked
 layers are refused, as are 3D polylines, meshes, the vertices of curve-fit or
-spline-fit polylines, PEDIT smoothing and any of these shape fields on a SPLINE.
+spline-fit polylines, PEDIT smoothing and conversion of a spline to a polyline.
+
+For a spline, as with a polyline, two stored points or weights are one only when
+they are exactly equal. A closed fit spline repeats its first point; numbers do
+not count the repeat. A closed spline that stores some control point twice moves
+both copies. Closing an open fit spline whose last point equals the first drops
+the repeat (`removed_closing_vertex`). Control point edits drop the fit data
+(`fit_data_dropped`).
+
+A DXF stores a periodic spline as a clamped one with three more control points,
+and point numbers count what is stored. A periodic spline with weights in the
+periodic form of a DWG cannot be edited through its control points.
+
+`reverse` turns the stored spline round exactly. A change of fit points or
+closure computes a fit spline again from its fit points. If the stored curve is
+not exactly the one computed from them (another program, parameterization,
+tolerance or weights), this is reported as
+`spline_refit_replaced_stored_curve` in `degraded_reasons`, and a strict edit
+refuses. Closing or opening is refused when it would lose uneven knots, and
+opening is refused when the ends would still meet.
 
 ### Split or rejoin an associated straight support
 

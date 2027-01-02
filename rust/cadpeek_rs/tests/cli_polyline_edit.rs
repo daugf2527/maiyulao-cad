@@ -1474,7 +1474,7 @@ fn places_are_one_only_when_their_coordinates_are_equal_wherever_the_drawing_is(
 }
 
 #[test]
-fn a_spline_is_refused_with_the_reason() {
+fn a_spline_takes_no_polyline_fields() {
     let mut doc = CadDocument::new();
     let points = [[0., 0.], [20., 60.], [60., 80.], [100., 20.]];
     let controls = points.map(|[x, y]| Vector3::new(x, y, 0.)).to_vec();
@@ -1483,18 +1483,13 @@ fn a_spline_is_refused_with_the_reason() {
     let dir = tempfile::tempdir().unwrap();
     let src = save(dir.path(), doc, ("dwg", DxfVersion::AC1032));
     for (fields, why) in [
-        (json!({"closed": true}), "require an LWPOLYLINE"),
-        (json!({"reverse": true}), "require an LWPOLYLINE"),
+        (json!({"constant_width": 1}), "do not apply to SPLINE"),
+        (json!({"plinegen": true}), "do not apply to SPLINE"),
         (
-            json!({"control_point_edits": [{"index": 0, "move": [1, 1]}]}),
-            "editing a SPLINE",
+            json!({"vertex_edits": [{"index": 0, "move": [1, 1]}]}),
+            "do not apply to SPLINE",
         ),
-        (
-            json!({"fit_point_edits": [{"index": 0, "move": [1, 1]}]}),
-            "editing a SPLINE",
-        ),
-        (json!({"fit_tolerance": 1}), "editing a SPLINE"),
-        (json!({"to_polyline": true}), "editing a SPLINE"),
+        (json!({"to_polyline": true}), "not supported"),
     ] {
         refused(&src, json!([set(h, fields)]), why);
     }

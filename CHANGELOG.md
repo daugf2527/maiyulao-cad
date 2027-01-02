@@ -4,6 +4,10 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+### 新增
+
+- **原地编辑已有样条 (`#818`,SPLINEDIT 部分)**: 编辑操作 `set` 现在可按句柄修改 SPLINE:闭合/打开、反向、拟合点(`fit_point_edits`)、控制点与权重(`control_point_edits`)和拟合公差。编号从 0 起,按该操作执行前的顺序计数。两个已存储的点或权重只有完全相等时才视为同一个。反向精确翻转已存储的曲线;拟合样条重新拟合若替换了与拟合数据不完全一致的已存储曲线,记入 `degraded_reasons`(`spline_refit_replaced_stored_curve`,`strict` 拒绝);会丢失不均匀节点的闭合/打开,以及打开后两端仍相接的情况,直接拒绝。修改控制点会丢弃拟合数据(`fit_data_dropped`)。不含样条转多段线。
+
 ## [14.1.0] - 2027-01-02
 
 本版汇总 `v14.0.0` 之后的 **204 项**合入更新（截至 `6857a241`），重点加固安全边界、跨管线一致性、底层 `acadrust` 升级与脚本沙箱稳定性；未破坏 `v14.0.0` 公开 API。
