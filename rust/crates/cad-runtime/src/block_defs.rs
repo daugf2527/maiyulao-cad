@@ -517,7 +517,7 @@ mod tests {
             .expect("add parent line");
         let nested_ins = Insert::new("CHILD_BLK", Vector3::new(3.0, 4.0, 0.0));
         let nested_ins_h = doc
-            .add_entity(EntityType::Insert(nested_ins))
+            .add_entity(EntityType::Insert(Box::new(nested_ins)))
             .expect("add nested insert");
         if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
             ms.entity_handles
@@ -556,7 +556,7 @@ mod tests {
             att.value = value.into();
             ins.attributes.push(att);
         }
-        let handle = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let handle = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         let mut parent = BlockRecord::new("PAIR");
         parent.handle = doc.allocate_handle();
         parent.entity_handles.push(handle);
@@ -723,7 +723,7 @@ mod tests {
         arc.start_angle = -1e-17;
         arc.end_angle = std::f64::consts::FRAC_PI_2;
         let mut handles = Vec::new();
-        for ent in [EntityType::Text(text), EntityType::AttributeDefinition(attdef), EntityType::Arc(arc)] {
+        for ent in [EntityType::Text(Box::new(text)), EntityType::AttributeDefinition(Box::new(attdef)), EntityType::Arc(arc)] {
             handles.push(doc.add_entity(ent).unwrap());
         }
         if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
@@ -871,7 +871,7 @@ mod tests {
             att.value = value.into();
             ins.attributes.push(att);
         }
-        let h = doc.add_entity(EntityType::Insert(ins)).expect("add nested insert");
+        let h = doc.add_entity(EntityType::Insert(Box::new(ins))).expect("add nested insert");
         if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
             ms.entity_handles.retain(|&id| id != h);
         }

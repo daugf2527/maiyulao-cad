@@ -473,7 +473,7 @@ mod tests {
         let owners = (0..count)
             .map(|_| {
                 let line = Polyline3D::from_points(vec![Vector3::ZERO, Vector3::UNIT_Z]);
-                doc.add_entity(EntityType::Polyline3D(line)).unwrap()
+                doc.add_entity(EntityType::Polyline3D(Box::new(line))).unwrap()
             })
             .collect::<Vec<_>>();
         std::fs::write(&src, DwgWriter::write_to_vec(&doc).unwrap()).unwrap();
@@ -712,14 +712,14 @@ mod tests {
     fn unterminated_covers_every_sequence_head_without_its_own_seqend() {
         use acadrust::{entities::Polyline3D, EntityType, Vector3};
         let mut line = Polyline3D::from_points(vec![Vector3::ZERO, Vector3::UNIT_Z]);
-        assert!(unterminated(&EntityType::Polyline3D(line.clone())));
+        assert!(unterminated(&EntityType::Polyline3D(Box::new(line.clone()))));
         line.seqend_handle = Some(Handle::NULL);
-        assert!(unterminated(&EntityType::Polyline3D(line.clone())));
+        assert!(unterminated(&EntityType::Polyline3D(Box::new(line.clone()))));
         line.seqend_handle = Some(Handle::from(0x2A_u64));
-        assert!(!unterminated(&EntityType::Polyline3D(line)));
+        assert!(!unterminated(&EntityType::Polyline3D(Box::new(line))));
         // An INSERT without attributes carries no sequence at all.
         let insert = acadrust::entities::Insert::new("B", Vector3::ZERO);
         assert!(!insert.has_attributes());
-        assert!(!unterminated(&EntityType::Insert(insert)));
+        assert!(!unterminated(&EntityType::Insert(Box::new(insert))));
     }
 }

@@ -257,7 +257,7 @@ fn xref_multileader_text_uses_content_anchor_and_matches_query_order() {
     mid.value = "MID".to_string();
     mid.insertion_point = Vector3::new(50.0, 50.0, 0.0);
     mid.height = 2.5;
-    cdoc.add_entity(EntityType::Text(mid)).expect("add text");
+    cdoc.add_entity(EntityType::Text(Box::new(mid))).expect("add text");
     DxfWriter::new(&cdoc).write_to_file(&child).expect("write child");
 
     // Offset the attachment so a raw (untransformed) anchor would also be caught.
@@ -267,10 +267,10 @@ fn xref_multileader_text_uses_content_anchor_and_matches_query_order() {
     br.flags.is_xref = true;
     br.xref_path = "child.dxf".to_string();
     hdoc.block_records.add(br).expect("xref block record");
-    hdoc.add_entity(EntityType::Insert(Insert::new(
+    hdoc.add_entity(EntityType::Insert(Box::new(Insert::new(
         "CHILD",
         Vector3::new(ox, oy, 0.0),
-    )))
+    ))))
     .expect("add insert");
     DxfWriter::new(&hdoc).write_to_file(&host).expect("write host");
 

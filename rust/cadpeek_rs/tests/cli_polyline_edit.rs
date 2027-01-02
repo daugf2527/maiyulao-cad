@@ -23,7 +23,7 @@ fn light(doc: &CadDocument, h: Handle) -> LwPolyline {
 #[track_caller]
 fn heavy(doc: &CadDocument, h: Handle) -> Polyline2D {
     match doc.get_entity(h) {
-        Some(EntityType::Polyline2D(p)) => p.clone(),
+        Some(EntityType::Polyline2D(p)) => (**p).clone(),
         other => panic!("expected 2D POLYLINE, got {other:?}"),
     }
 }
@@ -347,7 +347,7 @@ fn heavy_path(doc: &mut CadDocument) -> Handle {
         p.vertices.push(v);
     }
     p.seqend_handle = Some(doc.allocate_handle());
-    doc.add_entity(EntityType::Polyline2D(p)).unwrap()
+    doc.add_entity(EntityType::Polyline2D(Box::new(p))).unwrap()
 }
 
 fn heavy_rows(p: &Polyline2D) -> Vec<[f64; 5]> {
@@ -644,7 +644,7 @@ fn bad_requests_leave_the_drawing_alone() {
         smoothed.vertices.push(v);
     }
     smoothed.seqend_handle = Some(doc.allocate_handle());
-    let smoothed = doc.add_entity(EntityType::Polyline2D(smoothed)).unwrap();
+    let smoothed = doc.add_entity(EntityType::Polyline2D(Box::new(smoothed))).unwrap();
     let mut locked = acadrust::tables::Layer::new("locked");
     locked.flags.locked = true;
     locked.handle = doc.allocate_handle();
@@ -1145,7 +1145,7 @@ fn shaped_entity(doc: &mut CadDocument, rows: &[[f64; 5]], closed: bool, two_d: 
     }
     p.seqend_handle = Some(doc.allocate_handle());
     p.flags.set_closed(closed);
-    doc.add_entity(EntityType::Polyline2D(p)).unwrap()
+    doc.add_entity(EntityType::Polyline2D(Box::new(p))).unwrap()
 }
 
 fn read_rows(doc: &CadDocument, h: Handle, two_d: bool) -> Vec<[f64; 5]> {
@@ -1479,7 +1479,7 @@ fn a_spline_is_refused_with_the_reason() {
     let points = [[0., 0.], [20., 60.], [60., 80.], [100., 20.]];
     let controls = points.map(|[x, y]| Vector3::new(x, y, 0.)).to_vec();
     let spline = acadrust::entities::Spline::from_control_points(3, controls);
-    let h = doc.add_entity(EntityType::Spline(spline)).unwrap();
+    let h = doc.add_entity(EntityType::Spline(Box::new(spline))).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let src = save(dir.path(), doc, ("dwg", DxfVersion::AC1032));
     for (fields, why) in [

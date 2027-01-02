@@ -977,7 +977,7 @@ fn write_room_fixture(path: &Path, insunits: i16, k: f64) {
         doc.add_entity(EntityType::Line(jamb)).expect("jamb");
     }
     let label = Text::with_value("OFFICE".to_string(), Vector3::new(2.2 * k, 1.6 * k, 0.0));
-    doc.add_entity(EntityType::Text(label.with_height(0.18 * k))).expect("label");
+    doc.add_entity(EntityType::Text(Box::new(label.with_height(0.18 * k)))).expect("label");
     DxfWriter::new(&doc).write_to_file(path).expect("write room fixture");
 }
 

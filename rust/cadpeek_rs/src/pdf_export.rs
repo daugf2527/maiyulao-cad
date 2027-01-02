@@ -3339,7 +3339,7 @@ mod tests {
         };
         let build = |p: Polyline2D| {
             let mut doc = CadDocument::new();
-            doc.add_entity(EntityType::Polyline2D(p)).unwrap();
+            doc.add_entity(EntityType::Polyline2D(Box::new(p))).unwrap();
             let path = Path::new("heavy.dxf");
             let prepared = PreparedLayout::prepare(&doc, path, "Model", false, false).unwrap();
             let opts = RichBuildOptions::default();
@@ -3388,9 +3388,9 @@ mod tests {
             .unwrap();
             fs::read(&out).unwrap()
         };
-        let heavy_png = png("heavy", EntityType::Polyline2D(heavy(10., 0.)));
+        let heavy_png = png("heavy", EntityType::Polyline2D(Box::new(heavy(10., 0.))));
         let light_png = png("light", EntityType::LwPolyline(light));
-        let thin_png = png("thin", EntityType::Polyline2D(heavy(0., 0.)));
+        let thin_png = png("thin", EntityType::Polyline2D(Box::new(heavy(0., 0.))));
         assert!(heavy_png == light_png, "a heavy polyline must render like the LWPOLYLINE");
         assert!(heavy_png != thin_png, "its widths must show");
         let _ = fs::remove_dir_all(&dir);
@@ -3850,10 +3850,10 @@ mod tests {
         let mut txt = Text::with_value("VALVE-1234", Vector3::new(10.0, 20.0, 0.0));
         txt.height = 5.0;
         txt.style = "SHX_S".to_string();
-        doc.add_entity(EntityType::Text(txt)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(txt))).unwrap();
         let mut multi_sp = Text::with_value("01   /   FLOOR PLAN", Vector3::new(10.0, 35.0, 0.0));
         multi_sp.height = 5.0;
-        doc.add_entity(EntityType::Text(multi_sp)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(multi_sp))).unwrap();
         let mut arc = Arc::default();
         arc.center = Vector3::new(50.0, 50.0, 0.0);
         arc.radius = 20.0;
@@ -3866,7 +3866,7 @@ mod tests {
         el.minor_axis_ratio = 0.5;
         el.start_parameter = 0.0;
         el.end_parameter = std::f64::consts::TAU;
-        doc.add_entity(EntityType::Ellipse(el)).unwrap();
+        doc.add_entity(EntityType::Ellipse(Box::new(el))).unwrap();
         for i in 0..6 {
             let ox = (i as f64) * 15.0;
             let mut lp = LwPolyline::new();
@@ -3949,7 +3949,7 @@ mod tests {
             .doc
             .entities()
             .filter_map(|e| match e {
-                EntityType::Text(t) if t.value.contains("VALVE") => Some(t),
+                EntityType::Text(t) if t.value.contains("VALVE") => Some(t.as_ref()),
                 _ => None,
             })
             .collect();
@@ -3969,7 +3969,7 @@ mod tests {
             .doc
             .entities()
             .filter_map(|e| match e {
-                EntityType::Text(t) if t.value.contains("FLOOR") || t.value.contains("01") => Some(t),
+                EntityType::Text(t) if t.value.contains("FLOOR") || t.value.contains("01") => Some(t.as_ref()),
                 _ => None,
             })
             .collect();
@@ -4075,7 +4075,7 @@ mod tests {
             ldoc.add_entity(EntityType::Line(l)).unwrap();
         }
         let callout = Text::with_value("DETAIL 2/A-103", Vector3::new(10.0, 10.0, 0.0));
-        ldoc.add_entity(EntityType::Text(callout)).unwrap();
+        ldoc.add_entity(EntityType::Text(Box::new(callout))).unwrap();
         let dxf3 = dir.path().join("links.dxf");
         let pdf3 = dir.path().join("links.pdf");
         DxfWriter::new(&ldoc).write_to_file(&dxf3).unwrap();

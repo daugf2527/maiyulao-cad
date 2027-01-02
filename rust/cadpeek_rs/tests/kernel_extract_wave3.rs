@@ -231,7 +231,7 @@ fn dimension_kernel_extractor_matches_cadpeek_core_and_scene_ir() {
     for mut ent in [
         EntityType::Line(ln),
         EntityType::LwPolyline(pl),
-        EntityType::Solid(so),
+        EntityType::Solid(Box::new(so)),
         EntityType::Arc(ar),
     ] {
         ent.common_mut().owner_handle = blk_handle;

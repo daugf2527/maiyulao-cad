@@ -1606,7 +1606,7 @@ mod tests {
             shape.size = size;
             shape.insertion_point = Vector3::new(0., 0., elevation);
             shape.normal = normal;
-            let entity = EntityType::Shape(shape);
+            let entity = EntityType::Shape(Box::new(shape));
             let bounds = crate::geometry_core::entity_raw_bbox_2d(&entity).expect("bounds");
             doc.add_entity(entity).expect("shape");
             let scene = build_normalized_scene(&doc, "Model", &[]).expect("scene");
@@ -1636,7 +1636,7 @@ mod tests {
         shape.insertion_point = Vector3::new(0., 0., 5.);
         shape.normal = Vector3::new(0., 0., 1.);
         doc.block_records.add(block).expect("block");
-        let entity = EntityType::Shape(shape);
+        let entity = EntityType::Shape(Box::new(shape));
         let ins = Insert::new("PART", Vector3::ZERO)
             .with_normal(Vector3::new(1., 0., 0.))
             .with_rotation(std::f64::consts::FRAC_PI_4)
@@ -1652,7 +1652,7 @@ mod tests {
         );
         assert!(matches!(exact, crate::geometry_core::ExactInsertBbox::Computed(Some(b)) if b == bounds));
         assert_eq!(budget, 0);
-        doc.add_entity(EntityType::Insert(ins)).expect("insert");
+        doc.add_entity(EntityType::Insert(Box::new(ins))).expect("insert");
         let scene = build_normalized_scene(&doc, "Model", &[]).expect("scene");
         let row = scene.entities.iter().find(|e| e.etype == "SHAPE").expect("shape");
         // The insert maps local Z to world X and scales the elevation by four.
@@ -1954,13 +1954,13 @@ mod tests {
                 !doc.text_styles.iter().any(|s| s.is_shape_file || s.name.is_empty()),
                 "fixture must leave the SHAPE glyph unresolvable so it exercises the placeholder"
             );
-            doc.add_entity(EntityType::Shape(shp)).unwrap();
+            doc.add_entity(EntityType::Shape(Box::new(shp))).unwrap();
 
             let mut ins = Insert::new("SHP_BLK", Vector3::new(0.0, 0.0, 0.0));
             ins.set_x_scale(scale);
             ins.set_y_scale(scale);
             ins.set_z_scale(scale);
-            doc.add_entity(EntityType::Insert(ins)).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
             let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
             let row = scene.entities.iter().find(|e| e.etype == "SHAPE").unwrap();

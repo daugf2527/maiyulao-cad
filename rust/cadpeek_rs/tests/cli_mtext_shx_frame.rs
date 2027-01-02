@@ -52,7 +52,7 @@ fn labelled(value: &str, width: f64, in_block: bool) -> CadDocument {
         m.common.owner_handle = block.handle;
         doc.block_records.add(block).unwrap();
         let insert = Insert::new("LABEL", Vector3::new(100., 20., 0.));
-        doc.add_entity(EntityType::Insert(insert)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     }
     doc.add_entity(EntityType::MText(Box::new(m))).unwrap();
     doc
@@ -80,7 +80,7 @@ fn xref_host(dir: &Path) -> std::path::PathBuf {
     block.flags.is_xref = true;
     block.xref_path = "child.dxf".into();
     host.block_records.add(block).unwrap();
-    host.add_entity(EntityType::Insert(Insert::new("CHILD", Vector3::new(100., 20., 0.)))).unwrap();
+    host.add_entity(EntityType::Insert(Box::new(Insert::new("CHILD", Vector3::new(100., 20., 0.))))).unwrap();
     let path = dir.join("host.dxf");
     DxfWriter::new(&host).write_to_file(&path).unwrap();
     path

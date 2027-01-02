@@ -387,11 +387,11 @@ return d.save("seed.dxf").ok;
         let mut doc = DxfReader::from_file(&seed).unwrap().read().unwrap();
         let mut mtext = Text::with_value("MODEL", Vector3::new(65.0, 85.0, 0.0));
         mtext.height = 3.0;
-        doc.add_entity(EntityType::Text(mtext)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(mtext))).unwrap();
         doc.add_layout("PaperA").unwrap();
         let mut ptext = Text::with_value("PAPER", Vector3::new(35.0, 35.0, 0.0));
         ptext.height = 3.0;
-        doc.add_entity_to_layout(EntityType::Text(ptext), "PaperA")
+        doc.add_entity_to_layout(EntityType::Text(Box::new(ptext)), "PaperA")
             .unwrap();
         let mut vp = Viewport::new();
         vp.id = 2;
@@ -457,7 +457,7 @@ fn unix_backslash_directory_does_not_collide_with_nested_path() {
         let mut doc = CadDocument::new();
         let mut t = Text::with_value(label, Vector3::new(10.0, 10.0, 0.0));
         t.height = 2.0;
-        doc.add_entity(EntityType::Text(t)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
         DxfWriter::new(&doc).write_to_file(dir.join("unit.dxf")).unwrap();
     }
 
@@ -523,7 +523,7 @@ return d.save("seed.dxf").ok;
             ],
             0.0,
         );
-        doc.add_entity(EntityType::Wipeout(mask)).unwrap();
+        doc.add_entity(EntityType::Wipeout(Box::new(mask))).unwrap();
         DxfWriter::new(&doc)
             .write_to_file(tmp.path().join("mask.dxf"))
             .unwrap();
@@ -614,10 +614,10 @@ return d.save("seed.dxf").ok;
         }
         doc.get_entity_mut(table_h).unwrap().common_mut().owner_handle = bh;
         let ins_h = doc
-            .add_entity(EntityType::Insert(Insert::new(
+            .add_entity(EntityType::Insert(Box::new(Insert::new(
                 "CLIPPED_TABLE",
                 Vector3::new(0.0, 0.0, 0.0),
-            )))
+            ))))
             .unwrap();
 
         let sf_h = doc.allocate_handle();

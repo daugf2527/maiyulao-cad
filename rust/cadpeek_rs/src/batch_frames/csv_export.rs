@@ -277,7 +277,7 @@ mod tests {
         let mut ins =
             acadrust::entities::Insert::new("VALVE-1", acadrust::Vector3::new(5.0, 5.0, 0.0));
         ins.common.layer = "EQUIP".into();
-        doc.add_entity(acadrust::EntityType::Insert(ins)).unwrap();
+        doc.add_entity(acadrust::EntityType::Insert(Box::new(ins))).unwrap();
         acadrust::DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
 
         let stats = crate::stats_impl(dxf.to_str().unwrap(), "Model", false, None, None).unwrap();

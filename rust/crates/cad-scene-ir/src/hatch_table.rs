@@ -64,7 +64,7 @@ impl MergedTableLayout {
         }
         let ox = tb.insertion_point.x;
         let oy = tb.insertion_point.y;
-        // Resolve table horizontal direction (rotated tables) & flow direction (Down vs Up via entity or TableStyle).
+        // Resolve table horizontal direction (rotated tables) & flow direction (the table's own Down/Up, else its TableStyle's).
         let (ux, uy, rotation_rad) = {
             let hx = tb.horizontal_direction.x;
             let hy = tb.horizontal_direction.y;
@@ -83,15 +83,13 @@ impl MergedTableLayout {
                     ObjectType::TableStyle(st) if st.flow_direction == TableFlowDirection::Up
                 )
             });
-        let flow_up = if tb
-            .legacy_style_override
-            .as_ref()
-            .is_some_and(|o| o.flow_direction.is_some())
-        {
-            tb.rows_flow_up()
-        } else {
-            tb.rows_flow_up() || style_flow_up
-        };
+        // The table's own flow direction goes before its table style's, in
+        // either direction: the legacy override record's (DXF / pre-R2010),
+        // else the one an R2010+ DWG keeps in the base cell style when that
+        // style overrides it. Only a table with none of its own follows the
+        // style (acadrust `Table::own_flow_direction`; 1 = up, anything else
+        // down, as `Table::rows_flow_up`).
+        let flow_up = tb.own_flow_direction().map_or(style_flow_up, |dir| dir == 1);
         let row_sign = if flow_up { 1.0 } else { -1.0 };
 
         let avg_rh = tb
@@ -1022,6 +1020,97 @@ mod tests {
         assert!((p_col.0 - 10.0).abs() < 1e-6 && (p_col.1 - 70.0).abs() < 1e-6);
         let p_row = layout.to_world(10.0, 30.0);
         assert!((p_row.0 - 0.0).abs() < 1e-6 && (p_row.1 - 20.0).abs() < 1e-6);
+    }
+
+    /// Signed height of the first row of a one-row table whose style flows
+    /// `style_dir`, after `own` sets the table's own direction: `+10` when the
+    /// rows go up, `-10` when they go down.
+    fn first_row_rise(style_dir: TableFlowDirection, own: impl FnOnce(&mut Table)) -> f64 {
+        let mut doc = CadDocument::new();
+        let mut style = acadrust::objects::TableStyle::new("FLOW_STYLE");
+        style.flow_direction = style_dir;
+        let style_h = acadrust::Handle::new(0x2345);
+        doc.objects.insert(style_h, ObjectType::TableStyle(Box::new(style)));
+
+        let mut tb = Table::default();
+        tb.table_style_handle = Some(style_h);
+        let mut c0 = acadrust::entities::TableColumn::default();
+        c0.width = 50.0;
+        tb.columns = vec![c0];
+        let mut r0 = TableRow::default();
+        r0.height = 10.0;
+        r0.cells = vec![TableCell::default()];
+        tb.rows = vec![r0];
+        own(&mut tb);
+
+        let layout = MergedTableLayout::from_table_with_doc(Some(&doc), &tb).expect("layout");
+        layout.ys[1] - layout.ys[0]
+    }
+
+    /// An R2010+ DWG keeps the table's own flow direction in its base cell
+    /// style: the override bit says it is set, the property bit says up.
+    fn base_style_flow(override_set: bool, up: bool) -> impl FnOnce(&mut Table) {
+        use acadrust::entities::{CellStyle, CellStylePropertyFlags as P};
+        move |tb: &mut Table| {
+            let mut base = CellStyle::new();
+            if override_set {
+                base.override_flags |= P::FLOW_DIRECTION_BOTTOM_TO_TOP.bits() as i32;
+            }
+            if up {
+                base.property_flags |= P::FLOW_DIRECTION_BOTTOM_TO_TOP;
+            }
+            tb.base_style = Some(base);
+        }
+    }
+
+    fn legacy_flow(direction: i16) -> impl FnOnce(&mut Table) {
+        move |tb: &mut Table| {
+            use acadrust::entities::LegacyTableStyleOverride as Older;
+            tb.legacy_style_override = Some(Older {
+                flags: Older::FLOW_DIRECTION,
+                flow_direction: Some(direction),
+                ..Default::default()
+            });
+        }
+    }
+
+    #[test]
+    fn test_table_own_flow_direction_goes_before_table_style_both_ways() {
+        let (up, down) = (TableFlowDirection::Up, TableFlowDirection::Down);
+        // The base cell style's explicit Down beats the style's Up.
+        assert_eq!(first_row_rise(up, base_style_flow(true, false)), -10.0);
+        // The base cell style's explicit Up beats the style's Down.
+        assert_eq!(first_row_rise(down, base_style_flow(true, true)), 10.0);
+        // A legacy override of 0 (Down) beats the style's Up.
+        assert_eq!(first_row_rise(up, legacy_flow(0)), -10.0);
+        // A legacy override of 1 (Up) beats the style's Down.
+        assert_eq!(first_row_rise(down, legacy_flow(1)), 10.0);
+        // The legacy override goes before the base cell style.
+        assert_eq!(
+            first_row_rise(up, |tb| {
+                base_style_flow(true, true)(tb);
+                legacy_flow(0)(tb);
+            }),
+            -10.0
+        );
+    }
+
+    #[test]
+    fn test_table_without_own_flow_direction_follows_table_style() {
+        let (up, down) = (TableFlowDirection::Up, TableFlowDirection::Down);
+        assert_eq!(first_row_rise(up, |_| {}), 10.0);
+        assert_eq!(first_row_rise(down, |_| {}), -10.0);
+        // A base cell style that does not override the flow direction is not
+        // the table's own, whatever its property bit says.
+        assert_eq!(first_row_rise(up, base_style_flow(false, false)), 10.0);
+        assert_eq!(first_row_rise(down, base_style_flow(false, true)), -10.0);
+        // A legacy record that leaves the direction unset is not one either.
+        assert_eq!(
+            first_row_rise(up, |tb| {
+                tb.legacy_style_override = Some(Default::default());
+            }),
+            10.0
+        );
     }
 
     #[test]

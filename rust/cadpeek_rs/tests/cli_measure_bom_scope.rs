@@ -38,7 +38,7 @@ fn add_nested_valve(doc: &mut CadDocument) -> String {
         values: vec![XDataValue::String("marker".into())],
     });
     doc.block_records.add(assembly).unwrap();
-    let handle = doc.add_entity(EntityType::Insert(part)).unwrap();
+    let handle = doc.add_entity(EntityType::Insert(Box::new(part))).unwrap();
     hex(handle)
 }
 
@@ -122,7 +122,7 @@ fn variants_count_the_filtered_placements_of_a_nested_dynamic_insert() {
     let mut outer = Vec::new();
     for x in [10., 110.] {
         let placed = Insert::new("ASSEMBLY", Vector3::new(x, 1., 0.));
-        outer.push(hex(doc.add_entity(EntityType::Insert(placed)).unwrap()));
+        outer.push(hex(doc.add_entity(EntityType::Insert(Box::new(placed))).unwrap()));
     }
     let run = measure(&doc);
     let page = run(&[
@@ -168,7 +168,7 @@ fn variants_of_a_truncated_minsert_say_they_are_a_lower_bound() {
     let mut grid = Insert::new("ASSEMBLY", Vector3::new(0., 0., 0.));
     grid.row_count = 205;
     grid.row_spacing = 10.;
-    doc.add_entity(EntityType::Insert(grid)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(grid))).unwrap();
     let run = measure(&doc);
     for args in [&["--only", "blocks"][..], &["--instances", "--block", "valv", "--limit", "1"]] {
         let out = run(args);
@@ -191,7 +191,7 @@ fn stacked_hydrants() -> CadDocument {
     doc.block_records.add(block).unwrap();
     doc.add_entity(EntityType::Line(line)).unwrap();
     for x in [100., 100., 500.] {
-        doc.add_entity(EntityType::Insert(Insert::new("HYDRANT", Vector3::new(x, 1., 0.))))
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new("HYDRANT", Vector3::new(x, 1., 0.)))))
             .unwrap();
     }
     doc
@@ -223,7 +223,7 @@ fn duplicate_count_does_not_depend_on_which_copy_of_a_stack_is_the_original() {
     for layer in ["PIPE_A", "PIPE_B", "PIPE_B"] {
         let mut copy = Insert::new("HYDRANT", Vector3::new(300., 1., 0.));
         copy.common.layer = layer.into();
-        doc.add_entity(EntityType::Insert(copy)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(copy))).unwrap();
     }
     let run = measure(&doc);
     let dups = |args: &[&str]| run(args)["overlapping_block_duplicates_count"].clone();
@@ -248,7 +248,7 @@ fn script_measure_instances_reports_the_same_scoped_variants_as_the_cli() {
     let mut outer = Vec::new();
     for x in [10., 110.] {
         let placed = Insert::new("ASSEMBLY", Vector3::new(x, 1., 0.));
-        outer.push(hex(doc.add_entity(EntityType::Insert(placed)).unwrap()));
+        outer.push(hex(doc.add_entity(EntityType::Insert(Box::new(placed))).unwrap()));
     }
     let ws = support::hermetic_tempdir();
     DxfWriter::new(&doc).write_to_file(ws.path().join("nested.dxf")).unwrap();
@@ -292,7 +292,7 @@ fn script_measure_all_layouts_instances_reports_the_same_scoped_variants_as_the_
     let mut doc = sheet_with_two_views();
     add_nested_valve(&mut doc);
     for x in [10., 500.] {
-        doc.add_entity(EntityType::Insert(Insert::new("ASSEMBLY", Vector3::new(x, 1., 0.))))
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new("ASSEMBLY", Vector3::new(x, 1., 0.)))))
             .unwrap();
     }
     let ws = support::hermetic_tempdir();
@@ -327,9 +327,9 @@ return [
 #[test]
 fn variants_beside_an_unresolved_block_reference_say_they_are_a_lower_bound() {
     let (mut doc, id) = nested_valve();
-    doc.add_entity(EntityType::Insert(Insert::new("ASSEMBLY", Vector3::new(10., 1., 0.))))
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("ASSEMBLY", Vector3::new(10., 1., 0.)))))
         .unwrap();
-    doc.add_entity(EntityType::Insert(Insert::new("MISSING", Vector3::new(50., 1., 0.))))
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("MISSING", Vector3::new(50., 1., 0.)))))
         .unwrap();
     let run = measure(&doc);
     for args in [&["--only", "blocks"][..], &["--instances", "--block", "valv"]] {
@@ -345,11 +345,11 @@ fn variants_beside_an_unresolved_block_reference_say_they_are_a_lower_bound() {
 fn variants_tell_minsert_cells_of_a_nested_dynamic_insert_apart() {
     let (mut doc, id) = nested_valve();
     let single = Insert::new("ASSEMBLY", Vector3::new(10., 1., 0.));
-    let single = hex(doc.add_entity(EntityType::Insert(single)).unwrap());
+    let single = hex(doc.add_entity(EntityType::Insert(Box::new(single))).unwrap());
     let mut grid = Insert::new("ASSEMBLY", Vector3::new(300., 1., 0.));
     grid.column_count = 2;
     grid.column_spacing = 50.;
-    let grid = hex(doc.add_entity(EntityType::Insert(grid)).unwrap());
+    let grid = hex(doc.add_entity(EntityType::Insert(Box::new(grid))).unwrap());
     let run = measure(&doc);
     let all = run(&["--only", "blocks"]);
     let v = &all["dynamic_bom_variants"][0];
@@ -378,7 +378,7 @@ fn variants_tell_viewport_placements_of_one_model_insert_apart() {
     let mut outer = Vec::new();
     for x in [10., 500.] {
         let placed = Insert::new("ASSEMBLY", Vector3::new(x, 1., 0.));
-        outer.push(hex(doc.add_entity(EntityType::Insert(placed)).unwrap()));
+        outer.push(hex(doc.add_entity(EntityType::Insert(Box::new(placed))).unwrap()));
     }
     let run = measure(&doc);
     let sheet = run(&["--layout", "A", "--instances", "--block", "valv"]);

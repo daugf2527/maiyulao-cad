@@ -190,10 +190,10 @@ fn a_dotted_pattern_still_restarts_at_every_vertex() {
 fn classic_polyline_reads_plinegen_from_flag_bit_128() {
     let off = classic(&L_SHAPE, None);
     assert_eq!(off.flags.bits() & 128, 0);
-    let off = scene(vec![EntityType::Polyline2D(off)], "DASH64");
+    let off = scene(vec![EntityType::Polyline2D(Box::new(off))], "DASH64");
     assert_eq!(strokes(&off), open_runs(&L_SHAPE));
     let on = classic(&L_SHAPE, Some(PolylineFlags::LINETYPE_CONTINUOUS));
     assert_eq!(on.flags.bits() & 128, 128);
-    let on = scene(vec![EntityType::Polyline2D(on)], "DASH64");
+    let on = scene(vec![EntityType::Polyline2D(Box::new(on))], "DASH64");
     assert_eq!(strokes(&on), vec![(L_SHAPE.to_vec(), false, 0.)]);
 }
