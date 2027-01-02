@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 /// Maximum pattern repetitions emitted per polyline to prevent DoS on huge entities.
 const MAX_REPS: usize = 4096;
 const DOT_THRESHOLD: f64 = 1e-9;
+/// Per-operation rounding bound for arc lengths, in the `k * f64::EPSILON * scale` form used by
+/// `drawing/geometry.rs` and `symbol_match.rs`.
+const ARC_LEN_ROUNDOFF: f64 = 4.0 * f64::EPSILON;
 
 /// Source entities, not repeated draws in INSERTs, viewports, or PDF pages.
 /// Handles are local to a drawing, including when an XREF reuses a host handle.
@@ -154,6 +157,7 @@ pub fn expand_complex_linetype(
 
     let reps = (total_len / pattern_len).ceil() as usize;
     let mut out = ComplexLinetypeOutput::default();
+    let path_slack = path_rounding_slack(&path, total_len);
 
     // Compute cursor from cycle index + compensated intra-cycle offset instead of
     // accumulating across hundreds of cycles, avoiding drift without a wide slack.
@@ -161,7 +165,7 @@ pub fn expand_complex_linetype(
         let mut elem_acc = NeumaierSum::default();
         for elem in &lt.elements {
             let cursor = (rep as f64).mul_add(pattern_len, elem_acc.value());
-            if cursor >= total_len {
+            if cursor >= total_len - (path_slack + end_ulp_slack(total_len, cursor)) {
                 break 'outer;
             }
 
@@ -179,8 +183,10 @@ pub fn expand_complex_linetype(
 
             if let Some(cx) = &elem.complex {
                 let origin_s = cursor + advance;
-                let end_tol = end_ulp_slack(total_len, origin_s);
-                let sample = if origin_s <= total_len + end_tol {
+                // A mark that ends exactly at the path end (e.g. each PLINEGEN=0 segment run,
+                // #1268) is drawn; only an origin truly past the end is dropped.
+                let origin_slack = path_slack + end_ulp_slack(total_len, origin_s);
+                let sample = if origin_s <= total_len + origin_slack {
                     sample_along_path(&path, &cum_len, origin_s.min(total_len))
                 } else {
                     None
@@ -366,6 +372,19 @@ fn build_path_and_cum_len(pts: &[[f64; 2]], closed: bool) -> (Vec<[f64; 2]>, Vec
         }
     }
     (path, cum_len)
+}
+
+/// Rounding error `total_len` may carry from the coordinates it was measured between.
+///
+/// Each vertex is a world coordinate already rounded at its own magnitude (INSERT and UCS
+/// transforms land it there), so every segment's `hypot` is off by a few ULPs of the largest
+/// coordinate, not of the segment, and the running sum adds a few ULPs of `total_len` per
+/// segment. Scale- and translation-relative: there is no absolute floor.
+fn path_rounding_slack(path: &[[f64; 2]], total_len: f64) -> f64 {
+    let coord_scale = path
+        .iter()
+        .fold(0.0f64, |m, p| m.max(p[0].abs()).max(p[1].abs()));
+    ARC_LEN_ROUNDOFF * path.len() as f64 * coord_scale.max(total_len)
 }
 
 fn normalize_angle_neg_pi_pi(angle: f64) -> f64 {
@@ -802,6 +821,67 @@ mod tests {
             for (pa, pb) in sa.iter().zip(sb) {
                 assert_close(*pa, *pb);
             }
+        }
+    }
+
+    /// `cycles` GAS cycles cut off exactly at the last text origin (0.7 into the last cycle),
+    /// minus `short` pattern units, drawn at LTSCALE `scale` on a 3-4-5 diagonal through
+    /// `(offset, offset / 2)`.
+    fn gas_path_ending_at_text(
+        cycles: usize,
+        scale: f64,
+        offset: f64,
+        short: f64,
+    ) -> [[f64; 2]; 2] {
+        let len = ((cycles - 1) as f64 * 0.95 + 0.7 - short) * scale;
+        let start = [offset, offset * 0.5];
+        [start, [start[0] + len * 0.6, start[1] + len * 0.8]]
+    }
+
+    #[test]
+    fn text_ending_exactly_at_the_path_end_survives_scale_and_translation() {
+        let lt = autocad_gas_linetype(0.2, -0.1, 0.25, false);
+        for scale in [1e-3, 1.0, 7.0, 1e3, 1e5] {
+            for offset in [0.0, 1e4, 1e7, 3e7, 1e8] {
+                for cycles in [1, 2, 10] {
+                    let exact = gas_path_ending_at_text(cycles, scale, offset, 0.0);
+                    let out = expand_complex_linetype(&exact, false, &lt, scale, None);
+                    let case = format!("scale={scale} offset={offset} cycles={cycles}");
+                    assert_eq!(out.texts.len(), cycles, "exact end: {case}");
+                    // The last origin coincides with the path end, whatever the rounding.
+                    let last = out.texts[cycles - 1].anchor;
+                    let (ox, oy) = (-0.1 * scale, -0.05 * scale);
+                    let end = [
+                        exact[1][0] + ox * 0.6 - oy * 0.8,
+                        exact[1][1] + ox * 0.8 + oy * 0.6,
+                    ];
+                    let tol = 1e-12 * (scale * cycles as f64).max(offset).max(1.0);
+                    assert!(
+                        (last[0] - end[0]).abs() <= tol && (last[1] - end[1]).abs() <= tol,
+                        "{last:?} != {end:?}"
+                    );
+
+                    // Stop a five-hundredth of the 0.2 gap early and the last text is gone.
+                    let short = gas_path_ending_at_text(cycles, scale, offset, 0.2 / 500.0);
+                    let out = expand_complex_linetype(&short, false, &lt, scale, None);
+                    assert_eq!(out.texts.len(), cycles - 1, "short end: {case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_at_the_end_of_a_long_run_survives_cursor_accumulation() {
+        // ~12k summed element lengths: the cursor drifts past any fixed 1e-9 at this length.
+        let lt = autocad_gas_linetype(0.2, -0.1, 0.25, false);
+        for (scale, offset) in [(7.0, 0.0), (1e5, 0.0), (1.0, 1e8)] {
+            let pts = gas_path_ending_at_text(4000, scale, offset, 0.0);
+            let out = expand_complex_linetype(&pts, false, &lt, scale, None);
+            assert!(!out.rep_limited);
+            assert_eq!(out.texts.len(), 4000, "{scale} {offset}");
+            let short = gas_path_ending_at_text(4000, scale, offset, 0.2 / 500.0);
+            let out = expand_complex_linetype(&short, false, &lt, scale, None);
+            assert_eq!(out.texts.len(), 3999, "{scale} {offset}");
         }
     }
 
