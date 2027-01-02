@@ -3,7 +3,7 @@
 use acadrust::entities::{ClipMode, ClipType, ImageDisplayFlags, RasterImage};
 use acadrust::objects::ObjectType;
 use acadrust::CadDocument;
-use cad_kernel::geom2d::{bbox_from_points, contour_signed_area};
+use cad_kernel::geom2d::{bbox_from_points, contour_signed_area, point_in_polygon};
 use cad_kernel::KernelMat2D;
 
 /// Projected bottom-left corner, pixel steps and original pixel dimensions.
@@ -12,6 +12,18 @@ pub struct ImagePlane {
     pub u_vec: [f64; 2],
     pub v_vec: [f64; 2],
     pub size: [f64; 2],
+}
+
+/// A placeholder cut to the visible IMAGECLIP region, in world coordinates.
+pub struct ClippedPlaceholder {
+    /// The closed clip ∩ image outline.
+    pub frame: Vec<[f64; 2]>,
+    /// The visible pieces of the full frame's two diagonals.
+    pub cross: Vec<[[f64; 2]; 2]>,
+    /// Centre of the visible region's pixel box, for the file-name label.
+    pub centre: [f64; 2],
+    /// World lengths of that box along the image's u and v axes.
+    pub span: [f64; 2],
 }
 
 #[derive(Default)]
@@ -61,6 +73,45 @@ impl ImagePlane {
     fn pixel_extent(&self) -> [f64; 4] {
         let [w, h] = self.size;
         [-0.5, -0.5, w - 0.5, h - 0.5]
+    }
+
+    /// The part of the placeholder frame and its diagonal cross that an ordinary IMAGECLIP
+    /// leaves visible, for an image whose pixels cannot be drawn. `None` draws the whole frame:
+    /// the same inverse, inactive, degenerate and missing clips `clip_bounds` falls back on, so
+    /// the placeholder stays inside the bounds scene, query and auto-framing report.
+    pub fn clipped_placeholder(&self, img: &RasterImage) -> Option<ClippedPlaceholder> {
+        let visible = self.visible_pixels(img)?;
+        let [l, b, r, t] = self.pixel_extent();
+        let cross = [[[l, t], [r, b]], [[r, t], [l, b]]]
+            .iter()
+            .flat_map(|&[p, q]| clip_segment_to_ring(p, q, &visible))
+            .map(|[p, q]| [self.project(p), self.project(q)])
+            .collect();
+        let (xs, ys) = (visible.iter().map(|p| p[0]), visible.iter().map(|p| p[1]));
+        let (l, r) = (xs.clone().fold(f64::INFINITY, f64::min), xs.fold(f64::NEG_INFINITY, f64::max));
+        let (b, t) = (ys.clone().fold(f64::INFINITY, f64::min), ys.fold(f64::NEG_INFINITY, f64::max));
+        Some(ClippedPlaceholder {
+            frame: visible.iter().map(|&p| self.project(p)).collect(),
+            cross,
+            centre: self.project([0.5 * (l + r), 0.5 * (b + t)]),
+            span: [
+                (r - l) * self.u_vec[0].hypot(self.u_vec[1]),
+                (t - b) * self.v_vec[0].hypot(self.v_vec[1]),
+            ],
+        })
+    }
+
+    /// Clip ∩ drawn pixels for an ordinary clip, in pixel space. `None` keeps the full image.
+    fn visible_pixels(&self, img: &RasterImage) -> Option<Vec<[f64; 2]>> {
+        if img.clip_boundary.clip_mode == ClipMode::Inside {
+            return None;
+        }
+        let ring = pixel_ring(img)??;
+        if !has_area(&ring) {
+            return None;
+        }
+        let visible = clip_ring_to_box(&ring, self.pixel_extent());
+        has_area(&visible).then_some(visible)
     }
 
     /// A disabled clip has no polygon. A non-finite rectangle cannot be drawn.
@@ -149,6 +200,37 @@ fn clip_ring_to_box(ring: &[[f64; 2]], [l, b, r, t]: [f64; 4]) -> Vec<[f64; 2]> 
     out
 }
 
+/// The pieces of segment `a`–`b` inside `ring` (which may be concave). Split at every edge
+/// crossing, keep a piece when its midpoint is inside or on the ring.
+fn clip_segment_to_ring(a: [f64; 2], b: [f64; 2], ring: &[[f64; 2]]) -> Vec<[[f64; 2]; 2]> {
+    let cross = |u: [f64; 2], v: [f64; 2]| u[0] * v[1] - u[1] * v[0];
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let at = |s: f64| [a[0] + s * d[0], a[1] + s * d[1]];
+    let mut ts = vec![0.0, 1.0];
+    for (i, &p) in ring.iter().enumerate() {
+        let q = ring[(i + 1) % ring.len()];
+        let e = [q[0] - p[0], q[1] - p[1]];
+        let den = cross(d, e);
+        if den == 0.0 {
+            continue;
+        }
+        let w = [p[0] - a[0], p[1] - a[1]];
+        let (t, s) = (cross(w, e) / den, cross(w, d) / den);
+        if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&s) {
+            ts.push(t);
+        }
+    }
+    ts.sort_by(f64::total_cmp);
+    ts.dedup();
+    ts.windows(2)
+        .filter(|w| {
+            let [mx, my] = at(0.5 * (w[0] + w[1]));
+            point_in_polygon(mx, my, ring)
+        })
+        .map(|w| [at(w[0]), at(w[1])])
+        .collect()
+}
+
 fn has_area(ring: &[[f64; 2]]) -> bool {
     ring.len() >= 3 && contour_signed_area(ring).abs() > 0.0
 }
@@ -164,18 +246,8 @@ pub(crate) fn clip_bounds(
     img: &RasterImage,
     mat: KernelMat2D,
 ) -> Option<[f64; 4]> {
-    if img.clip_boundary.clip_mode == ClipMode::Inside {
-        return None;
-    }
     let plane = ImagePlane::new(doc, img, mat)?;
-    let ring = pixel_ring(img)??;
-    if !has_area(&ring) {
-        return None;
-    }
-    let visible = clip_ring_to_box(&ring, plane.pixel_extent());
-    if !has_area(&visible) {
-        return None;
-    }
+    let visible = plane.visible_pixels(img)?;
     let projected: Vec<_> = visible.into_iter().map(|p| plane.project(p)).collect();
     bbox_from_points(&projected)
 }
@@ -230,6 +302,38 @@ mod tests {
         // Touching the image along one edge only leaves no drawn area either.
         img.set_clip_rect(Vector2::new(99.5, 10.0), Vector2::new(120.0, 20.0));
         assert_eq!(clip_bounds(&doc, &img, KernelMat2D::identity()), None);
+    }
+
+    #[test]
+    fn the_placeholder_is_cut_to_the_clip_bounds() {
+        let (doc, mut img) = image();
+        let plane = |img: &RasterImage| ImagePlane::new(&doc, img, KernelMat2D::identity()).unwrap();
+        // No clip: the caller keeps the whole frame.
+        assert!(plane(&img).clipped_placeholder(&img).is_none());
+        img.set_clip_rect(Vector2::new(-10.0, 70.0), Vector2::new(20.0, 100.0));
+        let cut = plane(&img).clipped_placeholder(&img).expect("clipped placeholder");
+        let bounds = clip_bounds(&doc, &img, KernelMat2D::identity());
+        close(bbox_from_points(&cut.frame), [0.0, 0.0, 20.5, 9.5]);
+        assert_eq!(bbox_from_points(&cut.frame), bounds);
+        // Only the top-left to bottom-right diagonal reaches that corner: it enters at the
+        // image's top-left and leaves through the clip's bottom edge (pixel row 70).
+        let [[a, b]] = cut.cross.as_slice() else { panic!("{:?}", cut.cross) };
+        close(Some([a[0], a[1], b[0], b[1]]), [0.0, 0.0, 11.875, 9.5]);
+        close(Some([cut.centre[0], cut.centre[1], cut.span[0], cut.span[1]]), [10.25, 4.75, 20.5, 9.5]);
+        // A concave clip keeps every cross piece inside its ring.
+        img.set_clip_polygon(vec![
+            Vector2::new(0.0, 0.0), Vector2::new(99.0, 0.0), Vector2::new(50.0, 40.0),
+            Vector2::new(99.0, 79.0), Vector2::new(0.0, 79.0),
+        ]);
+        let cut = plane(&img).clipped_placeholder(&img).expect("clipped placeholder");
+        assert_eq!(cut.cross.len(), 3, "{:?}", cut.cross);
+        for [p, q] in &cut.cross {
+            let mid = [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])];
+            assert!(point_in_polygon(mid[0], mid[1], &cut.frame), "{p:?}-{q:?}");
+        }
+        // Inverse clips keep the whole frame, as their bounds do.
+        img.clip_boundary.clip_mode = ClipMode::Inside;
+        assert!(plane(&img).clipped_placeholder(&img).is_none());
     }
 
     #[test]

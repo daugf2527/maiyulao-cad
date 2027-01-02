@@ -167,8 +167,9 @@ def test_image_only_svg_counts_the_image(tmp_path: Path):
     assert meta["elements_written"] >= 1, meta
 
 
-def _image_bounds_fixture(tmp: Path, mode: str) -> Path:
-    _write_red_png(tmp / "red.png", 100)
+def _image_bounds_fixture(tmp: Path, mode: str, *, png: bool = True) -> Path:
+    if png:
+        _write_red_png(tmp / "red.png", 100)
     doc = ezdxf.new("R2010")
     idef = doc.add_image_def("red.png", size_in_pixel=(100, 100))
     space = doc.blocks.new("PHOTO") if mode == "rotated" else doc.modelspace()
@@ -196,19 +197,19 @@ def _image_json(dxf: Path, verb: str, *args: str) -> dict:
     return json.loads(result.stdout)
 
 
-@pytest.mark.parametrize(
-    "mode,expected",
-    [
-        # Rows 80..100 of a 100-row image: row 100 does not exist, so the frame stops at y=0.
-        ("rect", [0.5, 0, 20.5, 19.5]),
-        ("polygon", [10, 20, 40, 60]),
-        # Project the three vertices, not the four corners of their unrotated box.
-        ("rotated", [100 - 25 * 2**0.5, 200 + 15 * 2**0.5, 100 + 10 * 2**0.5, 200 + 35 * 2**0.5]),
-        ("inverted", [0, 0, 100, 100]),
-        ("off", [0, 0, 100, 100]),
-        ("no_flag", [0, 0, 100, 100]),
-    ],
-)
+_IMAGECLIP_BOUNDS = [
+    # Rows 80..100 of a 100-row image: row 100 does not exist, so the frame stops at y=0.
+    ("rect", [0.5, 0, 20.5, 19.5]),
+    ("polygon", [10, 20, 40, 60]),
+    # Project the three vertices, not the four corners of their unrotated box.
+    ("rotated", [100 - 25 * 2**0.5, 200 + 15 * 2**0.5, 100 + 10 * 2**0.5, 200 + 35 * 2**0.5]),
+    ("inverted", [0, 0, 100, 100]),
+    ("off", [0, 0, 100, 100]),
+    ("no_flag", [0, 0, 100, 100]),
+]
+
+
+@pytest.mark.parametrize("mode,expected", _IMAGECLIP_BOUNDS)
 def test_imageclip_scene_and_auto_frame(tmp_path: Path, mode: str, expected: list[float]):
     dxf = _image_bounds_fixture(tmp_path, mode)
     rows = _image_json(dxf, "query")["entities"]
@@ -231,6 +232,50 @@ def test_imageclip_scene_and_auto_frame(tmp_path: Path, mode: str, expected: lis
         extent = [20, 20] if mode == "rect" else [expected[2] - expected[0], expected[3] - expected[1]]
         # SVG path positions are serialized to hundredths of a pixel.
         assert _path_extent(clip.group(1)) == pytest.approx([v * scale for v in extent], abs=0.02)
+    if mode == "rect":
+        assert _image_json(dxf, "query", "--bbox", "70,70,95,95")["total"] == 0
+        assert _image_json(dxf, "query", "--bbox", "2,2,8,8")["total"] == 1
+
+
+def _svg_path_points(svg: str) -> list[tuple[float, float]]:
+    points: list[tuple[float, float]] = []
+    for d in re.findall(r'<path [^>]*\bd="([^"]+)"', svg):
+        x = y = 0.0
+        for cmd, args in re.findall(r"([MLHVZ])([^MLHVZ]*)", d):
+            vals = [float(v) for v in re.findall(r"-?\d+(?:\.\d+)?", args)]
+            if cmd in "ML":
+                x, y = vals[0], vals[1]
+            elif cmd == "H":
+                x = vals[0]
+            elif cmd == "V":
+                y = vals[0]
+            else:
+                continue
+            points.append((x, y))
+    return points
+
+
+@pytest.mark.parametrize("mode,expected", _IMAGECLIP_BOUNDS)
+def test_missing_image_placeholder_stays_inside_the_clipped_frame(
+    tmp_path: Path, mode: str, expected: list[float]
+):
+    # red.png is not written: the renderer falls back to the dashed frame and its cross.
+    dxf = _image_bounds_fixture(tmp_path, mode, png=False)
+    rows = _image_json(dxf, "query")["entities"]
+    image, = (row for row in rows if row["etype"] == "IMAGE")
+    assert image["bbox"] == pytest.approx(expected)
+    svg, meta = _render_svg(dxf)
+    assert not _image_tags(svg), meta
+    assert "IMAGE" in meta["unsupported_kinds"], meta
+    assert meta["bbox"] == pytest.approx(expected, abs=0.01)
+    points = _svg_path_points(svg)
+    assert points, svg[:600]
+    # Auto-framing uses meta["bbox"]; every placeholder vertex must land inside that frame.
+    w, h = meta["width"], meta["height"]
+    slack = 1.0  # SVG positions are serialized to hundredths; allow a pixel for stroke rounding.
+    assert all(-slack <= x <= w + slack and -slack <= y <= h + slack for x, y in points), (
+        meta["bbox"], [p for p in points if not (0 <= p[0] <= w and 0 <= p[1] <= h)][:8]
+    )
     if mode == "rect":
         assert _image_json(dxf, "query", "--bbox", "70,70,95,95")["total"] == 0
         assert _image_json(dxf, "query", "--bbox", "2,2,8,8")["total"] == 1
