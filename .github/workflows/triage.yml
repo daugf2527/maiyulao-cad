@@ -1,0 +1,57 @@
+name: Triage SLA
+
+# Daily enforcement of the CONTRIBUTING.md "Triage & SLA" rules (#1210):
+# label issues that miss priority/type/claim after 48h with `needs-triage`,
+# nudge PRs idle for 14+ days, and publish the backlog report to the run
+# summary. It never closes, merges or deletes anything.
+on:
+  schedule:
+    - cron: "30 1 * * *"
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Write labels/comments (false = report only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: triage-sla
+  cancel-in-progress: false
+
+jobs:
+  report:
+    name: Issue/PR triage SLA (report only)
+    # 仓库已迁到 maiyulao-collective，github.repository 取的是当前 owner/name；
+    # 写迁移前的旧名会让 job 每天静默 skipped（旧名重定向不影响该值）。
+    if: github.repository == 'maiyulao-collective/maiyulao-cad' && (github.event_name == 'schedule' || inputs.apply != true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Report triage SLA
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRIAGE_BACKLOG_CEILING: ${{ vars.TRIAGE_BACKLOG_CEILING }}
+        run: python3 scripts/ci/triage_sla.py
+
+  apply:
+    name: Issue/PR triage SLA (apply)
+    if: github.repository == 'maiyulao-collective/maiyulao-cad' && github.event_name == 'workflow_dispatch' && inputs.apply == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Enforce triage SLA
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRIAGE_BACKLOG_CEILING: ${{ vars.TRIAGE_BACKLOG_CEILING }}
+        run: python3 scripts/ci/triage_sla.py --apply
