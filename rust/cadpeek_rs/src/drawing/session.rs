@@ -679,7 +679,7 @@ fn source_line(lines: Option<&Value>, n: usize) -> Option<u64> {
 }
 
 fn entity_error(index: usize, line: Option<u64>, error: impl std::fmt::Display) -> String {
-    super::batch::with_script_line(format_args!("entities[{index}]: {error}"), line)
+    super::with_script_line(format_args!("entities[{index}]: {error}"), line)
 }
 
 impl NativeDrawingBuilder {

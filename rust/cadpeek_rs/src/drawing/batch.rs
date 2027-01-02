@@ -14,13 +14,6 @@ pub(super) fn hex(h: Handle) -> String {
     format!("{:X}", h.value())
 }
 
-pub(super) fn with_script_line(message: impl std::fmt::Display, line: Option<u64>) -> String {
-    match line {
-        Some(line) => format!("{message} (script line {line})"),
-        None => message.to_string(),
-    }
-}
-
 mod dispatch;
 mod sequence;
 
@@ -98,7 +91,9 @@ pub(super) struct Batch {
     /// center mark. Each member is also bound on its own as `id.0`, `id.1`, ...
     groups: HashMap<String, Vec<Handle>>,
     created: Vec<(usize, String, Option<String>, Handle)>,
-    /// Script lines keyed by input index for both entities and operations, even without tracing.
+    /// Script lines keyed by input index. Deferred entities and operations are recorded
+    /// in every run; immediate entities only when `cad_trace` is enabled, since their
+    /// failures are reported at once with the line in hand.
     pub source_lines: HashMap<usize, u64>,
     pub modified: HashSet<Handle>,
     pub added_blocks: HashSet<String>,
@@ -628,7 +623,7 @@ impl Batch {
                 .and_then(|()| self.apply_op(doc, raw, &mut ctx));
             let change = result.map_err(|e| {
                 self.lineage.truncate(checkpoint);
-                with_script_line(
+                super::with_script_line(
                     format_args!("InvalidArgs: operations[{i}]: {}", e.message()),
                     self.source_lines.get(&index).copied(),
                 )
