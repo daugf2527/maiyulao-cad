@@ -158,26 +158,14 @@ function __isSnapExpr(pt) {
   return !!(pt && typeof pt === "object" && !Array.isArray(pt) && typeof pt.snap === "string");
 }
 
-function __hasSnapKey(v) {
-  return !!v && typeof v === "object" && !Array.isArray(v) && Object.prototype.hasOwnProperty.call(v, "snap");
-}
-
 /**
- * Whether an object reads other objects when it is made: a reference, a snap, a chain, or a
- * dimension, leader or center mark. These are the objects that `is_deferred_raw` in
- * drawing/session.rs holds until save(); a bare `id` only names an object and reads nothing.
+ * Whether an object reads other objects when it is made. Delegates directly to
+ * Rust `drawing::session::reads_other_objects_raw` (shared with `is_deferred_raw`)
+ * so the JS queue and the native session cannot drift apart.
  */
 function __readsOtherObjects(ent) {
   if (!ent || typeof ent !== "object" || Array.isArray(ent)) return false;
-  if (ent.associative === true) return true;
-  if (ent.type === "dimension" || ent.type === "leader" || ent.type === "center_mark") return true;
-  return Object.keys(ent).some(function (key) {
-    if (key === "of" || key === "refs" || key === "snaps" || key === "chain" || key === "baseline_from") {
-      return true;
-    }
-    const v = ent[key];
-    return __hasSnapKey(v) || (Array.isArray(v) && v.some(__hasSnapKey));
-  });
+  return __native.readsOtherObjects(ent);
 }
 
 function __polylineWidths(ent, o, count) {
@@ -702,6 +690,12 @@ class Drawing {
     this._layers = {};
     this._clearQueues();
     this._nextRefId = 1;
+    // Monotonic declaration slots ("e" in entities, "o" in operations) kept across chunk
+    // drains and saves so numeric continue_from/baseline_from references never drift when
+    // later plain entities shift the operations base index (#1350).
+    this._declSlots = [];
+    this._totalEntities = 0;
+    this._totalOps = 0;
     // Set by the first fillet, trim, mirror, offset or other edit, and kept across saves.
     this._editsQueued = false;
     this._session = null;
@@ -860,8 +854,26 @@ class Drawing {
     this._moved();
   }
 
+  _rewriteDeclRefs(obj) {
+    for (const [idxKey, opKey] of [["continue_from", "continue_from_op"], ["baseline_from", "baseline_from_op"]]) {
+      const val = obj[idxKey];
+      if (typeof val !== "number" || !Number.isInteger(val) || val < 0) continue;
+      const slot = this._declSlots[val];
+      if (!slot) continue;
+      if (slot[0] === "e") {
+        obj[idxKey] = slot[1];
+      } else {
+        delete obj[idxKey];
+        obj[opKey] = slot[1];
+      }
+    }
+    return obj;
+  }
+
   /** Operations stream like objects: a long script keeps at most one chunk of them in the VM. */
   _queueOp(op) {
+    this._rewriteDeclRefs(op);
+    this._declSlots.push(["o", this._totalOps++]);
     this._operations.push(op);
     this._operationLines.push(__native.sourceLine());
     if (!this._collector && this._operations.length >= __DRAWING_CHUNK_SIZE) {
@@ -881,6 +893,8 @@ class Drawing {
       this._queueOp(Object.assign({ op: "add" }, ent));
       return;
     }
+    this._rewriteDeclRefs(ent);
+    this._declSlots.push(["e", this._totalEntities++]);
     this._entities.push(ent);
     this._entityLines.push(__native.sourceLine());
     if (!this._collector && this._entities.length >= __DRAWING_CHUNK_SIZE) {

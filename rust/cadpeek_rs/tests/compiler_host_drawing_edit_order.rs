@@ -390,3 +390,78 @@ return true;
         }
     }
 }
+
+#[test]
+fn late_plain_entity_does_not_shift_numeric_continue_from_dimension_refs() {
+    let ws = workspace();
+    let out = run(
+        ws.path(),
+        r#"
+const build = () => {
+  const d = new cad.Drawing();
+  d.addLine([0, 0], [100, 0], { id: "w" });
+  d.addLine([50, -10], [50, 10], { id: "c" });
+  d.trim("w", "c", [80, 0]);
+  d.linearDim([0, 0], [10, 0], { axis: "x", offset: -5 });
+  d.linearDim([0, 0], [30, 0], { axis: "x", offset: -15 });
+  d.raw({ type: "dimension", continue_from: 4, to: [50, 0] });
+  return d;
+};
+const d = build();
+d.save("r1.dxf");
+d.line(500, 500, 600, 600);
+d.save("r2.dxf");
+d.close();
+const s = build();
+s.line(500, 500, 600, 600);
+cad.create(s.toSpec(), "spec.dxf");
+return [dims("r1.dxf").dims.sort(), dims("r2.dxf").dims.sort(), dims("spec.dxf").dims.sort()];
+"#,
+    );
+    assert_eq!(out, json!([["10", "20", "30"], ["10", "20", "30"], ["10", "20", "30"]]));
+}
+
+#[test]
+fn max_entities_limit_is_independent_of_block_vs_edit_submission_order() {
+    let ws = workspace();
+    let out = run(
+        ws.path(),
+        r#"
+const check = (blockFirst) => {
+  const d = new cad.Drawing({ max_entities: 3 });
+  try {
+    d.addLine([0, 0], [100, 0], { id: "w" });
+    d.addLine([50, -10], [50, 10], { id: "c" });
+    if (blockFirst) d.block("B", b => b.line(0, 0, 1, 1));
+    d.trim("w", "c", [80, 0]);
+    d.line(cad.snap.endpoint("w", { end: "end" }), [70, 4]);
+    if (!blockFirst) d.block("B", b => b.line(0, 0, 1, 1));
+    d.save(blockFirst ? "bf.dxf" : "ef.dxf");
+    return "ok";
+  } catch (e) {
+    return String(e.message).includes("max_entities") ? "limit" : String(e.message);
+  } finally {
+    d.close();
+  }
+};
+const centerCheck = (withTrim) => {
+  const d = new cad.Drawing({ max_entities: 4 });
+  try {
+    d.addLine([0, 0], [100, 0], { id: "w" });
+    d.addLine([50, -10], [50, 10], { id: "c" });
+    d.centerMark([10, 10], { radius: 10, size: 2 });
+    d.block("B", b => b.line(0, 0, 1, 1));
+    if (withTrim) d.trim("w", "c", [80, 0]);
+    d.save(withTrim ? "ct.dxf" : "cp.dxf");
+    return "ok";
+  } catch (e) {
+    return String(e.message).includes("max_entities") ? "limit" : String(e.message);
+  } finally {
+    d.close();
+  }
+};
+return [check(true), check(false), centerCheck(false), centerCheck(true)];
+"#,
+    );
+    assert_eq!(out, json!(["limit", "limit", "limit", "limit"]));
+}
