@@ -26,6 +26,7 @@ use acadrust::entities::hatch::{BoundaryEdge, BoundaryPath, BoundaryPathFlags, P
 use acadrust::entities::{
     Arc as CadArc, Circle as CadCircle, Ellipse as CadEllipse, Hatch as CadHatch,
     HatchStyleType, Line as CadLine, LwPolyline, Spline as CadSpline, Text as CadText,
+    TextHorizontalAlignment, TextVerticalAlignment,
 };
 use acadrust::tables::{Layer, LineType};
 use acadrust::{CadDocument, Color, EntityType, LineWeight, Vector2, Vector3};
@@ -323,6 +324,8 @@ struct RawTextEntity {
     width_factor: f64,
     angle_rad: f64,
     mirrored: bool,
+    /// Run length along the baseline from `(x_mm, y_mm)`, in the same units.
+    run_len_mm: f64,
     layer: String,
     rgb: Option<[u8; 3]>,
     alpha: u8,
@@ -351,6 +354,33 @@ fn mirrored_text_pose(angle_rad: f64, mirrored: bool) -> (f64, i16) {
     } else {
         (angle_rad + PI, BACKWARD)
     }
+}
+
+/// Relative floor on `|det| / (|col0| * |col1|)` (the sine between the glyph axes) below which a
+/// glyph matrix counts as not mirrored: a near-singular matrix must not flip on float noise.
+const MIRROR_DET_REL_EPS: f64 = 1e-6;
+
+/// `det(CTM * Tm) < 0` with a margin relative to both axis lengths; a degenerate axis or a
+/// determinant within noise of zero reads as not mirrored (#1774).
+fn is_mirrored_glyph_matrix(a: f64, b: f64, c: f64, d: f64, sx: f64, sy: f64) -> bool {
+    if !(sx > 1e-9 && sy > 1e-9) {
+        return false;
+    }
+    let det = (a * UNITS_PER_EM_F64) * (d * UNITS_PER_EM_F64) - (b * UNITS_PER_EM_F64) * (c * UNITS_PER_EM_F64);
+    det.is_finite() && det < -MIRROR_DET_REL_EPS * sx * sy
+}
+
+/// Middle of a mirrored run's true ink (half the run along its baseline, half the cap height
+/// on the glyph up side), in the page units of `x_mm`; `None` for upright text (#1774).
+fn mirrored_text_ink_center(rt: &RawTextEntity) -> Option<[f64; 2]> {
+    if !rt.mirrored {
+        return None;
+    }
+    let (ux, uy) = (rt.angle_rad.cos(), rt.angle_rad.sin());
+    let (vx, vy) = glyph_up_unit(ux, uy, true);
+    let (half_run, half_h) = (0.5 * rt.run_len_mm, 0.5 * rt.height_mm);
+    let p = [rt.x_mm + ux * half_run + vx * half_h, rt.y_mm + uy * half_run + vy * half_h];
+    (p[0].is_finite() && p[1].is_finite()).then_some(p)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1916,11 +1946,11 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 continue;
             }
             let [a, b, c, d, _, _] = full.as_coeffs();
-            // A mirrored text matrix or Form `/Matrix` puts the glyph up axis on the right of
-            // the baseline; synthesizing the left normal would flip every glyph box (#1774).
-            let mirrored = a * d - b * c < 0.0;
             let sx = (a * UNITS_PER_EM_F64).hypot(b * UNITS_PER_EM_F64);
             let sy = (c * UNITS_PER_EM_F64).hypot(d * UNITS_PER_EM_F64);
+            // A mirrored text matrix or Form `/Matrix` puts the glyph up axis on the right of
+            // the baseline; synthesizing the left normal would flip every glyph box (#1774).
+            let mirrored = is_mirrored_glyph_matrix(a, b, c, d, sx, sy);
             let raw_h = if sy > 1e-9 { sy } else { sx };
             if !raw_h.is_finite() || raw_h <= 1e-9 {
                 continue;
@@ -2158,13 +2188,13 @@ fn deduplicate_overlapping_glyphs(glyphs: &[RawGlyph]) -> Vec<RawGlyph> {
             if gj.layer != gi.layer || gj.source != gi.source || gj.text != gi.text {
                 break;
             }
-            if gj.mirrored != gi.mirrored {
-                j += 1;
-                continue;
-            }
             let x_limit = tol_base * 1.25 * 0.35 + gi.height_mm * 1.25 * 0.25;
             if gj.x_mm - gi.x_mm > x_limit {
                 break;
+            }
+            if gj.mirrored != gi.mirrored {
+                j += 1;
+                continue;
             }
             if !drop_flags[idx_j] {
                 let mut da = (gj.angle_rad - gi.angle_rad).abs();
@@ -2306,6 +2336,7 @@ impl TextRunAcc {
             width_factor: fitted_wf,
             angle_rad: self.angle,
             mirrored: self.mirrored,
+            run_len_mm: pdf_run_width.max(0.0),
             layer: self.layer,
             rgb: self.rgb,
             alpha: self.alpha,
@@ -2990,6 +3021,7 @@ fn append_decoded_page_to_doc(
         let h = (rt.height_mm * coord_scale).max(1e-7);
         let seq = rt.stream_seq;
         let (rotation, mirror_flags) = mirrored_text_pose(rt.angle_rad, rt.mirrored);
+        let ink_center = mirrored_text_ink_center(&rt);
         let mut t = CadText::with_value(
             rt.text,
             Vector3::new(rt.x_mm * coord_scale, rt.y_mm * coord_scale, 0.0),
@@ -2998,6 +3030,14 @@ fn append_decoded_page_to_doc(
         .with_rotation(rotation.rem_euclid(TAU));
         t.width_factor = rt.width_factor;
         t.generation_flags |= mirror_flags;
+        if let Some([ax, ay]) = ink_center {
+            // Justify mirrored TEXT at the middle of its true ink: a mirror about that point
+            // keeps the box in place, so readers that draw or bound TEXT without group 71
+            // (render, bbox, labels, inspect, query) still land on the PDF's ink (#1774).
+            t.horizontal_alignment = TextHorizontalAlignment::Middle;
+            t.vertical_alignment = TextVerticalAlignment::Baseline;
+            t.alignment_point = Some(Vector3::new(ax * coord_scale, ay * coord_scale, 0.0));
+        }
         let mut ent = EntityType::Text(Box::new(t));
         apply_text_style(&mut ent, &rt.layer, rt.rgb, rt.alpha);
         add_ent(doc, ent, seq, rt.source);
@@ -5903,8 +5943,11 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
             .unwrap_or_else(|e| panic!("export page {page}: {e:?}"))
     }
 
-    /// Each TEXT by value: insertion point in pt, rotation (radians) and DXF 71 bits.
-    fn texts_by_value(out: &PdfExportOutcome) -> HashMap<String, ([f64; 2], f64, i16)> {
+    /// Each TEXT by value: insertion point in pt, rotation (radians), DXF 71 bits and the
+    /// Middle justification point in pt (`None` when left/baseline justified).
+    type TextPose = ([f64; 2], f64, i16, Option<[f64; 2]>);
+
+    fn texts_by_value(out: &PdfExportOutcome) -> HashMap<String, TextPose> {
         out.doc
             .entities()
             .filter_map(|e| match e {
@@ -5914,6 +5957,9 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
                         [t.insertion_point.x / PT_TO_MM, t.insertion_point.y / PT_TO_MM],
                         t.rotation,
                         t.generation_flags,
+                        (t.horizontal_alignment == TextHorizontalAlignment::Middle)
+                            .then(|| t.alignment_point.map(|p| [p.x / PT_TO_MM, p.y / PT_TO_MM]))
+                            .flatten(),
                     ),
                 )),
                 _ => None,
@@ -5921,12 +5967,33 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
             .collect()
     }
 
-    fn assert_text_pose(texts: &HashMap<String, ([f64; 2], f64, i16)>, value: &str, at_pt: [f64; 2], flags: i16) {
-        let (at, rotation, got_flags) = texts.get(value).unwrap_or_else(|| panic!("{value} dropped: {texts:?}"));
+    /// `ink_side` is the sign of the ink's offset from the insertion point along x and y, for
+    /// mirrored text; `None` for upright text, which stays left/baseline justified.
+    fn assert_text_pose(
+        texts: &HashMap<String, TextPose>,
+        value: &str,
+        at_pt: [f64; 2],
+        flags: i16,
+        ink_side: Option<[f64; 2]>,
+    ) {
+        let (at, rotation, got_flags, middle) = texts.get(value).unwrap_or_else(|| panic!("{value} dropped: {texts:?}"));
         assert!((at[0] - at_pt[0]).abs() < 0.05 && (at[1] - at_pt[1]).abs() < 0.05, "{value} at {at:?}");
         // Every case here reads within a quarter turn of upright: no half turn stands in for a mirror.
         assert!(rotation.cos() > 1.0 - 1e-9, "{value} rotated {rotation} rad");
         assert_eq!(*got_flags & 6, flags, "{value} DXF 71");
+        match (ink_side, middle) {
+            (None, None) => {}
+            // Readers that ignore group 71 center the upright glyph box on the Middle point, so it
+            // must sit inside the true ink (run center, half a cap height on the up side) and on the page.
+            (Some(side), Some(m)) => {
+                for k in 0..2 {
+                    let off = (m[k] - at[k]) * side[k];
+                    assert!(off > 1.0 && off < 60.0, "{value} Middle point {m:?} vs insertion {at:?}");
+                    assert!(m[k] > 0.0 && m[k] < 200.0, "{value} Middle point {m:?} off the page");
+                }
+            }
+            other => panic!("{value} justification {other:?}"),
+        }
     }
 
     /// A mirrored text matrix or Form `/Matrix` (`det(CTM * Tm) < 0`) puts the glyph ink on the
@@ -5945,9 +6012,9 @@ BT /F1 12 Tf 1 0 0 1 20 50 Tm (UPRIGHT) Tj ET\n";
         let mut names: Vec<_> = texts.keys().map(String::as_str).collect();
         names.sort_unstable();
         assert_eq!(names, ["UPRIGHT", "VIS_XMIR", "VIS_YMIR"], "{texts:?}");
-        assert_text_pose(&texts, "UPRIGHT", [20.0, 50.0], 0);
-        assert_text_pose(&texts, "VIS_YMIR", [50.0, 200.5], 4);
-        assert_text_pose(&texts, "VIS_XMIR", [150.0, 100.0], 2);
+        assert_text_pose(&texts, "UPRIGHT", [20.0, 50.0], 0, None);
+        assert_text_pose(&texts, "VIS_YMIR", [50.0, 200.5], 4, Some([1.0, -1.0]));
+        assert_text_pose(&texts, "VIS_XMIR", [150.0, 100.0], 2, Some([-1.0, 1.0]));
 
         let form = "BT /F1 12 Tf 1 0 0 1 50 100 Tm (FM_MIR) Tj ET\nBT /F1 12 Tf 1 0 0 1 50 201 Tm (FM_OUT) Tj ET\n";
         let content = "q 1 w 10 10 m 190 10 l S Q\n/Fm1 Do\n";
@@ -5964,7 +6031,27 @@ BT /F1 12 Tf 1 0 0 1 20 50 Tm (UPRIGHT) Tj ET\n";
         ];
         let texts = texts_by_value(&export_page(pdf_from_objects(&objs), 1));
         assert_eq!(texts.len(), 1, "FM_OUT ink lies above the page and the /BBox: {texts:?}");
-        assert_text_pose(&texts, "FM_MIR", [150.0, 100.0], 2);
+        assert_text_pose(&texts, "FM_MIR", [150.0, 100.0], 2, Some([-1.0, 1.0]));
+    }
+
+    /// A near-singular glyph matrix (a vanishing axis, or axes parallel within float noise) reads
+    /// as not mirrored, whatever the sign of its determinant; a clear reflection still does.
+    #[test]
+    fn near_singular_glyph_matrix_is_not_mirrored_1774() {
+        let axes = |a: f64, b: f64, c: f64, d: f64| {
+            let sx = (a * UNITS_PER_EM_F64).hypot(b * UNITS_PER_EM_F64);
+            let sy = (c * UNITS_PER_EM_F64).hypot(d * UNITS_PER_EM_F64);
+            is_mirrored_glyph_matrix(a, b, c, d, sx, sy)
+        };
+        let s = 0.012;
+        assert!(axes(s, 0.0, 0.0, -s));
+        assert!(axes(-s, 0.0, 0.0, s));
+        assert!(!axes(s, 0.0, 0.0, s));
+        assert!(!axes(s, 0.0, 0.0, -1e-15), "vanishing up axis");
+        assert!(!axes(s, 0.0, 0.0, 0.0), "degenerate up axis");
+        // Both axes along +x, their sine a float-noise -1e-12: not a mirror.
+        assert!(!axes(s, 0.0, s, -s * 1e-12));
+        assert!(!axes(f64::NAN, 0.0, 0.0, -s));
     }
 
     #[test]
