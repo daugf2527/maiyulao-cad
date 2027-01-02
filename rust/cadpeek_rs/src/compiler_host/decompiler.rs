@@ -77,6 +77,8 @@ pub(super) fn fmt_color_opt(color: Option<u8>) -> String {
     }
 }
 
+/// The lineweight an entity sets itself, or `None` for ByLayer.
+///
 /// Omitting an entity weight selects ByLayer. Default uses the drawing's
 /// default weight even when its layer has a different explicit width.
 pub(super) fn entity_lineweight(weight: acadrust::types::LineWeight) -> Option<OwnLineweight> {
@@ -86,6 +88,10 @@ pub(super) fn entity_lineweight(weight: acadrust::types::LineWeight) -> Option<O
     }
 }
 
+/// The `lineweight` suffix for an entity's JS option object literal, built on
+/// [`entity_lineweight`]: ByLayer is omitted, an explicit width is written in 1/100 mm,
+/// and ByBlock / Default are written by name. Not for `d.layer`, see
+/// [`fmt_layer_lineweight_opt`].
 pub(super) fn fmt_lineweight_opt(weight: acadrust::types::LineWeight) -> String {
     match entity_lineweight(weight) {
         Some(OwnLineweight::Hundredths(n)) => format!(", lineweight: {n}"),
