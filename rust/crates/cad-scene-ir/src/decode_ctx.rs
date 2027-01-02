@@ -141,6 +141,8 @@ impl DocDecodeCtx {
         let code_page_name = doc.header.code_page.trim().to_string();
         let legacy_encoding = encoding_from_code_page(&code_page_name)
             .unwrap_or_else(|| LegacyEncoding::from(encoding_rs::WINDOWS_1252));
+        // Big fonts number their glyphs in the drawing's code page (#1758).
+        let shx_registry = ShxFontRegistry::for_code_page(&shx_registry, &code_page_name);
         let doc_dir = source_path
             .and_then(parent_dir_or_dot)
             .map(Path::to_path_buf);
@@ -177,11 +179,13 @@ impl DocDecodeCtx {
         let code_page_name = code_page.trim().to_string();
         let legacy_encoding = encoding_from_code_page(&code_page_name)
             .unwrap_or_else(|| LegacyEncoding::from(encoding_rs::WINDOWS_1252));
+        let shx_registry =
+            ShxFontRegistry::for_code_page(&ShxFontRegistry::global_snapshot(), &code_page_name);
         Arc::new(Self {
             code_page_name,
             legacy_encoding,
             doc_dir: None,
-            shx_registry: ShxFontRegistry::global_snapshot(),
+            shx_registry,
             undecodable_percent_codes: AtomicUsize::new(0),
             rebar_font_inferred_by_name: AtomicBool::new(false),
         })
@@ -926,6 +930,39 @@ mod host_text_syntax_tests {
         assert_eq!(c.extract_attrib_text(&doc, &att, ""), PATH);
     }
 }
+#[cfg(test)]
+mod bigfont_code_page_tests {
+    use super::DocDecodeCtx;
+    use crate::shx_font::ShxFontRegistry;
+    use acadrust::CadDocument;
+    use std::sync::Arc;
+
+    #[test]
+    fn decode_ctx_reads_big_fonts_in_the_drawing_code_page() {
+        // #1758: every SHX glyph measured or drawn through the document's context reads
+        // big-font codes in its `$DWGCODEPAGE`, not GB18030.
+        let base = ShxFontRegistry::global_snapshot();
+        for (page, enc) in [
+            ("ANSI_950", encoding_rs::BIG5),
+            ("ANSI_932", encoding_rs::SHIFT_JIS),
+            ("ANSI_949", encoding_rs::EUC_KR),
+            ("ANSI_936", encoding_rs::GB18030),
+            ("ANSI_1252", encoding_rs::GB18030),
+        ] {
+            let mut doc = CadDocument::new();
+            doc.header.code_page = page.into();
+            let ctx = DocDecodeCtx::from_doc_with_shx_registry(&doc, None, Arc::clone(&base));
+            assert_eq!(ctx.shx_registry.bigfont_encoding().name(), enc.name(), "{page}");
+            let synthetic = DocDecodeCtx::from_code_page(page);
+            assert_eq!(synthetic.shx_registry.bigfont_encoding().name(), enc.name(), "{page}");
+        }
+        let mut doc = CadDocument::new();
+        doc.header.code_page = "ANSI_1252".into();
+        let western = DocDecodeCtx::from_doc_with_shx_registry(&doc, None, Arc::clone(&base));
+        assert!(Arc::ptr_eq(&western.shx_registry, &base), "no layer without a CJK code page");
+    }
+}
+
 #[cfg(test)]
 mod single_line_visible_text_tests {
     use super::single_line_visible_text;
