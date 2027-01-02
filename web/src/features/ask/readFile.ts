@@ -2,7 +2,7 @@ import { IMAGE_TYPES, MAX_FILE_BYTES, MAX_FILE_TEXT, type ChatFile } from '../..
 
 /** A file on a question. `size` is in bytes, as it is sent. `preview` is a small copy of a picture. */
 export type Attached = ChatFile & { id: string; size: number; preview?: string }
-export type FileProblem = 'office' | 'drawing' | 'kind' | 'broken' | 'tooBig' | 'tooLong' | 'tooMany'
+export type FileProblem = 'office' | 'drawing' | 'kind' | 'broken' | 'tooBig' | 'tooLong' | 'tooMany' | 'noPdf'
 
 export class FileError extends Error {
   readonly code: FileProblem
@@ -108,8 +108,8 @@ export function pastesFiles(files: ArrayLike<{ name: string }>, text: string): b
   return names.size > 0 && text.normalize('NFC').split(/[\r\n]+/).every((line) => !line || names.has(line))
 }
 
-/** Makes a file ready for the AI. Throws a `FileError` that the page can explain. */
-export async function readFile(file: File): Promise<Omit<Attached, 'id'>> {
+/** Makes a file ready for the AI. Throws a `FileError` that the page can explain. `pdf`: the AI program reads PDFs. */
+export async function readFile(file: File, { pdf = true } = {}): Promise<Omit<Attached, 'id'>> {
   const { name, size } = file
   if (OFFICE.test(name)) throw new FileError('office')
   if (DRAWING.test(name)) throw new FileError('drawing')
@@ -118,7 +118,10 @@ export async function readFile(file: File): Promise<Omit<Attached, 'id'>> {
   const bytes = new Uint8Array(await file.arrayBuffer().catch((): never => {
     throw new FileError('broken')
   }))
-  if (new TextDecoder('latin1').decode(bytes.subarray(0, 5)) === '%PDF-') return { name, type: 'application/pdf', size, data: await base64Of(file) }
+  if (new TextDecoder('latin1').decode(bytes.subarray(0, 5)) === '%PDF-') {
+    if (!pdf) throw new FileError('noPdf')
+    return { name, type: 'application/pdf', size, data: await base64Of(file) }
+  }
   const text = textOf(bytes)
   if (text === null) throw new FileError('kind')
   if (!text.trim()) throw new FileError('broken')

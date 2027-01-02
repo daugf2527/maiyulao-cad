@@ -1,9 +1,11 @@
 import type { MouseEvent } from 'react'
 import { LoaderCircleIcon, LocateFixedIcon, PencilRulerIcon, SquareIcon } from 'lucide-react'
 import type { Messages } from '../../i18n/en'
+import { forProgram } from '../../i18n/forProgram'
 import { useI18n } from '../../i18n/useI18n'
 import { IconButton } from '../../ui/Buttons'
 import { fluidWidth } from '../../ui/fluidSize'
+import { useChatNow } from '../ask/switching'
 import { drawnOf, kindsOf, refusedOf, type Live } from './live'
 
 type Props = {
@@ -31,7 +33,8 @@ const hintOf = ({ live, isOld, armed }: Pick<Props, 'isOld' | 'armed'> & { live:
 
 /** For a screen reader. Always on the page, because one that comes with its words in it is often not read. Not each step, or it would never be done. */
 export function LiveStatus({ live, ...state }: Pick<Props, 'isOld' | 'armed'> & { live: Live | null }) {
-  const { t, fmt } = useI18n()
+  const { fmt, ...i18n } = useI18n()
+  const t = forProgram(i18n.t, live?.program)
   const say = (live: Live) => {
     const drawn = drawnOf(live)
     const refused = refusedOf(live)
@@ -46,7 +49,8 @@ export function LiveStatus({ live, ...state }: Pick<Props, 'isOld' | 'armed'> & 
 
 /** What the AI draws, with what the person can do about it. */
 export function LiveBar({ live, doing, isOld, armed, onStop, onKeep, onUndo, onShow, onLeave }: Props) {
-  const { t } = useI18n()
+  const chat = useChatNow()
+  const t = forProgram(useI18n().t, live?.program ?? chat.program)
   const drawn = live ? drawnOf(live) : []
   const refused = live ? refusedOf(live) : 0
   const isAtWork = live === null || live.phase === 'drawing'

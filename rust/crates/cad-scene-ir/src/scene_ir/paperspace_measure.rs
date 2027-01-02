@@ -910,6 +910,7 @@ struct VpCullInput<'a> {
     model_scene: &'a NormalizedScene,
     active_vps_clipped: &'a [(&'a Viewport, Vec<Vec<[f64; 2]>>)],
     vp_frozen_sets: &'a [(HashSet<String>, Vec<String>)],
+    layers_filter: &'a [String],
     gap_tol: Option<f64>,
     include_nonplot_layers: bool,
     include_occluded: bool,
@@ -925,6 +926,7 @@ fn precompute_vp_clips_and_candidates(
         model_scene,
         active_vps_clipped,
         vp_frozen_sets,
+        layers_filter,
         gap_tol,
         include_nonplot_layers,
         include_occluded,
@@ -965,6 +967,9 @@ fn precompute_vp_clips_and_candidates(
         return (vp_model_clips, HashMap::new());
     }
     let med_text_h_world = median_text_height_world(model_scene);
+    // Mirror `collect_scene_area_inputs`: apply the layer filter first, then let an
+    // explicit selection override plot flags (`LayerTable::measure_entity`).
+    let layer_set: HashSet<String> = layers_filter.iter().map(|s| s.to_ascii_lowercase()).collect();
     let base_rows: Vec<(usize, [f64; 4], String)> = model_scene
         .entities
         .iter()
@@ -972,8 +977,8 @@ fn precompute_vp_clips_and_candidates(
         .filter(|(_, ent)| {
             ent.area_candidate()
                 && ent.bbox.iter().all(|v| v.is_finite())
-                && (include_nonplot_layers
-                    || (!ent.nonplot_in_source && model_scene.layers.is_plottable(&ent.layer)))
+                && (layer_set.is_empty() || layer_set.contains(&ent.layer.to_ascii_lowercase()))
+                && model_scene.layers.measure_entity(*ent, include_nonplot_layers, !layer_set.is_empty())
         })
         .map(|(idx, ent)| {
             let sc = model_scene.space_scale(&ent.space);
@@ -1264,6 +1269,7 @@ pub fn paperspace_measure_with_opts(
         model_scene: &model_scene,
         active_vps_clipped: &active_vps_clipped,
         vp_frozen_sets: &vp_frozen_sets,
+        layers_filter,
         gap_tol,
         include_nonplot_layers,
         include_occluded,
@@ -2595,6 +2601,7 @@ mod tests {
             model_scene: &model_scene,
             active_vps_clipped: &vps,
             vp_frozen_sets: &frozen_sets,
+            layers_filter: &[],
             gap_tol: None,
             include_nonplot_layers: false,
             include_occluded: false,
@@ -2604,6 +2611,51 @@ mod tests {
         assert_eq!(vp2_cands.len(), 1, "VP2 should exclude sheet B once BRIDGE is frozen");
         assert!(vp3_cands.len() >= 2, "VP3 sees BRIDGE and sheet B");
         let _ = lb;
+    }
+
+    #[test]
+    fn explicit_nonplot_layer_survives_heterogeneous_viewport_culling() {
+        // #1768: a second viewport freezing an unrelated layer must not drop an explicitly
+        // selected non-plotting layer from every viewport.
+        let mut doc = CadDocument::new();
+        ensure_layer(&mut doc, "AREA_NP");
+        doc.layers.get_mut("AREA_NP").unwrap().is_plottable = false;
+        let ldummy = ensure_layer(&mut doc, "DUMMY");
+        add_rect(&mut doc, "AREA_NP", 0.0, 0.0, 100.0, 100.0);
+        add_rect(&mut doc, "DUMMY", 500.0, 0.0, 50.0, 50.0);
+        for (id, size, px, vc, frozen) in [(2, 150.0, 100.0, (50.0, 50.0), None), (3, 100.0, 300.0, (525.0, 25.0), Some(ldummy))] {
+            let mut vp = Viewport::new();
+            vp.id = id;
+            vp.width = size;
+            vp.height = size;
+            vp.view_height = size;
+            vp.center = acadrust::Vector3::new(px, 100.0, 0.0);
+            vp.view_center = acadrust::Vector3::new(vc.0, vc.1, 0.0);
+            vp.frozen_layers.extend(frozen);
+            doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1").unwrap();
+        }
+        let scene_ps = build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap();
+        let layers = vec!["AREA_NP".to_string()];
+        let mut opts = PaperSpaceMeasureOpts {
+            layers_filter: &layers,
+            bbox_filter: None,
+            include_nonplot_layers: false,
+            include_occluded: false,
+            unit_arg: None,
+            scale_arg: None,
+            gap_tol: None,
+        };
+        let (bd, _) = paperspace_measure_with_opts(&doc, "Layout1", &scene_ps, &opts).unwrap();
+        let net = |a: Option<f64>| a.unwrap_or(0.0);
+        assert_eq!(bd.viewports.len(), 2);
+        assert!((net(bd.viewports[0].model.total_net_area) - 10000.0).abs() < 1e-6, "{:?}", bd.viewports[0].model.total_net_area);
+        assert!(net(bd.viewports[1].model.total_net_area).abs() < 1e-6);
+        assert!((net(bd.model_visible_union.total_net_area) - 10000.0).abs() < 1e-6);
+
+        // Without the explicit selection the non-plotting layer stays excluded.
+        opts.layers_filter = &[];
+        let (bd, _) = paperspace_measure_with_opts(&doc, "Layout1", &scene_ps, &opts).unwrap();
+        assert!(net(bd.viewports[0].model.total_net_area).abs() < 1e-6);
     }
 }
 

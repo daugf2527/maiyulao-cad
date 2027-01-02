@@ -140,3 +140,42 @@ def test_non_rebar_drawing_has_no_rebar_marks(tmp_path: Path):
     fp = tmp_path / "no_rebar.dxf"
     doc.saveas(fp)
     assert "rebar_marks" not in _measure(fp)
+
+
+def test_semicolon_splits_top_and_bottom_without_plain_top_bars(tmp_path: Path):
+    """#1770: `(2Φ12);4Φ22`, `;3Φ18` and `G4Φ12;4Φ22` keep the bars after `;` at the bottom.
+
+    A stirrup split off by its own `;` (`Φ10@100(4);2Φ25;4Φ25`) still reads top/bottom, and an
+    erection group after `;` is kept but flagged for review.
+    """
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
+    msp = doc.modelspace()
+    texts = {
+        "KL1": "KL1(2) 250x500\\PΦ8@100/200(2)\\P(2Φ12);4Φ22",
+        "L2": "L2(1) 200x400\\PΦ8@200(2)\\P;3Φ18",
+        "KL5": "KL5(2) 250x500\\PΦ8@100/200(2)\\PG4Φ12;4Φ22",
+        "KL9": "KL9(2) 250x500\\PΦ8@100/200(2)\\P2Φ20+(2Φ12);4Φ22",
+        "KL3": "KL3(2) 300x700\\PΦ10@100(4);2Φ25;4Φ25",
+        "KL7": "KL7(2) 250x500\\PΦ8@100/200(2)\\P2Φ20;(2Φ12)",
+    }
+    for i, s in enumerate(texts.values()):
+        msp.add_mtext(s, dxfattribs={"char_height": 300, "insert": (i * 6000, 2000)})
+    fp = tmp_path / "rebar_22g101.dxf"
+    doc.saveas(fp)
+
+    marks = {m["member"]["code"]: m for m in _measure(fp)["rebar_marks"]["marks"]}
+    got = {
+        code: (m.get("degraded_reasons", []), m.get("unparsed_tokens", []),
+               [(g["count"], g["diameter_mm"], g.get("position"), g.get("role")) for g in m["longitudinal"]])
+        for code, m in marks.items()
+    }
+    assert got == {
+        "KL1": ([], [], [(2, 12, None, "erection"), (4, 22, "bottom", None)]),
+        "L2": ([], [], [(3, 18, "bottom", None)]),
+        "KL5": ([], [], [(4, 12, None, "side_construction"), (4, 22, "bottom", None)]),
+        "KL9": ([], [], [(2, 20, "top", None), (2, 12, None, "erection"), (4, 22, "bottom", None)]),
+        "KL3": ([], [], [(2, 25, "top", None), (4, 25, "bottom", None)]),
+        "KL7": (["erection_in_bottom_segment"], [], [(2, 20, "top", None), (2, 12, None, "erection")]),
+    }
+    assert all(m["degraded"] == bool(m.get("degraded_reasons")) for m in marks.values())

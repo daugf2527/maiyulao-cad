@@ -14,7 +14,8 @@ use cad_enablers::{
     document_annotation_scale, evaluate_document_fields, extract_document_upstream_metadata,
     extract_dynamic_block_instance_in, extract_underlays_and_gis,
     group_dynamic_bom_variants_from_placements, inspect_vertical_classes, list_document_scales,
-    run_db_integrity_audit, run_smart_block_count, run_smart_block_count_in_area,
+    overlapping_insert_duplicates, run_db_integrity_audit, run_smart_block_count,
+    run_smart_block_count_in_area,
     AnnotativeScaleInfo, DbAuditFinding, DocumentEnablersReport, DocumentUpstreamMetadata,
     DuplicateBlockAnomaly, DynamicBlockInstanceInfo, DynamicBomVariant, DynamicInsertMemo,
     EvaluatedFieldEntry, UnderlaysAndGisReport, VbaProjectAuditSummary, VerticalClassesReport,
@@ -110,6 +111,33 @@ fn document_layout_insert_handles(doc: &CadDocument) -> Vec<u64> {
         .flat_map(|(_, block)| crate::layout_entities(doc, block))
         .filter_map(|e| cad_kernel::as_insert(e).map(|insert| insert.common.handle.value()))
         .filter(|handle| seen.insert(*handle))
+        .collect()
+}
+
+/// Overlapping duplicate INSERTs drawn in `layout` (`None`: every layout, Model and each paper
+/// sheet), each space checked on its own, so a stack on a sheet is that sheet's and a stack of
+/// one evaluated dynamic-block variant (`*U<n>`) is found too (#1752). A layout name matches as
+/// given, then ignoring case; a name that is no layout of the drawing has no duplicates.
+pub fn overlapping_block_duplicates(
+    doc: &CadDocument,
+    layout: Option<&str>,
+) -> Vec<DuplicateBlockAnomaly> {
+    let layouts = crate::collect_layouts(doc);
+    let chosen: Vec<acadrust::Handle> = match layout {
+        None => layouts.iter().map(|(_, block)| *block).collect(),
+        Some(name) => layouts
+            .iter()
+            .find(|(raw, _)| raw == name)
+            .or_else(|| layouts.iter().find(|(raw, _)| raw.eq_ignore_ascii_case(name)))
+            .map(|(_, block)| *block)
+            .into_iter()
+            .collect(),
+    };
+    let mut seen = HashSet::new();
+    chosen
+        .into_iter()
+        .filter(|block| seen.insert(*block))
+        .flat_map(|block| overlapping_insert_duplicates(doc, crate::layout_entities(doc, block)))
         .collect()
 }
 
@@ -388,6 +416,9 @@ impl AuditComplianceMetrics {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AuditNativeOpts<'a> {
     pub dwg_path: Option<&'a Path>,
+    /// The audited layout, whose own INSERTs `overlapping_block_duplicates` reports; `None` or
+    /// `all` reports every layout's.
+    pub layout: Option<&'a str>,
     pub standards_path: Option<&'a str>,
     pub layer_state_path: Option<&'a str>,
     pub accore_plugin_path: Option<&'a str>,
@@ -530,10 +561,10 @@ pub fn build_audit_native_enrichments(
         findings,
     };
 
-    let smart = run_smart_block_count(doc);
-    let dup_count = smart.overlapping_duplicates.len();
-    let dup_items: Vec<DuplicateBlockAnomaly> =
-        smart.overlapping_duplicates.into_iter().take(20).collect();
+    let layout = opts.layout.filter(|name| !name.eq_ignore_ascii_case("all"));
+    let duplicates = overlapping_block_duplicates(doc, layout);
+    let dup_count = duplicates.len();
+    let dup_items: Vec<DuplicateBlockAnomaly> = duplicates.into_iter().take(20).collect();
     let overlapping_block_duplicates = OverlappingBlockDuplicatesSummary {
         count: dup_count,
         items: dup_items,
@@ -555,6 +586,51 @@ mod tests {
     use acadrust::EntityType;
     use acadrust::types::Vector3;
     use serde_json::json;
+
+    /// #1752: `audit --layout` reports the duplicates of the layout it audits, never Model's.
+    #[test]
+    fn audit_duplicates_follow_the_audited_layout() {
+        let mut doc = CadDocument::new();
+        let mut record = acadrust::tables::BlockRecord::new("VALVE");
+        record.handle = doc.allocate_handle();
+        doc.block_records.add(record).unwrap();
+        let valve = |x: f64| {
+            EntityType::Insert(Box::new(Insert::new("VALVE", Vector3::new(x, x, 0.0))))
+        };
+        let hex = |h: acadrust::Handle| format!("{:X}", h.value());
+        let model: Vec<String> =
+            (0..2).map(|_| hex(doc.add_entity(valve(10.0)).unwrap())).collect();
+        let paper: Vec<String> = (0..2)
+            .map(|_| hex(doc.add_entity_to_layout(valve(20.0), "Layout1").unwrap()))
+            .collect();
+        let names = |layout: Option<&str>| -> Vec<(String, String)> {
+            overlapping_block_duplicates(&doc, layout)
+                .into_iter()
+                .map(|d| (d.original_handle, d.duplicate_handle))
+                .collect()
+        };
+        let model_pair = (model[0].clone(), model[1].clone());
+        let paper_pair = (paper[0].clone(), paper[1].clone());
+        assert_eq!(names(Some("Layout1")), [paper_pair.clone()]);
+        assert_eq!(names(Some("layout1")), [paper_pair.clone()]);
+        assert_eq!(names(Some("Model")), [model_pair.clone()]);
+        assert_eq!(names(None), [model_pair.clone(), paper_pair.clone()]);
+        assert!(names(Some("NO_SUCH_LAYOUT")).is_empty());
+
+        let audit = |layout: Option<&str>| {
+            let opts = AuditNativeOpts { layout, ..AuditNativeOpts::default() };
+            build_audit_native_enrichments(&doc, &AuditComplianceMetrics::default(), &opts)
+                .unwrap()
+                .overlapping_block_duplicates
+        };
+        let sheet = audit(Some("Layout1"));
+        assert_eq!(sheet.count, 1);
+        assert_eq!(sheet.items[0].duplicate_handle, paper_pair.1);
+        assert_eq!(sheet.items[0].insertion_point, [20.0, 20.0, 0.0]);
+        assert_eq!(audit(Some("Model")).items[0].duplicate_handle, model_pair.1);
+        assert_eq!(audit(Some("all")).count, 2);
+        assert_eq!(audit(None).count, 2);
+    }
 
     /// #1423: variants only ever come from the placements the response counted.
     #[test]

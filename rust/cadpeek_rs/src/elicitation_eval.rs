@@ -1005,9 +1005,9 @@ fn collect_scene_summary_state(
         } else if ent.etype == "DIMENSION" {
             state.dim_count += 1;
             let dim_geom = ent.dimension.as_deref();
-            let is_angular =
-                dim_geom.is_some_and(|dg| dg.dimension_type.starts_with("angular"));
-            if !is_angular {
+            // Only length-bearing subtypes witness a linear scale (fail closed).
+            let bears_length = dim_geom.is_none_or(|dg| dg.bears_length());
+            if bears_length {
                 let measured = dim_geom
                     .and_then(|dg| dg.measured_cad)
                     .unwrap_or(ent.length);
