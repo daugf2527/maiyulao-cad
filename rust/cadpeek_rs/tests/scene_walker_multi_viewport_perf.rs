@@ -36,7 +36,7 @@ fn make_text(x: f64, y: f64, val: &str, layer: &str) -> EntityType {
     t.insertion_point = Vector3::new(x, y, 0.0);
     t.height = 4.0;
     t.value = val.to_string();
-    EntityType::Text(t)
+    EntityType::Text(Box::new(t))
 }
 
 fn add_to_block(doc: &mut CadDocument, block_name: &str, ent: EntityType) -> Handle {
@@ -216,7 +216,7 @@ fn build_six_viewport_doc(noise_count: usize, include_vps: &[i16]) -> CadDocumen
     att.insertion_point = Vector3::new(625.0, 25.0, 0.0);
     att.height = 3.0;
     mins.attributes.push(att);
-    doc.add_entity(EntityType::Insert(mins)).expect("D minsert");
+    doc.add_entity(EntityType::Insert(Box::new(mins))).expect("D minsert");
 
     // Massive off-viewport noise at x >= 20000
     for i in 0..noise_count {
@@ -225,7 +225,7 @@ fn build_six_viewport_doc(noise_count: usize, include_vps: &[i16]) -> CadDocumen
         if i % 3 == 0 {
             let mut ins = Insert::new("NOISE_BLK", Vector3::new(bx, by, 0.0));
             ins.common.layer = "WALL".to_string();
-            doc.add_entity(EntityType::Insert(ins)).expect("noise ins");
+            doc.add_entity(EntityType::Insert(Box::new(ins))).expect("noise ins");
         } else if i % 3 == 1 {
             doc.add_entity(make_rect_lwpoly(bx, by, bx + 10.0, by + 10.0, "WALL"))
                 .expect("noise poly");
@@ -338,16 +338,17 @@ fn test_six_viewport_paperspace_conservation_vpfrozen_vpclip_minsert_and_noise()
     assert_eq!(texts_in("Layout1:VP5"), vec!["REG_A_WALL"]);
     // VP6 triangular VPCLIP -> REG_C_IN_TRI survives, REG_C_OUT_TRI is clipped out!
     assert_eq!(texts_in("Layout1:VP6"), vec!["REG_C_IN_TRI"]);
-    // VP7 rotated twist -> all 12 MINSERT CELL_TXT + 1 MINSERT_ATTRIB_D survive!
+    // VP7 rotated twist -> all 12 MINSERT CELL_TXT + 12 per-cell MINSERT_ATTRIB_D survive!
     let vp7_texts = texts_in("Layout1:VP7");
     assert_eq!(
         vp7_texts.iter().filter(|t| t.as_str() == "CELL_TXT").count(),
         12,
         "VP7 must preserve all 12 MINSERT cell texts"
     );
-    assert!(
-        vp7_texts.iter().any(|t| t == "MINSERT_ATTRIB_D"),
-        "VP7 must preserve attached MINSERT ATTRIB"
+    assert_eq!(
+        vp7_texts.iter().filter(|t| t.as_str() == "MINSERT_ATTRIB_D").count(),
+        12,
+        "VP7 must show the attached MINSERT ATTRIB in every cell (#1371)"
     );
 
     // 3. Exact 100% conservation vs independent single-viewport builds (zero cache drift!).
@@ -422,7 +423,59 @@ fn test_six_viewport_paperspace_conservation_vpfrozen_vpclip_minsert_and_noise()
         "RichSceneIR must prune off-viewport noise texts"
     );
     assert!(rich_texts.iter().any(|t| t == "SHEET_TITLE_L1"));
-    assert!(rich_texts.iter().any(|t| t == "MINSERT_ATTRIB_D"));
+    // #1371: RichSceneIR prunes viewports conservatively and leaves the exact VPCLIP to its clip
+    // regions, so VP6 (whose window grazes the MINSERT's ATTRIB text margin) may carry a few
+    // clipped-out copies. Exactly one visible copy per cell must survive, all inside VP7, and
+    // the per-cell ATTRIB cull must keep VP6 from emitting every cell's copy.
+    let inside = |poly: &[[f64; 2]], [x, y]: [f64; 2]| {
+        let mut odd = false;
+        for (i, a) in poly.iter().enumerate() {
+            let b = poly[(i + poly.len() - 1) % poly.len()];
+            if (a[1] > y) != (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0] {
+                odd = !odd;
+            }
+        }
+        odd
+    };
+    let shown = |mut clip: Option<u32>, at: [f64; 2]| {
+        while let Some(id) = clip {
+            let region = &rich_multi.clips[id as usize];
+            if inside(&region.polygon_world, at) == region.inverted {
+                return false;
+            }
+            clip = region.parent_clip;
+        }
+        true
+    };
+    let attr_prims: Vec<([f64; 2], Option<u32>)> = rich_multi
+        .primitives
+        .iter()
+        .filter_map(|p| match p {
+            rich_ir::RichPrimitive::PositionedText(t) if t.text == "MINSERT_ATTRIB_D" => {
+                Some((t.anchor_world, t.clip_id))
+            }
+            _ => None,
+        })
+        .collect();
+    let visible: Vec<_> = attr_prims.iter().filter(|(at, clip)| shown(*clip, *at)).collect();
+    assert_eq!(visible.len(), 12, "one visible MINSERT ATTRIB per cell: {attr_prims:?}");
+    assert!(
+        visible.iter().all(|(at, clip)| *clip == visible[0].1
+            && (500.0..=600.0).contains(&at[0])
+            && (100.0..=200.0).contains(&at[1])),
+        "every visible copy is VP7's: {visible:?}"
+    );
+    let mut cells: Vec<(i64, i64)> = visible
+        .iter()
+        .map(|(at, _)| ((at[0] * 1e6).round() as i64, (at[1] * 1e6).round() as i64))
+        .collect();
+    cells.sort_unstable();
+    cells.dedup();
+    assert_eq!(cells.len(), 12, "each cell shows its copy at its own offset: {visible:?}");
+    assert!(
+        attr_prims.len() - visible.len() < 12,
+        "a viewport grazing the MINSERT must not emit every cell's ATTRIB: {attr_prims:?}"
+    );
     // Verify lazy cached canonical_scene() works on both NormalizedScene and RichSceneIR.
     assert!(!scene_multi.canonical_scene().entities.is_empty());
     assert!(!rich_multi.canonical_scene().entities.is_empty());
@@ -482,7 +535,7 @@ fn test_scene_ir_and_rich_ir_shared_scene_walker_xclip_and_canonical_parity() {
     att.height = 4.0;
     ins_norm.attributes.push(att);
     let h_norm = doc
-        .add_entity(EntityType::Insert(ins_norm))
+        .add_entity(EntityType::Insert(Box::new(ins_norm)))
         .expect("normal xclip insert");
     attach_xclip(
         &mut doc,
@@ -495,7 +548,7 @@ fn test_scene_ir_and_rich_ir_shared_scene_walker_xclip_and_canonical_parity() {
     let mut ins_inv = Insert::new("CLIP_PART", Vector3::new(300.0, 0.0, 0.0));
     ins_inv.common.layer = "0".to_string();
     let h_inv = doc
-        .add_entity(EntityType::Insert(ins_inv))
+        .add_entity(EntityType::Insert(Box::new(ins_inv)))
         .expect("inverted xclip insert");
     attach_xclip(
         &mut doc,

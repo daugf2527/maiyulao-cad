@@ -13,6 +13,13 @@ const number = (value: number, digits = 2) =>
   value.toLocaleString('en', { minimumFractionDigits: digits, maximumFractionDigits: digits })
 
 export const count = (value: number | null | undefined) => (hasNumber(value) ? value.toLocaleString('en') : MISSING)
+/**
+ * A count that is only a lower bound, such as the opening's deferred summary, which counts each
+ * top-level object once (an array INSERT is 1) before the detail expands them. Zero stays exact:
+ * with no top-level object there is nothing to expand.
+ */
+export const countAtLeast = (value: number | null | undefined, lowerBound: boolean) =>
+  lowerBound && hasNumber(value) && value > 0 ? `≥ ${count(value)}` : count(value)
 /** For English only. Chinese has no plural. */
 export const plural = (value: number, one: string, many = `${one}s`) => `${count(value)} ${value === 1 ? one : many}`
 

@@ -19,7 +19,7 @@ fn make() -> Spline {
 
 fn source(path: &Path, s: Spline) -> String {
     let mut doc = CadDocument::new();
-    let h = doc.add_entity(EntityType::Spline(s)).unwrap();
+    let h = doc.add_entity(EntityType::Spline(Box::new(s))).unwrap();
     DwgWriter::write_to_file(path, &doc).unwrap();
     format!("{:X}", h.value())
 }

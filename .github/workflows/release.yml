@@ -1142,3 +1142,160 @@ jobs:
           installers-regex: 'maiyulao-cad-v.*-windows-x86_64\.zip$'
           release-tag: ${{ inputs.tag || github.ref_name }}
           token: ${{ secrets.WINGET_TOKEN }}
+  sync-homebrew-tap:
+    name: Sync Formula to Homebrew tap
+    needs: [release-target, publish-github-release]
+    # Opt-in: set repo variable ENABLE_HOMEBREW_TAP_SYNC=true and secret
+    # HOMEBREW_TAP_TOKEN (a fine-grained PAT limited to daugf2527/homebrew-tap,
+    # Contents: read and write, nothing else). The Formula is rendered from the
+    # exact release commit plus this tag's published SHA256SUMS.txt, never from
+    # a moving `main`, so it cannot lag behind or race ahead of the tag. With
+    # skip_macos the release has no darwin assets, so there is no Formula for it.
+    # The tap is a stable channel: SemVer prerelease tags (v14.1.0-rc.1) are
+    # skipped with a notice so `brew install` never lands on an rc.
+    # Every failure path warns and leaves the release green.
+    if: ${{ !cancelled() && vars.ENABLE_HOMEBREW_TAP_SYNC == 'true' && !inputs.python_only && !inputs.skip_macos && needs.release-target.result == 'success' && needs.publish-github-release.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-target.outputs.sha }}
+          persist-credentials: false
+      - name: Render the Formula from this tag's published checksums
+        id: render
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release download "$TAG" -p SHA256SUMS.txt --clobber
+          python3 scripts/ci/sync_versions.py --sync-release-sha256 SHA256SUMS.txt --version "${TAG#v}"
+      - name: Gate the rendered Formula on this tag and its checksums
+        id: gate
+        continue-on-error: true
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          # Release URLs inside the Formula, as written by sync_versions.py.
+          FORMULA_REPO: daugf2527/maiyulao-cad
+          RENDERED: ${{ steps.render.outcome }}
+          TAP_TOKEN_SET: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        run: |
+          FORMULA=Formula/maiyulao-cad.rb
+          proceed=false
+          # SemVer: a '-' in the version core (before any '+build') marks a prerelease.
+          core="${TAG#v}"; core="${core%%+*}"
+          if [ "$core" != "${core#*-}" ]; then
+            echo "::notice::$TAG is a prerelease; the Homebrew tap only tracks stable releases, tap sync skipped."
+          elif [ "$TAP_TOKEN_SET" != "true" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN secret not configured; tap sync for $TAG skipped."
+          elif [ "$RENDERED" != "success" ] || [ ! -s "$FORMULA" ] || [ ! -s SHA256SUMS.txt ]; then
+            echo "::warning::Could not render the Formula from $TAG's SHA256SUMS.txt; tap sync for $TAG skipped."
+          elif awk -v version="${TAG#v}" -v prefix="https://github.com/$FORMULA_REPO/releases/download/$TAG/maiyulao-cad-$TAG-" '
+            function hex64(s) { return length(s) == 64 && s !~ /[^0-9A-Fa-f]/ }
+            function quoted(s) { sub(/^[^"]*"/, "", s); sub(/".*$/, "", s); return s }
+            NR == FNR {
+              name = $2; sub(/^\*/, "", name)
+              if (NF == 2 && hex64($1)) { seen[name]++; sums[name] = tolower($1) }
+              next
+            }
+            /^[[:space:]]*version[[:space:]]+"/ { versions++; if (quoted($0) != version) bad = 1 }
+            /^[[:space:]]*url[[:space:]]+"/ {
+              url = quoted($0); urls++
+              if (index(url, prefix) != 1) { bad = 1; asset = ""; next }
+              asset = url; sub(/^.*\//, "", asset)
+            }
+            /^[[:space:]]*sha256[[:space:]]+"/ {
+              if (asset == "" || seen[asset] != 1 || tolower(quoted($0)) != sums[asset]) bad = 1
+              else pairs++
+              asset = ""
+            }
+            END { exit !(versions == 1 && urls > 0 && pairs == urls && !bad) }
+          ' SHA256SUMS.txt "$FORMULA"; then
+            cp "$FORMULA" "$RUNNER_TEMP/maiyulao-cad.rb"
+            proceed=true
+          else
+            echo "::warning::Rendered Formula does not match $TAG and its published checksums; tap sync for $TAG skipped."
+          fi
+          echo "proceed=$proceed" >> "$GITHUB_OUTPUT"
+      - name: Check out the Homebrew tap
+        id: tap
+        if: ${{ steps.gate.outputs.proceed == 'true' }}
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: daugf2527/homebrew-tap
+          ref: main
+          path: homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      - name: Warn when the tap cannot be checked out
+        if: ${{ steps.gate.outputs.proceed == 'true' && steps.tap.outcome != 'success' }}
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: echo "::warning::Could not check out daugf2527/homebrew-tap (token scope?); sync $TAG manually."
+      - name: Push the Formula to the tap if it changed
+        id: push
+        if: ${{ steps.gate.outputs.proceed == 'true' && steps.tap.outcome == 'success' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          TAP_DIR: homebrew-tap
+        run: |
+          VERSION="${TAG#v}"
+          TAP_FORMULA="$TAP_DIR/Formula/maiyulao-cad.rb"
+          current="$(sed -n -E 's/^[[:space:]]*version[[:space:]]+"([^"]+)".*/\1/p' "$TAP_FORMULA" 2>/dev/null | head -n 1 || true)"
+          # Re-running an older tag must not roll the tap back (SemVer precedence).
+          if [ -n "$current" ] && ! python3 - "$VERSION" "$current" <<'PY'
+          import sys
+          sys.path.insert(0, "scripts/ci")
+          import sync_versions
+          try:
+              sys.exit(0 if sync_versions.compare_semver(sys.argv[1], sys.argv[2]) >= 0 else 1)
+          except ValueError:
+              sys.exit(0)  # unparseable tap version: replace it
+          PY
+          then
+            echo "::warning::Tap Formula is already at newer $current; not rolling it back to $TAG."
+            exit 0
+          fi
+          mkdir -p "$TAP_DIR/Formula"
+          cp "$RUNNER_TEMP/maiyulao-cad.rb" "$TAP_FORMULA"
+          cd "$TAP_DIR"
+          # Stage first: a plain `git diff` misses a Formula the tap never had.
+          git add -- Formula/maiyulao-cad.rb
+          if git diff --cached --quiet -- Formula/maiyulao-cad.rb; then
+            echo "Tap Formula already matches $TAG."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "maiyulao-cad $TAG"
+          attempts=3
+          for attempt in $(seq 1 "$attempts"); do
+            if git push origin HEAD:main; then
+              echo "Tap Formula synced to $TAG."
+              exit 0
+            fi
+            # No rebase after the last rejected push: nothing would push it.
+            [ "$attempt" -lt "$attempts" ] || break
+            echo "Attempt $attempt: tap push rejected; rebasing onto its main."
+            if ! git pull --rebase origin main; then
+              git rebase --abort || true
+              echo "::warning::Tap main changed under the push and rebasing the $TAG Formula onto it conflicted (Formula/maiyulao-cad.rb edited upstream?); resolve the conflict in daugf2527/homebrew-tap and sync the Formula manually."
+              exit 0
+            fi
+          done
+          echo "::warning::Tap push for $TAG failed after $attempt attempt(s); sync the Formula manually."
+      # gate/push run with continue-on-error so an unexpected failure (cp,
+      # git commit, a runner hiccup) still leaves the release run green; this
+      # step turns that hidden failure into a visible warning.
+      - name: Warn when a tap sync step failed unexpectedly
+        if: ${{ steps.gate.outcome == 'failure' || steps.push.outcome == 'failure' }}
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: echo "::warning::Homebrew tap sync for $TAG failed unexpectedly (see the failed step above); sync the Formula manually."

@@ -10,6 +10,7 @@ pub mod attribs;
 pub mod canonical_scene;
 pub mod curves;
 pub mod degradation;
+mod dynamic_blocks;
 pub mod entity_geom;
 pub mod expander;
 pub mod format_units;
@@ -39,15 +40,20 @@ pub use canonical_scene::{
 pub use attribs::{fold_insert_attribs, AttribEntry, FoldedAttribs, DUPLICATE_ATTRIB_TAGS_REASON};
 pub use curves::ArcStepPolicy;
 pub use degradation::DegradationMeta;
+pub use dynamic_blocks::{
+    block_record_dynamic_definition, dynamic_evaluation_graph, owner_extension_dictionary, resolve_dynamic_definition,
+    resolve_dynamic_insert, DynamicBlockIndex, DynamicInsert,
+};
 pub use geom2d::{
     bbox_from_points, boxes_intersect, contour_signed_area, coord_is_valid, normalize_bbox,
     orient2d, point_in_or_on_polygon, point_in_polygon, polyline_perimeter, ring_edge_crosses,
     round_sig12, signed_walk_area, union_box, xyz_is_valid, MAX_SAFE_COORD,
 };
 pub use layer_table::{
-    build_normalized_layer_table, build_vp_frozen_set, get_ascii_ci, normalize_vp_frozen_names,
-    reported_aci, resolve_effective_layer, resolve_effective_layer_at_depth, ExcludedNonplotLayer, LayerTable,
-    NormalizedLayerState, PlottableEntity,
+    build_normalized_layer_table, build_vp_frozen_set, get_ascii_ci, is_dynamic_constraint_layer,
+    is_never_plotted_layer, normalize_vp_frozen_names, reported_aci, resolve_effective_layer,
+    resolve_effective_layer_at_depth, ExcludedNonplotLayer, LayerTable, NormalizedLayerState,
+    PlottableEntity,
 };
 pub use mat2d::{
     effective_bulge, effective_text_rotation_rad, effective_text_rotation_wcs_rad, ocs_xy,
@@ -69,8 +75,9 @@ pub use expander::{
     as_insert, attrib_display_visible, block_base_point, build_layer_states, check_block_expand,
     effective_child_layer,
     expand_insert_cells, expand_insert_cells_checked, expand_insert_cells_se3,
-    expand_insert_cells_se3_capped, expand_insert_corner_cells_se3, is_insert, minsert_grid_dims,
-    minsert_raw_cell_count, resolve_block_record, resolve_insert_block, BlockExpandGuard,
+    expand_insert_cells_se3_capped, expand_insert_corner_cells_se3, is_insert,
+    minsert_attrib_offsets_xy, minsert_grid_dims, minsert_raw_cell_count, resolve_block_record,
+    resolve_insert_block, BlockExpandGuard,
     InsertCellSe3, InsertCellTransform, LayerState, WalkControl, MAX_BLOCK_DEPTH, MAX_MINSERT_DIM,
 };
 pub use format_units::{
@@ -79,7 +86,7 @@ pub use format_units::{
 };
 pub use transform::{
     is_ocs_normal_standard_z, normalize_ocs_normal, normalized_ocs_z, ocs_normal_is_defined,
-    ocs_to_wcs_2d, OrthoCamera3D,
+    ocs_to_wcs_2d, wrap_deg, OrthoCamera3D,
 };
 
 /// Canonical DXF entity type label (`"LINE"`, `"LWPOLYLINE"`, `"INSERT"`, etc.).
@@ -118,10 +125,10 @@ mod tests {
         assert_eq!(dxftype_name(&line), "LINE");
         let dim = Dimension::Linear(DimensionLinear::new(p, Vector3::UNIT_X));
         for (e, expected) in [
-            (EntityType::Insert(grid), "INSERT"),
+            (EntityType::Insert(Box::new(grid)), "INSERT"),
             (EntityType::Dimension(Box::new(dim)), "DIMENSION"),
-            (EntityType::PolyfaceMesh(PolyfaceMesh::new()), "POLYFACE"),
-            (EntityType::Underlay(Underlay::pdf()), "UNDERLAY"),
+            (EntityType::PolyfaceMesh(Box::new(PolyfaceMesh::new())), "POLYFACE"),
+            (EntityType::Underlay(Box::new(Underlay::pdf())), "UNDERLAY"),
             (EntityType::BlockEnd(BlockEnd::new()), "OTHER"),
         ] {
             assert_ne!(e.as_entity().entity_type(), expected);

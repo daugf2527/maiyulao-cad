@@ -33,6 +33,52 @@ pub fn reported_aci(aci: u16, rgb: Option<[u8; 3]>) -> u16 {
     }
 }
 
+/// The older name of the hidden system layer AutoCAD keeps dynamic dimensional constraints on.
+const DYNAMIC_CONSTRAINT_LAYER: &str = "*LayerNameForDynamicConstraint";
+/// The newer name of the same hidden dynamic-constraint layer: ObjectARX `dbdim.h` calls it
+/// `DYNAMIC_CONSTRAINT_LAYER_HIDDEN`, the successor of `*LayerNameForDynamicConstraint`. It is
+/// not a layer for annotational constraints: those sit on ordinary layers and do plot, so they
+/// must never be matched here. Only this name is accepted with a numbered suffix
+/// (`*ADSK_CONSTRAINTS_1`, ...).
+const ADSK_CONSTRAINTS_LAYER: &str = "*ADSK_CONSTRAINTS";
+
+/// `true` for a dimensional-constraint system layer, matched case-insensitively against the whole
+/// name: exactly `*LayerNameForDynamicConstraint`, exactly `*ADSK_CONSTRAINTS`, or
+/// `*ADSK_CONSTRAINTS_` followed by ASCII digits only.
+///
+/// AutoCAD shows these constraints on screen only: dynamic constraints "are not outputted to a
+/// device" and do not display when the drawing is plotted, whatever the layer's own plot flag
+/// says. Every plot, label and extent consumer must use this one predicate. It is a whole-name
+/// match like every other layer lookup: no trimming and no open prefix, so an ordinary layer that
+/// merely starts with a system name (`*ADSK_CONSTRAINTS_OLD`, `*ADSK_CONSTRAINTSX`) still plots.
+/// An xref-dependent name (`XREF|*ADSK_CONSTRAINTS`) does not match either; the xref's own table
+/// decides that layer ([`crate::expander::build_layer_states`] on the child drawing).
+pub fn is_dynamic_constraint_layer(name: &str) -> bool {
+    if name.eq_ignore_ascii_case(DYNAMIC_CONSTRAINT_LAYER) {
+        return true;
+    }
+    let bytes = name.as_bytes();
+    let base = ADSK_CONSTRAINTS_LAYER.as_bytes();
+    let Some(head) = bytes.get(..base.len()) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case(base) {
+        return false;
+    }
+    match &bytes[base.len()..] {
+        [] => true,
+        [b'_', digits @ ..] => !digits.is_empty() && digits.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
+}
+
+/// `true` for a layer AutoCAD never plots, whatever its plot flag: `Defpoints` and the
+/// dimensional-constraint system layers ([`is_dynamic_constraint_layer`]). Whole-name,
+/// case-insensitive, untrimmed, like the layer table lookups that feed it.
+pub fn is_never_plotted_layer(name: &str) -> bool {
+    name.eq_ignore_ascii_case("defpoints") || is_dynamic_constraint_layer(name)
+}
+
 /// Summary of a non-plotting layer (`Defpoints` or `Layer.is_plottable == false`) excluded from
 /// default area/loop calculations, exposed so exclusions are always visible and reversible.
 #[derive(Debug, Clone, Serialize)]
@@ -147,10 +193,10 @@ impl LayerTable {
             .map(|_| "layer_hidden")
     }
 
-    /// Returns `false` for `Defpoints` (always non-plotting in AutoCAD) and any layer with
-    /// `Layer.is_plottable == false`.
+    /// Returns `false` for layers AutoCAD never plots ([`is_never_plotted_layer`]) and any layer
+    /// with `Layer.is_plottable == false`.
     pub fn is_plottable(&self, layer_name: &str) -> bool {
-        if layer_name.eq_ignore_ascii_case("defpoints") {
+        if is_never_plotted_layer(layer_name) {
             return false;
         }
         self.get(layer_name).map(|s| s.plottable).unwrap_or(true)
@@ -282,5 +328,81 @@ mod tests {
         assert!(lt.measure_entity(&DummyEnt("NOPLOT", false), true, false));
         assert_eq!(resolve_effective_layer("0", Some("A-WALL")), "A-WALL");
         assert_eq!(resolve_effective_layer("", None), "0");
+    }
+
+    #[test]
+    fn dynamic_constraint_layers_never_plot_even_with_the_plot_flag_set_1329() {
+        for name in [
+            "*LayerNameForDynamicConstraint",
+            "*layernamefordynamicconstraint",
+            "*ADSK_CONSTRAINTS",
+            "*adsk_constraints_1",
+            "*ADSK_CONSTRAINTS_0042",
+        ] {
+            assert!(is_dynamic_constraint_layer(name), "{name}");
+            assert!(is_never_plotted_layer(name), "{name}");
+        }
+        for name in [
+            "ADSK_CONSTRAINTS",
+            "DIM*ADSK_CONSTRAINTS",
+            "LayerNameForDynamicConstraint",
+            "*ADSK_CONSTRAINT",
+            "CONSTRAINTS",
+            "Defpoints",
+            "",
+            // Whole-name match only: a system name used as a prefix is an ordinary layer.
+            "*ADSK_CONSTRAINTSX",
+            "*ADSK_CONSTRAINTS_",
+            "*ADSK_CONSTRAINTS_OLD",
+            "*ADSK_CONSTRAINTS_1A",
+            "*ADSK_CONSTRAINTS-1",
+            "*ADSK_CONSTRAINTS_\u{0661}",
+            "*LayerNameForDynamicConstraint2",
+            "*LayerNameForDynamicConstraint_1",
+            "*LayerNameForDynamicConstraintS",
+            // No trimming, like every other layer lookup.
+            " *ADSK_CONSTRAINTS",
+            "*ADSK_CONSTRAINTS ",
+            " *LayerNameForDynamicConstraint",
+            // Xref-dependent names are decided by the xref's own layer table.
+            "XREF|*ADSK_CONSTRAINTS",
+            "XREF|*LayerNameForDynamicConstraint",
+        ] {
+            assert!(!is_dynamic_constraint_layer(name), "{name:?}");
+        }
+        assert!(is_never_plotted_layer("DEFPOINTS"));
+        assert!(!is_never_plotted_layer("A-DIM"));
+        assert!(!is_never_plotted_layer("DEFPOINTS2"));
+        assert!(!is_never_plotted_layer(" Defpoints"));
+
+        let mut doc = CadDocument::new();
+        let mut system = Layer::new("*LayerNameForDynamicConstraint");
+        system.is_plottable = true;
+        doc.layers.add(system).expect("add constraint layer");
+        let mut adsk = Layer::new("*ADSK_CONSTRAINTS");
+        adsk.is_plottable = true;
+        doc.layers.add(adsk).expect("add ADSK constraint layer");
+        let mut lookalike = Layer::new("ADSK_CONSTRAINTS");
+        lookalike.is_plottable = true;
+        doc.layers.add(lookalike).expect("add ordinary look-alike layer");
+        let mut prefixed = Layer::new("*ADSK_CONSTRAINTS_OLD");
+        prefixed.is_plottable = true;
+        doc.layers.add(prefixed).expect("add ordinary prefixed layer");
+
+        let states = crate::build_layer_states(&doc);
+        assert!(!states["*layernamefordynamicconstraint"].plottable);
+        assert!(!states["*adsk_constraints"].plottable);
+        assert!(states["adsk_constraints"].plottable);
+        assert!(states["*adsk_constraints_old"].plottable);
+        // A constraint layer that is ON stays visible on screen; it only never reaches a plot.
+        assert!(states["*layernamefordynamicconstraint"].visible);
+
+        let lt = build_normalized_layer_table(&doc);
+        assert!(!lt.is_plottable("*LayerNameForDynamicConstraint"));
+        assert!(!lt.is_plottable("*adsk_constraints"));
+        assert!(lt.is_plottable("ADSK_CONSTRAINTS"));
+        assert!(lt.is_plottable("*ADSK_CONSTRAINTS_OLD"));
+        assert!(!lt.measure_entity(&DummyEnt("*ADSK_CONSTRAINTS", false), false, false));
+        assert!(lt.measure_entity(&DummyEnt("*ADSK_CONSTRAINTS", false), true, false));
     }
 }

@@ -80,7 +80,7 @@ mod tests {
 
     fn scene_of(page: Underlay) -> NormalizedScene {
         let mut doc = CadDocument::new();
-        doc.add_entity(EntityType::Underlay(page)).unwrap();
+        doc.add_entity(EntityType::Underlay(Box::new(page))).unwrap();
         scene(&doc)
     }
 
@@ -260,11 +260,11 @@ mod tests {
     fn every_placed_underlay_counts() {
         let mut doc = CadDocument::new();
         let owner = block(&mut doc, "SHEET");
-        add_owned(&mut doc, owner, EntityType::Underlay(underlay(1.0, 2.0)));
+        add_owned(&mut doc, owner, EntityType::Underlay(Box::new(underlay(1.0, 2.0))));
         for x in [100.0, 200.0] {
             let mut insert = Insert::new("SHEET", Vector3::new(x, 0.0, 0.0));
             insert.set_x_scale(3.0);
-            doc.add_entity(EntityType::Insert(insert)).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
         }
         doc.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 5.0, 0.0, 0.0))).unwrap();
         let scene = scene(&doc);
@@ -278,16 +278,16 @@ mod tests {
         let inner = block(&mut doc, "INNER");
         let mut page = underlay(1.0, 2.0);
         page.set_rectangular_clip(Vector2::new(0.0, 0.0), Vector2::new(2.0, 1.0));
-        add_owned(&mut doc, inner, EntityType::Underlay(page));
-        add_owned(&mut doc, inner, EntityType::Underlay(underlay(0.0, 0.0)));
+        add_owned(&mut doc, inner, EntityType::Underlay(Box::new(page)));
+        add_owned(&mut doc, inner, EntityType::Underlay(Box::new(underlay(0.0, 0.0))));
         let outer = block(&mut doc, "OUTER");
         let mut turned = Insert::new("INNER", Vector3::new(10.0, 0.0, 0.0));
         turned.set_x_scale(2.0);
         turned.set_y_scale(2.0);
         turned.rotation = FRAC_PI_2;
-        add_owned(&mut doc, outer, EntityType::Insert(turned));
+        add_owned(&mut doc, outer, EntityType::Insert(Box::new(turned)));
         for (x, y) in [(100.0, 0.0), (0.0, 1000.0)] {
-            doc.add_entity(EntityType::Insert(Insert::new("OUTER", Vector3::new(x, y, 0.0)))).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(Insert::new("OUTER", Vector3::new(x, y, 0.0))))).unwrap();
         }
         let scene = scene(&doc);
         let got = boxes(&scene);

@@ -93,7 +93,7 @@ fn explode_lwpolyline_and_insert_with_attributes() {
     let mut attr = AttributeEntity::new("ID".to_owned(), "A-101".to_owned());
     attr.common.handle = adoc.allocate_handle();
     ins.attributes.push(attr);
-    let tagged_h = adoc.add_entity(EntityType::Insert(ins)).unwrap();
+    let tagged_h = adoc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
     DwgWriter::write_to_file(&attr_src, &adoc).unwrap();
 
     let out_attr = dir.path().join("attr_out.dwg");
@@ -130,9 +130,9 @@ fn explode_refuses_minsert_non_explodable_and_xref() {
     let mut minsert = Insert::new("OKBLK", Vector3::ZERO);
     minsert.row_count = 2;
     minsert.column_count = 2;
-    let m_h = doc.add_entity(EntityType::Insert(minsert)).unwrap();
-    let lock_h = doc.add_entity(EntityType::Insert(Insert::new("LOCKBLK", Vector3::ZERO))).unwrap();
-    let xref_h = doc.add_entity(EntityType::Insert(Insert::new("XREFBLK", Vector3::ZERO))).unwrap();
+    let m_h = doc.add_entity(EntityType::Insert(Box::new(minsert))).unwrap();
+    let lock_h = doc.add_entity(EntityType::Insert(Box::new(Insert::new("LOCKBLK", Vector3::ZERO)))).unwrap();
+    let xref_h = doc.add_entity(EntityType::Insert(Box::new(Insert::new("XREFBLK", Vector3::ZERO)))).unwrap();
     DwgWriter::write_to_file(&src, &doc).unwrap();
 
     for (label, h) in [("minsert", m_h), ("non_explodable", lock_h), ("xref", xref_h)] {

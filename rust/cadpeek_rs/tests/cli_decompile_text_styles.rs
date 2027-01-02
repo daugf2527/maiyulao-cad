@@ -111,7 +111,7 @@ fn add_style_and_text(doc: &mut CadDocument, name: &str, y: f64, configure: impl
     let mut t = Text::with_value(name, Vector3::new(0.0, y, 0.0));
     t.height = 2.5;
     t.style = name.to_string();
-    doc.add_entity(EntityType::Text(t)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn standard_doc(ws: &Path, file: &str, configure: impl FnOnce(&mut TextStyle)) {
     let mut t = Text::with_value("ON_STANDARD", Vector3::new(0.0, 10.0, 0.0));
     t.height = 2.5;
     t.style = "STANDARD".to_string();
-    doc.add_entity(EntityType::Text(t)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
     let mut m = MText::with_value("NO_STYLE", Vector3::new(0.0, 0.0, 0.0));
     m.height = 5.0;
     m.style = String::new();
