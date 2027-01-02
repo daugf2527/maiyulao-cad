@@ -41,9 +41,12 @@ pub(super) enum ParseOutcome {
 /// Deepest `(`, `[`, `{` or `${` nesting a source may reach before it is
 /// handed to SWC. SWC's recursive-descent parser spends several stack frames
 /// per level, the instruction budget never sees parsing, and a few thousand
-/// `(` overflow the thread stack and abort the process. Real programs stay far
-/// below this.
-pub(crate) const MAX_SOURCE_NESTING: usize = 512;
+/// `(` overflow the thread stack and abort the process. SWC's own stack
+/// growth does not cover every construct: 512 nested arrow functions
+/// (`() => (() => (...))`) still overflow a 2 MiB thread in an optimised
+/// build, while 256 fit in an unoptimised one. Real programs stay far below
+/// this.
+pub(crate) const MAX_SOURCE_NESTING: usize = 256;
 
 /// Byte offset of the first `(`, `[`, `{` or template `${` that nests deeper
 /// than `limit`, found in one lexical pass before parsing. Brackets inside

@@ -18,6 +18,32 @@ mod generators;
 mod ts;
 pub(crate) use ts::{MAX_SOURCE_NESTING, nesting_overflow};
 
+/// Stack a compiler step must find left before it recurses into a deeper AST
+/// node, and the size of the heap-allocated segment it continues on when less
+/// remains.
+#[cfg(not(any(target_arch = "wasm32", target_arch = "arm")))]
+const STACK_RED_ZONE: usize = 256 * 1024;
+#[cfg(not(any(target_arch = "wasm32", target_arch = "arm")))]
+const STACK_SEGMENT: usize = 4 * 1024 * 1024;
+
+/// `f(arg)` run on a fresh heap-allocated stack segment when this thread has
+/// less than [`STACK_RED_ZONE`] left, else `arg` handed back so the caller goes
+/// on where it is. Lowering expressions, statements and nested functions
+/// recurses once per nesting level, and an unoptimised build spends tens of
+/// kilobytes of stack on each, so even the nesting [`MAX_SOURCE_NESTING`]
+/// admits would exhaust a 2 MiB thread. This is the same crate and platform
+/// gate SWC's parser uses for its own recursive descent; where stacks cannot
+/// grow, the source nesting limit is the only bound.
+#[inline]
+fn fresh_stack_if_low<T, R>(arg: T, f: impl FnOnce(T) -> R) -> std::result::Result<R, T> {
+    #[cfg(not(any(target_arch = "wasm32", target_arch = "arm")))]
+    if stacker::remaining_stack().is_some_and(|left| left < STACK_RED_ZONE) {
+        return Ok(stacker::grow(STACK_SEGMENT, || f(arg)));
+    }
+    let _ = f;
+    Err(arg)
+}
+
 struct Compiler {
     map: Lrc<SourceMap>,
     /// Where the source binds each name, so a rejected declaration is

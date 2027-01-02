@@ -2377,6 +2377,18 @@ fn deeply_nested_brackets_fail_as_syntax_errors_before_parsing() {
         let report = crate::preflight::preflight_source(source, "", &BTreeMap::new(), &[]).expect("preflight");
         assert_eq!(report.ast_nodes, 0);
     }
+    // Nesting right at the limit still compiles and runs on a default 2 MiB
+    // test thread, unoptimised compiler included, and one more level is refused.
+    let at_limit = format!("return {}1{};", "(".repeat(limit), ")".repeat(limit));
+    assert_eq!(CadVm::default().eval(&at_limit, &mut NoopHost).expect("parens at the limit").value, json!(1));
+    let arrows = format!("const g = {}1{}; return 1;", "() => (".repeat(limit), ")".repeat(limit));
+    assert_eq!(CadVm::default().eval(&arrows, &mut NoopHost).expect("arrows at the limit").value, json!(1));
+    let functions = format!("{}{}return 1;", "function f() {".repeat(limit), "}".repeat(limit));
+    assert_eq!(CadVm::default().eval(&functions, &mut NoopHost).expect("functions at the limit").value, json!(1));
+    let past_limit = format!("return {}1{};", "(".repeat(limit + 1), ")".repeat(limit + 1));
+    let err = CadVm::default().eval(&past_limit, &mut NoopHost).expect_err("one level past the limit");
+    assert_eq!(err.code, "SYNTAX_ERROR", "{}", err.message);
+    assert_eq!(err.location.as_ref().map(|l| (l.line, l.column)), Some((1, limit + 8)));
     // Ordinary nesting still compiles and runs.
     let parens = format!("return {}1{};", "(".repeat(64), ")".repeat(64));
     assert_eq!(CadVm::default().eval(&parens, &mut NoopHost).expect("64 parens").value, json!(1));
