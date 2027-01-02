@@ -3709,7 +3709,8 @@ fn hash_entity_local_content(
             hash_bytes(&mut h, &space_digest(&pts, p.flags.closed, &q).to_le_bytes());
         }
         EntityType::Spline(sp) => {
-            if let Ok(controls) = crate::curves::spline_controls(sp, std::convert::identity) {
+            if let Ok(net) = crate::curves::spline_comparison(sp, std::convert::identity) {
+                let controls = net.controls;
                 hash_i64(&mut h, if sp.control_points.is_empty() { 3 } else { sp.degree.into() });
                 hash_i64(&mut h, crate::curves::spline_closed(sp, controls.len()).into());
                 hash_bytes(&mut h, &spline_digest(&controls, q).to_le_bytes());
@@ -4292,10 +4293,10 @@ fn extract_diff_entities_aligned(
                 fp
             }
             EntityType::Spline(sp) => {
-                let controls = crate::curves::spline_controls(sp, |p| {
+                let controls = crate::curves::spline_comparison(sp, |p| {
                     let (x, y) = apply_r(p.x, p.y);
                     acadrust::Vector3::new(x, y, p.z * align_scale)
-                });
+                }).map(|net| net.controls);
                 let Ok(controls) = controls else {
                     unresolved += 1;
                     continue;
