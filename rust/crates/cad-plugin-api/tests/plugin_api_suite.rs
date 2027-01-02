@@ -1,14 +1,15 @@
 use cad_plugin_api::{
     diagnose_scene_ambiguities, diagnose_scene_ambiguities_with_pack,
-    discover_context_for_drawing_bounded, infer_unit_posteriors,
-    save_or_merge_context_toml, validate_mcp_flat_schema,
+    discover_context_for_drawing_bounded, infer_unit_posteriors, normalize_unit_name,
+    save_or_merge_context_toml, unit_conversion_for, validate_mcp_flat_schema,
     AnalyzerRegistry, AnonymousBlockStat, CalibratedDimStats, CanonicalPrimitiveDto,
     ComplianceRule, CustomDomainReport, CustomEntityRawView, CustomObjectEnabler,
     DomainAnalysisReport, DomainAnalyzer, ElicitationCollector,
     ElicitationOption, ElicitationQuestion, EnablerOutput, EnablerRegistry, FrameSummaryBrief,
     GapHistogramBucket, ProjectContext, ResolutionHint, RulePack, RulePackMeta,
     SceneSummaryView, SemanticLayerRule, VerbKind, ZeroLayerStyleCluster,
-    CONFIDENCE_CONTEXT_VERIFIED, CONTEXT_FILE_NAME, MAX_ELICITATION_QUESTIONS,
+    CANONICAL_LENGTH_UNITS, CONFIDENCE_CONTEXT_VERIFIED, CONTEXT_FILE_NAME,
+    MAX_ELICITATION_QUESTIONS,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -1149,4 +1150,25 @@ fn test_b3_relative_path_upward_discovery_from_subdirectory() {
 
     drop(guard);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn canonical_length_units_are_the_single_source_for_normalize_and_convert() {
+    let mut len_to_m = Vec::new();
+    for unit in CANONICAL_LENGTH_UNITS {
+        assert_eq!(normalize_unit_name(unit), Some(unit), "{unit} must normalize to itself");
+        let conv = unit_conversion_for(unit, "").unwrap_or_else(|| panic!("{unit} must convert"));
+        assert_eq!(conv.unit, unit);
+        assert!(conv.len_to_m.is_finite() && conv.len_to_m > 0.0, "{unit}");
+        assert!(!len_to_m.contains(&conv.len_to_m), "{unit} duplicates another unit's length");
+        len_to_m.push(conv.len_to_m);
+    }
+    for alias in ["millimetres", "CM", "Meters", "in", "feet", "毫米", "英尺"] {
+        let canonical = normalize_unit_name(alias).unwrap_or_else(|| panic!("{alias}"));
+        assert!(CANONICAL_LENGTH_UNITS.contains(&canonical), "{alias} -> {canonical}");
+    }
+    for unknown in ["", "km", "yd", "mil", "unitless"] {
+        assert_eq!(normalize_unit_name(unknown), None, "{unknown:?}");
+        assert!(unit_conversion_for(unknown, "").is_none(), "{unknown:?}");
+    }
 }

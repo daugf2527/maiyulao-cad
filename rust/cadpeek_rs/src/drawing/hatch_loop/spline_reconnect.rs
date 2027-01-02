@@ -355,7 +355,7 @@ mod tests {
         sp_ent.degree = 3;
         sp_ent.knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
         sp_ent.control_points = cps.clone();
-        let top = doc.add_entity(EntityType::Spline(sp_ent)).expect("spline");
+        let top = doc.add_entity(EntityType::Spline(Box::new(sp_ent))).expect("spline");
 
         let mut hatch = Hatch::default();
         hatch.is_associative = true;

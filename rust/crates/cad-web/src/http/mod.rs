@@ -263,17 +263,25 @@ fn serve_connection(
             app,
             limits,
         };
-        let resp = process_single_request(&mut ctx, &head);
+        // `process_single_request` begins the request span only after authorization passes,
+        // and returns it so the span stays open through `write_http_response` to capture
+        // disconnects and write failures as failed server outcomes.
+        let (resp, trace) = process_single_request(&mut ctx, &head);
         let close = resp.close_connection || head.wants_close() || shutdown_flag.load(Ordering::Acquire);
         let final_resp = HttpResponse {
             close_connection: close,
             ..resp
         };
         if write_http_response(ctx.stream, &final_resp).is_err() {
+            if trace.is_some() {
+                cad_runtime::cad_trace::mark_outcome(false, "HTTP_WRITE_ERROR");
+            }
             let fallback = WebError::internal("Failed writing response headers.");
             drop(write_http_response(ctx.stream, &HttpResponse::error(&fallback, true)));
+            drop(trace);
             break;
         }
+        drop(trace);
         if close {
             break;
         }
@@ -282,8 +290,11 @@ fn serve_connection(
     drop(stream.shutdown(Shutdown::Both));
 }
 
-fn process_single_request(ctx: &mut ConnCtx<'_>, head: &ParsedHead) -> HttpResponse {
-    let (path, raw_query) = head.path_and_query();
+fn process_single_request(
+    ctx: &mut ConnCtx<'_>,
+    head: &ParsedHead,
+) -> (HttpResponse, Option<cad_runtime::cad_trace::IdentityTrace>) {
+    let (path, _) = head.path_and_query();
     let is_api = is_api_path(path);
     let caller = CallerMeta {
         peer_ip: ctx.peer_addr.ip(),
@@ -299,12 +310,49 @@ fn process_single_request(ctx: &mut ConnCtx<'_>, head: &ParsedHead) -> HttpRespo
         ctx.app.guard.is_asset_allowed(caller)
     };
     if !guard_ok {
-        return HttpResponse::error(
-            &WebError::forbidden("Only the local page can use this server."),
-            true,
+        return (
+            HttpResponse::error(
+                &WebError::forbidden("Only the local page can use this server."),
+                true,
+            ),
+            None,
         );
     }
 
+    let trace = if is_api && cad_runtime::cad_trace::is_enabled() {
+        cad_runtime::cad_trace::IdentityTrace::begin("web", routes::trace_verb(path))
+    } else {
+        None
+    };
+    let response = dispatch_authorized(ctx, head, is_api);
+    if trace.is_some() && response.status >= 400 {
+        // Legacy `ok: true` is kept for 2xx/3xx wire compatibility. For failures, 5xx (and
+        // response write errors in `serve_connection`) record `ok=false`, while authorized 4xx
+        // records `ok=null` (OTel server span `Unset`) with the stable error code.
+        let code = response_error_code(&response);
+        let code = code.as_deref().unwrap_or("HTTP_ERROR");
+        if response.status >= 500 {
+            cad_runtime::cad_trace::mark_outcome(false, code);
+        } else {
+            cad_runtime::cad_trace::mark_outcome_unset(code);
+        }
+    }
+    (response, trace)
+}
+
+/// Stable `code` of a JSON error body, such as `NOT_FOUND` or `SERVER_ERROR`. Anything else
+/// (no JSON, no code, or free text that could carry request data) yields `None`.
+fn response_error_code(response: &HttpResponse) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_slice(&response.body).ok()?;
+    let code = body.get("code").or_else(|| body.get("error_code"))?.as_str()?;
+    let stable = !code.is_empty()
+        && code.len() <= 64
+        && code.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    stable.then(|| code.to_owned())
+}
+
+fn dispatch_authorized(ctx: &mut ConnCtx<'_>, head: &ParsedHead, is_api: bool) -> HttpResponse {
+    let (path, raw_query) = head.path_and_query();
     if is_api && head.method.eq_ignore_ascii_case("POST") && path == "/api/docs" {
         return handle_streaming_upload(ctx, head, raw_query);
     }

@@ -256,10 +256,10 @@ fn mirrored_hatches_inside_nested_and_mirrored_blocks_are_written_in_plan_view()
     }
     let mut nested = Insert::new("CELL", Vector3::new(100.0, 0.0, 0.0)).with_rotation(FRAC_PI_2);
     nested.common.owner_handle = outer_handle;
-    doc.add_entity(EntityType::Insert(nested)).unwrap();
-    doc.add_entity(EntityType::Insert(Insert::new("OUTER", Vector3::new(0.0, 50.0, 0.0)))).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(nested))).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("OUTER", Vector3::new(0.0, 50.0, 0.0))))).unwrap();
     // A mirrored INSERT of a mirrored hatch puts it back on +X.
-    doc.add_entity(EntityType::Insert(Insert::new("CELL", Vector3::new(0.0, 200.0, 0.0)).with_normal(normal(MIRRORED))))
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("CELL", Vector3::new(0.0, 200.0, 0.0)).with_normal(normal(MIRRORED)))))
         .unwrap();
     let source = ws.path().join("source.dxf");
     DxfWriter::new(&doc).write_to_file(&source).unwrap();
@@ -288,7 +288,7 @@ fn a_tilted_hatch_is_refused_rather_than_flattened() {
     let mut line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 1.0, 0.0);
     line.common.owner_handle = cell_handle;
     doc.add_entity(EntityType::Line(line)).unwrap();
-    doc.add_entity(EntityType::Insert(Insert::new("TILTED", Vector3::new(50.0, 0.0, 0.0)))).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("TILTED", Vector3::new(50.0, 0.0, 0.0))))).unwrap();
     // A plan-view hatch beside them is still written.
     doc.add_entity(EntityType::Hatch(Box::new(solid(vec![ring()], normal(MIRRORED))))).unwrap();
     DxfWriter::new(&doc).write_to_file(ws.path().join("source.dxf")).unwrap();

@@ -131,6 +131,9 @@ fn facts(e: &EntityType) -> Value {
                 v["area"] = json!(area);
             }
         }
+        EntityType::LwPolyline(_) | EntityType::Polyline2D(_) => {
+            super::derive::pedit::facts(e, &mut v)
+        }
         _ => {}
     }
     if let Some(ins) = cad_kernel::as_insert(e).filter(|i| !i.attributes.is_empty()) {

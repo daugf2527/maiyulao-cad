@@ -53,7 +53,7 @@ fn tolerance_query_inspect_and_render_agree_without_changing_raw_text() {
         tol.insertion_point = Vector3::new(0.0, 20.0 * i as f64, 0.0);
         tol.direction = Vector3::UNIT_X;
         tol.text = raw.to_string();
-        doc.add_entity(EntityType::Tolerance(tol)).unwrap();
+        doc.add_entity(EntityType::Tolerance(Box::new(tol))).unwrap();
     }
     DxfWriter::new(&doc)
         .write_to_file(root.join("cells.dxf"))

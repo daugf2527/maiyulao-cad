@@ -364,8 +364,9 @@ class RepositoryTests(unittest.TestCase):
         ci = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         for needle in (
             "python3 scripts/ci/verify_docs_identity.py",
-            'docs_id_args=(--base-ref "origin/${BASE_REF}")',
+            'docs_id_args=(--base-ref "${BASE_SHA}")',
             'verify_docs_identity.py "${docs_id_args[@]}"',
+            'verify_reason_codes_frozen.py --base-ref "${BASE_SHA}"',
             "python3 -m unittest tests/test_docs_identity.py",
             "python3 scripts/ci/verify_api_stability.py",
         ):

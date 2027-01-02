@@ -81,7 +81,7 @@ fn build_parity_dxf(path: &Path) {
     attdef.default_value = "D01".into();
     attdef.height = 25.0;
     let attdef_h = doc
-        .add_entity(EntityType::AttributeDefinition(attdef))
+        .add_entity(EntityType::AttributeDefinition(Box::new(attdef)))
         .unwrap();
     if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
         ms.entity_handles.retain(|&h| h != circle_h && h != attdef_h);
@@ -96,13 +96,13 @@ fn build_parity_dxf(path: &Path) {
     att.height = 25.0;
     att.common.handle = doc.allocate_handle();
     ins.attributes.push(att);
-    doc.add_entity(EntityType::Insert(ins)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
     let mut t = Text::default();
     t.value = "OFFICE".into();
     t.height = 100.0;
     t.insertion_point = Vector3::new(300.0, 400.0, 0.0);
-    doc.add_entity(EntityType::Text(t)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
 
     // Also add one PaperSpace entity so --layout all inspects multiple layouts
     let ps_line = Line::from_coords(0.0, 0.0, 0.0, 297.0, 210.0, 0.0);
@@ -379,7 +379,7 @@ fn drift3_and_4_cli_inspect_single_and_all_layouts_preserve_full_signals() {
         .insert(def_h, ObjectType::UnderlayDefinition(udef));
     let mut ul = Underlay::new(UnderlayType::Pdf);
     ul.definition_handle = def_h;
-    doc.add_entity(EntityType::Underlay(ul)).unwrap();
+    doc.add_entity(EntityType::Underlay(Box::new(ul))).unwrap();
     doc.add_paper_space_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 100.0, 100.0, 0.0)))
         .unwrap();
     DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
@@ -530,6 +530,27 @@ fn drift7_render_save_context_timing_and_measure_only_output_parity() {
     assert_eq!(rc_len, 0);
 
     assert!(cli_len.get("overlapping_block_duplicates_count").is_none());
+
+    // `--only layer-areas` counts no blocks either, so it carries no block enrichments (#1423).
+    let (rc_areas, cli_areas) = run_cli_json(&[
+        "measure",
+        file_cli,
+        "--layout",
+        "Model",
+        "--only",
+        "layer-areas",
+        "--json",
+    ]);
+    assert_eq!(rc_areas, 0);
+    assert_eq!(cli_areas["only"], "layer-areas");
+    for key in [
+        "overlapping_block_duplicates_count",
+        "dynamic_bom_variants",
+        "by_block",
+        "total_inserts",
+    ] {
+        assert!(cli_areas.get(key).is_none(), "layer-areas must not report {key}: {cli_areas}");
+    }
 }
 
 /// Top-level `inspect` fields CLI and MCP return and PyO3 does not: they describe the CLI/MCP
@@ -538,6 +559,8 @@ fn drift7_render_save_context_timing_and_measure_only_output_parity() {
 const INSPECT_SUMMARY_FIELDS: &[&str] = &[
     "callout_clusters_total",
     "callout_clusters_truncated",
+    "design_notes_total",
+    "design_notes_truncated",
     "dims_total",
     "dims_truncated",
     "entity_rows_omitted",
@@ -735,7 +758,7 @@ fn multi_frame_inspect_reports_frames_without_changing_pyo3_elicitation() {
             t.value = value.into();
             t.height = 5.0;
             t.insertion_point = Vector3::new(x + 200.0, y, 0.0);
-            doc.add_entity(EntityType::Text(t)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
         }
     }
     DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
