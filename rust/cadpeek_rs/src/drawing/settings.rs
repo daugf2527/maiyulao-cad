@@ -37,9 +37,14 @@ pub(super) fn new_document(
 }
 
 /// Size the default label relative to the shortest dimension in drawing units.
-pub(super) fn infer_dimension_height(entities: &[Value]) -> f64 {
-    entities
-        .iter()
+///
+/// Pass every object the drawing adds: its entities and its `add` operations
+/// (`add_operations`). A dimension written after an edit is an `add` operation (#1349)
+/// and sizes the label like one written before it. Aliases (`start`/`end`) must already
+/// be renamed (`field_aliases::normalize`).
+pub(super) fn infer_dimension_height<'a>(items: impl IntoIterator<Item = &'a Value>) -> f64 {
+    items
+        .into_iter()
         .filter_map(|item| {
             if item["type"] != "dimension" {
                 return None;
@@ -64,6 +69,13 @@ pub(super) fn infer_dimension_height(entities: &[Value]) -> f64 {
         })
         .reduce(f64::min)
         .unwrap_or(2.5)
+}
+
+/// The `add` operations among `operations`: the objects a script writes after an edit (#1349).
+pub(super) fn add_operations(operations: &[Value]) -> impl Iterator<Item = &Value> {
+    operations
+        .iter()
+        .filter(|op| op.get("op").and_then(Value::as_str) == Some("add"))
 }
 
 /// DIMCEN over DIMTXT, as in AutoCAD's imperial Standard style (0.09 to 0.18).
