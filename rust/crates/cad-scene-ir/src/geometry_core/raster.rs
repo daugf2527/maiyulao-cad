@@ -191,10 +191,16 @@ mod tests {
         (CadDocument::new(), img)
     }
 
+    /// Test-only absolute tolerance. Every fixture lives within a 100 x 80 pixel image
+    /// at one drawing unit per pixel, and the placements use exact 0/±1 entries, so the
+    /// expected bounds are exact half-pixel values; this only absorbs rounding and never
+    /// stands in for a scale-aware tolerance in production code.
+    const EXACT: f64 = 1e-9;
+
     fn close(got: Option<[f64; 4]>, want: [f64; 4]) {
         let got = got.expect("clip bounds");
         assert!(
-            got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9),
+            got.iter().zip(want).all(|(g, w)| (g - w).abs() < EXACT),
             "{got:?} != {want:?}"
         );
     }
@@ -213,7 +219,7 @@ mod tests {
             Vector2::new(9.5, 39.5), Vector2::new(150.0, 39.5), Vector2::new(9.5, 69.5),
         ]);
         let got = clip_bounds(&doc, &img, KernelMat2D::identity()).expect("clip bounds");
-        assert!((got[2] - 100.0).abs() < 1e-9, "{got:?}");
+        assert!((got[2] - 100.0).abs() < EXACT, "{got:?}");
     }
 
     #[test]
