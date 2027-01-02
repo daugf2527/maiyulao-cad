@@ -841,6 +841,34 @@ pub fn spline_controls(
         .ok_or("missing_spline_controls")
 }
 
+/// Controls for comparing revisions, separate from the degree-one spans used for measurement.
+pub struct SplineComparison {
+    pub controls: SplineControls,
+    pub elevated_fit_line: bool,
+}
+
+pub fn spline_comparison(
+    sp: &Spline,
+    map: impl Fn(Vector3) -> Vector3,
+) -> CurveResult<SplineComparison> {
+    let mut controls = spline_controls(sp, map)?;
+    // Only a natural two-point fit produces a single linear span without stored
+    // controls. DXF materializes the same parameterization as a clamped cubic.
+    let mut elevated_fit_line = false;
+    if sp.control_points.is_empty() && sp.degree == 3 && !sp.flags.closed && !sp.flags.periodic {
+        if let [part] = controls.as_mut_slice() {
+            if let &[a, b] = part.as_slice() {
+                let third = |p: [f64; 4], q: [f64; 4]| {
+                    std::array::from_fn(|i| lerp_parameter(p[i], q[i], 1. / 3.))
+                };
+                *part = vec![a, third(a, b), third(b, a), b];
+                elevated_fit_line = true;
+            }
+        }
+    }
+    Ok(SplineComparison { controls, elevated_fit_line })
+}
+
 fn trace_spline_into(
     sp: &Spline,
     map: impl Fn(Vector3) -> Vector3,

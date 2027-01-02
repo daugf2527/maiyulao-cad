@@ -84,8 +84,12 @@ pub(crate) fn same_spline_shape(
     after: &Spline,
     place: impl Fn(Vector3) -> Vector3,
 ) -> bool {
-    let Ok(a) = crate::curves::spline_controls(before, place) else { return false };
-    let Ok(b) = crate::curves::spline_controls(after, std::convert::identity) else { return false };
+    let Ok(a) = crate::curves::spline_comparison(before, place) else { return false };
+    let Ok(b) = crate::curves::spline_comparison(after, std::convert::identity) else { return false };
+    // Degree elevation is direct interpolation, not a fit solve. Don't let a
+    // distant origin hide a displaced interior control or a changed weight.
+    let materialized_line = a.elevated_fit_line != b.elevated_fit_line;
+    let (a, b) = (a.controls, b.controls);
     // Compare against the largest absolute coordinate of both nets: the
     // solvers' rounding scales with it, also for a small curve far from the
     // origin, while a curve near the origin keeps a purely relative bound.
@@ -97,6 +101,9 @@ pub(crate) fn same_spline_shape(
         .fold(0.0_f64, |m, v| m.max(v.abs()));
     let tol = SPLINE_SOLVE_REL * magnitude;
     let same = |p: &[f64; 4], q: &[f64; 4]| {
+        if materialized_line {
+            return p.iter().zip(q).all(|(&v, &w)| close(v, w));
+        }
         p[..3]
             .iter()
             .zip(&q[..3])
@@ -1339,6 +1346,22 @@ mod tests {
         eprintln!("worst relative solver difference: {worst:e} ({:.0} ULP)", worst / f64::EPSILON);
         assert!(worst > 64. * f64::EPSILON, "the sweep must exceed the old ULP bound");
         assert!(worst < SPLINE_SOLVE_REL, "{worst:e}");
+    }
+
+    #[test]
+    fn fit_line_readback_checks_interior_controls_even_far_from_the_origin() {
+        let p = |x| Vector3::new(1_000_000. + x, 0., 0.);
+        let fit = Spline::from_fit_points(vec![p(0.), p(9.)]);
+        let mut cubic = Spline::from_control_points(3, vec![p(0.), p(3.), p(6.), p(9.)]);
+        cubic.knots = vec![0., 0., 0., 0., 1., 1., 1., 1.];
+        let matches = |sp: &Spline| same_spline_shape(&fit, sp, std::convert::identity);
+        assert!(matches(&cubic));
+        // Smaller than the solve allowance at this origin, but a real edit.
+        cubic.control_points[1].y = 0.0001;
+        assert!(!matches(&cubic));
+        cubic.control_points[1] = p(3.);
+        cubic.weights = vec![1., 0.5, 1., 1.];
+        assert!(!matches(&cubic));
     }
 
     #[test]
