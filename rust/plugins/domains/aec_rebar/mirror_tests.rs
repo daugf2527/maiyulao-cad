@@ -1,6 +1,7 @@
 //! A stack follows the local line direction even when its projected baseline is reflected.
 use super::report_from_entities;
-use acadrust::entities::{EntityType, Insert, MText, Text};
+use crate::scene_ir::spatial::Representation;
+use acadrust::entities::{EntityType, Insert, MText, Table, Text, Tolerance};
 use acadrust::tables::BlockRecord;
 use acadrust::{CadDocument, Vector3};
 
@@ -111,4 +112,88 @@ fn a_nearer_header_with_the_opposite_up_direction_cannot_claim_the_row() {
         assert_eq!(bar.member_handle.as_ref(), Some(&beam.handle));
         assert_eq!(bar.longitudinal[0].position, Some("top"));
     }
+}
+
+/// Table cells and tolerance frames have no extrusion of their own, so they take the frame
+/// orientation of their placement. Inside a reflecting INSERT they must agree with an
+/// unrotated TEXT in the same block, or a header TEXT over a cell stops pairing at sy=-1.
+#[test]
+fn table_cells_and_tolerances_share_the_insert_frame_with_text() {
+    let mut doc = CadDocument::new();
+    let mut block = BlockRecord::new("SCHED");
+    block.handle = doc.allocate_handle();
+    let owner = block.handle;
+    doc.block_records.add(block).unwrap();
+    let mut header = Text::with_value("KL4(3) 250×400".to_owned(), Vector3::new(0., 30., 0.))
+        .with_height(10.);
+    header.common.owner_handle = owner;
+    doc.add_entity(EntityType::Text(Box::new(header))).unwrap();
+    // One cell centred at local (8, 15): one line below the header and within one height of
+    // its start along the baseline.
+    let mut table = Table::new(Vector3::new(0., 20., 0.), 1, 1);
+    table.columns[0].width = 16.;
+    table.rows[0].height = 10.;
+    table.set_cell_text(0, 0, "4Φ22");
+    table.common.owner_handle = owner;
+    doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
+    let mut tol = Tolerance::default();
+    tol.text = "%%v0.05%%vA".to_owned();
+    tol.insertion_point = Vector3::new(40., 0., 0.);
+    tol.common.owner_handle = owner;
+    doc.add_entity(EntityType::Tolerance(Box::new(tol))).unwrap();
+    let scalings = [(1., 1.), (-1., 1.), (1., -1.), (-1., -1.)];
+    for (i, (sx, sy)) in scalings.into_iter().enumerate() {
+        let mut insert = Insert::new("SCHED", Vector3::new(i as f64 * 300., 100., 0.));
+        insert.set_x_scale(sx);
+        insert.set_y_scale(sy);
+        doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
+    }
+    let scene =
+        crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+    let rows: Vec<_> = scene.entities.iter().collect();
+    let placement = |e: &super::SceneEntity| {
+        let x = e.points.first()?[0];
+        (0..scalings.len()).find(|&i| (x - i as f64 * 300.).abs() <= 100.)
+    };
+    let mut seen = [0usize; 4];
+    for row in rows
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.representation,
+                Representation::TextAnchor | Representation::TableCell | Representation::Tolerance
+            )
+        })
+    {
+        let i = placement(row).expect("row inside a placement");
+        let (sx, sy) = scalings[i];
+        let kind = row.representation;
+        assert_eq!(row.text_frame_mirrored, sx * sy < 0., "{kind:?} at sx={sx} sy={sy}");
+        seen[i] += 1;
+    }
+    assert_eq!(seen, [3; 4], "TEXT, one cell and one TOLERANCE per placement");
+    // At rotation 0 the unreflected and the sy=-1 placements keep TEXT and the cell on the
+    // same reported baseline, so the bar in the cell still hangs from the header.
+    let marks = report_from_entities(&rows, 4, Some(0.001)).unwrap().marks;
+    let mut paired = 0;
+    for bar in marks.iter().filter(|m| m.raw == "4Φ22") {
+        let cell = rows
+            .iter()
+            .find(|e| {
+                e.representation == Representation::TableCell
+                    && e.insert_handle_path.iter().eq(bar.insert_handle_path.iter())
+            })
+            .expect("cell row for the bar");
+        if scalings[placement(cell).expect("cell inside a placement")].0 < 0. {
+            // sx=-1 turns TEXT to 180 degrees while cells keep reporting 0: not a stack.
+            continue;
+        }
+        let beam = marks
+            .iter()
+            .find(|m| m.raw.starts_with("KL4") && m.insert_handle_path == bar.insert_handle_path)
+            .unwrap();
+        assert_eq!(bar.member_handle.as_ref(), Some(&beam.handle), "{bar:?}");
+        paired += 1;
+    }
+    assert_eq!(paired, 2);
 }
