@@ -1,5 +1,7 @@
 # GC Audit Baseline — 2027-01-01
 
+> **Status:** active · **Owner:** @daugf2527 · **Last verified:** 2027-01-01 · **Applies to:** v14.0.0
+
 > 由 `scripts/audit/gc_scan.py` 对当前 `main` 的只读扫描生成，是 [`GC_AUDIT_CONTRACT.md`](GC_AUDIT_CONTRACT.md) 的首个基线。
 > 本文件只记录事实与候选信号，不是已验证的重构方案；任何清理 PR 仍须按合同逐项取证。
 

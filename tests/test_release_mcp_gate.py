@@ -110,8 +110,17 @@ def test_macos_runner_pool_split_and_arm64_reuse_macho_gate(jobs, tmp_path):
 
     arm_runner = jobs["build-macos-arm64"]["runs-on"]
     assert arm_runner in {"macos-26", "macos-15", "${{ inputs.macos_arm64_runner || 'macos-26' }}"}
+    assert jobs["build-wheels-macos-arm64"]["runs-on"] == arm_runner
     assert jobs["build-macos-intel"]["runs-on"] == "macos-15-intel"
+    assert jobs["build-wheels-macos-intel"]["runs-on"] == "macos-15-intel"
     assert arm_runner != jobs["build-macos-intel"]["runs-on"]
+    # CLI and wheel jobs must run in parallel without serial coupling
+    for cli_job, wheel_job in (
+        ("build-macos-arm64", "build-wheels-macos-arm64"),
+        ("build-macos-intel", "build-wheels-macos-intel"),
+    ):
+        assert wheel_job not in jobs[cli_job]["needs"]
+        assert cli_job not in jobs[wheel_job]["needs"]
     workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))
     on_cfg = workflow.get("on") or workflow.get(True)
     arm_input = on_cfg["workflow_dispatch"]["inputs"]["macos_arm64_runner"]

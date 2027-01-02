@@ -343,6 +343,7 @@ impl Compiler {
             .with_context(|| format!("unknown private name #{}", name.name))
     }
     fn expr(&self, e: &ast::Expr) -> Result<Expr> {
+        let e = match fresh_stack_if_low(e, |e| self.expr(e)) { Ok(result) => return result, Err(e) => e };
         use ast::Expr as E;
         if let Some(native) = self.native_value(e)? {
             return Ok(native);
@@ -573,6 +574,7 @@ impl Compiler {
     /// Compile a nested function, arrow or method into its own code unit and
     /// return its id. Its body sees every scope visible at this point.
     fn compile_function(&mut self, source: FunctionSource<'_>) -> Result<String> {
+        let source = match fresh_stack_if_low(source, |source| self.compile_function(source)) { Ok(result) => return result, Err(source) => source };
         let at = self.at(source.span);
         let id = format!(
             "{}/{}@{}:{}",
@@ -1064,6 +1066,7 @@ impl Compiler {
     /// Lower an expression. Arguments, keys and operands inside an optional
     /// chain are not part of it: their own chains short-circuit on their own.
     fn lower(&mut self, e: &ast::Expr) -> Result<Expr> {
+        let e = match fresh_stack_if_low(e, |e| self.lower(e)) { Ok(result) => return result, Err(e) => e };
         if let ast::Expr::Yield(node) = e { return self.lower_yield(node); }
         if let ast::Expr::Call(call) = e {
             if matches!(&call.callee, ast::Callee::Expr(c) if matches!(&**c, ast::Expr::Ident(i) if i.sym == *"$$generatorYieldResult")) {

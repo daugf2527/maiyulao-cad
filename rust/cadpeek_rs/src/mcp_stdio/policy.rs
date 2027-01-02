@@ -2,9 +2,9 @@
 
 use crate::error_classify::CadError;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-const MAX_SYMLINK_DEPTH: usize = 32;
+pub use cad_runtime::path_policy::resolve_real_path;
 
 /// Runtime configuration and security boundaries for an MCP stdio server instance.
 #[derive(Clone, Debug)]
@@ -30,86 +30,6 @@ impl Default for McpServerConfig {
 pub enum OutputTargetKind {
     File,
     Directory,
-}
-
-/// Resolve a path against `base_cwd`, canonicalizing existing prefixes and following
-/// symlinks (including dangling symlinks via `read_link`) before applying `..` so neither
-/// lexical parent-traversal nor symlink chains can escape an allowed directory root.
-pub fn resolve_real_path(
-    path: &Path,
-    base_cwd: &Path,
-    symlink_depth: usize,
-) -> Result<PathBuf, CadError> {
-    if symlink_depth > MAX_SYMLINK_DEPTH {
-        return Err(CadError::invalid_args(format!(
-            "too many symbolic link levels while resolving '{}'",
-            path.display()
-        )));
-    }
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base_cwd.join(path)
-    };
-
-    let mut acc = PathBuf::new();
-    let mut missing_tail = false;
-
-    for comp in abs.components() {
-        match comp {
-            Component::Prefix(p) => acc.push(p.as_os_str()),
-            Component::RootDir => acc.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !missing_tail {
-                    if let Ok(canon) = fs::canonicalize(&acc) {
-                        acc = canon;
-                    }
-                }
-                acc.pop();
-                missing_tail = fs::symlink_metadata(&acc).is_err();
-            }
-            Component::Normal(seg) => {
-                let next = acc.join(seg);
-                if missing_tail {
-                    acc = next;
-                    continue;
-                }
-                match fs::symlink_metadata(&next) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() {
-                            match fs::canonicalize(&next) {
-                                Ok(canon) => {
-                                    acc = canon;
-                                    missing_tail = false;
-                                }
-                                Err(_) => {
-                                    let link_target = fs::read_link(&next).map_err(|e| {
-                                        CadError::invalid_args(format!(
-                                            "failed reading symbolic link '{}': {e}",
-                                            next.display()
-                                        ))
-                                    })?;
-                                    acc = resolve_real_path(&link_target, &acc, symlink_depth + 1)?;
-                                    missing_tail = fs::symlink_metadata(&acc).is_err();
-                                }
-                            }
-                        } else if meta.is_dir() {
-                            acc = fs::canonicalize(&next).unwrap_or(next);
-                        } else {
-                            acc = next;
-                        }
-                    }
-                    Err(_) => {
-                        acc = next;
-                        missing_tail = true;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(acc)
 }
 
 /// Validate `--workspace <DIR>` passed to `maiyulao-cad mcp`.

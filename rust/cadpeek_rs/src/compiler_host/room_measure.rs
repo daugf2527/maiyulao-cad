@@ -37,11 +37,13 @@ struct Options {
     mixed_faces: Option<bool>,
 }
 
-/// `limit` is the validated page size from the caller's `page_cursor`.
+/// `limit` is the validated page size from the caller's `page_cursor`; `workspace` bounds the
+/// `context` file and the `.maiyulao-context.toml` discovery like the host's other paths.
 pub(super) fn measure(
     path: &str,
     args: &Map<String, Value>,
     limit: usize,
+    workspace: Option<&Path>,
 ) -> Result<Value, CadError> {
     let opts: Options = serde_json::from_value(Value::Object(args.clone()))
         .map_err(|e| CadError::invalid_args(format!("measure rooms: {e}")))?;
@@ -71,8 +73,11 @@ pub(super) fn measure(
     let region = RegionOpts::from_values(opts.bbox.as_ref(), opts.norm.as_ref())?;
     let context =
         rule_pack_ctx::extract_mcp_context_arg(&serde_json::json!({"context":opts.context}))?;
-    let (file, pack) =
-        rule_pack_ctx::resolve_rule_pack_readonly(Path::new(path), context.as_deref())?;
+    let (file, pack) = rule_pack_ctx::resolve_rule_pack_readonly_bounded(
+        Path::new(path),
+        context.as_deref(),
+        workspace,
+    )?;
     let (_, _, unit_from_context) =
         rule_pack_ctx::resolve_measure_priors(flags.unit, flags.scale, &pack);
     let auto_rotate = !opts.no_rotate.unwrap_or(false);

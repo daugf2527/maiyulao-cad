@@ -1024,33 +1024,12 @@ pub fn extract_exploded_symbols_from_scene(
         &mut degradation,
     )?;
 
-    // Competitive ownership: process richer templates first so simpler sub-shapes (e.g. a lone
-    // circle) cannot double-count an instance already claimed by a richer template (e.g. circle+cross).
-    let mut order: Vec<usize> = (0..raw_legend_results.len()).collect();
-    order.sort_by(|&a, &b| {
-        legend_templates[b]
-            .complexity
-            .cmp(&legend_templates[a].complexity)
-            .then_with(|| a.cmp(&b))
-    });
-    let mut claimed_field_instances: Vec<(f64, usize, [f64; 4], [f64; 2])> = Vec::new();
-    let mut final_legend_matches: Vec<Vec<SymbolMatchItem>> =
-        vec![Vec::new(); raw_legend_results.len()];
-    for &ri in &order {
-        let comp = legend_templates[ri].complexity;
-        for m in &raw_legend_results[ri].field_matches {
-            let diag_m = (m.bbox[2] - m.bbox[0]).hypot(m.bbox[3] - m.bbox[1]).max(1e-6);
-            let already_claimed = claimed_field_instances.iter().any(|&(c_score, c_comp, c_bb, c_ctr)| {
-                let d = (m.center[0] - c_ctr[0]).hypot(m.center[1] - c_ctr[1]);
-                (d < diag_m * 0.45 || bbox_iou(m.bbox, c_bb) > 0.35)
-                    && (c_comp > comp || c_score >= m.score)
-            });
-            if !already_claimed {
-                claimed_field_instances.push((m.score, comp, m.bbox, m.center));
-                final_legend_matches[ri].push(m.clone());
-            }
-        }
-    }
+    // Competitive ownership: every field instance belongs to at most one legend template, and the
+    // winner does not depend on the legend row order (#1767).
+    let complexities: Vec<usize> = legend_templates.iter().map(|t| t.complexity).collect();
+    let field_match_sets: Vec<&[SymbolMatchItem]> =
+        raw_legend_results.iter().map(|r| r.field_matches.as_slice()).collect();
+    let mut final_legend_matches = resolve_cross_template_claims(&complexities, &field_match_sets);
 
     let mut symbols: Vec<ExplodedSymbolGroup> = Vec::new();
     let mut covered_bboxes: Vec<[f64; 4]> = Vec::new();
@@ -1351,6 +1330,60 @@ fn clamp_symbol_join_tol(min_symbol_cad: f64, max_symbol_cad: f64) -> f64 {
     } else {
         lo
     }
+}
+
+/// Resolve cross-template overlaps so each spatial field instance is owned by exactly one legend
+/// template (#1767).
+///
+/// All candidates of all templates are ranked together by `(complexity desc, score desc,
+/// template index asc, match index asc)` and then accepted greedily with spatial NMS. A richer
+/// template therefore still beats a simpler sub-shape (a lone circle cannot steal a circle+cross),
+/// and between equally complex templates the better-scoring match wins regardless of which legend
+/// row came first, instead of both keeping the same instance. Each template's surviving matches
+/// keep their original relative order.
+fn resolve_cross_template_claims(
+    complexities: &[usize],
+    field_matches: &[&[SymbolMatchItem]],
+) -> Vec<Vec<SymbolMatchItem>> {
+    let mut candidates: Vec<(usize, usize)> = field_matches
+        .iter()
+        .enumerate()
+        .flat_map(|(ti, ms)| (0..ms.len()).map(move |mi| (ti, mi)))
+        .collect();
+    let comp_of = |ti: usize| complexities.get(ti).copied().unwrap_or(0);
+    // `f64::max` drops NaN, so a non-finite score can never outrank a real match.
+    let score_of = |ti: usize, mi: usize| field_matches[ti][mi].score.max(f64::MIN);
+    candidates.sort_by(|&(ta, ma), &(tb, mb)| {
+        comp_of(tb)
+            .cmp(&comp_of(ta))
+            .then_with(|| score_of(tb, mb).total_cmp(&score_of(ta, ma)))
+            .then_with(|| ta.cmp(&tb))
+            .then_with(|| ma.cmp(&mb))
+    });
+
+    let mut claimed: Vec<([f64; 4], [f64; 2])> = Vec::new();
+    let mut accepted: Vec<Vec<usize>> = vec![Vec::new(); field_matches.len()];
+    for (ti, mi) in candidates {
+        let m = &field_matches[ti][mi];
+        let diag_m = (m.bbox[2] - m.bbox[0]).hypot(m.bbox[3] - m.bbox[1]).max(1e-6);
+        let overlaps_claimed = claimed.iter().any(|&(c_bb, c_ctr)| {
+            let d = (m.center[0] - c_ctr[0]).hypot(m.center[1] - c_ctr[1]);
+            d < diag_m * 0.45 || bbox_iou(m.bbox, c_bb) > 0.35
+        });
+        if !overlaps_claimed {
+            claimed.push((m.bbox, m.center));
+            accepted[ti].push(mi);
+        }
+    }
+
+    accepted
+        .into_iter()
+        .enumerate()
+        .map(|(ti, mut idxs)| {
+            idxs.sort_unstable();
+            idxs.into_iter().map(|mi| field_matches[ti][mi].clone()).collect()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1659,6 +1692,76 @@ mod tests {
             vec!["".into(), "DOWNLIGHT".into()],
         ];
         assert!(is_plausible_grid_table_for_legend(&real_legend));
+    }
+
+    fn claim_item(cx: f64, cy: f64, half: f64, score: f64) -> SymbolMatchItem {
+        SymbolMatchItem {
+            index: 0,
+            center: [cx, cy],
+            bbox: [cx - half, cy - half, cx + half, cy + half],
+            rotation_deg: 0.0,
+            scale: 1.0,
+            mirrored: false,
+            score,
+            forward_recall: score,
+            local_precision: score,
+            is_sample: false,
+            in_legend: false,
+            source_handles: Vec::new(),
+            source_layers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn equal_complexity_templates_never_double_claim_and_ignore_legend_row_order() {
+        // #1767: Type A (0.9836) and Type B (1.0) share complexity and hit the same 3 instances.
+        let centers = [(3500.0, 1000.0), (5000.0, 1000.0), (6500.0, 1000.0)];
+        let weak: Vec<SymbolMatchItem> =
+            centers.iter().map(|&(x, y)| claim_item(x, y, 150.0, 0.9836)).collect();
+        let strong: Vec<SymbolMatchItem> =
+            centers.iter().map(|&(x, y)| claim_item(x, y, 150.0, 1.0)).collect();
+
+        // Legend order [Type A, Type B].
+        let ab = resolve_cross_template_claims(&[5, 5], &[weak.as_slice(), strong.as_slice()]);
+        assert_eq!(ab[0].len(), 0, "weak Type A claim must be evicted: {:?}", ab[0]);
+        assert_eq!(ab[1].len(), 3);
+        assert!(ab[1].iter().all(|m| (m.score - 1.0).abs() < 1e-12));
+
+        // Legend order [Type B, Type A] gives the same ownership.
+        let ba = resolve_cross_template_claims(&[5, 5], &[strong.as_slice(), weak.as_slice()]);
+        assert_eq!(ba[0].len(), 3);
+        assert_eq!(ba[1].len(), 0);
+        assert_eq!(ab.iter().map(Vec::len).sum::<usize>(), 3);
+        assert_eq!(ba.iter().map(Vec::len).sum::<usize>(), 3);
+    }
+
+    #[test]
+    fn richer_template_keeps_instance_over_higher_scoring_sub_shape() {
+        let rich = vec![claim_item(0.0, 0.0, 150.0, 0.90)];
+        let sub = vec![claim_item(0.0, 0.0, 150.0, 1.0), claim_item(2000.0, 0.0, 150.0, 1.0)];
+        for rich_first in [true, false] {
+            let (complexities, sets, rich_i, sub_i) = if rich_first {
+                ([4usize, 2usize], [rich.as_slice(), sub.as_slice()], 0usize, 1usize)
+            } else {
+                ([2usize, 4usize], [sub.as_slice(), rich.as_slice()], 1usize, 0usize)
+            };
+            let out = resolve_cross_template_claims(&complexities, &sets);
+            assert_eq!(out[rich_i].len(), 1);
+            assert_eq!(out[sub_i].len(), 1, "sub-shape keeps only its unshared hit");
+            assert_eq!(out[sub_i][0].center, [2000.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn resolved_claims_keep_each_template_match_order() {
+        let ms = vec![
+            claim_item(0.0, 0.0, 100.0, 0.80),
+            claim_item(1000.0, 0.0, 100.0, 0.99),
+            claim_item(2000.0, 0.0, 100.0, 0.90),
+        ];
+        let out = resolve_cross_template_claims(&[3], &[ms.as_slice()]);
+        let xs: Vec<f64> = out[0].iter().map(|m| m.center[0]).collect();
+        assert_eq!(xs, vec![0.0, 1000.0, 2000.0]);
     }
 
     #[test]
