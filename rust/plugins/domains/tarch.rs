@@ -2319,10 +2319,15 @@ fn enrich_annotation_label(e: &mut TarchDecodedEntity) {
     if e.label.as_deref().is_some_and(|s| !s.trim().is_empty()) {
         return;
     }
-    let cls = e.dxf_class.to_ascii_uppercase();
-    if !matches!(e.kind, TarchEntityKind::Symbol | TarchEntityKind::Dimension)
-        && !cls.starts_with("TCH_")
-    {
+    // Only annotation families carry display text in `text_items`. Walls, openings,
+    // columns and MEP objects (`TCH_PIPE`, valves, equipment) store internal catalog/style
+    // IDs there (e.g. `TWTSYS(00000386)`); synthesizing a label from them would paint the
+    // IDs via `push_label_texts` and feed them to room-text binding. Their labels, if any,
+    // come only from the upstream decoder.
+    if !matches!(
+        e.kind,
+        TarchEntityKind::Symbol | TarchEntityKind::Dimension | TarchEntityKind::Text
+    ) {
         return;
     }
     let items: Vec<String> = e
@@ -2379,10 +2384,11 @@ fn push_label_texts(
     let Some(label) = e.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
-    if matches!(cls, "TCH_SHEET" | "TCH_MTEXT" | "TCH_DRAWINGNAME")
-        && !e.extra_texts.is_empty()
-        && e.extra_texts.iter().any(|t| t.text.trim() == label)
-    {
+    // The decoder already placed this text as `extra_texts` (sheet titles, 0c13 arrow/section
+    // labels, index bubbles). `enrich_annotation_label` may synthesize the same words from
+    // `text_items` for semantics; painting them again at `center` would duplicate the text.
+    let spans: Vec<&str> = e.extra_texts.iter().map(|t| t.text.trim()).collect();
+    if !spans.is_empty() && (spans.contains(&label) || spans.join(" ") == label) {
         return;
     }
     if cls == "TCH_COORD" {
@@ -3835,6 +3841,60 @@ mod renderable_tests {
         enrich_annotation_label(&mut e);
         enrich_annotation_label(&mut e);
         assert_eq!(e.label.as_deref(), Some("1 LT-02"));
+    }
+
+    #[test]
+    fn r2_non_annotation_text_items_never_become_labels() {
+        // Walls / MEP objects keep internal catalog IDs in `text_items`; these must
+        // neither become a synthesized label nor be painted as render text.
+        for (cls, kind) in [
+            ("TCH_WALL", TarchEntityKind::Wall),
+            ("TCH_PIPE", TarchEntityKind::Pipe),
+            ("TCH_OPENING", TarchEntityKind::Opening),
+            ("TCH_COLUMN", TarchEntityKind::Column),
+        ] {
+            let mut e = sample_entity(cls, kind);
+            e.start = Some([0.0, 0.0]);
+            e.end = Some([3000.0, 0.0]);
+            e.center = Some([1500.0, 0.0]);
+            e.text_items = vec!["TWTSYS(00000386)".into(), "00000628".into()];
+            enrich_annotation_label(&mut e);
+            assert_eq!(e.label, None, "{cls} must not synthesize a label from text_items");
+            let rend = renderable(&e, 100.0, false);
+            assert!(
+                rend.texts.iter().all(|t| !t.text.contains("TWTSYS") && !t.text.contains("00000628")),
+                "{cls} painted internal catalog IDs: {:?}",
+                rend.texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+            );
+        }
+        // A decoder-placed span (0c13 arrow label) keeps its synthesized semantic label but
+        // is painted once, not again at `center`.
+        let mut arrow = sample_entity("TCH_ARROW", TarchEntityKind::Symbol);
+        arrow.start = Some([0.0, 0.0]);
+        arrow.center = Some([1000.0, 0.0]);
+        arrow.height = Some(300.0);
+        arrow.text_items = vec!["A-A".into()];
+        arrow.extra_texts = vec![CustomTextSpan {
+            text: "A-A".to_string(),
+            anchor: [500.0, 60.0],
+            height: 300.0,
+            rotation_rad: 0.0,
+            align_x: 0.5,
+            align_y: 0.0,
+            wrap_width: None,
+            box_height: None,
+            line_step: None,
+            width_factor: None,
+        }];
+        enrich_annotation_label(&mut arrow);
+        assert_eq!(arrow.label.as_deref(), Some("A-A"));
+        let rend = renderable(&arrow, 100.0, false);
+        assert_eq!(rend.texts.iter().filter(|t| t.text == "A-A").count(), 1);
+        // The annotation whitelist still synthesizes from coherent items.
+        let mut t = sample_entity("TCH_TEXT", TarchEntityKind::Text);
+        t.text_items = vec!["卫生间".into()];
+        enrich_annotation_label(&mut t);
+        assert_eq!(t.label.as_deref(), Some("卫生间"));
     }
 
     #[test]

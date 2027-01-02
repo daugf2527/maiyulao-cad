@@ -212,7 +212,9 @@ pub(crate) fn raster_quad_spec_at(
 
     let pw = w_f.round().clamp(1.0, MAX_RASTER_DIM as f64) as u32;
     let ph = h_f.round().clamp(1.0, MAX_RASTER_DIM as f64) as u32;
-    if (pw as u64).saturating_mul(ph as u64) > MAX_RASTER_PIXELS && !looks_like_jpeg_file(&resolved_path) {
+    // Only a real JPEG stream (SOI magic, as `decode_raster_image_safe` gates it) may skip the
+    // full-size pixel cap for the reduced-IDCT path; a `.jpg` extension alone does not qualify.
+    if (pw as u64).saturating_mul(ph as u64) > MAX_RASTER_PIXELS && !file_has_jpeg_soi(&resolved_path) {
         return None;
     }
 
@@ -368,19 +370,6 @@ pub(crate) fn premultiply_rgba(pixels: &mut [u8]) {
             px[2] = ((px[2] as u16 * a16 + 127) / 255) as u8;
         }
     }
-}
-
-/// True when the file is a JPEG (by extension or SOI magic), i.e. eligible for the
-/// reduced-IDCT scaled decode path instead of being rejected by the full-size pixel cap.
-fn looks_like_jpeg_file(path: &Path) -> bool {
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
-    {
-        return true;
-    }
-    file_has_jpeg_soi(path)
 }
 
 /// JPEG start-of-image marker (`FF D8`), the only format eligible for reduced-IDCT decode.
@@ -945,6 +934,21 @@ mod tests {
         assert_eq!(raster_input_cap(true), MAX_RASTER_JPEG_SCALED_INPUT_BYTES);
         assert_eq!(raster_input_cap(false), MAX_RASTER_FILE_BYTES);
         assert!(!file_has_jpeg_soi(Path::new("/nonexistent/raster.jpg")), "unreadable file is not JPEG");
+    }
+
+    #[test]
+    fn jpg_extension_alone_does_not_bypass_pixel_cap_gate() {
+        // The pixel-cap bypass keys on SOI bytes only (same as `decode_raster_image_safe`):
+        // a PNG named `.jpg` is not JPEG, a real JPEG named `.png` is.
+        let dir = std::env::temp_dir().join(format!("cadpeek_soi_gate_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake.jpg");
+        std::fs::write(&fake, b"\x89PNG\r\n\x1a\n").unwrap();
+        let real = dir.join("real.png");
+        std::fs::write(&real, sample_rgb_jpeg(8, 8)).unwrap();
+        assert!(!file_has_jpeg_soi(&fake));
+        assert!(file_has_jpeg_soi(&real));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

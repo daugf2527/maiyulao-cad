@@ -178,6 +178,29 @@ fn sheet_bounds(
     sheet
 }
 
+/// Sheet bbox of one PaperSpace layout as inspect's multi-layout summary
+/// (`paper_layouts_summary`) frames it before grid-table and title-block extraction.
+///
+/// It goes through the same [`sheet_bounds`] as `PreparedLayout` (render and `--layout X`
+/// inspect), so a layout reads the same fenced sheet whether it is inspected alone or listed
+/// in the summary: clutter far outside the viewports (a ~1e6-away XREF inflator) is dropped
+/// from the sheet there too. `ps_ents` are the layout block's own entities.
+pub(crate) fn paper_summary_sheet_bbox(
+    ps_ents: &[&EntityType],
+    boxes: &[(f64, f64, f64, f64)],
+    box_is_text: &[bool],
+) -> Option<crate::geometry_core::BBoxDict> {
+    let viewports: Vec<&acadrust::entities::Viewport> = ps_ents
+        .iter()
+        .filter_map(|e| match e {
+            EntityType::Viewport(vpe) if is_renderable_ps_viewport(vpe) => Some(vpe.as_ref()),
+            _ => None,
+        })
+        .collect();
+    sheet_bounds(boxes, box_is_text, &viewports)
+        .map(|(x0, y0, x1, y1)| crate::geometry_core::BBoxDict::from_bounds(x0, y0, x1, y1))
+}
+
 fn layout_xrefs(doc: &CadDocument, path: &Path) -> Result<Vec<ResolvedXref>, crate::CadError> {
     let key = path.to_string_lossy();
     let resolved_xrefs = if let Some(version) = crate::doc_loader::request_host_version(&key) {
@@ -8355,6 +8378,40 @@ mod tests {
         let unfenced = compute_smart_bbox_with_stats_and_kinds(&boxes[..4], Some(&text[..4])).unwrap();
         assert_eq!(res.outliers_excluded, unfenced.outliers_excluded + 1);
         assert_eq!(res.excluded_outlier_clusters, unfenced.excluded_outlier_clusters + 1);
+    }
+
+    #[test]
+    fn paper_summary_sheet_bbox_fences_like_the_layout_path() {
+        // The multi-layout summary must frame a PaperSpace layout exactly like `--layout X`
+        // (`sheet_bounds`): the 1e6-away inflator leaves the sheet, the viewport stays on it.
+        use acadrust::entities::Viewport;
+        let mut vp = Viewport::with_size(Vector3::new(210.0, 148.5, 0.0), 400.0, 277.0);
+        vp.id = 2;
+        let vp_ent = EntityType::Viewport(Box::new(vp));
+        let ents: Vec<&EntityType> = vec![&vp_ent];
+        let boxes = vec![
+            (0.0, 0.0, 420.0, 297.0),
+            (300.0, 5.0, 415.0, 40.0),
+            (430.0, 100.0, 470.0, 110.0),
+            (1.0e6, 1.0e6, 1.0e6 + 50.0, 1.0e6 + 20.0),
+        ];
+        let text = vec![false, false, true, false];
+        let viewports: Vec<&Viewport> = match &vp_ent {
+            EntityType::Viewport(v) => vec![v.as_ref()],
+            _ => unreachable!(),
+        };
+        assert!(is_renderable_ps_viewport(viewports[0]));
+        let want = sheet_bounds(&boxes, &text, &viewports).expect("layout-path sheet");
+        assert!(want.2 < 1.0e5 && want.3 < 1.0e5, "fenced sheet {want:?}");
+        let got = paper_summary_sheet_bbox(&ents, &boxes, &text).expect("summary sheet");
+        let w = crate::geometry_core::BBoxDict::from_bounds(want.0, want.1, want.2, want.3);
+        assert_eq!(format!("{got:?}"), format!("{w:?}"));
+        // No viewport in the layout: unfenced, exactly the kind-aware smart bbox.
+        let none = paper_summary_sheet_bbox(&[], &boxes, &text).expect("unfenced sheet");
+        let plain = compute_smart_bbox_unrounded_with_kinds(&boxes, Some(&text)).unwrap();
+        let p = crate::geometry_core::BBoxDict::from_bounds(plain.0, plain.1, plain.2, plain.3);
+        assert_eq!(format!("{none:?}"), format!("{p:?}"));
+        assert!(paper_summary_sheet_bbox(&[], &[], &[]).is_none());
     }
 
     #[test]
