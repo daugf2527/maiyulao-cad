@@ -1138,6 +1138,126 @@ pub(crate) fn export_labels_from_scene_opts(
 // 2. Pure-Rust Vector SVG Exporter (consumes `RichSceneIR`)
 // ---------------------------------------------------------------------------
 
+/// Resolved SVG state of one [`crate::rich_ir::ClipRegion`] together with its parent chain.
+///
+/// Mirrors the PNG backend's `CachedClipMask` (`render.rs`): `Unclipped` and `Empty` are
+/// different outcomes. An off-canvas non-inverted clip shows nothing, so it is `Empty`
+/// rather than collapsing into "no clip" and drawing everything (#1715).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SvgClip {
+    /// No clip applies (no region, or a chain of degenerate/off-canvas inverted regions).
+    Unclipped,
+    /// The `<clipPath>` id that carries this region and, through `clip-path`, its parents.
+    Path(String),
+    /// Nothing bound to this region is visible.
+    Empty,
+}
+
+/// Build the `<clipPath>` defs for every IR clip region, resolving each one the way the PNG
+/// backend's `build_clip_mask_for` / `intersect_region` do:
+/// - a region with fewer than 3 points is skipped and inherits its parent's state;
+/// - an `Empty` parent makes every child `Empty`;
+/// - a region left without area after clipping to the viewport margin, or whose clipped
+///   bounding box lies wholly outside the canvas `[0,w]×[0,h]`, is `Empty` when non-inverted,
+///   and inherits its parent's state when inverted (the hole is off screen), matching the
+///   canvas test in `render.rs` `intersect_region` and `render_vello.rs` `sync_clip`;
+/// - a region whose visible rect (its clipped bbox clamped to the canvas, or the whole canvas
+///   when inverted) does not overlap its parent's is `Empty`, like PNG's `Masked` rect
+///   intersection, so disjoint nested clips write no `<clipPath>`;
+/// - otherwise it becomes a `<clipPath>` that references its parent's `<clipPath>`.
+///
+/// Parents are resolved before children; a forward or missing parent link counts as none,
+/// like [`crate::rich_ir::clip_chain`].
+fn resolve_svg_clips(clips: &[crate::rich_ir::ClipRegion], vp: &SvgViewport) -> (String, Vec<SvgClip>) {
+    let mut defs_buf = String::new();
+    // Each region's state and, for a `Path`, its visible canvas rect (PNG `Masked`'s rect).
+    let mut resolved: Vec<(SvgClip, Option<CanvasRect>)> = Vec::with_capacity(clips.len());
+    let (pw, ph) = (vp.width as f32, vp.height as f32);
+    for (idx, reg) in clips.iter().enumerate() {
+        let (parent, parent_rect) = reg
+            .parent_clip
+            .and_then(|pid| resolved.get(pid as usize))
+            .cloned()
+            .unwrap_or((SvgClip::Unclipped, None));
+        if matches!(parent, SvgClip::Empty) || reg.polygon_world.len() < 3 {
+            resolved.push((parent, parent_rect));
+            continue;
+        }
+        let mut d = String::new();
+        let raw_poly: Vec<(f64, f64)> = reg
+            .polygon_world
+            .iter()
+            .map(|pt| vp.to_px_f64(pt[0], pt[1]))
+            .filter(|&(x, y)| x.is_finite() && y.is_finite())
+            .collect();
+        let clipped = crate::render::clip_polygon_f64(&raw_poly, vp.clip_rect());
+        let bbox = (clipped.len() >= 3)
+            .then(|| clipped_canvas_bbox(&clipped))
+            .filter(|&(bx0, by0, bx1, by1)| !(bx1 < 0.0 || bx0 > pw || by1 < 0.0 || by0 > ph));
+        if bbox.is_some() {
+            let _ = push_compact_svg_subpath(&mut d, &clipped, true);
+        }
+        let Some((bx0, by0, bx1, by1)) = bbox.filter(|_| !d.is_empty()) else {
+            resolved.push(if reg.inverted { (parent, parent_rect) } else { (SvgClip::Empty, None) });
+            continue;
+        };
+        let mut rect = if reg.inverted {
+            (0.0, 0.0, pw, ph)
+        } else {
+            (bx0.clamp(0.0, pw), by0.clamp(0.0, ph), bx1.clamp(0.0, pw), by1.clamp(0.0, ph))
+        };
+        if let Some(o) = parent_rect {
+            rect = (rect.0.max(o.0), rect.1.max(o.1), rect.2.min(o.2), rect.3.min(o.3));
+            if rect.2 <= rect.0 || rect.3 <= rect.1 {
+                resolved.push((SvgClip::Empty, None));
+                continue;
+            }
+        }
+        let cid = format!("ir_clip_{idx}");
+        let parent_attr = match &parent {
+            SvgClip::Path(p) => format!(" clip-path=\"url(#{p})\""),
+            _ => String::new(),
+        };
+        if reg.inverted {
+            let outer = format!(
+                "M0 0 H{} V{} H0 Z ",
+                fmt_coord(vp.width as f64),
+                fmt_coord(vp.height as f64)
+            );
+            let _ = writeln!(
+                defs_buf,
+                "  <clipPath id=\"{cid}\"{parent_attr} clip-rule=\"evenodd\"><path clip-rule=\"evenodd\" fill-rule=\"evenodd\" d=\"{outer}{d}\"/></clipPath>"
+            );
+        } else {
+            let _ = writeln!(
+                defs_buf,
+                "  <clipPath id=\"{cid}\"{parent_attr}><path d=\"{d}\"/></clipPath>"
+            );
+        }
+        resolved.push((SvgClip::Path(cid), Some(rect)));
+    }
+    (defs_buf, resolved.into_iter().map(|(clip, _)| clip).collect())
+}
+
+/// Canvas-pixel rect `(x0, y0, x1, y1)`, in `f32` like the PNG backend's clip rects.
+type CanvasRect = (f32, f32, f32, f32);
+
+/// Bounding box of a margin-clipped clip polygon (canvas pixels), computed in `f32` exactly
+/// like `render.rs` `intersect_region`, so the canvas test and edge cases (a box that only
+/// touches an edge still counts) agree with PNG/vello (#1715).
+fn clipped_canvas_bbox(clipped: &[(f64, f64)]) -> CanvasRect {
+    let (mut bx0, mut by0, mut bx1, mut by1) =
+        (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for &(x, y) in clipped {
+        let (x, y) = (x as f32, y as f32);
+        bx0 = bx0.min(x);
+        by0 = by0.min(y);
+        bx1 = bx1.max(x);
+        by1 = by1.max(y);
+    }
+    (bx0, by0, bx1, by1)
+}
+
 struct SvgEmitter<'a> {
     ir: &'a RichSceneIR,
     vp: &'a SvgViewport,
@@ -1149,7 +1269,7 @@ struct SvgEmitter<'a> {
     defs_buf: String,
     clip_seq: usize,
     grad_seq: usize,
-    clip_ids: Vec<Option<String>>,
+    clip_ids: Vec<SvgClip>,
     layers: Vec<(String, String)>,
     open_stroke: Option<(String, String)>,
     elements_written: usize,
@@ -1166,52 +1286,7 @@ impl<'a> SvgEmitter<'a> {
         subpixel_cull: bool,
         mega_guard: bool,
     ) -> Self {
-        let mut defs_buf = String::new();
-        let mut clip_ids = Vec::with_capacity(ir.clips.len());
-        for (idx, reg) in ir.clips.iter().enumerate() {
-            if reg.polygon_world.len() < 3 {
-                clip_ids.push(None);
-                continue;
-            }
-            let cid = format!("ir_clip_{idx}");
-            let parent_attr = reg
-                .parent_clip
-                .and_then(|pid| clip_ids.get(pid as usize).and_then(|o| o.as_deref()))
-                .map(|p| format!(" clip-path=\"url(#{p})\""))
-                .unwrap_or_default();
-            let mut d = String::new();
-            let raw_poly: Vec<(f64, f64)> = reg
-                .polygon_world
-                .iter()
-                .map(|pt| vp.to_px_f64(pt[0], pt[1]))
-                .filter(|&(x, y)| x.is_finite() && y.is_finite())
-                .collect();
-            let clipped = crate::render::clip_polygon_f64(&raw_poly, vp.clip_rect());
-            if clipped.len() >= 3 {
-                let _ = push_compact_svg_subpath(&mut d, &clipped, true);
-            }
-            if !d.is_empty() {
-                if reg.inverted {
-                    let outer = format!(
-                        "M0 0 H{} V{} H0 Z ",
-                        fmt_coord(vp.width as f64),
-                        fmt_coord(vp.height as f64)
-                    );
-                    let _ = writeln!(
-                        defs_buf,
-                        "  <clipPath id=\"{cid}\"{parent_attr} clip-rule=\"evenodd\"><path clip-rule=\"evenodd\" fill-rule=\"evenodd\" d=\"{outer}{d}\"/></clipPath>"
-                    );
-                } else {
-                    let _ = writeln!(
-                        defs_buf,
-                        "  <clipPath id=\"{cid}\"{parent_attr}><path d=\"{d}\"/></clipPath>"
-                    );
-                }
-                clip_ids.push(Some(cid));
-            } else {
-                clip_ids.push(None);
-            }
-        }
+        let (defs_buf, clip_ids) = resolve_svg_clips(&ir.clips, vp);
 
         Self {
             ir,
@@ -1314,10 +1389,19 @@ impl<'a> SvgEmitter<'a> {
         if let Some(cid) = override_clip {
             return format!(" clip-path=\"url(#{cid})\"");
         }
-        clip_id
-            .and_then(|id| self.clip_ids.get(id as usize).and_then(|o| o.as_deref()))
-            .map(|cid| format!(" clip-path=\"url(#{cid})\""))
-            .unwrap_or_default()
+        match clip_id.and_then(|id| self.clip_ids.get(id as usize)) {
+            Some(SvgClip::Path(cid)) => format!(" clip-path=\"url(#{cid})\""),
+            _ => String::new(),
+        }
+    }
+
+    /// Whether `clip_id` resolves to an empty visible area, so nothing bound to it may
+    /// be drawn. Writing it unclipped would fail open (#1715).
+    fn clip_is_empty(&self, clip_id: Option<u32>) -> bool {
+        matches!(
+            clip_id.and_then(|id| self.clip_ids.get(id as usize)),
+            Some(SvgClip::Empty)
+        )
     }
 
     fn emit_polyline(
@@ -1761,6 +1845,9 @@ impl<'a> SvgEmitter<'a> {
             (255, 255, 255)
         };
         for prim in &self.ir.primitives {
+            if self.clip_is_empty(prim.clip_id()) {
+                continue;
+            }
             let Some(style) = self.ir.styles.get(prim.style_id()) else {
                 continue;
             };
@@ -2495,6 +2582,79 @@ mod tests {
         for (a, b) in got.into_iter().zip([ex + 5.0, 40.0, ex + 25.0, 50.0]) {
             assert!(near(a, b), "{got:?}");
         }
+    }
+
+    /// #1715: an off-canvas non-inverted XCLIP/VPCLIP is empty rather than "no clip", an
+    /// off-canvas inverted clip and a degenerate one inherit their parent, and an empty
+    /// parent empties its children, like the PNG backend's `CachedClipMask`.
+    #[test]
+    fn off_canvas_clips_resolve_to_empty_or_their_parent_instead_of_failing_open() {
+        // 100 world units over 1000 px: a clip at x 0..100 lands ~20000 px left of the
+        // canvas, beyond the 4096 px margin of `clip_rect`.
+        let vp = SvgViewport::from_rendered([2000.0, 0.0, 2100.0, 100.0], 1000, 1000, 0.0);
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| -> Vec<[f64; 2]> {
+            vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+        };
+        let region = |polygon_world: Vec<[f64; 2]>, inverted: bool, parent_clip: Option<u32>| {
+            crate::rich_ir::ClipRegion { polygon_world, inverted, parent_clip }
+        };
+        let regions = [
+            // 0: on-screen paper viewport.
+            region(rect(2000.0, 0.0, 2050.0, 100.0), false, None),
+            // 1: off-screen model-space XCLIP.
+            region(rect(0.0, 0.0, 100.0, 100.0), false, None),
+            // 2: off-screen XCLIP nested in the viewport.
+            region(rect(-5000.0, 10.0, -4990.0, 20.0), false, Some(0)),
+            // 3: off-screen inverted XCLIP keeps the viewport.
+            region(rect(0.0, 0.0, 100.0, 100.0), true, Some(0)),
+            // 4: degenerate XCLIP keeps the viewport.
+            region(vec![[0.0, 0.0], [1.0, 1.0]], false, Some(0)),
+            // 5: on-screen child of an empty clip stays empty.
+            region(rect(2010.0, 10.0, 2020.0, 20.0), false, Some(2)),
+            // 6: on-screen child of the viewport nests under it.
+            region(rect(2010.0, 10.0, 2020.0, 20.0), false, Some(0)),
+            // 7: off-screen inverted XCLIP with no parent clips nothing.
+            region(rect(0.0, 0.0, 100.0, 100.0), true, None),
+            // 8: off canvas (x -1000..-500 px) but inside the 4096 px margin: empty, like
+            //    PNG/vello's canvas bbox test, so no `<clipPath>` is written for it.
+            region(rect(1900.0, 0.0, 1950.0, 100.0), false, Some(0)),
+            // 9: the same region inverted keeps the viewport.
+            region(rect(1900.0, 0.0, 1950.0, 100.0), true, Some(0)),
+            // 10: on-screen child of the in-margin empty clip stays empty.
+            region(rect(2010.0, 10.0, 2020.0, 20.0), false, Some(8)),
+            // 11: on canvas (x 600..700 px) but disjoint from the viewport (x 0..500 px):
+            //     empty, like PNG's `Masked` rect intersection.
+            region(rect(2060.0, 10.0, 2070.0, 20.0), false, Some(0)),
+            // 12: only touching the viewport's edge (x 500..600 px) leaves no area: empty.
+            region(rect(2050.0, 10.0, 2060.0, 20.0), false, Some(0)),
+            // 13: an inverted child of the viewport keeps the viewport's rect and nests.
+            region(rect(2060.0, 10.0, 2070.0, 20.0), true, Some(0)),
+        ];
+        let (defs, ids) = resolve_svg_clips(&regions, &vp);
+        let path = |s: &str| SvgClip::Path(s.to_owned());
+        assert_eq!(
+            ids,
+            vec![
+                path("ir_clip_0"),
+                SvgClip::Empty,
+                SvgClip::Empty,
+                path("ir_clip_0"),
+                path("ir_clip_0"),
+                SvgClip::Empty,
+                path("ir_clip_6"),
+                SvgClip::Unclipped,
+                SvgClip::Empty,
+                path("ir_clip_0"),
+                SvgClip::Empty,
+                SvgClip::Empty,
+                SvgClip::Empty,
+                path("ir_clip_13"),
+            ]
+        );
+        assert_eq!(defs.matches("<clipPath ").count(), 3, "{defs}");
+        assert!(defs.contains("<clipPath id=\"ir_clip_0\"><path "), "{defs}");
+        assert!(defs.contains("<clipPath id=\"ir_clip_6\" clip-path=\"url(#ir_clip_0)\"><path "), "{defs}");
+        assert!(defs.contains("<clipPath id=\"ir_clip_13\" clip-path=\"url(#ir_clip_0)\" clip-rule=\"evenodd\">"), "{defs}");
     }
 
     #[test]
