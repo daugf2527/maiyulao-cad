@@ -538,14 +538,19 @@ fn same_rotation(a: f64, b: f64) -> bool {
 /// baseline and at most [`LINE_PITCH_MAX_HEIGHTS`] text heights below it.
 fn stacked_below(parent: &SceneEntity, child: &SceneEntity) -> Option<f64> {
     let h = parent.height;
-    if !(h.is_finite() && h > 0.0) || !same_rotation(parent.rotation_deg, child.rotation_deg) {
+    if !(h.is_finite() && h > 0.0)
+        || parent.text_frame_mirrored != child.text_frame_mirrored
+        || !same_rotation(parent.rotation_deg, child.rotation_deg)
+    {
         return None;
     }
     let (p, q) = (anchor_point(parent), anchor_point(child));
     let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
     let (sin, cos) = parent.rotation_deg.to_radians().sin_cos();
     let along = dx * cos + dy * sin;
-    let below = dx * sin - dy * cos;
+    // A reflection swaps the two sides of the baseline without changing the authored row order.
+    let right = dx * sin - dy * cos;
+    let below = if parent.text_frame_mirrored { -right } else { right };
     (along.abs() <= h && below > 0.0 && below <= LINE_PITCH_MAX_HEIGHTS * h).then_some(below)
 }
 
@@ -766,6 +771,9 @@ fn unit_consistency(
         message,
     })
 }
+
+#[cfg(test)]
+mod mirror_tests;
 
 #[cfg(test)]
 mod tests {

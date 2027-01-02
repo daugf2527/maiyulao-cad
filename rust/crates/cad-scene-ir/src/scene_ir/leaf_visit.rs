@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::explode::LocalGeometry;
-use cad_kernel::mat2d::effective_text_height_wcs;
+use cad_kernel::mat2d::{effective_text_height_wcs, oriented_text_height_wcs};
 
 mod underlay;
 pub(super) use underlay::{split_reasons, unknown_extents_reason};
@@ -399,7 +399,7 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
         let rot_rad = effective_text_rotation_wcs_rad(&leaf.mat, t.normal, t.rotation);
-        let h = effective_text_height_wcs(&leaf.mat, t.normal, t.rotation, t.height);
+        let signed_height = oriented_text_height_wcs(&leaf.mat, t.normal, t.rotation, t.height);
         let bbox = crate::text_visual_corners_2d_with_font(t, &self.decode_ctx, font)
             .and_then(|corners| {
                 let wpts: Vec<[f64; 2]> = corners
@@ -427,7 +427,8 @@ impl<'a> BuildCtx<'a> {
                 length: 0.0,
                 area: 0.0,
                 closed: false,
-                height: h,
+                height: signed_height.abs(),
+                text_frame_mirrored: signed_height < 0.0,
                 rotation_deg: rot_rad.to_degrees(),
                 ..Default::default()
             },
@@ -466,7 +467,7 @@ impl<'a> BuildCtx<'a> {
             acadrust::Vector3::UNIT_Z,
             crate::mtext_layout::mtext_rotation(m),
         );
-        let h = effective_text_height_wcs(
+        let signed_height = oriented_text_height_wcs(
             &leaf.mat,
             acadrust::Vector3::UNIT_Z,
             crate::mtext_layout::mtext_rotation(m),
@@ -502,7 +503,8 @@ impl<'a> BuildCtx<'a> {
                 length: 0.0,
                 area: 0.0,
                 closed: false,
-                height: h,
+                height: signed_height.abs(),
+                text_frame_mirrored: signed_height < 0.0,
                 rotation_deg: rot_rad.to_degrees(),
                 ..Default::default()
             },
@@ -530,7 +532,7 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
         let rot_rad = effective_text_rotation_wcs_rad(&leaf.mat, att.normal, att.rotation);
-        let h = effective_text_height_wcs(&leaf.mat, att.normal, att.rotation, att.height);
+        let signed_height = oriented_text_height_wcs(&leaf.mat, att.normal, att.rotation, att.height);
         let bbox = crate::attrib_visual_corners_2d_with_font(att, &self.decode_ctx, font)
             .and_then(|corners| {
                 let wpts: Vec<[f64; 2]> = corners
@@ -558,7 +560,8 @@ impl<'a> BuildCtx<'a> {
                 length: 0.0,
                 area: 0.0,
                 closed: false,
-                height: h,
+                height: signed_height.abs(),
+                text_frame_mirrored: signed_height < 0.0,
                 rotation_deg: rot_rad.to_degrees(),
                 ..Default::default()
             },
@@ -614,7 +617,7 @@ impl<'a> BuildCtx<'a> {
         });
         let attdef_rot_deg =
             effective_text_rotation_wcs_rad(&leaf.mat, attdef.normal, attdef.rotation).to_degrees();
-        let h = effective_text_height_wcs(&leaf.mat, attdef.normal, attdef.rotation, attdef.height);
+        let signed_height = oriented_text_height_wcs(&leaf.mat, attdef.normal, attdef.rotation, attdef.height);
         self.push_entity(
             SceneEntity {
                 representation: Representation::TextAnchor,
@@ -630,7 +633,8 @@ impl<'a> BuildCtx<'a> {
                 length: 0.0,
                 area: 0.0,
                 closed: false,
-                height: h,
+                height: signed_height.abs(),
+                text_frame_mirrored: signed_height < 0.0,
                 rotation_deg: attdef_rot_deg,
                 ..Default::default()
             },

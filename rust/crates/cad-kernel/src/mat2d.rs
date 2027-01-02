@@ -319,6 +319,18 @@ pub fn effective_text_height_wcs(
     local_rot: f64,
     height: f64,
 ) -> f64 {
+    oriented_text_height_wcs(mat, ent_normal, local_rot, height).abs()
+}
+
+/// Perpendicular height signed by the projected baseline/up frame. A negative sign means
+/// the next line lies to the left of the baseline instead of the right. The entity's
+/// height sign does not change the frame. Degenerate projections still return zero.
+pub fn oriented_text_height_wcs(
+    mat: &KernelMat2D,
+    ent_normal: Vector3,
+    local_rot: f64,
+    height: f64,
+) -> f64 {
     let (sin, cos) = local_rot.sin_cos();
     let (bx0, by0) = ocs_to_wcs_2d(ent_normal, cos, sin, 0.0);
     let (ux0, uy0) = ocs_to_wcs_2d(ent_normal, -sin, cos, 0.0);
@@ -328,9 +340,9 @@ pub fn effective_text_height_wcs(
     if length == 0.0 || !length.is_finite() {
         return 0.0;
     }
-    let world = height * ((bx / length) * uy - (by / length) * ux);
+    let world = height.abs() * ((bx / length) * uy - (by / length) * ux);
     if world.is_finite() {
-        world.abs()
+        world
     } else {
         0.0
     }

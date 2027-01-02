@@ -270,6 +270,9 @@ pub struct SceneEntity {
     pub closed: bool,
     pub height: f64,
     pub rotation_deg: f64,
+    /// The projected up vector of native text lies to the right of its baseline.
+    /// Internal layout information only. The reported height remains unsigned.
+    pub text_frame_mirrored: bool,
     /// True when this text row was recovered from a decoded custom/proprietary object rather
     /// than authored as a native text entity. Query type widening keys off this provenance flag
     /// instead of treating every text anchor (notably ATTDEF templates) as physical TEXT.
