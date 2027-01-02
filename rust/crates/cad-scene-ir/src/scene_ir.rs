@@ -670,8 +670,9 @@ impl<'a> BuildCtx<'a> {
         let meas = eff.measured_cad;
         let layers = Some(self.layer_states);
         let points = crate::dimension_bbox_points_2d_with_layers(self.doc, layers, dim_ent, d);
-        let raw_pts = self.require_layout(points)?;
-        let pts: Vec<[f64; 2]> = raw_pts
+        let outline = self.require_layout(points)?;
+        let pts: Vec<[f64; 2]> = outline
+            .points
             .into_iter()
             .map(|(px, py)| {
                 let (wx, wy) = mat.apply(px, py);
@@ -728,6 +729,7 @@ impl<'a> BuildCtx<'a> {
                 bbox,
                 text: if txt.is_empty() { None } else { Some(txt) },
                 points: pts,
+                dimension_piece_ends: Some(outline.ends.into_boxed_slice()),
                 dimension: Some(Box::new(dim_geom)),
                 length: if meas.is_finite() { meas } else { 0.0 },
                 area: 0.0,

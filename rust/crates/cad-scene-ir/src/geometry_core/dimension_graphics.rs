@@ -4,7 +4,7 @@
 //! [`dimension_graphics_budget`] first: both refuse the same drawings, neither truncates.
 use super::{
     attdef_corners, attribute_corners_2d, build_layer_states, doc_style_primary_font,
-    leaf_entity_bbox_mat4_scaled, mtext_visual_corners_2d_with_font, projected_line_endpoints,
+    leaf_entity_bbox_mat4_scaled, DimensionOutline, mtext_visual_corners_2d_with_font, projected_line_endpoints,
     text_visual_corners_2d_with_font, EntityType, Handle, LayerState, TextSource,
 };
 use crate::CadError;
@@ -21,21 +21,23 @@ pub const DIMENSION_EXPANSION_LIMIT: &str = "DIMENSION block expansion budget ex
 
 /// `layers` are the caller's layer states for `source.doc` when it already holds them (the
 /// effective states inside an xref); without them they are built once, and only for a block
-/// that actually has INSERTs to walk.
+/// that actually has INSERTs to walk. Each drawn leaf (direct or reached through an INSERT)
+/// and each placed ATTRIB is appended to `out` as its own piece, so a viewport can test the
+/// real strokes rather than the hull of every point (#1337).
 pub(super) fn collect(
     source: TextSource<'_>,
     layers: Option<&HashMap<String, LayerState>>,
     dim_entity: &EntityType,
     dim: &Dimension,
     children: &[Handle],
-    push: &mut dyn FnMut(f64, f64),
+    out: &mut DimensionOutline,
 ) -> Result<(), CadError> {
     let doc = source.doc;
     let placement = cad_kernel::entity_geom::dimension::dimension_block_transform(doc, dim);
     if !has_insert(doc, children) {
         let entities = children.iter().filter_map(|&h| doc.get_entity(h));
         for child in entities.filter(|e| !e.common().invisible) {
-            collect_leaf(source, child, placement, push)?;
+            collect_leaf(source, child, placement, out)?;
         }
         return Ok(());
     }
@@ -49,7 +51,7 @@ pub(super) fn collect(
     };
     let mut sink = Bounds {
         source,
-        push,
+        out,
         status: Ok(()),
     };
     let expanded = walk(doc, layers, dim_entity, dim, placement, &mut sink);
@@ -131,13 +133,13 @@ impl<'a> SceneSink<'a> for Expansion {
 
 struct Bounds<'doc, 'out> {
     source: TextSource<'doc>,
-    push: &'out mut dyn FnMut(f64, f64),
+    out: &'out mut DimensionOutline,
     status: Result<(), CadError>,
 }
 
 impl<'a> SceneSink<'a> for Bounds<'_, '_> {
     fn on_entity(&mut self, visit: &EntityVisit<'a, '_>) -> WalkControl {
-        if let Err(error) = collect_leaf(self.source, visit.entity, visit.world_mat, self.push) {
+        if let Err(error) = collect_leaf(self.source, visit.entity, visit.world_mat, self.out) {
             self.status = Err(error);
             return WalkControl::Stop;
         }
@@ -148,10 +150,8 @@ impl<'a> SceneSink<'a> for Bounds<'_, '_> {
     /// a private estimate: the walker has already applied `$ATTMODE` and layer visibility.
     fn on_insert_attrib(&mut self, visit: &AttribVisit<'a, '_>) {
         if let Some(corners) = attribute_corners_2d(visit.attrib, self.source) {
-            for (cx, cy) in corners {
-                let (x, y) = visit.world_mat.apply_xy(cx, cy);
-                (self.push)(x, y);
-            }
+            let world = visit.world_mat;
+            self.out.piece(corners.into_iter().map(|(cx, cy)| world.apply_xy(cx, cy)));
         }
     }
 }
@@ -160,7 +160,7 @@ fn collect_leaf(
     source: TextSource<'_>,
     be: &EntityType,
     placement: Mat4,
-    push_valid: &mut dyn FnMut(f64, f64),
+    out: &mut DimensionOutline,
 ) -> Result<(), CadError> {
     let doc = source.doc;
     let corners = match be {
@@ -176,10 +176,7 @@ fn collect_leaf(
         // semantics: only a visible constant default is drawn, never the tag.
         EntityType::AttributeDefinition(def) => attdef_corners(def, source, true),
         EntityType::Line(line) => {
-            if let Some([(x0, y0), (x1, y1)]) = projected_line_endpoints(line, &placement) {
-                push_valid(x0, y0);
-                push_valid(x1, y1);
-            }
+            out.piece(projected_line_endpoints(line, &placement).into_iter().flatten());
             return Ok(());
         }
         // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools).
@@ -193,19 +190,11 @@ fn collect_leaf(
                 doc.header.dim_scale,
             )? {
                 // When only a box is available, keep all four corners for rotation.
-                push_valid(x0, y1);
-                push_valid(x1, y0);
-                push_valid(x0, y0);
-                push_valid(x1, y1);
+                out.piece([(x0, y1), (x1, y0), (x0, y0), (x1, y1)]);
             }
             return Ok(());
         }
     };
-    if let Some(corners) = corners {
-        for (cx, cy) in corners {
-            let (x, y) = placement.apply_xy(cx, cy);
-            push_valid(x, y);
-        }
-    }
+    out.piece(corners.into_iter().flatten().map(|(cx, cy)| placement.apply_xy(cx, cy)));
     Ok(())
 }

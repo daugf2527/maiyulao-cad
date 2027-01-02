@@ -109,6 +109,7 @@ pub(super) fn append_viewport_fragments(
     fragments: impl Iterator<Item = (Vec<[f64; 2]>, f64, f64)>,
 ) {
     entity.points = Vec::new();
+    entity.dimension_piece_ends = None;
     entity.hatch_paths = None;
     entity.spline_map = None;
     entity.seg_curvatures = Vec::new();

@@ -2640,12 +2640,18 @@ pub(super) fn finalize_viewport_suffix(
                 && p[1] <= vp_box[3]
                 && vp_clip.as_ref().is_none_or(|clip| clip.passes(p[0], p[1]))
         };
-        if ent.representation == Representation::TextAnchor {
-            let any_ok = ent.points.iter().copied().any(pt_in_vp);
-            if any_ok {
+        let whole_row = match ent.representation {
+            Representation::TextAnchor => Some(ent.points.iter().copied().any(pt_in_vp)),
+            // One measurement, never a stroke to cut into rows priced by a chained length
+            // (#1337): kept whole with its measurement when one of its strokes is visible.
+            Representation::Dimension => Some(dimension_meets_masks(ent, &masks)),
+            _ => None,
+        };
+        if let Some(shown) = whole_row {
+            if shown {
                 rescale_vp_entity(ent);
             }
-            return any_ok;
+            return shown;
         }
         if ent.points.len() == 1 {
             let pt_ok = pt_in_vp(ent.points[0]);
@@ -2691,6 +2697,47 @@ pub(super) fn finalize_viewport_suffix(
             scale: spec.vp_scale,
         });
     }
+}
+
+/// A DIMENSION is shown when one piece it draws meets a visible mask: the text middle or a
+/// definition point inside it, a LINE of its graphics crossing it, or a box (a text frame,
+/// an arrowhead, the extent of an arc) overlapping it. A box is tested through the hull of
+/// its corners, which do not come in ring order. Testing the hull of all the points instead
+/// keeps every dimension wrapped around the viewport, such as an overall dimension around a
+/// detail view, though none of its strokes is drawn there (#1337). Pieces are read from
+/// `dimension_piece_ends`; without consistent ends the points are one piece, whose hull
+/// still never drops a dimension drawn in the viewport. A piece whose hull collapses to a
+/// segment or a point meets a mask through its boundary.
+fn dimension_meets_masks(ent: &SceneEntity, masks: &[&[[f64; 2]]]) -> bool {
+    use geo::{ConvexHull, Intersects, Line, LineString, MultiPoint, Point, Polygon};
+    let masks: Vec<Polygon> = masks
+        .iter()
+        .filter(|mask| mask.len() >= 3)
+        .map(|mask| Polygon::new(LineString::from(mask.to_vec()), Vec::new()))
+        .collect();
+    let meets = |piece: &[[f64; 2]]| match piece {
+        [] => false,
+        [p] => masks.iter().any(|mask| mask.intersects(&Point::from(*p))),
+        [a, b] => masks.iter().any(|mask| mask.intersects(&Line::new(*a, *b))),
+        _ => {
+            let hull = MultiPoint::from(piece.to_vec()).convex_hull();
+            masks.iter().any(|mask| mask.intersects(&hull))
+        }
+    };
+    let points = ent.points.as_slice();
+    let ends = ent.dimension_piece_ends.as_deref().unwrap_or_default();
+    let consistent = ends.last() == Some(&points.len())
+        && ends.first().is_some_and(|&end| end > 0)
+        && ends.windows(2).all(|pair| pair[0] < pair[1]);
+    if !consistent {
+        return meets(points);
+    }
+    let mut start = 0;
+    ends.iter().any(|&end| {
+        let piece = &points[start..end];
+        start = end;
+        meets(piece)
+    })
 }
 
 /// Cut a filled row (a HATCH or a REGION face) to the visible part of a viewport. Every
@@ -3105,6 +3152,122 @@ mod bounds_3d_tests {
                 subpixel: None,
             },
         ));
+    }
+}
+
+#[cfg(test)]
+mod dimension_viewport_tests {
+    use super::{dimension_meets_masks, SceneEntity};
+
+    type Pt = [f64; 2];
+
+    const VP: [Pt; 4] = [[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+
+    /// A DIMENSION row drawn as `pieces`, laid out as `dimension_bbox_points_2d` lays them.
+    fn dim(pieces: &[&[Pt]]) -> SceneEntity {
+        let mut points = Vec::new();
+        let mut ends = Vec::new();
+        for piece in pieces {
+            points.extend_from_slice(piece);
+            ends.push(points.len());
+        }
+        SceneEntity { points, dimension_piece_ends: Some(ends.into()), ..Default::default() }
+    }
+
+    fn meets_in(pieces: &[&[Pt]], masks: &[&[Pt]]) -> bool {
+        dimension_meets_masks(&dim(pieces), masks)
+    }
+
+    fn meets(pieces: &[&[Pt]]) -> bool {
+        meets_in(pieces, &[&VP[..]])
+    }
+
+    /// A linear dimension from (-100, -20) to (110, -20) with its dimension line at y = 60,
+    /// drawn as a U around the viewport: text middle, definition points, both extension
+    /// lines, the dimension line, two arrowhead boxes and the text frame.
+    fn u_around_the_viewport() -> Vec<Vec<Pt>> {
+        vec![
+            vec![[5., 63.]],
+            vec![[-100., -20.]],
+            vec![[110., -20.]],
+            vec![[110., 60.]],
+            vec![[-100., -18.], [-100., 62.]],
+            vec![[110., -18.], [110., 62.]],
+            vec![[-100., 60.], [110., 60.]],
+            vec![[-100., 59.], [-96., 61.], [-100., 61.], [-96., 59.]],
+            vec![[106., 59.], [110., 61.], [106., 61.], [110., 59.]],
+            vec![[0., 61.], [10., 61.], [10., 65.], [0., 65.]],
+        ]
+    }
+
+    #[test]
+    fn a_dimension_cut_by_the_viewport_edge_is_shown() {
+        // The text middle is inside, the rest is outside.
+        assert!(meets(&[&[[5., 5.]], &[[15., 5.]], &[[20., 8.]]]));
+        // Touching the frame counts, as it does for a text anchor.
+        assert!(meets(&[&[[10., 5.]], &[[20., 5.]]]));
+        // A dimension line entering the viewport from outside.
+        assert!(meets(&[&[[20., 9.]], &[[5., 5.], [20., 5.]]]));
+    }
+
+    #[test]
+    fn a_stroke_crossing_the_viewport_without_a_point_inside_is_shown() {
+        // The extension lines and the text are outside, the dimension line crosses.
+        assert!(meets(&[&[[-20., 4.], [-20., 6.]], &[[30., 4.], [30., 6.]], &[[-20., 5.], [30., 5.]]]));
+        // A box (arrowhead, text frame) overlapping the viewport, corners out of ring order.
+        assert!(meets(&[&[[8., 12.], [12., 8.], [8., 8.], [12., 12.]]]));
+        // A box holding the whole viewport is drawn over it.
+        assert!(meets(&[&[[-5., -5.], [15., -5.], [15., 15.], [-5., 15.]]]));
+    }
+
+    #[test]
+    fn a_viewport_inside_the_u_of_a_dimension_touching_no_stroke_drops_it() {
+        let pieces = u_around_the_viewport();
+        let pieces: Vec<&[Pt]> = pieces.iter().map(Vec::as_slice).collect();
+        assert!(!meets(&pieces));
+        // The hull of all the points holds the viewport: the rule this replaces kept it.
+        let flat = SceneEntity { points: pieces.concat(), ..Default::default() };
+        assert!(dimension_meets_masks(&flat, &[&VP[..]]));
+        // Moving the viewport onto the dimension line shows it again.
+        let on_line: [Pt; 4] = [[0., 55.], [10., 55.], [10., 65.], [0., 65.]];
+        assert!(meets_in(&pieces, &[&on_line[..]]));
+        // Onto one extension line only.
+        let on_ext: [Pt; 4] = [[-105., 10.], [-95., 10.], [-95., 20.], [-105., 20.]];
+        assert!(meets_in(&pieces, &[&on_ext[..]]));
+    }
+
+    #[test]
+    fn a_stroke_in_the_notch_of_a_clip_polygon_is_dropped() {
+        let l_shape: [Pt; 6] = [[0., 0.], [10., 0.], [10., 4.], [4., 4.], [4., 10.], [0., 10.]];
+        assert!(!meets_in(&[&[[6., 6.], [9., 9.]], &[[7., 7.]]], &[&l_shape[..]]));
+        assert!(meets_in(&[&[[2., 6.], [9., 6.]]], &[&l_shape[..]]));
+    }
+
+    #[test]
+    fn a_dimension_drawn_nowhere_in_the_viewport_is_dropped() {
+        assert!(!meets(&[&[[11., 0.], [20., 0.], [20., 10.], [11., 10.]]]));
+        // The bounding box of the segment overlaps the frame, the segment passes the corner.
+        assert!(!meets(&[&[[-5., 3.], [3., -5.]]]));
+        assert!(!meets(&[&[[-5., 3.], [3., -5.], [-4., -4.]]]));
+        assert!(!meets(&[&[[-1., 5.]], &[[-1e-9, 10.]]]));
+        assert!(!meets(&[]));
+        assert!(!meets_in(&[&[[5., 5.]]], &[]));
+        // A degenerate mask is not a visible region.
+        assert!(!meets_in(&[&[[5., 5.]]], &[&VP[..2]]));
+    }
+
+    #[test]
+    fn ends_that_do_not_cover_the_points_fall_back_to_the_hull() {
+        let pieces = u_around_the_viewport();
+        let points = pieces.concat();
+        for ends in [vec![2], vec![0, points.len()], vec![5, 5, points.len()], vec![points.len() + 1]] {
+            let ent = SceneEntity {
+                points: points.clone(),
+                dimension_piece_ends: Some(ends.clone().into()),
+                ..Default::default()
+            };
+            assert!(dimension_meets_masks(&ent, &[&VP[..]]), "{ends:?}");
+        }
     }
 }
 
