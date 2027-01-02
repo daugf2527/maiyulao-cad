@@ -486,6 +486,15 @@ fn test_cross_pipeline_paperspace_wipeout_over_viewport_isolation() {
         vp.view_height = 100.0;
         doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
             .unwrap();
+        if vp_id == 2 {
+            // Draw a paper mask between the two projections, under the second one.
+            let middle: Vec<_> = low_ring.iter().map(|p| Vector2::new(p.x + 200.0, p.y)).collect();
+            doc.add_entity_to_layout(
+                EntityType::Wipeout(Box::new(Wipeout::polygonal(&middle, 0.0))),
+                "Layout1",
+            )
+            .unwrap();
+        }
     }
     // Higher-rank PaperSpace WIPEOUT placed strictly over VP1's COVERED_IN_VP1 row.
     let hi_ring = vec![
@@ -514,6 +523,21 @@ fn test_cross_pipeline_paperspace_wipeout_over_viewport_isolation() {
     let mut vp3 = visible_in_space("Layout1:VP3");
     vp3.sort();
     assert_eq!(vp3, vec!["COVERED_IN_VP1", "VISIBLE_BELOW_WO"]);
+
+    // Labels and raster output must consume the same interleaved paint order.
+    use crate::rich_ir::RichPrimitive;
+    let rich = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Layout1", false, None)
+        .expect("paper-space rich scene");
+    let order: Vec<_> = rich
+        .primitives
+        .iter()
+        .filter_map(|p| match p {
+            RichPrimitive::WipeoutMask { .. } => Some("mask"),
+            RichPrimitive::PositionedText(t) if t.text == "VISIBLE_BELOW_WO" => Some("text"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["mask", "text", "mask", "text", "mask"]);
 }
 
 #[test]
