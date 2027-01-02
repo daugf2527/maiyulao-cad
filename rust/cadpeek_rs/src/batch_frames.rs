@@ -194,7 +194,7 @@ pub struct SplitFrameExportItem {
 /// Files a previous split-frame export left in this directory that this manifest does not list
 /// (#1447). They stay in place while the export that would supersede them failed, or could not
 /// be removed; the next successful export into the directory retires `retained`.
-#[derive(Serialize, Clone, Debug, Default)]
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreviousOutputs {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retained: Vec<String>,

@@ -23,7 +23,7 @@ const OUTPUT_EXTS: [&str; 3] = ["jpg", "png", "pdf"];
 /// Every name one export can own: one file per format for each kept frame, plus the combined PDF.
 const MAX_RETAINED: usize = MAX_KEPT_FRAMES * OUTPUT_EXTS.len() + 1;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Previous {
     out_dir: PathBuf,
     frames_json_path: PathBuf,
@@ -33,7 +33,7 @@ struct Previous {
     previous_outputs: Option<Carried>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Sheet {
     index: usize,
     drawing_no: Option<String>,
@@ -43,7 +43,7 @@ struct Sheet {
     pdf_path: Option<PathBuf>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Carried {
     #[serde(default)]
     retained: Vec<PathBuf>,
@@ -139,11 +139,11 @@ fn still_stale(path: &Path, current: &HashSet<&Path>, retire: bool) -> io::Resul
     Ok(!retire)
 }
 
-fn reconcile(
+fn reconcile_entries(
     root: &Path,
-    old: Previous,
+    old: &Previous,
     new: &SplitFramesOutcome,
-    combined_failed: bool,
+    retire_policy: Option<bool>,
 ) -> PreviousOutputs {
     let current: HashSet<_> = new
         .items
@@ -161,25 +161,25 @@ fn reconcile(
         .collect();
     let mut report = PreviousOutputs::default();
     let mut owned: Vec<(PathBuf, String, Option<usize>)> = Vec::new();
-    for item in old.items {
+    for item in &old.items {
         let stem = frame_stem(
             item.index,
             item.drawing_no.as_deref(),
             item.drawing_title.as_deref(),
         );
-        let listed = [item.jpg_path, item.png_path, item.pdf_path];
+        let listed = [&item.jpg_path, &item.png_path, &item.pdf_path];
         for (ext, listed) in OUTPUT_EXTS.into_iter().zip(listed) {
             if let Some(listed) = listed {
-                owned.push((listed, format!("{stem}.{ext}"), Some(item.index)));
+                owned.push((listed.clone(), format!("{stem}.{ext}"), Some(item.index)));
             }
         }
     }
-    if let Some(listed) = old.combined_pdf_path {
-        owned.push((listed, COMBINED_PDF.to_owned(), None));
+    if let Some(listed) = &old.combined_pdf_path {
+        owned.push((listed.clone(), COMBINED_PDF.to_owned(), None));
     }
-    for listed in old.previous_outputs.map(|c| c.retained).unwrap_or_default() {
-        match carried_name(&listed) {
-            Some((name, frame)) => owned.push((listed, name, frame)),
+    for listed in old.previous_outputs.as_ref().map(|c| c.retained.as_slice()).unwrap_or(&[]) {
+        match carried_name(listed) {
+            Some((name, frame)) => owned.push((listed.clone(), name, frame)),
             None => report.unverified = true,
         }
     }
@@ -193,45 +193,216 @@ fn reconcile(
         if !seen.insert(name.clone()) {
             continue;
         }
-        let replaced = match frame {
-            Some(index) => !failed.contains(&index),
-            None => !combined_failed,
+        let retire = match retire_policy {
+            Some(combined_failed) => {
+                let replaced = match frame {
+                    Some(index) => !failed.contains(&index),
+                    None => !combined_failed,
+                };
+                new.ok && replaced
+            }
+            None => false,
         };
         let path = root.join(&name);
-        if still_stale(&path, &current, new.ok && replaced).unwrap_or(true) {
+        if still_stale(&path, &current, retire).unwrap_or(true) {
             report.retained.push(path.to_string_lossy().into_owned());
         }
     }
     report
 }
 
-/// Publish the replacement manifest before touching anything. A failed write leaves old files
-/// alone. Whatever stays behind is then recorded in the same manifest that callers receive.
+/// Atomically persist the replacement manifest with every still-owned stale file *before*
+/// deleting anything. A crash or failed second write keeps full ownership records on disk;
+/// the next export safely skips already-deleted entries (`NotFound`).
 pub(super) fn publish(
     root: &Path,
     outcome: &mut SplitFramesOutcome,
     combined_failed: bool,
 ) -> Result<(), crate::CadError> {
     let prior = previous(root);
-    write_manifest(outcome)?;
-    let report = match prior {
-        Ok(Some(old)) => reconcile(root, old, outcome, combined_failed),
+    let recorded = match &prior {
+        Ok(Some(old)) => reconcile_entries(root, old, outcome, None),
         Ok(None) => PreviousOutputs::default(),
         Err(_) => PreviousOutputs {
             retained: Vec::new(),
             unverified: true,
         },
     };
-    if report.unverified || !report.retained.is_empty() {
-        outcome.previous_outputs = Some(report);
-        write_manifest(outcome)?;
+    if recorded.unverified || !recorded.retained.is_empty() {
+        outcome.previous_outputs = Some(recorded.clone());
+    }
+    write_manifest(outcome)?;
+    if let Ok(Some(old)) = prior {
+        let after = reconcile_entries(root, &old, outcome, Some(combined_failed));
+        if after != recorded {
+            outcome.previous_outputs = if after.unverified || !after.retained.is_empty() {
+                Some(after)
+            } else {
+                None
+            };
+            write_manifest(outcome)?;
+        }
     }
     Ok(())
 }
 
 fn write_manifest(outcome: &SplitFramesOutcome) -> Result<(), crate::CadError> {
+    use std::io::Write;
     let json_text = serde_json::to_string_pretty(outcome)
         .map_err(|e| crate::CadError::from(format!("Failed serializing frames.json: {e}")))?;
-    fs::write(&outcome.frames_json_path, json_text)
-        .map_err(|e| crate::CadError::from(format!("Failed writing frames.json: {e}")))
+    let target = Path::new(&outcome.frames_json_path);
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| crate::CadError::from(format!("Failed staging frames.json: {e}")))?;
+    tmp.write_all(json_text.as_bytes())
+        .and_then(|()| tmp.flush())
+        .and_then(|()| tmp.as_file().sync_all())
+        .map_err(|e| crate::CadError::from(format!("Failed writing frames.json: {e}")))?;
+    tmp.persist(target)
+        .map_err(|e| crate::CadError::from(format!("Failed persisting frames.json: {}", e.error)))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::batch_frames::{DesignNoteCounts, FrameInfo, SplitFrameExportItem};
+
+    fn sample_outcome(root: &Path, ok: bool, error: Option<&str>, drawing_no: &str) -> SplitFramesOutcome {
+        let stem = frame_stem(1, Some(drawing_no), None);
+        let pdf = root.join(format!("{stem}.pdf"));
+        let bbox = [0.0, 0.0, 100.0, 100.0];
+        let frame = FrameInfo {
+            index: 1,
+            bbox,
+            width: 100.0,
+            height: 100.0,
+            aspect_ratio: 1.0,
+            source: "rect".to_owned(),
+            layer: "0".to_owned(),
+            drawing_no: Some(drawing_no.to_owned()),
+            drawing_no_source: None,
+            drawing_no_confidence: None,
+            drawing_title: None,
+            text_count: 0,
+            table_count: 0,
+            dims_count: 0,
+            table_titles: Vec::new(),
+            table_indices: Vec::new(),
+            design_notes: Vec::new(),
+            design_note_indices: Vec::new(),
+            design_note_counts: DesignNoteCounts::default(),
+            inferred_scale: None,
+            sub_views: Vec::new(),
+            sub_views_truncated: false,
+            total_sub_views_detected: 0,
+            title_block: None,
+        };
+        SplitFramesOutcome {
+            ok,
+            file: "sample.dxf".to_owned(),
+            out_dir: root.to_string_lossy().into_owned(),
+            active_layout: "Model".to_owned(),
+            ucs_deg: 0.0,
+            frame_count: 1,
+            total_frames_detected: 1,
+            frames_truncated: false,
+            frame_review_candidates: Vec::new(),
+            frames_json_path: root.join("frames.json").to_string_lossy().into_owned(),
+            combined_pdf_path: Some(root.join(COMBINED_PDF).to_string_lossy().into_owned()),
+            pdf_missing_glyphs: None,
+            pdf_degraded_reasons: Vec::new(),
+            previous_outputs: None,
+            items: vec![SplitFrameExportItem {
+                index: 1,
+                bbox,
+                padded_bbox: bbox,
+                drawing_no: Some(drawing_no.to_owned()),
+                drawing_title: None,
+                text_count: 0,
+                table_count: 0,
+                jpg_path: None,
+                png_path: None,
+                pdf_path: error.is_none().then(|| pdf.to_string_lossy().into_owned()),
+                cad_path: None,
+                error: error.map(str::to_owned),
+                raster_degraded_reasons: Vec::new(),
+                frame,
+            }],
+        }
+    }
+
+    #[test]
+    fn publish_records_retained_ownership_before_deletion_and_persists_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old_pdf = root.join(format!("{}.pdf", frame_stem(1, Some("A1"), None)));
+        let combined = root.join(COMBINED_PDF);
+        fs::write(&old_pdf, b"old").unwrap();
+        fs::write(&combined, b"combo").unwrap();
+
+        let mut first = sample_outcome(root, true, None, "A1");
+        publish(root, &mut first, false).unwrap();
+
+        // Pre-delete pass (`retire_policy = None`) must record every still-owned stale file
+        // while leaving it untouched on disk so a crash before/during the second write loses none.
+        let prior = previous(root).unwrap().unwrap();
+        let mut next = sample_outcome(root, true, None, "A2");
+        let pre = reconcile_entries(root, &prior, &next, None);
+        assert!(pre.retained.contains(&old_pdf.to_string_lossy().into_owned()));
+        assert!(old_pdf.is_file(), "retire_policy=None must not delete old output");
+
+        // Replace `old_pdf` is kept when the re-export fails; manifest is written atomically.
+        let mut failed = sample_outcome(root, false, Some("boom"), "A2");
+        publish(root, &mut failed, true).unwrap();
+        assert!(old_pdf.is_file());
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("frames.json")).unwrap()).unwrap();
+        assert!(saved["previous_outputs"]["retained"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(old_pdf.to_string_lossy().as_ref())));
+        let leftovers: Vec<_> = fs::read_dir(root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp staging files leaked: {leftovers:?}");
+
+        // A later successful export retires the old file and clears `previous_outputs`.
+        let new_pdf = root.join(format!("{}.pdf", frame_stem(1, Some("A2"), None)));
+        fs::write(&new_pdf, b"new").unwrap();
+        publish(root, &mut next, false).unwrap();
+        assert!(!old_pdf.exists(), "stale file should be retired after replacement");
+        assert!(new_pdf.is_file());
+        let saved_after: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("frames.json")).unwrap()).unwrap();
+        assert!(saved_after.get("previous_outputs").is_none());
+    }
+
+    #[test]
+    fn unremovable_stale_entry_stays_retained_in_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old_pdf = root.join(format!("{}.pdf", frame_stem(1, Some("B1"), None)));
+        fs::write(&old_pdf, b"old").unwrap();
+        let mut first = sample_outcome(root, true, None, "B1");
+        publish(root, &mut first, false).unwrap();
+
+        // Replace the previous file with a directory so `still_stale` cannot prove removal safe.
+        fs::remove_file(&old_pdf).unwrap();
+        fs::create_dir(&old_pdf).unwrap();
+
+        let new_pdf = root.join(format!("{}.pdf", frame_stem(1, Some("B2"), None)));
+        fs::write(&new_pdf, b"new").unwrap();
+        let mut next = sample_outcome(root, true, None, "B2");
+        publish(root, &mut next, false).unwrap();
+        assert!(old_pdf.is_dir());
+        let retained = next.previous_outputs.as_ref().unwrap().retained.clone();
+        assert!(retained.contains(&old_pdf.to_string_lossy().into_owned()));
+    }
 }
