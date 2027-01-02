@@ -1887,9 +1887,14 @@ struct RichBuildCtx<'a> {
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
     global_lt_scale: f64,
     /// Extra linetype scale multiplier for PaperSpace viewports when `PSLTSCALE == 0`
-    /// (`1.0` in ModelSpace and when `PSLTSCALE == 1`). Block `INSERT` scaling never
-    /// scales linetype dash lengths in AutoCAD.
+    /// (`1.0` in ModelSpace and when `PSLTSCALE == 1`).
     vp_lt_scale: f64,
+    /// `scale_est` of the matrix the current walk starts from (`1.0` at the top level, the
+    /// viewport matrix inside a PaperSpace viewport, the page matrix inside an underlay).
+    /// An entity's placement scale divided by it is the accumulated block `INSERT` scale,
+    /// which scales linetype dashes like the geometry: AutoCAD generates dashes in block
+    /// coordinates and transforms the block as a whole (#1815).
+    lt_frame_scale: f64,
     vp_frozen_layers: HashSet<String>,
     /// Per-viewport layer property overrides (`ADSK_XREC_LAYER_{COLOR,ALPHA,LINEWT,LINETYPE}_OVR`),
     /// populated while traversing a PaperSpace viewport and cleared afterward.
@@ -2334,7 +2339,16 @@ impl<'a> RichBuildCtx<'a> {
             let key = lt_name.to_ascii_lowercase();
             if let Some(&lt) = self.complex_linetypes.get(&key) {
                 if linetype::is_complex_linetype(lt) {
-                    let eff_scale = (ent_ltscale.abs().max(1e-6) * self.global_lt_scale * self.vp_lt_scale).clamp(1e-4, 1e6);
+                    // The style carries the entity's world linetype scale, block `INSERT`
+                    // scale included (#1815).
+                    let eff_scale = self
+                        .styles
+                        .get(style_id)
+                        .map_or_else(
+                            || ent_ltscale.abs().max(1e-6) * self.global_lt_scale * self.vp_lt_scale,
+                            StyleEntry::world_lt_scale,
+                        )
+                        .clamp(1e-4, 1e6);
                     let expanded = linetype::expand_complex_linetype(
                         &pts,
                         closed,
@@ -3787,6 +3801,14 @@ impl<'a> RichBuildCtx<'a> {
         }, stack);
     }
 
+    /// Accumulated block `INSERT` scale of an entity placed by a matrix of `placement_scale`
+    /// (`scale_est`, so a non-uniform scale contributes its mean), relative to the frame the
+    /// current walk starts from. `1.0` for top-level entities and for degenerate matrices.
+    fn insert_lt_scale(&self, placement_scale: f64) -> f64 {
+        let s = placement_scale / self.lt_frame_scale;
+        if s.is_finite() && s > 0.0 { s } else { 1.0 }
+    }
+
     fn emit_placed_entity(
         &mut self,
         e: &EntityType,
@@ -3817,12 +3839,17 @@ impl<'a> RichBuildCtx<'a> {
             self.parent_alpha,
         );
         // AutoCAD spec: entity linetype scale multiplies `$LTSCALE` (and PaperSpace viewport
-        // scale only when `$PSLTSCALE == 0`); block `INSERT` matrix scale does NOT scale dashes.
-        let world_lt_scale = if c.linetype_scale.is_finite() && c.linetype_scale.abs() > 0.0 {
-            c.linetype_scale.abs() * self.global_lt_scale * self.vp_lt_scale
+        // scale only when `$PSLTSCALE == 0`); the accumulated block `INSERT` scale scales dashes
+        // like the geometry (#1815).
+        let ent_lt_scale = if c.linetype_scale.is_finite() && c.linetype_scale.abs() > 0.0 {
+            c.linetype_scale.abs()
         } else {
-            self.global_lt_scale * self.vp_lt_scale
+            1.0
         };
+        let world_lt_scale = ent_lt_scale
+            * self.global_lt_scale
+            * self.vp_lt_scale
+            * self.insert_lt_scale(mat.scale_est());
         let style_id = self.styles.intern_ref(
             eff_layer,
             eff_color,
@@ -6144,6 +6171,7 @@ fn table_blk_stale_for_live_field(
         // Dashes are part of the page. No viewport adjusts them.
         let dash_scale = SceneMat2D::projected(mat).scale_est();
         let lt_scale = std::mem::replace(&mut self.vp_lt_scale, dash_scale);
+        let lt_frame = std::mem::replace(&mut self.lt_frame_scale, dash_scale);
         let in_underlay = std::mem::replace(&mut self.in_underlay_page, true);
         self.visit_attached_model_space(prep, WalkCtx {
             mat: &mat,
@@ -6155,6 +6183,7 @@ fn table_blk_stale_for_live_field(
         });
         self.in_underlay_page = in_underlay;
         self.vp_lt_scale = lt_scale;
+        self.lt_frame_scale = lt_frame;
         self.parent_alpha = alpha;
         self.origin_path = origin;
     }
@@ -6682,6 +6711,7 @@ fn normalize_layout<'a>(
         layout_font,
         global_lt_scale,
         vp_lt_scale: 1.0,
+        lt_frame_scale: 1.0,
         vp_frozen_layers: HashSet::new(),
         vp_layer_overrides: HashMap::new(),
         parent_alpha: 255,
@@ -7204,6 +7234,8 @@ fn walk_single_paperspace_viewport<'a>(
     } else {
         vp_mat.linear_scale_est().max(1e-4)
     };
+    let old_lt_frame_scale =
+        std::mem::replace(&mut ctx.lt_frame_scale, SceneMat2D::projected(vp_mat).scale_est());
     ctx.subpixel_cull = env.opts.allow_subpixel_cull && vp_ctx.msp_ent_count > 60_000;
     ctx.mega_guard = env.opts.allow_mega_guard && vp_ctx.msp_ent_count > 250_000;
     let before = ctx.primitives.len();
@@ -7291,6 +7323,7 @@ fn walk_single_paperspace_viewport<'a>(
     ctx.subpixel_cull = old_subpixel;
     ctx.mega_guard = old_mega;
     ctx.vp_lt_scale = old_vp_lt_scale;
+    ctx.lt_frame_scale = old_lt_frame_scale;
     ctx.anno_active_scale_name = old_anno_scale;
     ctx.vp_layer_overrides.clear();
     ctx.vp_frozen_layers.clear();
@@ -7943,7 +7976,12 @@ impl<'a, 'b> RichWalkSink<'a, 'b> {
                 &self.ctx.layer_states,
                 parent_alpha,
             );
-            let world_lt_scale = st.lt_scale * self.ctx.global_lt_scale * self.ctx.vp_lt_scale;
+            let world_lt_scale = st.lt_scale
+                * self.ctx.global_lt_scale
+                * self.ctx.vp_lt_scale
+                * self
+                    .ctx
+                    .insert_lt_scale(SceneMat2D::projected(visit.child_world).scale_est());
             let style_id = self.ctx.styles.intern_ref(
                 eff_layer,
                 eff_color,
@@ -8439,6 +8477,7 @@ mod tests {
             layout_font: None,
             global_lt_scale: 1.0,
             vp_lt_scale: 1.0,
+            lt_frame_scale: 1.0,
             vp_frozen_layers: HashSet::new(),
             vp_layer_overrides: HashMap::new(),
             parent_alpha: 255,

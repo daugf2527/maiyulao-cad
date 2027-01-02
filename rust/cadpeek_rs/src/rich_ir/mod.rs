@@ -69,8 +69,9 @@ pub struct StyleEntry {
     /// Resolved lowercase linetype name (`"continuous"`, `"dashed"`, etc.).
     pub linetype_name: String,
     /// Canonical IEEE-754 `f64::to_bits()` representation of the positive finite world linetype
-    /// scale (`ent_scale * $LTSCALE * vp_lt_scale`, where `vp_lt_scale` applies only when
-    /// `$PSLTSCALE == 0`; excludes INSERT matrix scale to match AutoCAD). Storing exact `f64`
+    /// scale (`ent_scale * $LTSCALE * vp_lt_scale * insert_scale`, where `vp_lt_scale` applies
+    /// only when `$PSLTSCALE == 0` and `insert_scale` is the accumulated block `INSERT` scale,
+    /// which AutoCAD applies to dashes like the geometry, #1815). Storing exact `f64`
     /// bits preserves `Eq + Hash` without `0.001` quantization truncation or `u32` overflow on
     /// micron-scale mechanical or large-coordinate geodetic drawings (`#276`).
     pub linetype_scale_bits: u64,

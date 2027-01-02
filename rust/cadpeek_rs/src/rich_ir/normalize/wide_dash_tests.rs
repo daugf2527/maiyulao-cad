@@ -345,3 +345,90 @@ fn classic_default_widths_follow_the_same_rules_as_vertex_widths() {
         "{contours:?}"
     );
 }
+
+/// A block's accumulated `INSERT` scale scales its linetype dashes like its geometry:
+/// AutoCAD generates dashes in block coordinates and transforms the block as a whole (#1815).
+#[test]
+fn insert_scale_scales_the_dashes_of_block_members() {
+    use acadrust::entities::{Insert, Line};
+    use acadrust::tables::BlockRecord;
+
+    let mut doc = CadDocument::new();
+    let mut lt = LineType::new("TEST_DASH");
+    for length in [10.0, -5.0] {
+        lt.elements.push(LineTypeElement {
+            length,
+            complex: None,
+        });
+    }
+    doc.line_types.add(lt).unwrap();
+    let dashed_line = |x1: f64, y: f64, owner: Option<Handle>| {
+        let mut line = EntityType::Line(Line::from_coords(0., y, 0., x1, y, 0.));
+        line.common_mut().linetype = "TEST_DASH".into();
+        if let Some(owner) = owner {
+            line.common_mut().owner_handle = owner;
+        }
+        line
+    };
+    let insert = |name: &str, y: f64, (sx, sy): (f64, f64), owner: Option<Handle>| {
+        let mut ins = Insert::new(name, Vector3::new(0., y, 0.));
+        ins.set_x_scale(sx);
+        ins.set_y_scale(sy);
+        if let Some(owner) = owner {
+            ins.common.owner_handle = owner;
+        }
+        EntityType::Insert(Box::new(ins))
+    };
+    let mut block = BlockRecord::new("DASHBLK");
+    block.handle = doc.allocate_handle();
+    let dash_block = block.handle;
+    doc.block_records.add(block).unwrap();
+    doc.add_entity(dashed_line(30., 0., Some(dash_block))).unwrap();
+    let mut outer = BlockRecord::new("OUTER");
+    outer.handle = doc.allocate_handle();
+    let outer_block = outer.handle;
+    doc.block_records.add(outer).unwrap();
+    doc.add_entity(insert("DASHBLK", 0., (2., 2.), Some(outer_block))).unwrap();
+
+    // Model-space reference, 10x, unevenly scaled (mean of 2 and 3) and nested 2x inside 5x.
+    doc.add_entity(dashed_line(300., 0., None)).unwrap();
+    doc.add_entity(insert("DASHBLK", 50., (10., 10.), None)).unwrap();
+    doc.add_entity(insert("DASHBLK", 100., (2., 3.), None)).unwrap();
+    doc.add_entity(insert("OUTER", 150., (5., 5.), None)).unwrap();
+
+    let ir = build_rich_scene_ir(&doc, Path::new("scaled_dash.dxf"), "Model", false, None).unwrap();
+    let mut got = Vec::new();
+    for primitive in &ir.primitives {
+        if let RichPrimitive::StrokePolyline {
+            pts,
+            style,
+            force_solid,
+            explicit_dash_px,
+            ..
+        } = primitive
+        {
+            let entry = ir.styles.get(*style).unwrap();
+            let dash = crate::render::resolve_ir_dash_vec(
+                &ir,
+                entry,
+                *force_solid,
+                *explicit_dash_px,
+                1.,
+                5.,
+            );
+            got.push((pts[0][1].round(), entry.world_lt_scale(), dash));
+        }
+    }
+    got.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(
+        got,
+        vec![
+            (0., 1., Some(vec![10., 5.])),
+            (50., 10., Some(vec![100., 50.])),
+            (100., 2.5, Some(vec![25., 12.5])),
+            (150., 10., Some(vec![100., 50.])),
+        ],
+        "{:?}",
+        ir.primitives
+    );
+}
