@@ -309,25 +309,26 @@ pub(crate) fn same_owned(a: &EntityCommon, b: &EntityCommon, owner: Handle) -> b
 /// `MText::is_annotative` is the inline bit of an R2018+ DWG record (and is
 /// set by annotative recomposition); DXF and older DWG have no such bit and
 /// read it back as `false`. Every version carries the standard
-/// `AcadAnnotative` XDATA `AnnotativeData { <version> <flag> }`, whose last
-/// 16-bit integer is the flag, as acadrust reads it for styles.
+/// `AcadAnnotative` XDATA record
+/// `[String("AnnotativeData"), ControlString("{"), Integer16(1), Integer16(flag), ControlString("}")]`.
 fn mtext_is_annotative(m: &MText) -> bool {
     use acadrust::xdata::XDataValue;
     m.is_annotative
         || m.common
             .extended_data
             .get_record("AcadAnnotative")
-            .and_then(|record| {
-                record
-                    .values
-                    .iter()
-                    .filter_map(|v| match v {
-                        XDataValue::Integer16(n) => Some(*n),
-                        _ => None,
-                    })
-                    .last()
+            .is_some_and(|record| {
+                matches!(
+                    record.values.as_slice(),
+                    [
+                        XDataValue::String(marker),
+                        XDataValue::ControlString(open),
+                        XDataValue::Integer16(1),
+                        XDataValue::Integer16(flag),
+                        XDataValue::ControlString(close),
+                    ] if marker == "AnnotativeData" && open == "{" && close == "}" && *flag != 0
+                )
             })
-            .is_some_and(|flag| flag != 0)
 }
 
 fn same_mtext(a: &MText, b: &MText) -> bool {
@@ -918,6 +919,63 @@ mod tests {
         // A non-annotative MTEXT must not gain annotation either way.
         assert!(!same_payload(&marked(false, None), &marked(false, Some(1))));
         assert!(!same_payload(&marked(false, None), &marked(true, None)));
+        let with_xdata = |values: Vec<XDataValue>| {
+            let mut t = MText::new();
+            t.value = "NOTE".into();
+            let mut record = ExtendedDataRecord::new("AcadAnnotative");
+            for value in values {
+                record.add_value(value);
+            }
+            t.common.extended_data.add_record(record);
+            EntityType::MText(Box::new(t))
+        };
+        let malformed = [
+            // Missing/wrong marker name.
+            vec![
+                XDataValue::String("OtherData".into()),
+                XDataValue::ControlString("{".into()),
+                XDataValue::Integer16(1),
+                XDataValue::Integer16(1),
+                XDataValue::ControlString("}".into()),
+            ],
+            // Wrong version.
+            vec![
+                XDataValue::String("AnnotativeData".into()),
+                XDataValue::ControlString("{".into()),
+                XDataValue::Integer16(2),
+                XDataValue::Integer16(1),
+                XDataValue::ControlString("}".into()),
+            ],
+            // Broken brace structure.
+            vec![
+                XDataValue::String("AnnotativeData".into()),
+                XDataValue::ControlString("}".into()),
+                XDataValue::Integer16(1),
+                XDataValue::Integer16(1),
+                XDataValue::ControlString("{".into()),
+            ],
+            // Trailing extra integer (flag position ambiguity).
+            vec![
+                XDataValue::String("AnnotativeData".into()),
+                XDataValue::ControlString("{".into()),
+                XDataValue::Integer16(1),
+                XDataValue::Integer16(0),
+                XDataValue::ControlString("}".into()),
+                XDataValue::Integer16(1),
+            ],
+            // Truncated record with just an integer.
+            vec![XDataValue::Integer16(1)],
+        ];
+        for values in malformed {
+            assert!(
+                same_payload(&marked(false, None), &with_xdata(values.clone())),
+                "malformed AcadAnnotative must not set annotative flag: {values:?}"
+            );
+            assert!(
+                !same_payload(&marked(true, Some(1)), &with_xdata(values)),
+                "malformed AcadAnnotative must not match valid annotative MTEXT"
+            );
+        }
     }
 
     #[test]
