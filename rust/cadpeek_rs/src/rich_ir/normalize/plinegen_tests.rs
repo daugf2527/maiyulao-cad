@@ -199,7 +199,6 @@ fn classic_polyline_reads_plinegen_from_flag_bit_128() {
 }
 
 // #1805. One cached definition can have different effective linetypes per INSERT.
-#[cfg(test)]
 fn block_scene(
     points: &[[f64; 2]],
     closed: bool,

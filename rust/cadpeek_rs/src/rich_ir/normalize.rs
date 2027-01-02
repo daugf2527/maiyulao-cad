@@ -2277,8 +2277,13 @@ impl<'a> RichBuildCtx<'a> {
         }
     }
 
-    // A cached block can inherit a different linetype at each insertion.
-    // Decide only after resolving it, just as in the ordinary entity walk.
+    /// Whether a polyline restarts its linetype pattern at every vertex (PLINEGEN off) instead
+    /// of running one pattern along the whole path.
+    ///
+    /// `vertices` must be the entity's original vertex count (before bulge sampling or dropping
+    /// duplicate points), so a two-vertex open polyline stays one segment however finely it is
+    /// sampled. A cached block can inherit a different linetype at each insertion, so `lt_name`
+    /// is the already resolved linetype, just as in the ordinary entity walk.
     fn restart_pattern(&self, plinegen: bool, closed: bool, vertices: usize, lt_name: &str) -> bool {
         !plinegen && (closed || vertices >= 3)
             && crate::render::linetype_can_dash(&self.merged_linetypes, lt_name)
@@ -7928,7 +7933,7 @@ impl<'a, 'b> RichWalkSink<'a, 'b> {
                 // Cached block strokes bypass the normal entity visit.
                 let previous = std::mem::replace(&mut self.ctx.linetype_source, st.handle);
                 let style = PolylineStyle::new(style_id, &lt_name, st.lt_scale, clip_id);
-                if self.ctx.restart_pattern(st.plinegen, st.closed, wpts.len(), &lt_name) {
+                if self.ctx.restart_pattern(st.plinegen, st.closed, st.pts.len(), &lt_name) {
                     // Prototypes contain straight segments only. Split before
                     // raster simplification, including the closing edge once.
                     if st.closed {
