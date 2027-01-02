@@ -569,14 +569,16 @@ fn sanitize_sheet_name(raw: &str, used_lower: &mut BTreeSet<String>) -> Result<S
             _ => ch,
         })
         .collect();
-    let cleaned = cleaned.trim_matches('\'').trim();
+    let is_edge = |c: char| c == '\'' || c.is_whitespace();
+    let cleaned = cleaned.trim_matches(is_edge);
     if cleaned.is_empty() {
         return Err(CadError::invalid_args(
             "exportXlsx sheet name cannot be empty after removing illegal Excel characters (: \\ / ? * [ ] ')",
         ));
     }
-    let base = truncate_utf16(cleaned, 31);
-    if used_lower.insert(base.to_ascii_lowercase()) {
+    // Truncation can expose a new trailing apostrophe or space, so trim again.
+    let base = truncate_utf16(cleaned, 31).trim_end_matches(is_edge);
+    if used_lower.insert(base.to_lowercase()) {
         return Ok(base.to_owned());
     }
     for n in 2..=999usize {
@@ -584,7 +586,7 @@ fn sanitize_sheet_name(raw: &str, used_lower: &mut BTreeSet<String>) -> Result<S
         let suffix_units = suffix.encode_utf16().count();
         let prefix = truncate_utf16(base, 31usize.saturating_sub(suffix_units));
         let candidate = format!("{prefix}{suffix}");
-        if used_lower.insert(candidate.to_ascii_lowercase()) {
+        if used_lower.insert(candidate.to_lowercase()) {
             return Ok(candidate);
         }
     }
@@ -1959,6 +1961,22 @@ mod tests {
         let mut s = String::new();
         entry.read_to_string(&mut s).unwrap();
         Some(s)
+    }
+
+    #[test]
+    fn sanitize_sheet_name_strips_edges_after_truncation_and_folds_unicode_case() {
+        let mut used = BTreeSet::new();
+        let long = format!("{}'B", "A".repeat(30));
+        let name = sanitize_sheet_name(&long, &mut used).unwrap();
+        assert!(!name.starts_with('\'') && !name.ends_with('\''), "{name}");
+        let name = sanitize_sheet_name("' 'Foo' '", &mut used).unwrap();
+        assert_eq!(name, "Foo");
+        let mut used = BTreeSet::new();
+        assert_eq!(sanitize_sheet_name("Äpfel", &mut used).unwrap(), "Äpfel");
+        assert_eq!(
+            sanitize_sheet_name("äpfel", &mut used).unwrap(),
+            "äpfel (2)"
+        );
     }
 
     #[test]
