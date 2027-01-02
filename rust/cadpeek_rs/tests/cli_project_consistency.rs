@@ -247,3 +247,68 @@ fn project_consistency_is_byte_identical_across_runs() {
     let (second, _) = audit(tmp.path(), "run2", &dir, false);
     assert!(first == second, "two runs over the same directory must print identical stdout");
 }
+
+// #1765: a layout-wide pass and a frame-local pass can select the same title block.
+#[test]
+fn frame_sheets_count_each_title_block_once() {
+    use acadrust::{
+        entities::{LwPolyline, LwVertex, Text},
+        types::Vector3,
+        CadDocument, DxfWriter, EntityType,
+    };
+
+    fn add_title(doc: &mut CadDocument, x: f64, number: &str) {
+        for (y, value) in [
+            (110., format!("DWG NO: {number}")),
+            (80., "TITLE: Plan".into()),
+            (50., "PROJECT: Tower A".into()),
+            (20., "COMPANY: Acme".into()),
+        ] {
+            let mut label = Text::new();
+            label.value = value;
+            label.insertion_point = Vector3::new(x, y, 0.);
+            label.height = 15.;
+            doc.add_entity(EntityType::Text(Box::new(label))).unwrap();
+        }
+    }
+
+    let tmp = hermetic_tempdir();
+    let dir = tmp.path().join("sheets");
+    std::fs::create_dir(&dir).unwrap();
+    let mut doc = CadDocument::new();
+    for (x, number) in [(0., "A-101"), (1500., "A-102")] {
+        for (left, height) in [(x, 700.), (x + 600., 150.)] {
+            let mut border = LwPolyline::new();
+            border.is_closed = true;
+            for (px, py) in [(left, 0.), (x + 1000., 0.), (x + 1000., height), (left, height)] {
+                border.add_vertex(LwVertex::from_coords(px, py));
+            }
+            doc.add_entity(EntityType::LwPolyline(border)).unwrap();
+        }
+        add_title(&mut doc, x + 620., number);
+    }
+    let path = dir.join("combined.dxf");
+    DxfWriter::new(&doc).write_to_file(&path).unwrap();
+
+    let (_, report) = audit(tmp.path(), "frames", &dir, false);
+    let pc = &report["project_consistency"];
+    assert_eq!(pc["coverage"]["sheets_total"], 2);
+    let sheets = array(pc, "sheets");
+    assert_eq!(sheets.len(), 2);
+    for (index, number) in ["A-101", "A-102"].into_iter().enumerate() {
+        assert_eq!(sheets[index]["key"]["frame_index"], index);
+        assert_eq!(sheets[index]["drawing_no"], number);
+    }
+    let members = array(&report["project_graph"], "sheets");
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0]["drawing_no_reason"], "title_block_conflict");
+
+    // A separate title outside both frames must survive even with the same fields as frame 1.
+    add_title(&mut doc, 4100., "A-102");
+    DxfWriter::new(&doc).write_to_file(&path).unwrap();
+    let (_, separate) = audit(tmp.path(), "outside", &dir, false);
+    let sheets = array(&separate["project_consistency"], "sheets");
+    assert_eq!(sheets.len(), 3);
+    assert_eq!(sheets[0]["key"]["frame_index"], Value::Null);
+    assert_eq!(sheets[0]["drawing_no"], "A-102");
+}
