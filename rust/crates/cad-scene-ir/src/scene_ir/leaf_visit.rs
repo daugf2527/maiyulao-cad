@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::explode::LocalGeometry;
-use cad_kernel::mat2d::effective_text_height_wcs;
+use cad_kernel::mat2d::oriented_text_height_wcs;
 
 mod underlay;
 pub(super) use underlay::{split_reasons, unknown_extents_reason};
@@ -17,6 +17,29 @@ fn raw_text_if_formatted(raw: &str, display: &str) -> Option<Box<str>> {
     } else {
         None
     }
+}
+
+/// Frame orientation for a text row with no extrusion of its own: its baseline is local +X
+/// turned by `local_rot` and its up is local +Y, so only the placement can reflect it. Rows
+/// that never set [`SceneEntity::text_frame_mirrored`] would read as unmirrored inside a
+/// reflecting INSERT and stop stacking with native text there.
+fn placement_frame_mirrored(mat: &SceneMat2D, local_rot: f64) -> bool {
+    oriented_text_height_wcs(mat, acadrust::Vector3::UNIT_Z, local_rot, 1.0) < 0.0
+}
+
+/// Frame orientation for a text row that reports a fixed WCS baseline angle instead of the
+/// projection of its own baseline (table cells and MULTILEADER rows report 0 degrees). The
+/// flag is relative to the reported baseline, as [`SceneEntity::text_frame_mirrored`] says:
+/// it is set when the placement sends local +Y to the right of that baseline. This is not
+/// the placement's determinant sign: at a fixed 0 degree baseline `sx=-1` keeps local +Y
+/// pointing up (unmirrored) while a half-turn points it down (mirrored), which is what keeps
+/// two such rows of one block stacking in their authored order. The row's own extrusion is
+/// not folded in, as for MTEXT (#1865).
+pub(super) fn reported_baseline_frame_mirrored(mat: &SceneMat2D, reported_rot_rad: f64) -> bool {
+    let (ux, uy) = mat.apply_vec(0.0, 1.0);
+    let (sin, cos) = reported_rot_rad.sin_cos();
+    let side = cos * uy - sin * ux;
+    side.is_finite() && side < 0.0
 }
 
 /// The layout a scene build is native to. Model identity comes from the layout's block
@@ -399,7 +422,7 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
         let rot_rad = effective_text_rotation_wcs_rad(&leaf.mat, t.normal, t.rotation);
-        let h = effective_text_height_wcs(&leaf.mat, t.normal, t.rotation, t.height);
+        let signed_height = oriented_text_height_wcs(&leaf.mat, t.normal, t.rotation, t.height);
         let bbox = crate::text_visual_corners_2d_with_font(t, &self.decode_ctx, font)
             .and_then(|corners| {
                 let wpts: Vec<[f64; 2]> = corners
@@ -427,7 +450,8 @@ impl<'a> BuildCtx<'a> {
                 length: 0.0,
                 area: 0.0,
                 closed: false,
-                height: h,
+                height: signed_height.abs(),
+                text_frame_mirrored: signed_height < 0.0,
                 rotation_deg: rot_rad.to_degrees(),
                 ..Default::default()
             },
@@ -461,12 +485,14 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
         // MTEXT group 11 is a WCS vector. The reader also resolves group 50 to WCS.
+        // The extrusion is not folded into the frame sign yet: layout and bbox also assume
+        // a +Z up vector, so all of them change together (#1865).
         let rot_rad = effective_text_rotation_wcs_rad(
             &leaf.mat,
             acadrust::Vector3::UNIT_Z,
             crate::mtext_layout::mtext_rotation(m),
         );
-        let h = effective_text_height_wcs(
+        let signed_height = oriented_text_height_wcs(
             &leaf.mat,
             acadrust::Vector3::UNIT_Z,
             crate::mtext_layout::mtext_rotation(m),
@@ -502,7 +528,8 @@ impl<'a> BuildCtx<'a> {
                 length: 0.0,
                 area: 0.0,
                 closed: false,
-                height: h,
+                height: signed_height.abs(),
+                text_frame_mirrored: signed_height < 0.0,
                 rotation_deg: rot_rad.to_degrees(),
                 ..Default::default()
             },
@@ -530,7 +557,7 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
         let rot_rad = effective_text_rotation_wcs_rad(&leaf.mat, att.normal, att.rotation);
-        let h = effective_text_height_wcs(&leaf.mat, att.normal, att.rotation, att.height);
+        let signed_height = oriented_text_height_wcs(&leaf.mat, att.normal, att.rotation, att.height);
         let bbox = crate::attrib_visual_corners_2d_with_font(att, &self.decode_ctx, font)
             .and_then(|corners| {
                 let wpts: Vec<[f64; 2]> = corners
@@ -558,7 +585,8 @@ impl<'a> BuildCtx<'a> {
                 length: 0.0,
                 area: 0.0,
                 closed: false,
-                height: h,
+                height: signed_height.abs(),
+                text_frame_mirrored: signed_height < 0.0,
                 rotation_deg: rot_rad.to_degrees(),
                 ..Default::default()
             },
@@ -614,7 +642,7 @@ impl<'a> BuildCtx<'a> {
         });
         let attdef_rot_deg =
             effective_text_rotation_wcs_rad(&leaf.mat, attdef.normal, attdef.rotation).to_degrees();
-        let h = effective_text_height_wcs(&leaf.mat, attdef.normal, attdef.rotation, attdef.height);
+        let signed_height = oriented_text_height_wcs(&leaf.mat, attdef.normal, attdef.rotation, attdef.height);
         self.push_entity(
             SceneEntity {
                 representation: Representation::TextAnchor,
@@ -630,7 +658,8 @@ impl<'a> BuildCtx<'a> {
                 length: 0.0,
                 area: 0.0,
                 closed: false,
-                height: h,
+                height: signed_height.abs(),
+                text_frame_mirrored: signed_height < 0.0,
                 rotation_deg: attdef_rot_deg,
                 ..Default::default()
             },
@@ -710,6 +739,7 @@ impl<'a> BuildCtx<'a> {
                 closed: false,
                 height: h,
                 rotation_deg: rot_rad.to_degrees(),
+                text_frame_mirrored: placement_frame_mirrored(&leaf.mat, frame.rotation),
                 ..Default::default()
             },
             leaf.clips,
@@ -787,6 +817,11 @@ impl<'a> BuildCtx<'a> {
         let Some(layout) = layout_opt else {
             return Some(bbox);
         };
+        // Cells report a fixed 0 degree WCS baseline, so their frame flag is relative to that
+        // baseline: `sy=-1` mirrors them (and they agree with an unrotated TEXT in the same
+        // block), while `sx=-1` does not, since local +Y still points up. The table's own
+        // extrusion is not folded in, as for MTEXT (#1865).
+        let cell_frame_mirrored = reported_baseline_frame_mirrored(&mat, 0.0);
         for (r_idx, row) in tbl.rows.iter().enumerate() {
             let rh = (layout.ys[r_idx + 1] - layout.ys[r_idx]).abs();
             for (c_idx, cell) in row.cells.iter().enumerate() {
@@ -813,6 +848,7 @@ impl<'a> BuildCtx<'a> {
                             closed: false,
                             height: (rh * mat.scale_est()).abs(),
                             rotation_deg: 0.0,
+                            text_frame_mirrored: cell_frame_mirrored,
                             ..Default::default()
                         },
                         leaf.clips,
@@ -1105,13 +1141,15 @@ impl<'a> BuildCtx<'a> {
                     continue;
                 }
                 // Same baseline as the rotation below, so height and bbox agree under a
-                // nonuniform INSERT (#1057).
-                let h = effective_text_height_wcs(
+                // nonuniform INSERT (#1057). The sign records which side of that baseline the
+                // span's up vector projects to, as for native text rows.
+                let signed_height = oriented_text_height_wcs(
                     &leaf.mat,
                     acadrust::Vector3::UNIT_Z,
                     span.rotation_rad,
                     span.height,
                 );
+                let h = signed_height.abs();
                 let base_rot =
                     cad_kernel::mat2d::effective_text_rotation_rad(&leaf.mat, 1.0, span.rotation_rad);
                 let rot_rad = if is_dim {
@@ -1119,6 +1157,10 @@ impl<'a> BuildCtx<'a> {
                 } else {
                     base_rot
                 };
+                // Turning a dimension label upright reverses the reported baseline, which moves
+                // the projected up vector to its other side.
+                let turned = (rot_rad - base_rot).cos() < 0.0;
+                let text_frame_mirrored = (signed_height < 0.0) != turned;
                 let (bbox, anchors) =
                     custom_span_bbox_and_anchors(txt, [wx, wy], h, rot_rad, (span.align_x, span.align_y));
                 merged_bbox = merge_bbox_opt(merged_bbox, Some(bbox));
@@ -1140,6 +1182,7 @@ impl<'a> BuildCtx<'a> {
                         closed: false,
                         height: h,
                         rotation_deg: rot_rad.to_degrees(),
+                        text_frame_mirrored,
                         custom_decoded_text: true,
                         ..Default::default()
                     },
@@ -1200,6 +1243,9 @@ impl<'a> BuildCtx<'a> {
         let p_text_etype = crate::proxy_text_etype(&pf.class_name);
         // Render and inspect admit proxy texts by this same rule.
         let annotations = pf.annotations(&leaf.mat, &self.decode_ctx, &self.proxy_banners);
+        // Proxy texts have no angle or extrusion of their own: the baseline is local +X and up
+        // is local +Y, so only the placement can reflect the frame.
+        let proxy_frame_mirrored = placement_frame_mirrored(&leaf.mat, 0.0);
         for ann in annotations.texts {
             let (tb, _) = custom_span_bbox_and_anchors(
                 &ann.text,
@@ -1230,6 +1276,7 @@ impl<'a> BuildCtx<'a> {
                     closed: false,
                     height: ann.height_world,
                     rotation_deg: ann.rotation_rad.to_degrees(),
+                    text_frame_mirrored: proxy_frame_mirrored,
                     ..Default::default()
                 },
                 leaf.clips,
@@ -1712,9 +1759,18 @@ mod tests {
         renderable: DecodedCustomRenderable,
         skip: (bool, bool),
     ) -> (Option<[f64; 4]>, Vec<SceneEntity>) {
+        run_emit_in(dec, renderable, skip, SceneMat2D::identity())
+    }
+
+    fn run_emit_in(
+        dec: &DecodedCustomEntity,
+        renderable: DecodedCustomRenderable,
+        skip: (bool, bool),
+        mat: SceneMat2D,
+    ) -> (Option<[f64; 4]>, Vec<SceneEntity>) {
         with_ctx("Model", true, |ctx| {
             let block_path: Arc<[String]> = Arc::default();
-            let leaf = make_leaf(&block_path);
+            let leaf = LeafVisitCtx { mat, ..make_leaf(&block_path) };
             let bbox = ctx.emit_decoded_renderable(dec, renderable, &leaf, skip);
             (bbox, std::mem::take(&mut ctx.entities))
         })
@@ -1866,6 +1922,157 @@ mod tests {
         assert_eq!(partial_ents[0].representation, Representation::TextAnchor);
         assert!(partial_ents[0].custom_decoded_text);
         assert_eq!(partial_ents[0].text.as_deref(), Some("±0.000"));
+    }
+
+    fn span_at(text: &str, y: f64, rotation_rad: f64) -> CustomTextSpan {
+        CustomTextSpan {
+            text: text.to_string(),
+            anchor: [0.0, y],
+            height: 10.0,
+            rotation_rad,
+            align_x: 0.0,
+            align_y: 0.0,
+            wrap_width: None,
+            box_height: None,
+            line_step: None,
+            width_factor: None,
+        }
+    }
+
+    /// Decoded spans carry the same frame orientation as native text, so a reflecting parent
+    /// is visible to consumers that stack rows across the baseline (#1809).
+    #[test]
+    fn decoded_text_spans_record_a_reflected_frame() {
+        let reflect_x = SceneMat2D::from_array([-1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let reflect_y = SceneMat2D::from_array([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
+        let rotate_pi = SceneMat2D::from_array([-1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
+        // Survey-scale placements: a far origin and a large uniform scale, so the height check
+        // below runs at drawing magnitudes and not only at unit scale.
+        let far_reflect_x = SceneMat2D::from_array([-250.0, 0.0, 0.0, 250.0, 4.0e6, -2.5e6]);
+        let far_rotate_pi = SceneMat2D::from_array([-250.0, 0.0, 0.0, -250.0, 4.0e6, -2.5e6]);
+        let dec = make_decoded("TCH_MULTILEADER", CustomEntityKind::Text, None);
+        for (mat, scale, rot, mirrored) in [
+            (SceneMat2D::identity(), 1.0, 0.0, false),
+            (SceneMat2D::identity(), 1.0, 0.6, false),
+            (reflect_x, 1.0, 0.0, true),
+            (reflect_y, 1.0, 0.6, true),
+            (rotate_pi, 1.0, 0.6, false),
+            (far_reflect_x, 250.0, 0.6, true),
+            (far_rotate_pi, 250.0, 0.6, false),
+        ] {
+            let renderable = DecodedCustomRenderable {
+                strokes: Vec::new(),
+                texts: vec![span_at("KL4(3) 250×400", 15.0, rot), span_at("4Φ22", 0.0, rot)],
+            };
+            let (_, ents) = run_emit_in(&dec, renderable, (false, false), mat);
+            assert_eq!(ents.len(), 2);
+            let expected = 10.0 * scale;
+            for row in &ents {
+                assert!(row.custom_decoded_text);
+                assert_eq!(row.text_frame_mirrored, mirrored, "{mat:?} rot={rot}");
+                // The reported height stays unsigned and carries the placement scale; the
+                // tolerance is relative so it does not loosen or tighten with magnitude.
+                let err = (row.height - expected).abs();
+                assert!(err <= 1e-9 * expected, "{mat:?}: {}", row.height);
+            }
+        }
+    }
+
+    /// An upright dimension label reports the reversed baseline, so a reflection that turned
+    /// the label around leaves the reported frame unmirrored, and an unreflected turn mirrors it.
+    #[test]
+    fn upright_dimension_spans_fold_the_turn_into_the_frame() {
+        let reflect_x = SceneMat2D::from_array([-1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let far_reflect_x = SceneMat2D::from_array([-250.0, 0.0, 0.0, 250.0, 4.0e6, -2.5e6]);
+        let far_scale = SceneMat2D::from_array([250.0, 0.0, 0.0, 250.0, 4.0e6, -2.5e6]);
+        let dec = make_decoded("TCH_DIMENSION2", CustomEntityKind::Dimension, None);
+        for (mat, scale, rot, mirrored) in [
+            (SceneMat2D::identity(), 1.0, 0.0, false),
+            // Baseline points at 180 degrees; upright turns it to 0 with up on its right.
+            (SceneMat2D::identity(), 1.0, std::f64::consts::PI, true),
+            // The reflection sends the baseline to 180 degrees with up on the left of -X.
+            (reflect_x, 1.0, 0.0, false),
+            // The same cases at survey scale: the turn and the reflection do not depend on
+            // the placement's magnitude or origin.
+            (far_scale, 250.0, std::f64::consts::PI, true),
+            (far_reflect_x, 250.0, 0.0, false),
+        ] {
+            let renderable = DecodedCustomRenderable {
+                strokes: Vec::new(),
+                texts: vec![span_at("3600", 0.0, rot)],
+            };
+            let (_, ents) = run_emit_in(&dec, renderable, (false, false), mat);
+            let row = ents
+                .iter()
+                .find(|e| e.representation == Representation::TextAnchor)
+                .expect("text row");
+            assert_eq!(row.text_frame_mirrored, mirrored, "{mat:?} rot={rot}");
+            // An angle does not scale with coordinates, so an absolute bound is the right one.
+            assert!(row.rotation_deg.abs() < 1e-9, "{}", row.rotation_deg);
+            let expected = 10.0 * scale;
+            assert!((row.height - expected).abs() <= 1e-9 * expected, "{mat:?}: {}", row.height);
+        }
+    }
+
+    /// Proxy texts follow the placement frame: a reflecting parent mirrors them, a half-turn
+    /// does not, so rebar stacks read from proxy graphics agree with native text.
+    #[test]
+    fn proxy_texts_record_a_reflected_placement_frame() {
+        let pf = crate::fidelity_ext::ProxyFallback {
+            class_name: "CUSTOM_NOTE".into(),
+            polylines: Vec::new(),
+            texts: vec![(0., 15., 10., "KL4(3) 250×400".into()), (0., 0., 10., "4Φ22".into())],
+            bounds: Some(((0., 0.), (80., 25.))),
+            is_placeholder: false,
+            placeholder_label: None,
+        };
+        for (mat, mirrored) in [
+            (SceneMat2D::identity(), false),
+            (SceneMat2D::from_array([-1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), true),
+            (SceneMat2D::from_array([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]), true),
+            (SceneMat2D::from_array([-1.0, 0.0, 0.0, -1.0, 0.0, 0.0]), false),
+            (SceneMat2D::from_array([0.0, 2.0, 2.0, 0.0, 5.0, 5.0]), true),
+        ] {
+            let rows = with_ctx("Model", true, |ctx| {
+                let block_path: Arc<[String]> = Arc::default();
+                let leaf = LeafVisitCtx { mat, ..make_leaf(&block_path) };
+                let res = ctx.visit_proxy_real_graphics(&pf, &leaf);
+                assert!(res.emitted_texts);
+                std::mem::take(&mut ctx.entities)
+            });
+            let texts: Vec<_> =
+                rows.iter().filter(|e| e.representation == Representation::ProxyText).collect();
+            assert_eq!(texts.len(), 2, "{mat:?}");
+            for row in texts {
+                assert_eq!(row.text_frame_mirrored, mirrored, "{mat:?}");
+                assert!(row.height > 0.0, "{}", row.height);
+            }
+        }
+    }
+
+    /// A row that reports a fixed baseline is judged against it, not by the placement's
+    /// determinant: at 0 degrees `sx=-1` keeps local +Y up and a half-turn turns it down.
+    #[test]
+    fn fixed_baseline_rows_judge_the_frame_against_the_reported_baseline() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        for (arr, rot, mirrored) in [
+            ([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0.0, false),
+            ([-1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0.0, false),
+            ([1.0, 0.0, 0.0, -1.0, 0.0, 0.0], 0.0, true),
+            ([-1.0, 0.0, 0.0, -1.0, 0.0, 0.0], 0.0, true),
+            // Survey-scale placement: magnitude and origin do not change the side.
+            ([-250.0, 0.0, 0.0, -250.0, 4.0e6, -2.5e6], 0.0, true),
+            ([250.0, 0.0, 0.0, -250.0, 4.0e6, -2.5e6], 0.0, true),
+            // A reported baseline that is the projected one agrees with the determinant.
+            ([-1.0, 0.0, 0.0, 1.0, 0.0, 0.0], PI, true),
+            ([0.0, -1.0, 1.0, 0.0, 0.0, 0.0], FRAC_PI_2, false),
+            // Collapsed or nonfinite placements carry no frame.
+            ([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0, false),
+            ([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0], 0.0, false),
+        ] {
+            let mat = SceneMat2D::from_array(arr);
+            assert_eq!(reported_baseline_frame_mirrored(&mat, rot), mirrored, "{arr:?} rot={rot}");
+        }
     }
 
     /// TianZheng text whose height came from $DIMSCALE: model space keeps the drawing-unit

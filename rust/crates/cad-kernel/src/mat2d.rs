@@ -319,6 +319,18 @@ pub fn effective_text_height_wcs(
     local_rot: f64,
     height: f64,
 ) -> f64 {
+    oriented_text_height_wcs(mat, ent_normal, local_rot, height).abs()
+}
+
+/// Perpendicular height signed by the projected baseline/up frame. A negative sign means
+/// the next line lies to the left of the baseline instead of the right. The entity's
+/// height sign does not change the frame. Degenerate projections still return zero.
+pub fn oriented_text_height_wcs(
+    mat: &KernelMat2D,
+    ent_normal: Vector3,
+    local_rot: f64,
+    height: f64,
+) -> f64 {
     let (sin, cos) = local_rot.sin_cos();
     let (bx0, by0) = ocs_to_wcs_2d(ent_normal, cos, sin, 0.0);
     let (ux0, uy0) = ocs_to_wcs_2d(ent_normal, -sin, cos, 0.0);
@@ -328,9 +340,9 @@ pub fn effective_text_height_wcs(
     if length == 0.0 || !length.is_finite() {
         return 0.0;
     }
-    let world = height * ((bx / length) * uy - (by / length) * ux);
+    let world = height.abs() * ((bx / length) * uy - (by / length) * ux);
     if world.is_finite() {
-        world.abs()
+        world
     } else {
         0.0
     }
@@ -515,6 +527,40 @@ mod tests {
         assert_close(effective_text_height_wcs(&m, down, 0.0, 2.5), 1.25, 1e-12, "ocs -z");
         // Negative stored height is still a positive world height.
         assert_close(effective_text_height_wcs(&m, up, 0.0, -2.5), 1.25, 1e-12, "neg height");
+    }
+
+    #[test]
+    fn oriented_text_height_signs_the_projected_frame() {
+        let up = Vector3::new(0.0, 0.0, 1.0);
+        let down = Vector3::new(0.0, 0.0, -1.0);
+        let m = KernelMat2D { a: 2.0, b: 0.0, c: 0.0, d: 0.5, tx: 0.0, ty: 0.0 };
+        let mirrored = KernelMat2D { a: -2.0, ..m };
+        // Up on the left of the baseline (the authored frame) stays positive.
+        assert_close(oriented_text_height_wcs(&m, up, 0.0, 2.5), 1.25, 1e-12, "plain");
+        // sx = -1: the parent reflection moves up to the right of the baseline.
+        assert_close(oriented_text_height_wcs(&mirrored, up, 0.0, 2.5), -1.25, 1e-12, "sx=-1");
+        let rotated = oriented_text_height_wcs(&m, up, 0.7, 2.5);
+        assert!(rotated > 0.0);
+        assert_close(oriented_text_height_wcs(&mirrored, up, 0.7, 2.5), -rotated, 1e-12, "sx=-1 rot");
+        // Extrusion -Z reflects the OCS by itself, and composes with a parent reflection.
+        assert_close(oriented_text_height_wcs(&m, down, 0.0, 2.5), -1.25, 1e-12, "normal -z");
+        assert_close(oriented_text_height_wcs(&mirrored, down, 0.0, 2.5), 1.25, 1e-12, "-z and sx=-1");
+        // A stored negative height does not flip the frame.
+        assert_close(oriented_text_height_wcs(&m, up, 0.0, -2.5), 1.25, 1e-12, "neg height");
+        assert_close(oriented_text_height_wcs(&mirrored, up, 0.0, -2.5), -1.25, 1e-12, "neg height, sx=-1");
+        assert_close(oriented_text_height_wcs(&m, down, 0.0, -2.5), -1.25, 1e-12, "neg height, -z");
+        // A half-turn is a rotation, not a reflection.
+        let half_turn = KernelMat2D { a: -1.0, b: 0.0, c: 0.0, d: -1.0, tx: 0.0, ty: 0.0 };
+        assert_close(oriented_text_height_wcs(&half_turn, up, 0.3, 2.5), 2.5, 1e-12, "half turn");
+        // The unsigned wrapper is the magnitude of the signed value.
+        for (mat, normal, h) in [(&mirrored, up, 2.5), (&m, down, -2.5), (&m, up, 2.5)] {
+            let signed = oriented_text_height_wcs(mat, normal, 0.4, h);
+            assert_eq!(effective_text_height_wcs(mat, normal, 0.4, h), signed.abs());
+        }
+        // Degenerate input is zero either way.
+        let flat_x = KernelMat2D { a: 0.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 };
+        assert_eq!(oriented_text_height_wcs(&flat_x, up, 0.0, 2.5), 0.0);
+        assert_eq!(oriented_text_height_wcs(&KernelMat2D::identity(), up, 0.0, f64::NAN), 0.0);
     }
 
     #[test]

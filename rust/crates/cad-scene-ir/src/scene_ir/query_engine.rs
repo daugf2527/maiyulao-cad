@@ -302,6 +302,7 @@ pub fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEntity) -> 
                 closed: src.closed,
                 height: src.height,
                 rotation_deg: src.rotation_deg,
+                text_frame_mirrored: src.text_frame_mirrored,
                 custom_decoded_text: src.custom_decoded_text,
                 occluded_by_wipeout: src.occluded_by_wipeout,
                 nonplot_in_source: src.nonplot_in_source,
