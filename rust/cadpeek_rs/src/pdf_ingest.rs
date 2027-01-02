@@ -298,6 +298,8 @@ struct RawGlyph {
     ux: f64,
     uy: f64,
     angle_rad: f64,
+    /// `det(CTM * Tm) < 0`: the glyph's up axis is the right normal of its baseline (#1774).
+    mirrored: bool,
     height_mm: f64,
     font_key: Option<u128>,
     width_factor: f64,
@@ -320,10 +322,35 @@ struct RawTextEntity {
     height_mm: f64,
     width_factor: f64,
     angle_rad: f64,
+    mirrored: bool,
     layer: String,
     rgb: Option<[u8; 3]>,
     alpha: u8,
     stream_seq: usize,
+}
+
+/// Left normal of the baseline `(ux, uy)` for upright text, right normal for mirrored text.
+fn glyph_up_unit(ux: f64, uy: f64, mirrored: bool) -> (f64, f64) {
+    if mirrored {
+        (uy, -ux)
+    } else {
+        (-uy, ux)
+    }
+}
+
+/// TEXT rotation and DXF 71 bits that draw a run with baseline angle `angle_rad` whose glyphs
+/// are mirrored: upside down (`4`) when the baseline runs rightwards, else backward (`2`) with
+/// the baseline turned around, so the rotation stays within a quarter turn of readable (#1774).
+fn mirrored_text_pose(angle_rad: f64, mirrored: bool) -> (f64, i16) {
+    const BACKWARD: i16 = 2;
+    const UPSIDE_DOWN: i16 = 4;
+    if !mirrored {
+        (angle_rad, 0)
+    } else if angle_rad.cos() >= -1e-9 {
+        (angle_rad, UPSIDE_DOWN)
+    } else {
+        (angle_rad + PI, BACKWARD)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1889,6 +1916,9 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 continue;
             }
             let [a, b, c, d, _, _] = full.as_coeffs();
+            // A mirrored text matrix or Form `/Matrix` puts the glyph up axis on the right of
+            // the baseline; synthesizing the left normal would flip every glyph box (#1774).
+            let mirrored = a * d - b * c < 0.0;
             let sx = (a * UNITS_PER_EM_F64).hypot(b * UNITS_PER_EM_F64);
             let sy = (c * UNITS_PER_EM_F64).hypot(d * UNITS_PER_EM_F64);
             let raw_h = if sy > 1e-9 { sy } else { sx };
@@ -1925,7 +1955,8 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 }
             };
             let endpoint = origin + kurbo::Vec2::new(ux * adv_mm, uy * adv_mm);
-            let up = kurbo::Vec2::new(-uy * height_mm, ux * height_mm);
+            let (vx, vy) = glyph_up_unit(ux, uy, mirrored);
+            let up = kurbo::Vec2::new(vx * height_mm, vy * height_mm);
             let glyph_bounds = Rect::from_points(origin, endpoint)
                 .union(Rect::from_points(origin + up, endpoint + up));
             if !clip.overlaps(glyph_bounds)
@@ -1952,6 +1983,7 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 ux,
                 uy,
                 angle_rad,
+                mirrored,
                 height_mm,
                 font_key,
                 width_factor,
@@ -2126,6 +2158,10 @@ fn deduplicate_overlapping_glyphs(glyphs: &[RawGlyph]) -> Vec<RawGlyph> {
             if gj.layer != gi.layer || gj.source != gi.source || gj.text != gi.text {
                 break;
             }
+            if gj.mirrored != gi.mirrored {
+                j += 1;
+                continue;
+            }
             let x_limit = tol_base * 1.25 * 0.35 + gi.height_mm * 1.25 * 0.25;
             if gj.x_mm - gi.x_mm > x_limit {
                 break;
@@ -2191,6 +2227,7 @@ struct TextRunAcc {
     ux: f64,
     uy: f64,
     angle: f64,
+    mirrored: bool,
     height: f64,
     font_key: Option<u128>,
     width_factor: f64,
@@ -2213,6 +2250,7 @@ impl TextRunAcc {
             ux: g.ux,
             uy: g.uy,
             angle: g.angle_rad,
+            mirrored: g.mirrored,
             height: g.height_mm,
             font_key: g.font_key,
             width_factor: g.width_factor,
@@ -2235,8 +2273,9 @@ impl TextRunAcc {
         }
         let end_x = self.prev_x + self.ux * self.prev_adv;
         let end_y = self.prev_y + self.uy * self.prev_adv;
-        let cx = 0.5 * (self.start_x + end_x) - self.uy * (0.4 * self.height);
-        let cy = 0.5 * (self.start_y + end_y) + self.ux * (0.4 * self.height);
+        let (vx, vy) = glyph_up_unit(self.ux, self.uy, self.mirrored);
+        let cx = 0.5 * (self.start_x + end_x) + vx * (0.4 * self.height);
+        let cy = 0.5 * (self.start_y + end_y) + vy * (0.4 * self.height);
         let cap_scale = self
             .font_key
             .and_then(|fk| font_cap_ratios.get(&fk).copied())
@@ -2266,6 +2305,7 @@ impl TextRunAcc {
             height_mm: cad_height_mm,
             width_factor: fitted_wf,
             angle_rad: self.angle,
+            mirrored: self.mirrored,
             layer: self.layer,
             rgb: self.rgb,
             alpha: self.alpha,
@@ -2306,6 +2346,7 @@ fn merge_glyphs_into_texts(
                 && perp <= acc.height * 0.40
                 && gap >= -adv_ref * 0.25
                 && gap <= acc.height * 1.1
+                && g.mirrored == acc.mirrored
                 && g.layer == acc.layer
                 && g.source == acc.source
                 && g.rgb == acc.rgb
@@ -2948,13 +2989,15 @@ fn append_decoded_page_to_doc(
         }
         let h = (rt.height_mm * coord_scale).max(1e-7);
         let seq = rt.stream_seq;
+        let (rotation, mirror_flags) = mirrored_text_pose(rt.angle_rad, rt.mirrored);
         let mut t = CadText::with_value(
             rt.text,
             Vector3::new(rt.x_mm * coord_scale, rt.y_mm * coord_scale, 0.0),
         )
         .with_height(h)
-        .with_rotation(rt.angle_rad.rem_euclid(TAU));
+        .with_rotation(rotation.rem_euclid(TAU));
         t.width_factor = rt.width_factor;
+        t.generation_flags |= mirror_flags;
         let mut ent = EntityType::Text(Box::new(t));
         apply_text_style(&mut ent, &rt.layer, rt.rgb, rt.alpha);
         add_ent(doc, ent, seq, rt.source);
@@ -5858,6 +5901,83 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         std::fs::write(&path, bytes).unwrap();
         load_single_pdf_page_for_export(&path, page, PdfScaleMode::Paper, PdfCurveMode::Native)
             .unwrap_or_else(|e| panic!("export page {page}: {e:?}"))
+    }
+
+    /// Each TEXT by value: insertion point in pt, rotation (radians) and DXF 71 bits.
+    fn texts_by_value(out: &PdfExportOutcome) -> HashMap<String, ([f64; 2], f64, i16)> {
+        out.doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Text(t) => Some((
+                    t.value.clone(),
+                    (
+                        [t.insertion_point.x / PT_TO_MM, t.insertion_point.y / PT_TO_MM],
+                        t.rotation,
+                        t.generation_flags,
+                    ),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn assert_text_pose(texts: &HashMap<String, ([f64; 2], f64, i16)>, value: &str, at_pt: [f64; 2], flags: i16) {
+        let (at, rotation, got_flags) = texts.get(value).unwrap_or_else(|| panic!("{value} dropped: {texts:?}"));
+        assert!((at[0] - at_pt[0]).abs() < 0.05 && (at[1] - at_pt[1]).abs() < 0.05, "{value} at {at:?}");
+        // Every case here reads within a quarter turn of upright: no half turn stands in for a mirror.
+        assert!(rotation.cos() > 1.0 - 1e-9, "{value} rotated {rotation} rad");
+        assert_eq!(*got_flags & 6, flags, "{value} DXF 71");
+    }
+
+    /// A mirrored text matrix or Form `/Matrix` (`det(CTM * Tm) < 0`) puts the glyph ink on the
+    /// right of the baseline: mostly visible labels survive the page clip, labels whose ink is
+    /// wholly off the page or `/BBox` stay out, and the survivors keep their mirroring as DXF 71
+    /// bits instead of a half turn (#1774).
+    #[test]
+    fn mirrored_pdf_text_clips_by_its_true_ink_and_keeps_mirror_flags_1774() {
+        let page = "q 1 w 10 10 m 190 10 l S Q\n\
+BT /F1 12 Tf 1 0 0 -1 50 200.5 Tm (VIS_YMIR) Tj ET\n\
+BT /F1 12 Tf 1 0 0 -1 50 -2 Tm (OUT_YMIR) Tj ET\n\
+BT /F1 12 Tf -1 0 0 1 150 201 Tm (OUT_XMIR) Tj ET\n\
+BT /F1 12 Tf -1 0 0 1 150 100 Tm (VIS_XMIR) Tj ET\n\
+BT /F1 12 Tf 1 0 0 1 20 50 Tm (UPRIGHT) Tj ET\n";
+        let texts = texts_by_value(&export_page(build_minimal_pdf(200.0, 200.0, 0, page, None, false), 1));
+        let mut names: Vec<_> = texts.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["UPRIGHT", "VIS_XMIR", "VIS_YMIR"], "{texts:?}");
+        assert_text_pose(&texts, "UPRIGHT", [20.0, 50.0], 0);
+        assert_text_pose(&texts, "VIS_YMIR", [50.0, 200.5], 4);
+        assert_text_pose(&texts, "VIS_XMIR", [150.0, 100.0], 2);
+
+        let form = "BT /F1 12 Tf 1 0 0 1 50 100 Tm (FM_MIR) Tj ET\nBT /F1 12 Tf 1 0 0 1 50 201 Tm (FM_OUT) Tj ET\n";
+        let content = "q 1 w 10 10 m 190 10 l S Q\n/Fm1 Do\n";
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [5 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Matrix [-1 0 0 1 200 0] /Resources << /Font << /F1 3 0 R >> >> /Length {} >>\nstream\n{form}\nendstream",
+                form.len()
+            ),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /Fm1 4 0 R >> >> /Contents 6 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        ];
+        let texts = texts_by_value(&export_page(pdf_from_objects(&objs), 1));
+        assert_eq!(texts.len(), 1, "FM_OUT ink lies above the page and the /BBox: {texts:?}");
+        assert_text_pose(&texts, "FM_MIR", [150.0, 100.0], 2);
+    }
+
+    #[test]
+    fn mirrored_text_pose_reads_within_a_quarter_turn_of_upright_1774() {
+        assert_eq!(mirrored_text_pose(0.3, false), (0.3, 0));
+        assert_eq!(mirrored_text_pose(0.0, true), (0.0, 4));
+        let quarter = std::f64::consts::FRAC_PI_2;
+        assert_eq!(mirrored_text_pose(quarter, true), (quarter, 4));
+        let (rotation, flags) = mirrored_text_pose(PI, true);
+        assert_eq!(flags, 2);
+        assert!((rotation - TAU).abs() < 1e-12);
+        assert_eq!(glyph_up_unit(1.0, 0.0, false), (-0.0, 1.0));
+        assert_eq!(glyph_up_unit(1.0, 0.0, true), (0.0, -1.0));
     }
 
     #[test]
