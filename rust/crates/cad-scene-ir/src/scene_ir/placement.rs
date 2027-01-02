@@ -83,7 +83,14 @@ struct Edge(Line<XY>);
 
 impl Edge {
     fn delta(&self, p: XY) -> XY {
-        Line::new(relative(self.0.from, p), relative(self.0.to, p)).nearest_point(&[0.0, 0.0])
+        let a = relative(self.0.from, p);
+        let b = relative(self.0.to, p);
+        // Interpolating a distant foot can add a spurious tangential component,
+        // making the distance to an axis-aligned edge look larger than it is.
+        if a[0] == b[0] || a[1] == b[1] {
+            return std::array::from_fn(|j| 0.0_f64.clamp(a[j].min(b[j]), a[j].max(b[j])));
+        }
+        Line::new(a, b).nearest_point(&[0.0, 0.0])
     }
 }
 
@@ -124,7 +131,9 @@ impl FreeSpace {
         obstacles: &[OverlayPolygon],
         budget: &mut usize,
     ) -> Result<Self, CadError> {
-        let shell = Polygon::new(region.exterior().clone(), vec![]);
+        // Orient the indexed exterior so its left side is always the interior.
+        // Sampling still follows the caller's original vertex order.
+        let shell = Polygon::new(region.exterior().clone(), vec![]).orient(Direction::Default);
         let mut blocked = Vec::new();
         for hole in region.interiors() {
             blocked.push(Polygon::new(hole.clone(), vec![]));
@@ -242,8 +251,8 @@ fn advance(v: f64, delta: f64) -> f64 {
 impl FreeSpace {
     // The integer offset can move a miter by a fraction of a grid cell.
     // Recover the intersection of its two supporting offsets when the source
-    // edges share a corner. For directions u, v the bisector reaches clearance
-    // m after a displacement m * (|u| v + |v| u) / |cross(u, v)|.
+    // edges share a corner. Use the outgoing ray first, regardless of the
+    // R-tree tie order. The signed cross flips the bisector at a reflex vertex.
     fn miter(&self, sample: XY, origin: XY, margin: f64) -> Option<XY> {
         let world = std::array::from_fn(|j| origin[j] + sample[j]);
         let mut it = self.edges.nearest_neighbor_iter(world);
@@ -251,13 +260,13 @@ impl FreeSpace {
         let (corner, left, right) = if a.from == b.to {
             (a.from, a.to, b.from)
         } else if a.to == b.from {
-            (a.to, a.from, b.to)
+            (a.to, b.to, a.from)
         } else {
             return None;
         };
         let u = relative(left, corner);
         let v = relative(right, corner);
-        let cross = (u[0] * v[1] - u[1] * v[0]).abs();
+        let cross = u[0] * v[1] - u[1] * v[0];
         if cross == 0.0 {
             return None;
         }
@@ -303,6 +312,24 @@ impl FreeSpace {
     // actual returned coordinates in the same frame, including after a repair.
     fn boundary_point(&self, sample: XY, origin: XY, margin: f64) -> Option<XY> {
         let mut p = [origin[0] + sample[0], origin[1] + sample[1]];
+        if margin == 0.0 && !self.shell.intersects(&Point::from(p)) {
+            // Interpolation can round just outside a sloping exterior.
+            // Cover the multiply-add, residual addition and division roundings.
+            let [mut lo_x, mut lo_y] = p;
+            let [mut hi_x, mut hi_y] = p;
+            for _ in 0..3 {
+                lo_x = lo_x.next_down();
+                lo_y = lo_y.next_down();
+                hi_x = hi_x.next_up();
+                hi_y = hi_y.next_up();
+                for q in [[lo_x, lo_y], [lo_x, hi_y], [hi_x, lo_y], [hi_x, hi_y]] {
+                    if self.inside(q) {
+                        return Some(q);
+                    }
+                }
+            }
+            return None;
+        }
         if !self.inside(p) {
             return None;
         }
@@ -334,6 +361,32 @@ impl FreeSpace {
     }
 }
 
+// Leave room for rounding both endpoints of a step to the world lattice.
+// Exact lattice steps (including integral diagonals) need no reserve.
+fn boundary_pitch(ring: &[XY], origin: XY, spacing: f64) -> f64 {
+    let mut rounding = 0.0_f64;
+    let mut exact = true;
+    for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+        let len = distance(*a, *b);
+        if len == 0.0 {
+            continue;
+        }
+        for j in 0..2 {
+            let step = (b[j] - a[j]) * spacing / len;
+            let start = origin[j] + a[j];
+            let end = origin[j] + b[j];
+            exact &= start + step - start == step && end - step - end == -step;
+            let size = start.abs().max(end.abs()).max(len);
+            rounding = rounding.max(size.next_up() - size);
+        }
+    }
+    if exact {
+        spacing
+    } else {
+        spacing + 2.0 * std::f64::consts::SQRT_2 * rounding
+    }
+}
+
 fn boundary(
     region: &OverlayPolygon,
     origin: XY,
@@ -343,22 +396,41 @@ fn boundary(
     let mut points = Vec::new();
     let mut budget = MAX_CANDIDATES;
     let mut sample = |ring: &[XY]| -> Result<(), CadError> {
+        let pitch = boundary_pitch(ring, origin, opts.min_spacing);
         // Each nonempty edge owns its start, never its end.
         for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
             let len = distance(*a, *b);
             if len == 0.0 {
                 continue;
             }
-            let n = (len / opts.min_spacing).ceil().max(1.0) as usize;
-            budget = budget.checked_sub(n).ok_or_else(too_dense)?;
-            let step = if n == 1 {
-                [0.0; 2]
+            let requested = (len / opts.min_spacing).ceil().max(1.0) as usize;
+            budget = budget.checked_sub(requested).ok_or_else(too_dense)?;
+            // Unoffset vertices are exact inputs. Reserve a full interval to
+            // the next corner. Inset joins can be clipped or unrepresentable,
+            // so keep sampling up to them and let selection settle overlaps.
+            let (n, step) = if opts.margin == 0.0 {
+                let n = (len / pitch).floor().max(1.0) as usize;
+                (n, relative(*b, *a).map(|v| v / n as f64))
             } else {
-                relative(*b, *a).map(|v| v * opts.min_spacing / len)
+                let n = (len / pitch).ceil().max(1.0) as usize;
+                (n, relative(*b, *a).map(|v| v * pitch / len))
             };
             let mut previous = None;
             for i in 0..n {
-                let nominal = std::array::from_fn(|j| (i as f64).mul_add(step[j], a[j]));
+                let nominal = if i == 0 {
+                    *a
+                } else if opts.margin == 0.0 {
+                    // Retain the residual of the first product when interpolating
+                    // across zero. The sum can be much smaller than either term.
+                    std::array::from_fn(|j| {
+                        let weight = (n - i) as f64;
+                        let part = weight * a[j];
+                        let residual = weight.mul_add(a[j], -part);
+                        ((i as f64).mul_add(b[j], part) + residual) / n as f64
+                    })
+                } else {
+                    std::array::from_fn(|j| (i as f64).mul_add(step[j], a[j]))
+                };
                 let Some(mut p) = space.boundary_point(nominal, origin, opts.margin) else {
                     previous = None;
                     continue;
