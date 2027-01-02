@@ -355,6 +355,42 @@ pub(crate) fn project_inspect(
     crate::inspect_doc_rs(file_str, doc, probe, PROJECT_LAYOUT, PROJECT_AUTO_ROTATE)
 }
 
+/// The graph needs all sources (including layout precedence for a unique number).
+/// Consistency counts sheets, so omit the active layout's first candidate only when a
+/// frame already carries that same title block. Identical numbers alone are not enough.
+fn consistency_titles<'a>(
+    candidates: &'a [SheetTitleCandidate],
+    inspect: &InspectOutput,
+    frames: Option<&FramesOutput>,
+) -> &'a [SheetTitleCandidate] {
+    let (Some(layout), Some(frames), [first, rest @ ..]) = (&inspect.title_block, frames, candidates) else {
+        return candidates;
+    };
+    if frames.active_layout != inspect.active_layout
+        || frames.frames.len() < 2
+        || first.key.layout != inspect.active_layout
+        || first.key.frame_index.is_some()
+    {
+        return candidates;
+    }
+    // Both passes report the same block in drawing coordinates. Use exact geometry:
+    // nearby titles, even with identical contents, are still independent evidence.
+    let mut titles = frames.frames.iter().filter_map(|frame| frame.title_block.as_ref());
+    if titles.any(|tb| {
+        tb.source == layout.source
+            && tb.bbox == layout.bbox
+            && tb.fields == layout.fields
+            && tb.drawing_no == layout.drawing_no
+            && tb.drawing_title == layout.drawing_title
+            && tb.project == layout.project
+            && tb.company == layout.company
+    }) {
+        rest
+    } else {
+        candidates
+    }
+}
+
 /// The single member reduction of every project graph (`audit <dir>`, `audit <x.dst>`,
 /// `inspect <x.dst>` and `inspect <dir>`): enumerate the title blocks of a member inspected by
 /// [`project_inspect`] (with frames detected under the same layout), resolve its metadata
@@ -372,7 +408,10 @@ pub(crate) fn reduce_loaded_member(
     crate::cache_version::check_cancelled()?;
     let summary = reduce_member(rel, doc, &inspect.active_layout, &candidates, dst);
     let facts = collect_facts
-        .then(|| crate::plugin_host::collect_member_facts(rel, doc, inspect, &candidates))
+        .then(|| {
+            let titles = consistency_titles(&candidates, inspect, frames);
+            crate::plugin_host::collect_member_facts(rel, doc, inspect, titles)
+        })
         .flatten();
     let member = ProjectMember { rel_path: rel.to_owned(), doc_id: inspect.doc_id.clone() };
     Ok(ReducedMember { summary, member, facts })
