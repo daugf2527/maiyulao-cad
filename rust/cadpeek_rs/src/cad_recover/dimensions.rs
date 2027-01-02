@@ -756,6 +756,14 @@ fn grow_bbox(b: &mut [f64; 4], x: f64, y: f64) {
 /// Entities whose handle is in `shield` are invisible to dimension grammar, so they can never be
 /// consumed as a spine, witness line, terminator or label.
 fn collect_scene_primitives(doc: &CadDocument, shield: &HashSet<Handle>) -> ScenePrims {
+    collect_scene_primitives_from(doc.model_space_entities(), shield)
+}
+
+/// [`collect_scene_primitives`] over an arbitrary entity stream, such as one PDF sheet's layout.
+fn collect_scene_primitives_from<'a>(
+    entities: impl Iterator<Item = &'a EntityType>,
+    shield: &HashSet<Handle>,
+) -> ScenePrims {
     let mut lines = Vec::new();
     let mut circles = Vec::new();
     let mut raw_texts = Vec::new();
@@ -763,7 +771,7 @@ fn collect_scene_primitives(doc: &CadDocument, shield: &HashSet<Handle>) -> Scen
     let mut tick_bars = Vec::new();
     let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
 
-    for e in doc.model_space_entities() {
+    for e in entities {
         if shield.contains(&e.common().handle) {
             continue;
         }
@@ -1595,7 +1603,18 @@ fn evaluate_scale_clusters(cands: &[ReconstructedCand]) -> (Option<(f64, Vec<usi
 /// Probe a paper-space (`1:1 mm`) PDF `CadDocument` for unanimous dimension-driven scale consensus.
 /// Refuses multi-scale sheets (`>= 2` disagreeing self-consistent dimension clusters).
 pub(crate) fn probe_dimension_consensus_scale(doc: &CadDocument) -> DimensionScaleProbe {
-    let prims = collect_scene_primitives(doc, &HashSet::new());
+    probe_scene_primitives(collect_scene_primitives(doc, &HashSet::new()))
+}
+
+/// [`probe_dimension_consensus_scale`] over one sheet's own entities, such as a later PDF page
+/// materialized into its `Page N` layout rather than `*Model_Space` (issue #1733).
+pub(crate) fn probe_dimension_consensus_scale_of<'a>(
+    entities: impl Iterator<Item = &'a EntityType>,
+) -> DimensionScaleProbe {
+    probe_scene_primitives(collect_scene_primitives_from(entities, &HashSet::new()))
+}
+
+fn probe_scene_primitives(prims: ScenePrims) -> DimensionScaleProbe {
     let mut used_texts = HashSet::new();
     let mut used_terms = HashSet::new();
     let mut cands = assemble_linear_candidates(&prims, &mut used_texts, &mut used_terms);

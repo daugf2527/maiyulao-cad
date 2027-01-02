@@ -1,5 +1,7 @@
 # GC Audit Contract — 只读架构 GC 审计合同
 
+> **Status:** active · **Owner:** @daugf2527 · **Last verified:** 2027-01-01 · **Applies to:** v14.0.0
+
 > 适用对象：人类评审与所有 AI 代理。工具：`scripts/audit/gc_scan.py`；周期运行：`.github/workflows/gc-audit.yml`；
 > 首个基线：[`GC_AUDIT_BASELINE_20270101.md`](GC_AUDIT_BASELINE_20270101.md)。
 
@@ -66,6 +68,10 @@ git diff --numstat origin/main...HEAD -- . \
 - 每个清理 PR 合入后，下一轮 Auditor 重新运行 `gc_scan.py`，生成新的 `docs/GC_AUDIT_BASELINE_<YYYYMMDD>.md`，
   并与上一份基线的“棘轮起点”表逐项比较：非测试 LOC、巨型文件数、最大单文件 LOC、Signal C Top-15 可删行合计、
   Signal B 克隆数 **只允许持平或下降**；上升必须在报告中点名来源 PR。
+- `gc_scan.py --md-out` 产出的是原始报告，**不带文档身份证**。把它落库成 `docs/GC_AUDIT_BASELINE_<YYYYMMDD>.md` 时，
+  须在标题下方补一行身份证（格式与填写规则见 `scripts/ci/verify_docs_identity.py`，`Last verified` 填落库核对当天、
+  `Applies to` 填当前 `package.json` 版本），不得登记进 `scripts/ci/docs_identity_baseline.txt`——
+  否则文档身份证门禁会报 `[DOC-ID-MISSING]` / `[DOC-ID-BASELINE]`。
 - 扫描阈值（Jaccard 0.6、包含率 2/3、jscpd `--min-lines 20 --min-tokens 120`、巨型文件 3000 行）**只许收紧不许放宽**；
   收紧时在新基线里同时记录新旧阈值下的数字，避免“改尺子冒充进步”。
 - 已确认的假阳性（例如前缀相同但解码不同记录类型的 `decode_0c13_*`）记入基线的分诊表，后续轮次不再提名。

@@ -58,6 +58,7 @@ fn typed_error_enum_matches_legacy_prefix_classification() {
         ("InvalidScale: 0", CadErrorCode::InvalidArgs, 2),
         ("InvalidGapTol: -1", CadErrorCode::InvalidArgs, 2),
         ("InvalidPoint: abc", CadErrorCode::InvalidArgs, 2),
+        ("InvalidGCP: control points are mirrored", CadErrorCode::InvalidArgs, 2),
         ("InvalidBBox: nan", CadErrorCode::InvalidBBox, 2),
         ("Expected 4 comma-separated numbers, got: '1,2'", CadErrorCode::InvalidBBox, 2),
         ("RulePackError: bad toml", CadErrorCode::RulePackError, 2),
@@ -317,6 +318,20 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
     let tile_err = bad_tile.validate().unwrap_err();
     assert_eq!(tile_err.code(), CadErrorCode::UnsupportedFormat);
     assert_eq!(tile_err.classify().exit_code, 2);
+
+    // #1777: --gcp fits into EPSG:3857 on its own, so a co-passed --epsg (valid or not) is refused.
+    let gcps = [
+        _rust_core::tiles::parse_gcp_arg("0,0,120.0,30.0").unwrap(),
+        _rust_core::tiles::parse_gcp_arg("100,0,120.001,30.0").unwrap(),
+    ];
+    for epsg in [Some(99999u32), Some(3857)] {
+        let gcp_epsg = TileRenderRequest { format: "geojson", epsg, gcps: &gcps, ..bad_tile.clone() };
+        let err = gcp_epsg.validate().unwrap_err();
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{epsg:?}");
+        assert_eq!(err.classify().exit_code, 2, "{epsg:?}");
+    }
+    let gcp_only = TileRenderRequest { format: "geojson", gcps: &gcps, ..bad_tile.clone() };
+    assert!(gcp_only.validate().is_ok());
 
     // Query / Measure / Stats / Loops / MatchSymbol / Audit checks
     assert!(QueryFlagSpec {
@@ -636,6 +651,46 @@ fn render_modes_without_a_region_refuse_one() {
         }
     }
     for path in [&dir, &cad] {
+        assert!(!path.exists(), "{path:?} was written");
+    }
+}
+
+/// #1757: `--layer` on a render mode that draws every layer exits 2 before writing anything,
+/// instead of exiting 0 with the excluded layers in its frame images or split CAD sheets.
+#[test]
+fn render_modes_that_ignore_layers_refuse_a_layer_filter() {
+    let tmp = hermetic_tempdir();
+    let dwg = stage_fixture(tmp.path(), "lineweights.dwg");
+    let dwg_s = dwg.to_str().unwrap();
+    let dir = tmp.path().join("out_dir");
+    let cad = tmp.path().join("cad_dir");
+    let pdf = tmp.path().join("frames.pdf");
+    let thumb = tmp.path().join("thumb.png");
+    let (dir_s, cad_s, pdf_s, thumb_s) = (
+        dir.to_str().unwrap(),
+        cad.to_str().unwrap(),
+        pdf.to_str().unwrap(),
+        thumb.to_str().unwrap(),
+    );
+
+    for (out, flags) in [
+        (dir_s, vec!["--split-frames"]),
+        (dir_s, vec!["--split-frames", "--format", "png"]),
+        (dir_s, vec!["--split-frames", "--format", "pdf"]),
+        (dir_s, vec!["--split-frames", "--export-cad-dir", cad_s, "--cad-format", "dxf"]),
+        (pdf_s, vec!["--export-cad-dir", cad_s, "--cad-format", "dxf"]),
+        (dir_s, vec!["--export-cad-dir", cad_s]),
+        (thumb_s, vec!["--preview"]),
+    ] {
+        let mut args = vec!["render", dwg_s, "-o", out, "--layer", "L1", "--json"];
+        args.extend(&flags);
+        let (rc, cli) = run_cli_json(&args);
+        assert_eq!(rc, 2, "{args:?}: {cli}");
+        assert_eq!(cli["error_code"], "INVALID_ARGS", "{args:?}: {cli}");
+        let text = cli.to_string();
+        assert!(text.contains("does not apply the layer filter"), "{args:?}: {text}");
+    }
+    for path in [&dir, &cad, &pdf, &thumb] {
         assert!(!path.exists(), "{path:?} was written");
     }
 }
