@@ -16,9 +16,14 @@ mod classes;
 mod generators;
 #[path = "compiler_ts.rs"]
 mod ts;
-pub(crate) use ts::{
-    MAX_AST_DEPTH, MAX_SOURCE_NESTING, ast_depth_overflow, nesting_overflow, source_depth_overflow,
-};
+pub(crate) use ts::{MAX_AST_DEPTH, ast_depth_overflow, source_depth_overflow};
+// The bare bracket counter and its limit stay reachable for the scanner's unit
+// tests only: every production entry point (compile, preflight) goes through
+// `source_depth_overflow`, which also bounds zero-bracket chains. Re-exporting
+// them unconditionally trips `-D unused-imports` / `-D dead-code` in non-test
+// builds (cargo build, the PyO3 wheel, the CLI).
+#[cfg(test)]
+pub(crate) use ts::{MAX_SOURCE_NESTING, nesting_overflow};
 
 /// Stack a compiler step must find left before it recurses into a deeper AST
 /// node, and the size of the heap-allocated segment it continues on when less
@@ -244,12 +249,15 @@ pub fn required_libraries(source: &str) -> Vec<String> {
 pub fn probe_as_entry(source: &str, entry: &str, params: &[String]) -> Option<String> {
     let map: Lrc<SourceMap> = Default::default();
     let file = map.new_source_file(FileName::Custom("agent-program.js".into()).into(), source.to_owned());
-    if ts::nesting_overflow(source, ts::MAX_SOURCE_NESTING).is_some() {
+    // Same pre-SWC gate as compile and preflight, so a zero-bracket chain
+    // (`x => x => ...`, `!!!x`, `1 + 1 + ...`) is refused here too instead of
+    // reaching SWC's recursive descent.
+    if ts::source_depth_overflow(source).is_some() {
         return None;
     }
     let syntax = Syntax::Es(EsSyntax { allow_return_outside_function: true, ..Default::default() });
     let mut parser = Parser::new_from(Lexer::new(syntax, Default::default(), StringInput::from(&*file), None));
-    let module = with_compiler_stack(|| parser.parse_module()).ok()?;
+    let module = with_parse_stack(|| parser.parse_module()).ok()?;
     if ts::ast_depth_overflow(&module, file.start_pos.0, ts::MAX_AST_DEPTH).is_some() {
         return None;
     }

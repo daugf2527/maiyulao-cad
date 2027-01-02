@@ -2428,3 +2428,53 @@ fn nesting_scan_counts_code_brackets_only() {
     assert_eq!(nesting_overflow(")))(((", 3), None);
     assert_eq!(nesting_overflow(")))((((", 3), Some(6));
 }
+
+#[test]
+fn source_depth_scan_bounds_zero_bracket_chains_without_false_positives() {
+    use crate::compiler::{MAX_AST_DEPTH, MAX_SOURCE_NESTING, nesting_overflow, source_depth_overflow};
+    // Bracket nesting is still bounded exactly as before.
+    let parens = format!("{}1", "(".repeat(MAX_SOURCE_NESTING + 1));
+    assert_eq!(source_depth_overflow(&parens), Some(MAX_SOURCE_NESTING));
+    // Zero-bracket chains the bracket counter alone never sees: nested arrows,
+    // prefix operators, a binary chain and an `if` ladder.
+    let n = MAX_AST_DEPTH * 2;
+    let chains = [
+        format!("const f = {}0; return 1;", "x => ".repeat(n)),
+        format!("return {}true;", "!".repeat(n)),
+        format!("return 1{};", " + 1".repeat(n)),
+        format!("{}return 1;", "if (true) ".repeat(n)),
+    ];
+    for source in &chains {
+        let head = &source[..source.len().min(48)];
+        assert_eq!(nesting_overflow(source, MAX_SOURCE_NESTING), None, "{head}");
+        assert!(source_depth_overflow(source).is_some(), "{head}");
+        // Compile and preflight refuse them before SWC, the same way as deep brackets.
+        let err = CadVm::default().eval(source, &mut NoopHost).expect_err("zero-bracket chain must be refused");
+        assert_eq!(err.code, "SYNTAX_ERROR", "{}", err.message);
+        assert!(err.message.contains(&format!("deeper than {MAX_SOURCE_NESTING} levels")), "{}", err.message);
+        let report = crate::preflight::preflight_source(source, "", &BTreeMap::new(), &[]).expect("preflight");
+        assert_eq!(report.ast_nodes, 0, "{head}");
+        // The test-only probe rewriter shares the gate.
+        assert_eq!(crate::compiler::probe_as_entry(source, "entry", &[]), None, "{head}");
+    }
+    // Long but flat programs stay well inside the limits: a 2,000-element
+    // array, 400 ASI-separated statements, 400 block-body arrows and a binary
+    // chain one short of the AST limit.
+    let benign = [
+        format!("return [{}].length;", vec!["1"; 2000].join(", ")),
+        format!("let x = 0\n{}return x", "x = x + 1\n".repeat(400)),
+        format!("let s = 0\n{}return s", "s += [1, 2].map((v) => { return v + 1 }).length\n".repeat(400)),
+        format!("return 1{};", " + 1".repeat(MAX_AST_DEPTH - 1)),
+    ];
+    for source in &benign {
+        let head = &source[..source.len().min(48)];
+        assert_eq!(source_depth_overflow(source), None, "{head}");
+    }
+    assert_eq!(CadVm::default().eval(&benign[0], &mut NoopHost).expect("2000-element array").value, json!(2000));
+    assert_eq!(CadVm::default().eval(&benign[1], &mut NoopHost).expect("400 ASI statements").value, json!(400));
+    assert_eq!(CadVm::default().eval(&benign[2], &mut NoopHost).expect("400 block-body arrows").value, json!(800));
+    assert_eq!(
+        crate::compiler::probe_as_entry("return 1;", "entry", &[]).as_deref(),
+        Some("async function entry() {return 1;\n}\n"),
+    );
+}

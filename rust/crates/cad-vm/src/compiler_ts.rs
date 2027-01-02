@@ -572,6 +572,9 @@ fn scan_source_limits(
     None
 }
 
+/// Bracket-only scan (no zero-bracket chain limits), kept for the scanner's
+/// unit tests; production callers use [`source_depth_overflow`].
+#[cfg(test)]
 pub(crate) fn nesting_overflow(source: &str, limit: usize) -> Option<usize> {
     scan_source_limits(source, limit, None)
 }
