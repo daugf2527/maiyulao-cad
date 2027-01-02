@@ -1188,7 +1188,17 @@ pub(super) fn call_inspect_in_process(
     // Checked before the path picks a branch, as the JS wrapper does: a bad count is
     // an error even where this kind of path does not use it.
     let max_files = count_option(opts, "max_files")?;
+    let max_kb = count_option(opts, "max_kb")?;
     let p = Path::new(path);
+    let non_jpeg_output = if crate::project_audit::is_dst_path(p) {
+        "a .dst sheet set inspect"
+    } else if p.is_dir() {
+        "a directory inspect"
+    } else {
+        "inspect without preview"
+    };
+    crate::command_dispatch::refuse_unused_max_kb(max_kb.is_some(), Some(non_jpeg_output))
+        .map_err(String::from)?;
     if crate::project_audit::is_dst_path(p) {
         return crate::project_audit::inspect_dst_path(p).map_err(|e| e.message().to_owned());
     }
@@ -1344,6 +1354,7 @@ pub(super) fn call_query_in_process(
         has_text: text.is_some(),
         has_like_bbox: false,
         has_instances: instances,
+        include_points,
         include_blocks: false,
         include_properties,
         all_layouts: layout.eq_ignore_ascii_case("all"),
@@ -1472,7 +1483,14 @@ fn measure_all_layouts_in_process(
         let block = opts
             .and_then(|o| o.get("block").or_else(|| o.get("block_filter")))
             .and_then(Value::as_str);
-        return crate::scene_ir::query_layouts_paged(
+        // Resolve each layout's region once so `query_layouts_paged` and `PlacementScope` share
+        // the exact same `(layout, bbox)` pairs (including `norm` regions).
+        let regions: Vec<(&str, Option<[f64; 4]>)> = layout_names
+            .iter()
+            .map(|name| Ok((name.as_str(), bounds(name)?)))
+            .collect::<Result<_, crate::CadError>>()?;
+        let by_layout: std::collections::HashMap<_, _> = regions.iter().copied().collect();
+        let page = crate::scene_ir::query_layouts_paged(
             path,
             &layout_names,
             auto_rotate,
@@ -1485,9 +1503,28 @@ fn measure_all_layouts_in_process(
             false,
             offset,
             limit,
-            |lay| bounds(lay).map_err(String::from),
+            |lay| {
+                by_layout
+                    .get(lay)
+                    .copied()
+                    .ok_or_else(|| format!("missing layout bounds: {lay}"))
+            },
         )
-        .map_err(crate::CadError::from);
+        .map_err(crate::CadError::from)?;
+        // Same placements as the rows of every layout, exactly as the CLI and MCP
+        // `measure --layout all --instances`.
+        let native = crate::command_dispatch::PlacementScope {
+            layouts: &regions,
+            auto_rotate,
+            layers,
+            instances: true,
+            block,
+        }
+        .native_for(path)?;
+        let body = crate::response_envelope::TypedAgentEnvelope::append_only(&page, &native);
+        return serde_json::to_value(body).map_err(|e| {
+            crate::CadError::runtime(format!("Failed serializing measure instances: {e}"))
+        });
     }
     let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
     let include_vertices = !opts
@@ -1537,23 +1574,6 @@ fn measure_all_layouts_in_process(
     let from_context = priors.2 && agg.layouts_used_context;
     serde_json::to_value(agg.into_body(layouts_data).with_measure_finalize(from_context, None))
         .map_err(|e| crate::CadError::runtime(e.to_string()))
-}
-
-/// Native `measure --instances` enrichments whose `dynamic_bom_variants` group exactly the
-/// placements the instance rows count (same block/layer/region filter), as the CLI path does.
-fn measure_instances_native(
-    path: &str,
-    scope: &crate::measure_search::MeasureInsertScope<'_>,
-) -> Result<crate::native_enablers_bridge::MeasureNativeEnrichments, crate::CadError> {
-    let inserts = crate::measure_search::measure_insert_handles(path, scope)?;
-    let cached = crate::load_cad_doc_cached(path)?;
-    let bbox = scope.bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-    Ok(crate::native_enablers_bridge::build_measure_native_enrichments(
-        &cached.doc,
-        bbox,
-        false,
-        Some(&inserts),
-    ))
 }
 
 pub(super) fn call_measure_in_process(
@@ -1619,14 +1639,15 @@ pub(super) fn call_measure_in_process(
                 path, &active, auto_rotate, &filter, cursor, true,
             )?;
             let result = page.instances()?;
-            let native = measure_instances_native(path, &crate::measure_search::MeasureInsertScope {
-                layout: &result.active_layout,
+            // Same placements as the rows, exactly as the CLI and MCP `measure --instances`.
+            let native = crate::command_dispatch::PlacementScope {
+                layouts: &[(result.active_layout.as_str(), bbox)],
                 auto_rotate,
                 layers: &layers,
-                bbox: bbox.map(|[x0, y0, x1, y1]| (x0, y0, x1, y1)),
                 instances: true,
                 block,
-            })?;
+            }
+            .native_for(path)?;
             let body = crate::response_envelope::BlockInstancesPageBody::from_instances_result(
                 &result, None, None,
             ).with_measure_meta(reason.as_deref(), unit_from_context, Some(&native));

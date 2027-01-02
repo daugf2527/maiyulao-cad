@@ -97,7 +97,6 @@ pub(super) fn measure(
             calibrated_m_per_unit: body.calibrated_m_per_unit,
             region_bbox: bbox,
             skip_block_enrichments: true,
-            insert_handles: None,
             unit_from_context,
             source_file: file.as_deref(),
             pack: &pack,

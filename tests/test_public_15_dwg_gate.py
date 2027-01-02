@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -19,6 +20,11 @@ import common
 from cadpeek import annotate, audit, render, diff, measure, inspect, query
 
 PUBLIC_DIR = Path(__file__).resolve().parent / "fixtures" / "public_dwgs"
+# Dimensional-constraint system layers, whole-name and case-insensitive like
+# `cad_kernel::is_dynamic_constraint_layer` (#1329).
+CONSTRAINT_LAYER = re.compile(
+    r"\*(?:layernamefordynamicconstraint|adsk_constraints(?:_[0-9]+)?)", re.ASCII | re.IGNORECASE
+)
 SNAPSHOT_JSON = PUBLIC_DIR / "public_snapshot.json"
 NOTICES_MD = PUBLIC_DIR / "THIRD_PARTY_NOTICES.md"
 RUST_BIN = Path(
@@ -97,14 +103,17 @@ def test_public_15_dwgs_match_regression_snapshot(tmp_path: Path):
         assert aud.get("total_dims") == exp["audit_total_dims"], rel
         assert aud.get("drawing_regime") == exp["drawing_regime"], rel
 
-        # 3.1 invariant: extents_bbox == union(query finite physical entities) within <= 1% of diagonal
+        # 3.1 invariant: extents_bbox == union(query finite physical entities) within <= 1% of diagonal.
+        # Dimensional constraints stay queryable but never plot, so they frame nothing (#1329).
         eb = ins.get("extents_bbox")
         if eb is not None:
             q_all = query(dwg, limit=200000)
             phys = [
                 e
                 for e in (q_all.get("entities") or [])
-                if e.get("etype") not in ("RAY", "XLINE", "ATTDEF", "STITCHED_TOKEN") and e.get("bbox")
+                if e.get("etype") not in ("RAY", "XLINE", "ATTDEF", "STITCHED_TOKEN")
+                and e.get("bbox")
+                and not CONSTRAINT_LAYER.fullmatch(str(e.get("layer") or ""))
             ]
             if phys:
                 qmin_x = min(e["bbox"][0] for e in phys)

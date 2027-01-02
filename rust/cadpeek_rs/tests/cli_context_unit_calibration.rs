@@ -121,6 +121,40 @@ fn has_conflict(out: &Value) -> bool {
 }
 
 #[test]
+fn saved_auto_does_not_claim_the_drawings_own_calibration() {
+    let plain = project_with("");
+    let auto = project_with("base_unit = \" AuTo \"");
+    let reference = calibrated(plain.path());
+    let path = calibrated(auto.path());
+    for mode in [
+        &[][..],
+        &["--loops"],
+        &["--layout", "all"],
+        &["--layout", "all", "--loops"],
+        &["--only", "lengths"],
+        &[REGION],
+    ] {
+        let expected = measure(&reference, mode);
+        let saved = measure(&path, mode);
+        assert_ne!(saved["units_source"], "context_verified", "{mode:?}");
+        assert_eq!(saved["units_source"], expected["units_source"], "{mode:?}");
+        let (actual, baseline) = (row(&saved, mode), row(&expected, mode));
+        for key in ["units_source", "area_m2_confidence", "scale_source", "meters_per_scaled_unit"] {
+            assert_eq!(actual[key], baseline[key], "{mode:?} {key}");
+        }
+        assert!(!has_conflict(actual), "{mode:?}");
+        if !mode.contains(&"lengths") {
+            let area = &actual["total_net_area_m2"];
+            assert!(approx(area, 24.0), "{mode:?}: {area}");
+        }
+    }
+    // The caller's own unit remains authoritative.
+    let forced = measure(&path, &["--unit", "inch"]);
+    assert!(approx(&forced["total_net_area_m2"], 154.8384));
+    assert!(!has_conflict(&forced));
+}
+
+#[test]
 fn saved_inches_do_not_replace_corroborated_centimeters() {
     let tmp = project();
     let path = calibrated(tmp.path());

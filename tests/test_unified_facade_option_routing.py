@@ -5,9 +5,9 @@ that route never reads is refused instead of being dropped, which would return a
 picture or row set than the one asked for. Where the kernel validates the option (`cad.measure`
 rooms, `query_file`, `export_pdf_file`) its own text is raised; where the route has no input for
 it the facade raises `InvalidArgs: <route> does not support <option>`, and the two texts it copies
-from `RenderRequest::validate_and_route` are pinned to the Rust source below. The CLI still accepts
-some of these silently (svg/pdf `--max-kb`, `query --instances --include-points`); that is outside
-the Python facade and tracked in #1643. `limit`/`min_area`/`max_kb` default to `None`, so an
+from `RenderRequest::validate_and_route` are pinned to the Rust source below. A `.pdf`/`.svg`
+`max_kb` raises the CLI's own `refuse_unused_max_kb` text (pinned below too), so every route that
+writes no JPEG refuses it the same way (#1643). `limit`/`min_area`/`max_kb` default to `None`, so an
 explicit value, even the old default, counts as set; a failed `cad.*` script raises the exception
 type the bindings raise for its text (`_rust_core.raise_cad_error`).
 """
@@ -121,11 +121,14 @@ def test_stats_accepts_its_own_options():
     ("a.svg", {"stb_layers": {"0": "Thin"}}, "stb_layers requires plot"),
     ("a.svg", {"coord_grid": True}, ".svg render does not support coord_grid"),
     ("a.svg", {"font_path": "/nonexistent.ttf"}, ".svg render does not support font_path"),
-    ("a.svg", {"max_kb": 50}, ".svg render does not support max_kb"),
-    ("a.svg", {"max_kb": 98}, ".svg render does not support max_kb"),
-    ("a.pdf", {"max_kb": 98}, ".pdf render does not support max_kb"),
+    ("a.svg", {"max_kb": 50}, "max_kb only applies to JPEG output; .svg output does not use it"),
+    ("a.svg", {"max_kb": 98}, "max_kb only applies to JPEG output; .svg output does not use it"),
+    ("a.svg", {"max_kb": 50, "coord_grid": True}, "max_kb only applies to JPEG output; .svg output does not use it"),
+    ("a.pdf", {"max_kb": 98}, "max_kb only applies to JPEG output; .pdf output does not use it"),
+    ("a.pdf", {"max_kb": 0}, "max_kb only applies to JPEG output; .pdf output does not use it"),
     ("a.pdf", {"max_px": 500}, ".pdf render does not support max_px"),
-    ("a.pdf", {"max_kb": 50, "max_px": 500}, ".pdf render does not support max_px, max_kb"),
+    ("a.pdf", {"max_kb": 50, "max_px": 500}, "max_kb only applies to JPEG output; .pdf output does not use it"),
+    ("a.svg", {"plot": True, "max_kb": 50}, "plot requires full layout PDF output"),
     ("a.pdf", {"stb_layers": {"0": "Thin"}}, "stb_layers requires plot"),
 ])
 def test_render_refuses_options_its_output_cannot_use(tmp_path, name, kwargs, want):
@@ -136,7 +139,8 @@ def test_render_refuses_options_its_output_cannot_use(tmp_path, name, kwargs, wa
 
 
 @pytest.mark.parametrize(("name", "kwargs"), [
-    ("a.png", {"coord_grid": True, "max_kb": 200, "max_px": 600}),
+    ("a.png", {"coord_grid": True, "max_px": 600}),
+    ("a.jpg", {"coord_grid": True, "max_kb": 200, "max_px": 600}),
     ("a.jpg", {"max_kb": 98, "plot": False}),
     ("a.svg", {"max_px": 800, "coord_grid": False}),
     ("a.pdf", {"coord_grid": True}),
@@ -213,3 +217,5 @@ def test_render_refusals_match_validate_and_route():
     assert "pub fn validate_and_route(" in body
     for msg in (cadpeek._PLOT_NEEDS_PDF, cadpeek._STB_NEEDS_PLOT):
         assert f'"{msg}"' in body, msg
+    # The facade's `.pdf`/`.svg` max_kb refusal copies `refuse_unused_max_kb` (#1643).
+    assert '"max_kb only applies to JPEG output; {output} does not use it, so omit max_kb or render a .jpg"' in text

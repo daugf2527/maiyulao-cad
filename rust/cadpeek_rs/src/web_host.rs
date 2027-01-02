@@ -518,6 +518,7 @@ fn inspect_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> 
         recursive: false,
         max_files: None,
         preview: None,
+        max_kb: None,
         ctx: ContextOpts::default(),
     };
     if layout.eq_ignore_ascii_case("all") {
@@ -662,7 +663,6 @@ fn measure_in_request(
             calibrated_m_per_unit: None,
             region_bbox: None,
             skip_block_enrichments: true,
-            insert_handles: None,
             unit_from_context,
             source_file: source_file.as_deref(),
             pack: &pack,

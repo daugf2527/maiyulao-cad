@@ -58,6 +58,72 @@ pub struct MissingGlyphsReport {
 
 pub(crate) const RASTER_MIN_TEXT_PX_H: f64 = 1.5;
 
+/// `true` when the full-image raster replaces a run's glyphs with a greeking bar
+/// (`draw_text_styled_u` / `draw_text_with_shx` compare the same f32 em height).
+#[inline]
+pub(crate) fn raster_greeks_text(em_px: f64) -> bool {
+    (em_px as f32) < RASTER_MIN_TEXT_PX_H as f32
+}
+
+/// World width of a greeked TTF run: the primary font's em advances, the same estimate
+/// the raster strokes its greeking bar with, so the labels sidecar boxes that bar (#1366).
+pub(crate) fn greeking_ttf_width_world(font: &Font, text: &str, height_world: f64, width_factor: f64) -> f64 {
+    height_world.abs()
+        * crate::rich_ir::text_layout::EM_PER_HEIGHT
+        * f64::from(crate::rich_ir::text_layout::horizontal_scale(width_factor))
+        * text.chars().map(|ch| font.advance_width(ch, 1.0) as f64).sum::<f64>()
+}
+
+/// Advance of a character the run's SHX fonts lack: the primary TTF, else the first fallback
+/// font covering it (the chain the raster draws the fallback span with), else the SHX engine's
+/// fixed `0.6·h·wf` (ASCII) / `1.0·h·wf` estimate. With no primary TTF the raster draws no
+/// fallback span, so the fixed estimate applies.
+pub(crate) fn shx_missing_char_advance(
+    font: Option<&Font>,
+    fallbacks: &[Arc<Font>],
+    ch: char,
+    h: f64,
+    wf: f64,
+) -> f64 {
+    let ttf = font.and_then(|pf| {
+        if pf.lookup_glyph_index(ch) != 0 {
+            Some(pf)
+        } else {
+            fallbacks.iter().find(|fb| fb.lookup_glyph_index(ch) != 0).map(Arc::as_ref)
+        }
+    });
+    ttf.map(|ff| {
+        let em = (h * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
+        (ff.advance_width(ch, em) * (wf as f32)) as f64
+    })
+    .unwrap_or(if ch.is_ascii() { 0.6 * h * wf } else { h * wf })
+}
+
+/// Hybrid SHX layout the raster strokes a run with (same tab expansion, same missing-glyph
+/// advances), shared by `draw_text_with_shx` and the labels sidecar so both size the run,
+/// its alignment shift and its greeking bar identically (#1366). `None` when the run names no
+/// SHX font or no SHX glyph strokes at all; callers then take the TTF path.
+pub(crate) fn layout_shx_for_raster(
+    reg: &crate::shx_font::ShxFontRegistry,
+    placement: &TextPlacement<'_>,
+    font: Option<&Font>,
+    fallbacks: &[Arc<Font>],
+) -> Option<crate::shx_font::ShxHybridLayout> {
+    let TextPlacement { text, height_world, width_factor, primary_font, big_font, .. } = *placement;
+    if primary_font.is_empty() && big_font.is_empty() {
+        return None;
+    }
+    let expanded_owned: Option<String> = (text.contains('\t') || text.contains('\r'))
+        .then(|| expand_single_line_tabs(text, 512).into_iter().collect());
+    let shx_text = expanded_owned.as_deref().unwrap_or(text);
+    reg.layout_shx_hybrid(
+        shx_text,
+        (primary_font, big_font),
+        (height_world.abs(), width_factor),
+        |ch, h, wf| shx_missing_char_advance(font, fallbacks, ch, h, wf),
+    )
+}
+
 pub(crate) const MISSING_GLYPHS_REMEDIATION: &str =
     "install a font covering these characters or pass --font / set MAIYULAO_CAD_FONT";
 
@@ -372,6 +438,34 @@ pub(crate) fn load_font_with_source(font_path: Option<&str>) -> Option<(Arc<Font
 
 pub(crate) fn load_font(font_path: Option<&str>) -> Option<Arc<Font>> {
     load_font_with_source(font_path).map(|(f, _)| f)
+}
+
+/// Load a TTF/OTF font matching `style_font` by exact path or case-insensitive basename under
+/// configured font scan roots. Never substitutes a fallback font, so callers measuring real
+/// DXF text-style widths never mistake another typeface's metrics for the requested style.
+pub(crate) fn load_exact_style_font(style_font: &str) -> Option<Arc<Font>> {
+    let req = style_font.trim();
+    if req.is_empty() {
+        return None;
+    }
+    let req_path = Path::new(req);
+    let exact_path = if req_path.is_file() {
+        Some(req.to_owned())
+    } else {
+        let wanted = req_path.file_name()?.to_str()?.to_ascii_lowercase();
+        let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
+        let roots = font_scan_roots(&cfg);
+        discover_fonts_in_dirs(&roots).into_iter().find(|p| {
+            Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase() == wanted)
+        })
+    }?;
+    let (font, used) = load_font_with_source(Some(&exact_path))?;
+    let matched = used == exact_path
+        || Path::new(&used).canonicalize().ok() == Path::new(&exact_path).canonicalize().ok();
+    matched.then_some(font)
 }
 
 // ---------------------------------------------------------------------------
@@ -1402,10 +1496,40 @@ impl<'a, S: ClipSpace> ClipChainCuller<'a, S> {
     /// left it below the space's visible extent *and* below its own unclipped size. A run
     /// that is tiny to begin with but wholly inside its clip is kept exactly as unclipped
     /// text of the same size is, since vector output can be zoomed and searched.
-    pub(crate) fn clipped_bounds(&self, mut bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
+    pub(crate) fn clipped_bounds(&self, bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
         let min_extent = self.space.min_visible_extent();
         let min_w = min_extent.min(bbox[2] - bbox[0]);
         let min_h = min_extent.min(bbox[3] - bbox[1]);
+        self.clip_chain_bounds(bbox, clip_id, |w, h| !(w < min_w || h < min_h))
+    }
+
+    /// The part of `bbox` inside every positive clip of `clip_id`, however thin, with no
+    /// sliver rule. `None` only when no part with positive area survives.
+    ///
+    /// For occlusion, not culling: a run clipped to 0.3 px is still painted ink, so a test
+    /// that certifies a label as hidden must see it even where [`Self::clipped_bounds`]
+    /// would drop it as text (#1469).
+    pub(crate) fn visible_part(&self, bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
+        let has_area = |w: f64, h: f64| w > 0.0 && h > 0.0;
+        if !has_area(bbox[2] - bbox[0], bbox[3] - bbox[1]) {
+            return None;
+        }
+        self.clip_chain_bounds(bbox, clip_id, has_area)
+    }
+
+    /// The space the culler projects its clip polygons into.
+    pub(crate) fn space(&self) -> &S {
+        &self.space
+    }
+
+    /// Shrink `bbox` clip by clip along the chain, giving up as soon as `keep(width, height)`
+    /// rejects the remaining bounds. The bounds only shrink, so `keep` sees each step's result.
+    fn clip_chain_bounds(
+        &self,
+        mut bbox: [f64; 4],
+        clip_id: Option<u32>,
+        keep: impl Fn(f64, f64) -> bool,
+    ) -> Option<[f64; 4]> {
         for id in crate::rich_ir::clip_chain(self.regions, clip_id) {
             let reg = &self.regions[id as usize];
             if reg.inverted || reg.polygon_world.len() < 3 {
@@ -1422,7 +1546,7 @@ impl<'a, S: ClipSpace> ClipChainCuller<'a, S> {
                 [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
                 |[x0, y0, x1, y1], &(x, y)| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
             );
-            if bbox[2] - bbox[0] < min_w || bbox[3] - bbox[1] < min_h {
+            if !keep(bbox[2] - bbox[0], bbox[3] - bbox[1]) {
                 return None;
             }
         }
@@ -2473,13 +2597,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         if text.is_empty() || text_alpha == 0 { return; }
         let px_h = (height_world.abs() * self.proj.px_scale() * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
         if px_h < self.min_text_px_h {
-            let est_w = height_world.abs()
-                * crate::rich_ir::text_layout::EM_PER_HEIGHT
-                * f64::from(crate::rich_ir::text_layout::horizontal_scale(width_factor))
-                * text
-                    .chars()
-                    .map(|ch| font.advance_width(ch, 1.0) as f64)
-                    .sum::<f64>();
+            let est_w = greeking_ttf_width_world(font, text, height_world, width_factor);
             self.emit_text_greeking_bar(placement, est_w, rgb, clip_mask);
             return;
         }
@@ -2855,117 +2973,94 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             anchor_world: [wx, wy],
             height_world,
             rot_rad,
-            width_factor,
             align_x,
             align_y,
             underlined,
-            primary_font,
-            big_font,
             alpha: text_alpha,
+            ..
         } = *placement;
         if text.is_empty() || text_alpha == 0 {
             return;
         }
         let h_abs = height_world.abs();
-        if !primary_font.is_empty() || !big_font.is_empty() {
-            let expanded_owned: Option<String> = (text.contains('\t') || text.contains('\r'))
-                .then(|| expand_single_line_tabs(text, 512).into_iter().collect());
-            let shx_text = expanded_owned.as_deref().unwrap_or(text);
-            if let Some(hybrid) = self.shx_registry.layout_shx_hybrid(
-                shx_text,
-                (primary_font, big_font),
-                (h_abs, width_factor),
-                |ch, h, wf| {
-                    let f = self.font.and_then(|pf| {
-                        if pf.lookup_glyph_index(ch) != 0 {
-                            Some(pf.as_ref())
-                        } else {
-                            self.fallback_fonts
-                                .iter()
-                                .find(|fb| fb.lookup_glyph_index(ch) != 0)
-                                .map(Arc::as_ref)
-                        }
-                    });
-                    f.map(|ff| {
-                        let em = (h * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
-                        (ff.advance_width(ch, em) * (wf as f32)) as f64
-                    })
-                    .unwrap_or(if ch.is_ascii() { 0.6 * h * wf } else { h * wf })
-                },
-            ) {
-                let total_w = hybrid.total_width;
-                let em_px = (h_abs
-                    * self.proj.px_scale()
-                    * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
-                if em_px < self.min_text_px_h {
-                    self.emit_text_greeking_bar(placement, total_w, rgb, clip_mask);
-                    return;
-                }
-                let dx = -total_w * (align_x as f64);
-                let dy = -h_abs * (align_y as f64);
-                let cr = rot_rad.cos();
-                let sr = rot_rad.sin();
-                let shx_style = StrokeStyle {
-                    rgb,
-                    alpha: text_alpha,
-                    width: self.shx_stroke_mul,
-                    dash: None,
-                    force_butt_cap: false,
-                };
-                let prev_drawn = self.drawn;
-                let prev_text_drawn = self.text_drawn;
-                let mut visible_stroke = false;
-                for poly in &hybrid.polylines {
-                    if poly.len() < 2 {
-                        continue;
-                    }
-                    let wpts: Vec<[f64; 2]> = poly
-                        .iter()
-                        .map(|&(lx, ly)| {
-                            let rx = lx + dx;
-                            let ry = ly + dy;
-                            [wx + rx * cr - ry * sr, wy + rx * sr + ry * cr]
-                        })
-                        .collect();
-                    if self.polyline_hits_clip_mask(&wpts, clip_mask) {
-                        visible_stroke = true;
-                        self.stroke_world_pts(&wpts, false, &shx_style, None, clip_mask);
-                    }
-                }
-                for span in &hybrid.fallback_spans {
-                    let rx = dx + span.x_offset;
-                    let span_anchor = [wx + rx * cr - dy * sr, wy + rx * sr + dy * cr];
-                    let span_pl = TextPlacement {
-                        text: &span.text,
-                        anchor_world: span_anchor,
-                        align_x: 0.0,
-                        align_y: 0.0,
-                        primary_font: "",
-                        big_font: "",
-                        underlined: false,
-                        ..*placement
-                    };
-                    self.draw_text_styled_u(&span_pl, rgb, clip_mask, clip_rect_opt);
-                }
-                if underlined && total_w > 1e-6 {
-                    let uy = dy - h_abs * 0.14;
-                    let u0 = [wx + dx * cr - uy * sr, wy + dx * sr + uy * cr];
-                    let ux1 = dx + total_w;
-                    let u1 = [wx + ux1 * cr - uy * sr, wy + ux1 * sr + uy * cr];
-                    if self.polyline_hits_clip_mask(&[u0, u1], clip_mask) {
-                        visible_stroke = true;
-                        self.stroke_world_pts(&[u0, u1], false, &shx_style, None, clip_mask);
-                    }
-                }
-                let visible_fallback = self.text_drawn > prev_text_drawn;
-                self.drawn = prev_drawn;
-                self.text_drawn = prev_text_drawn;
-                if visible_stroke || visible_fallback {
-                    self.text_drawn += 1;
-                    self.drawn += 1;
-                }
+        if let Some(hybrid) = layout_shx_for_raster(
+            self.shx_registry,
+            placement,
+            self.font.map(Arc::as_ref),
+            &self.fallback_fonts,
+        ) {
+            let total_w = hybrid.total_width;
+            let em_px = (h_abs
+                * self.proj.px_scale()
+                * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
+            if em_px < self.min_text_px_h {
+                self.emit_text_greeking_bar(placement, total_w, rgb, clip_mask);
                 return;
             }
+            let dx = -total_w * (align_x as f64);
+            let dy = -h_abs * (align_y as f64);
+            let cr = rot_rad.cos();
+            let sr = rot_rad.sin();
+            let shx_style = StrokeStyle {
+                rgb,
+                alpha: text_alpha,
+                width: self.shx_stroke_mul,
+                dash: None,
+                force_butt_cap: false,
+            };
+            let prev_drawn = self.drawn;
+            let prev_text_drawn = self.text_drawn;
+            let mut visible_stroke = false;
+            for poly in &hybrid.polylines {
+                if poly.len() < 2 {
+                    continue;
+                }
+                let wpts: Vec<[f64; 2]> = poly
+                    .iter()
+                    .map(|&(lx, ly)| {
+                        let rx = lx + dx;
+                        let ry = ly + dy;
+                        [wx + rx * cr - ry * sr, wy + rx * sr + ry * cr]
+                    })
+                    .collect();
+                if self.polyline_hits_clip_mask(&wpts, clip_mask) {
+                    visible_stroke = true;
+                    self.stroke_world_pts(&wpts, false, &shx_style, None, clip_mask);
+                }
+            }
+            for span in &hybrid.fallback_spans {
+                let rx = dx + span.x_offset;
+                let span_anchor = [wx + rx * cr - dy * sr, wy + rx * sr + dy * cr];
+                let span_pl = TextPlacement {
+                    text: &span.text,
+                    anchor_world: span_anchor,
+                    align_x: 0.0,
+                    align_y: 0.0,
+                    primary_font: "",
+                    big_font: "",
+                    underlined: false,
+                    ..*placement
+                };
+                self.draw_text_styled_u(&span_pl, rgb, clip_mask, clip_rect_opt);
+            }
+            if underlined && total_w > 1e-6 {
+                let uy = dy - h_abs * 0.14;
+                let u0 = [wx + dx * cr - uy * sr, wy + dx * sr + uy * cr];
+                let ux1 = dx + total_w;
+                let u1 = [wx + ux1 * cr - uy * sr, wy + ux1 * sr + uy * cr];
+                if self.polyline_hits_clip_mask(&[u0, u1], clip_mask) {
+                    visible_stroke = true;
+                    self.stroke_world_pts(&[u0, u1], false, &shx_style, None, clip_mask);
+                }
+            }
+            let visible_fallback = self.text_drawn > prev_text_drawn;
+            self.drawn = prev_drawn;
+            self.text_drawn = prev_text_drawn;
+            if visible_stroke || visible_fallback {
+                self.text_drawn += 1;
+                self.drawn += 1;
+            }
+            return;
         }
         self.draw_text_styled_u(placement, rgb, clip_mask, clip_rect_opt);
     }
@@ -3795,9 +3890,22 @@ pub fn compute_robust_bbox_for_doc(
     layout_arg: &str,
     auto_rotate: bool,
 ) -> Result<(f64, f64, f64, f64), String> {
-    let prepared = PreparedLayout::prepare(doc, path, layout_arg, auto_rotate, true)?;
+    Ok(compute_robust_bbox_with_shx_dir(doc, path, layout_arg, auto_rotate, None)?)
+}
+
+/// The sheet a render with this SHX search directory frames, so a `--norm` window is a fraction
+/// of the same sheet that is painted.
+pub fn compute_robust_bbox_with_shx_dir(
+    doc: &CadDocument,
+    path: &Path,
+    layout_arg: &str,
+    auto_rotate: bool,
+    shx_dir: Option<&str>,
+) -> Result<(f64, f64, f64, f64), crate::CadError> {
+    let frame = crate::rich_ir::normalize::RenderFrame { auto_rotate, need_bbox: true, shx_dir };
+    let prepared = PreparedLayout::prepare_render(doc, path, layout_arg, frame)?;
     prepared.smart_bbox.ok_or_else(|| {
-        "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
+        crate::CadError::from("EmptyFile: no drawable entities or non-empty bounding box in layout".to_string())
     })
 }
 
@@ -4067,7 +4175,9 @@ impl<'a> PreparedFrameRenderBatch<'a> {
     ) -> Result<Self, String> {
         crate::error_classify::validate_theme(opts.theme)?;
         let theme_mode = ThemeMode::parse(opts.theme);
-        let prepared = PreparedLayout::prepare(doc, path, opts.layout, opts.auto_rotate, false)?;
+        let prepared = PreparedLayout::prepare_render(doc, path, opts.layout, crate::rich_ir::normalize::RenderFrame {
+            auto_rotate: opts.auto_rotate, need_bbox: false, shx_dir: opts.shx_dir,
+        })?;
         let ctb_map = match opts.ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
             Some(cp) => crate::ctb::parse_ctb_file_checked(Path::new(cp)).ok(),
             None => None,
@@ -4488,13 +4598,11 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
     validate_bbox_override(opts.bbox_override)?;
     let path = Path::new(opts.path);
     let (doc, mut probe, doc_hit) = load_cached_doc(path)?;
-    let prepared = PreparedLayout::prepare_cached(
-        &doc,
-        path,
-        opts.layout,
-        opts.auto_rotate,
-        opts.bbox_override.is_none(),
-    )?;
+    let need_bbox = opts.bbox_override.is_none();
+    // The prepared artifact cache keys on the SHX directory too, so a zoom or crop reuses it.
+    let prepared = PreparedLayout::prepare_render_cached(&doc, path, opts.layout, crate::rich_ir::normalize::RenderFrame {
+        auto_rotate: opts.auto_rotate, need_bbox, shx_dir: opts.shx_dir,
+    })?;
     // Project onto the sheet actually rendered, so an all-pages cache entry reports its scale.
     probe.project_layout(&prepared.raw_layout);
     let (scene_bbox, target_bbox) =
@@ -5540,6 +5648,31 @@ mod tests {
     }
 
     #[test]
+    fn shx_missing_char_advance_follows_the_raster_font_chain() {
+        let (h, wf) = (2.0, 0.8);
+        // No primary TTF: the raster draws no fallback span, so the SHX engine's fixed estimate
+        // applies even when fallback fonts exist.
+        let fallbacks = load_fallback_fonts(None);
+        for fb in [&[][..], &fallbacks[..]] {
+            assert_eq!(shx_missing_char_advance(None, fb, 'A', h, wf), 0.6 * h * wf);
+            assert_eq!(shx_missing_char_advance(None, fb, '中', h, wf), h * wf);
+        }
+        let Some(font) = load_font(None) else { return };
+        let em = (h * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
+        for ch in ['A', '中', '\u{10FFFF}'] {
+            let covering = if font.lookup_glyph_index(ch) != 0 {
+                Some(font.as_ref())
+            } else {
+                fallbacks.iter().find(|f| f.lookup_glyph_index(ch) != 0).map(Arc::as_ref)
+            };
+            let want = covering.map_or(if ch.is_ascii() { 0.6 * h * wf } else { h * wf }, |f| {
+                (f.advance_width(ch, em) * (wf as f32)) as f64
+            });
+            assert_eq!(shx_missing_char_advance(Some(font.as_ref()), &fallbacks, ch, h, wf), want, "{ch:?}");
+        }
+    }
+
+    #[test]
     fn text_greeking_bar_conserves_energy_and_respects_bounds() {
         let mk = |h: f64| TextPlacement {
             text: "NOTE",
@@ -5830,5 +5963,25 @@ mod tests {
         // A normal run cut to a sliver keeps the old rule.
         assert!(!culler.keeps_run(run(8.7, 4., 14., 6.), Some(1)));
         assert!(culler.keeps_run(run(8.5, 4., 14., 6.), Some(1)));
+    }
+
+    #[test]
+    fn clip_chain_culler_visible_part_keeps_every_sliver_with_area() {
+        let square = |a: f64, b: f64| [[a, a], [b, a], [b, b], [a, b]];
+        let regions = [clip(&square(0., 10.), false, None), clip(&square(1., 9.), false, Some(0))];
+        let culler = ClipChainCuller::new(SAME, &regions);
+        // A run cut to 0.3 units: dropped as text, still visible ink for occlusion (#1469).
+        let cut = [8.7, 4., 14., 6.];
+        assert_eq!(culler.clipped_bounds(cut, Some(1)), None);
+        let [x0, y0, x1, y1] = culler.visible_part(cut, Some(1)).unwrap();
+        assert!((x0 - 8.7).abs() < 1e-12 && (x1 - 9.).abs() < 1e-12 && y0 == 4. && y1 == 6.);
+        // Touching the edge, wholly outside, degenerate or non-finite boxes have no ink.
+        assert_eq!(culler.visible_part([9., 4., 14., 6.], Some(1)), None);
+        assert_eq!(culler.visible_part([9.5, 4., 14., 6.], Some(1)), None);
+        assert_eq!(culler.visible_part([4., 4., 4., 6.], Some(1)), None);
+        assert_eq!(culler.visible_part([4., 4., 3., 6.], None), None);
+        assert_eq!(culler.visible_part([f64::NAN, 4., 5., 6.], None), None);
+        // No clip chain: the box comes back unchanged however small.
+        assert_eq!(culler.visible_part([4., 4., 4.01, 4.01], None), Some([4., 4., 4.01, 4.01]));
     }
 }

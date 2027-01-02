@@ -334,7 +334,8 @@ struct InspectArgs {
     /// Disable automatic UCS rotation normalization
     #[arg(long)]
     no_rotate: bool,
-    /// Optional path to simultaneously render an overview JPEG (file mode)
+    /// Optional path to simultaneously render an overview JPEG (file mode; refused for a directory
+    /// or .dst sheet set, which render no overview)
     #[arg(long)]
     preview: Option<String>,
     /// Color theme for --preview: color | dark | bw
@@ -349,9 +350,10 @@ struct InspectArgs {
     /// Max image edge in pixels for --preview
     #[arg(long, default_value_t = 980)]
     max_px: u32,
-    /// Target max JPEG file size in KB for --preview
-    #[arg(long, default_value_t = 98)]
-    max_kb: usize,
+    /// Target max JPEG file size in KB for a JPEG --preview (default 98); refused for a .png
+    /// preview, without --preview, or for a directory / .dst sheet set
+    #[arg(long)]
+    max_kb: Option<usize>,
     /// Optional comma-separated top-level inspect fields (e.g. title_block,grid_tables,frames,bbox)
     #[arg(long)]
     fields: Option<String>,
@@ -555,9 +557,10 @@ struct RenderArgs {
     /// Max output edge in pixels (8..4096)
     #[arg(long, default_value_t = 1200)]
     max_px: u32,
-    /// Target max JPEG size in KB (use <=100 for VLM context windows)
-    #[arg(long, default_value_t = 100)]
-    max_kb: usize,
+    /// Target max JPEG size in KB (default 100; 0 = no cap). JPEG output only (.jpg, or
+    /// --split-frames as jpg/pdf); refused for .png/.pdf/.svg, --tiles, --preview, --source.
+    #[arg(long)]
+    max_kb: Option<usize>,
     /// Overlay CAD world coordinate ruler grid (.jpg/.png/.pdf and --split-frames, incl. combined frame PDFs; not .svg, --tiles, or --export-cad-dir without a .pdf output)
     #[arg(long)]
     grid: bool,
@@ -727,7 +730,11 @@ struct QueryArgs {
     /// Comma-separated entity type filter (e.g. LINE,ARC,INSERT, or ANY_TEXT for all text entities)
     #[arg(long = "type")]
     entity_type: Vec<String>,
-    /// Filter entities or block instances by block name
+    /// Filter entities or block instances by block name (ASCII case-insensitive, resolved dynamic
+    /// block name or raw `*U` reference). Entity mode matches exact names by default (anonymous
+    /// `*U12`/`*D3`-style names always match literally) or `*`/`?` globs; empty matches
+    /// nothing; nested children match through any enclosing instance. Instance mode
+    /// (`--instances`) keeps substring matching for backward compatibility.
     #[arg(long)]
     block: Option<String>,
     /// Include full vertex coordinates on each returned entity
@@ -2332,14 +2339,15 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                     ctb: ctb.as_deref(),
                     grid,
                     max_px,
-                    max_kb,
                 }),
+                max_kb,
                 ctx: ContextOpts {
                     context: context.as_deref(),
                     save_context,
                 },
             };
             inspect_req.validate()?;
+            let preview_max_kb = inspect_req.preview_max_kb();
             let (source_file, pack) =
                 rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             match inspect_req.target_kind() {
@@ -2395,7 +2403,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             &theme,
                             None,
                             max_px,
-                            max_kb,
+                            preview_max_kb,
                             None,
                             ctb.as_deref(),
                             grid,
@@ -2439,7 +2447,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         &theme,
                         None,
                         max_px,
-                        max_kb,
+                        preview_max_kb,
                         None,
                         ctb.as_deref(),
                         grid,
@@ -2675,13 +2683,15 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 print_json_pretty(&res)?;
                 return Ok(());
             }
-            let instances = _rust_core::scene_ir::instance_mode(&kinds, instances, group_by.as_deref())?;
+            let group_hint = group_by.as_deref().and_then(command_dispatch::canonical_query_group);
+            let instances = _rust_core::scene_ir::instance_mode(&kinds, instances, group_hint)?;
             let layers_parsed = parse_csv_list(&layer);
             let group_canon = QueryFlagSpec {
                 has_source: source.is_some(),
                 has_text: text.is_some(),
                 has_like_bbox: like_bbox.is_some(),
                 has_instances: instances,
+                include_points,
                 include_blocks,
                 include_properties,
                 all_layouts: layout.eq_ignore_ascii_case("all"),
@@ -2991,7 +3001,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 rule_pack_ctx::resolve_measure_priors(unit.as_deref(), scale, &pack);
             let finalize = MeasureFinalizeOpts {
                 file: &file, active_layout: Some("all"), unit_name: None, calibrated_m_per_unit: None, region_bbox: None,
-                skip_block_enrichments: false, insert_handles: None, unit_from_context,
+                skip_block_enrichments: false, unit_from_context,
                 source_file: source_file.as_deref(), pack: &pack, save_context,
             };
             let layers = parse_csv_list(&layer);
@@ -3250,7 +3260,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         req.cad_format,
                         req.theme,
                         req.max_px,
-                        req.max_kb,
+                        req.max_kb.unwrap_or(command_dispatch::DEFAULT_RENDER_MAX_KB),
                         req.ctb,
                         req.font,
                         req.grid,
@@ -3323,7 +3333,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             bbox: req.bbox,
                             norm: req.norm,
                             max_px: req.max_px,
-                            max_kb: req.max_kb,
+                            max_kb: req.max_kb.unwrap_or(command_dispatch::DEFAULT_RENDER_MAX_KB),
                             ctb: req.ctb,
                             grid: req.grid,
                             font: req.font,

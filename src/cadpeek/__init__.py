@@ -111,27 +111,28 @@ def render(
     ctb_path: str | None = None, coord_grid: bool = False, plot: bool = False,
     stb_layers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Render to PNG/JPG, vector PDF (``.pdf``) or SVG (``.svg``); ``None`` = default ``max_px`` (980, SVG 1600) / ``max_kb`` (98, raster only)."""
+    """Render to PNG/JPG, vector PDF (``.pdf``) or SVG (``.svg``); ``None`` = default ``max_px`` (980, SVG 1600) / ``max_kb`` (98, JPEG only)."""
     suffix = Path(out_path).suffix.lower()
     if suffix != ".pdf" and (plot or stb_layers is not None):  # as `RenderRequest::validate_and_route` (#1303)
         raise ValueError("InvalidArgs: " + (_PLOT_NEEDS_PDF if plot else _STB_NEEDS_PLOT))
+    if max_kb is not None and suffix in (".pdf", ".svg"):  # `refuse_unused_max_kb` text, after route checks; PNG refused in Rust (#1643)
+        raise ValueError(f"InvalidArgs: max_kb only applies to JPEG output; {suffix} output does not use it, so omit max_kb or render a .jpg")
     if suffix == ".pdf":
-        _refuse(".pdf render", max_px=max_px is not None, max_kb=max_kb is not None)
+        _refuse(".pdf render", max_px=max_px is not None)
         return _call_json(
             _rust_core.export_pdf_file, str(path), str(out_path), layout=layout, auto_rotate=auto_rotate,
             theme=theme, bbox=bbox, font_path=font_path, ctb_path=ctb_path, coord_grid=coord_grid,
             plot=plot, stb_layers=None if stb_layers is None else json.dumps(stb_layers),
         )
     if suffix == ".svg":
-        _refuse(".svg render", max_kb=max_kb is not None, font_path=font_path is not None, coord_grid=coord_grid)
+        _refuse(".svg render", font_path=font_path is not None, coord_grid=coord_grid)
         return _call_json(
             _rust_core.export_svg_json, str(path), str(out_path), layout=layout, auto_rotate=auto_rotate,
             theme=theme, bbox=bbox, max_px=1600 if max_px is None else max_px, ctb_path=ctb_path,
         )
     return _call_json(
         _rust_core.render_file, str(path), str(out_path), layout=layout, auto_rotate=auto_rotate,
-        theme=theme, bbox=bbox, max_px=980 if max_px is None else max_px, max_kb=98 if max_kb is None else max_kb,
-        font_path=font_path, ctb_path=ctb_path, coord_grid=coord_grid,
+        theme=theme, bbox=bbox, max_px=980 if max_px is None else max_px, max_kb=max_kb, font_path=font_path, ctb_path=ctb_path, coord_grid=coord_grid,
     )
 
 def audit(path: str | Path, *, layout: str = "auto", auto_rotate: bool = True, gap_tol: float | None = None, spec: bool = False) -> dict[str, Any]:

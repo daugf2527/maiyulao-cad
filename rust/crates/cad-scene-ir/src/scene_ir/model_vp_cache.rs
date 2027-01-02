@@ -906,16 +906,21 @@ fn conservative_attribute_text_bounds(
     if !extend_bb(&mut bb, ix, iy) {
         return ConservativeBounds::Unbounded;
     }
-    let has_alignment = input.h_align != acadrust::entities::HorizontalAlignment::Left
-        || input.v_align != acadrust::entities::VerticalAlignment::Baseline;
-    if has_alignment
+    let justification = crate::geometry_core::attrib_justification(input.h_align, input.v_align);
+    if justification.stores_alignment_point
         && input.alignment.x.is_finite()
         && input.alignment.y.is_finite()
-        && input.alignment.z.is_finite()
     {
-        let (ax, ay) = ocs.apply_xyz_xy(input.alignment.x, input.alignment.y, input.alignment.z);
-        if !extend_bb(&mut bb, ax, ay) {
-            return ConservativeBounds::Unbounded;
+        if !input.alignment.z.is_finite() {
+            // Aligned and Fit take their span from finite XY even if Z is non-finite.
+            if !justification.anchor_is_alignment_point {
+                return ConservativeBounds::Unbounded;
+            }
+        } else {
+            let (ax, ay) = ocs.apply_xyz_xy(input.alignment.x, input.alignment.y, input.alignment.z);
+            if !extend_bb(&mut bb, ax, ay) {
+                return ConservativeBounds::Unbounded;
+            }
         }
     }
     let h = input.height.abs();

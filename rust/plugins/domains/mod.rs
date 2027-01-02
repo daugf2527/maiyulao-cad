@@ -9,6 +9,7 @@
 //!   exact GB/T 1800 / ISO 286 tolerance band deviation solver, threads, chamfers & roughness.
 
 pub mod aec;
+pub mod aec_rebar;
 pub mod component;
 pub mod aec_rooms;
 pub mod aec_rooms_bridges;
