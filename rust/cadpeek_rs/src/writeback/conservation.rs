@@ -305,12 +305,81 @@ pub(crate) fn same_owned(a: &EntityCommon, b: &EntityCommon, owner: Handle) -> b
         && a.reactors == b.reactors
 }
 
+/// Registered application name of the standard annotative XDATA record.
+const ANNOTATIVE_XDATA_APP: &str = "AcadAnnotative";
+/// Leading string item of an `AcadAnnotative` record.
+const ANNOTATIVE_XDATA_MARKER: &str = "AnnotativeData";
+/// Record layout version, the first `Integer16` inside the braces; the
+/// second one is the flag. Compare with acadrust's
+/// `read_annotative_xdata` / `annotative_eed::decode_flag`.
+const ANNOTATIVE_XDATA_VERSION: i16 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnnotativeState {
+    Off,
+    On,
+    /// Multiple case-insensitive `AcadAnnotative` records exist on one MTEXT;
+    /// readers disagree on first vs last record, so conservation must refuse.
+    Ambiguous,
+}
+
+impl AnnotativeState {
+    fn from_flag(on: bool) -> Self {
+        if on { Self::On } else { Self::Off }
+    }
+}
+
+/// Annotative state of an MTEXT across encodings, rejecting duplicate
+/// `AcadAnnotative` records that create first-vs-last reader ambiguity.
+/// `MText::is_annotative` is the inline bit of an R2018+ DWG record (and is
+/// set by annotative recomposition); DXF and older DWG carry only the standard
+/// `[String("AnnotativeData"), ControlString("{"), Integer16(1), Integer16(flag), ControlString("}")]`.
+fn mtext_annotative_state(m: &MText) -> AnnotativeState {
+    use acadrust::xdata::XDataValue;
+    let mut matched = m
+        .common
+        .extended_data
+        .records()
+        .iter()
+        .filter(|r| r.application_name.eq_ignore_ascii_case(ANNOTATIVE_XDATA_APP));
+    let Some(record) = matched.next() else {
+        return AnnotativeState::from_flag(m.is_annotative);
+    };
+    if matched.next().is_some() {
+        return AnnotativeState::Ambiguous;
+    }
+    let xdata_on = matches!(
+        record.values.as_slice(),
+        [
+            XDataValue::String(marker),
+            XDataValue::ControlString(open),
+            XDataValue::Integer16(ANNOTATIVE_XDATA_VERSION),
+            XDataValue::Integer16(flag),
+            XDataValue::ControlString(close),
+        ] if marker == ANNOTATIVE_XDATA_MARKER
+            && open == "{"
+            && close == "}"
+            && *flag != 0
+    );
+    AnnotativeState::from_flag(m.is_annotative || xdata_on)
+}
+
+/// Shared by writeback conservation and the AC1021 annotation storage check.
+/// Ambiguous duplicate records return `false` here (fail-closed) and are
+/// refused explicitly by `same_mtext` via `mtext_annotative_state`.
+pub(crate) fn mtext_is_annotative(m: &MText) -> bool {
+    matches!(mtext_annotative_state(m), AnnotativeState::On)
+}
+
 fn same_mtext(a: &MText, b: &MText) -> bool {
     // DXF group 90 selects explicit fill or the drawing background.
     const COLOR_FILL: i32 = 1;
     const WINDOW_FILL: i32 = 2;
     let flags = a.background_fill_flags;
-    a.is_annotative == b.is_annotative
+    matches!(
+        (mtext_annotative_state(a), mtext_annotative_state(b)),
+        (AnnotativeState::On, AnnotativeState::On) | (AnnotativeState::Off, AnnotativeState::Off)
+    )
         && a.column_data == b.column_data
         && a.background_fill_flags == b.background_fill_flags
         && (flags & (COLOR_FILL | WINDOW_FILL) == 0
@@ -856,6 +925,173 @@ mod tests {
         assert!(!matches(resized));
         text.column_data = MText::new().column_data;
         assert!(!matches(text));
+    }
+
+    /// #1295: DXF and pre-R2018 DWG keep annotativeness only in the
+    /// `AcadAnnotative` XDATA, so the inline bit read back is `false`.
+    #[test]
+    fn mtext_annotation_follows_the_xdata_flag_across_encodings() {
+        use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+        let marked = |bit: bool, flag: Option<i16>| {
+            let mut t = MText::new();
+            t.value = "NOTE".into();
+            t.is_annotative = bit;
+            if let Some(flag) = flag {
+                let mut record = ExtendedDataRecord::new("AcadAnnotative");
+                for value in [
+                    XDataValue::String("AnnotativeData".into()),
+                    XDataValue::ControlString("{".into()),
+                    XDataValue::Integer16(1),
+                    XDataValue::Integer16(flag),
+                    XDataValue::ControlString("}".into()),
+                ] {
+                    record.add_value(value);
+                }
+                t.common.extended_data.add_record(record);
+            }
+            EntityType::MText(Box::new(t))
+        };
+        // Recomposed source against a DXF / R2007 reread: same annotation.
+        assert!(same_payload(&marked(true, Some(1)), &marked(false, Some(1))));
+        assert!(same_payload(&marked(false, Some(1)), &marked(true, Some(1))));
+        assert!(same_payload(&marked(false, None), &marked(false, Some(0))));
+        // The XDATA was stripped or switched off: the annotation was lost.
+        assert!(!same_payload(&marked(true, Some(1)), &marked(false, None)));
+        assert!(!same_payload(&marked(true, Some(1)), &marked(false, Some(0))));
+        assert!(!same_payload(&marked(false, Some(1)), &marked(false, None)));
+        // A non-annotative MTEXT must not gain annotation either way.
+        assert!(!same_payload(&marked(false, None), &marked(false, Some(1))));
+        assert!(!same_payload(&marked(false, None), &marked(true, None)));
+        let with_xdata = |bit: bool, values: Vec<XDataValue>| {
+            let mut t = MText::new();
+            t.value = "NOTE".into();
+            t.is_annotative = bit;
+            let mut record = ExtendedDataRecord::new("AcadAnnotative");
+            for value in values {
+                record.add_value(value);
+            }
+            t.common.extended_data.add_record(record);
+            EntityType::MText(Box::new(t))
+        };
+        let malformed = [
+            // Missing/wrong marker name.
+            vec![
+                XDataValue::String("OtherData".into()),
+                XDataValue::ControlString("{".into()),
+                XDataValue::Integer16(1),
+                XDataValue::Integer16(1),
+                XDataValue::ControlString("}".into()),
+            ],
+            // Wrong version.
+            vec![
+                XDataValue::String("AnnotativeData".into()),
+                XDataValue::ControlString("{".into()),
+                XDataValue::Integer16(2),
+                XDataValue::Integer16(1),
+                XDataValue::ControlString("}".into()),
+            ],
+            // Broken brace structure.
+            vec![
+                XDataValue::String("AnnotativeData".into()),
+                XDataValue::ControlString("}".into()),
+                XDataValue::Integer16(1),
+                XDataValue::Integer16(1),
+                XDataValue::ControlString("{".into()),
+            ],
+            // Trailing extra integer (flag position ambiguity).
+            vec![
+                XDataValue::String("AnnotativeData".into()),
+                XDataValue::ControlString("{".into()),
+                XDataValue::Integer16(1),
+                XDataValue::Integer16(0),
+                XDataValue::ControlString("}".into()),
+                XDataValue::Integer16(1),
+            ],
+            // Truncated record with just an integer.
+            vec![XDataValue::Integer16(1)],
+        ];
+        for values in malformed {
+            assert!(
+                same_payload(&marked(false, None), &with_xdata(false, values.clone())),
+                "malformed AcadAnnotative must not set annotative flag: {values:?}"
+            );
+            assert!(
+                !same_payload(&marked(true, Some(1)), &with_xdata(false, values.clone())),
+                "malformed AcadAnnotative must not match valid annotative MTEXT"
+            );
+            // Fail-closed trade-off: an R2018+ source (bit set) whose record is
+            // not the exact layout is refused against its DXF / older DWG
+            // reread (bit gone, same record), even where acadrust's
+            // last-`Integer16` reading would call both annotative.
+            assert!(
+                !same_payload(&with_xdata(true, values.clone()), &with_xdata(false, values)),
+                "non-standard AcadAnnotative must not vouch for a lost inline bit"
+            );
+        }
+        // Duplicate AcadAnnotative records (including case variants and identical flags) are
+        // ambiguous across readers (first vs last) and must always be rejected (#1299).
+        let with_records = |entries: &[(&str, i16)]| {
+            let mut t = MText::new();
+            t.value = "NOTE".into();
+            for &(app, flag) in entries {
+                let mut record = ExtendedDataRecord::new(app);
+                for value in [
+                    XDataValue::String("AnnotativeData".into()),
+                    XDataValue::ControlString("{".into()),
+                    XDataValue::Integer16(1),
+                    XDataValue::Integer16(flag),
+                    XDataValue::ControlString("}".into()),
+                ] {
+                    record.add_value(value);
+                }
+                t.common.extended_data.add_record(record);
+            }
+            EntityType::MText(Box::new(t))
+        };
+        let dup_cases = [
+            vec![("AcadAnnotative", 1), ("AcadAnnotative", 0)],
+            vec![("AcadAnnotative", 0), ("AcadAnnotative", 1)],
+            vec![("AcadAnnotative", 1), ("AcadAnnotative", 1)],
+            vec![("AcadAnnotative", 0), ("AcadAnnotative", 0)],
+            vec![("AcadAnnotative", 1), ("acadannotative", 0)],
+            vec![("ACADANNOTATIVE", 1), ("AcadAnnotative", 1)],
+        ];
+        for entries in dup_cases {
+            let dup = with_records(&entries);
+            assert!(!same_payload(&marked(true, Some(1)), &dup), "must refuse dup {entries:?}");
+            assert!(!same_payload(&marked(false, None), &dup), "must refuse dup {entries:?}");
+            assert!(!same_payload(&dup, &dup), "ambiguous dup must not match itself {entries:?}");
+        }
+    }
+
+    /// #1299 review: the AC1021 annotation storage check uses this helper
+    /// too, so an MTEXT read from DXF / pre-R2018 DWG (bit `false`, record
+    /// on disk) still counts as annotative there.
+    #[test]
+    fn mtext_is_annotative_reads_the_inline_bit_or_the_file_record() {
+        use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+        let text = |bit: bool, flag: Option<i16>| {
+            let mut t = MText::new();
+            t.is_annotative = bit;
+            if let Some(flag) = flag {
+                let mut record = ExtendedDataRecord::new(ANNOTATIVE_XDATA_APP);
+                for value in [
+                    XDataValue::String(ANNOTATIVE_XDATA_MARKER.into()),
+                    XDataValue::ControlString("{".into()),
+                    XDataValue::Integer16(ANNOTATIVE_XDATA_VERSION),
+                    XDataValue::Integer16(flag),
+                    XDataValue::ControlString("}".into()),
+                ] {
+                    record.add_value(value);
+                }
+                t.common.extended_data.add_record(record);
+            }
+            t
+        };
+        assert!(mtext_is_annotative(&text(true, None)));
+        assert!(mtext_is_annotative(&text(false, Some(1))));
+        assert!(!mtext_is_annotative(&text(false, Some(0))));
+        assert!(!mtext_is_annotative(&text(false, None)));
     }
 
     #[test]

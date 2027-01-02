@@ -5668,6 +5668,18 @@ mod tests {
         };
         let rep3 = extract_virtual_rooms_from_doc(&doc, "room_ax.dxf", "Model", false, Some(&grid)).unwrap();
         assert_eq!(rep3.virtual_rooms[0].axis_location.as_deref(), Some("1-2轴 × A-B轴"));
+
+        // A single retained direction can locate the room, but has no crossing axis (#1098).
+        let bbox = rep3.virtual_rooms[0].bbox;
+        let locate = |grid: &AxisGrid, point| format_room_axis_location(grid, point, bbox, 1.0);
+        let mut grid = grid;
+        let y_axes = std::mem::take(&mut grid.y_axes);
+        assert_eq!(locate(&grid, [3240., 100.]).as_deref(), Some("1-2轴 (距1轴 +3240)"));
+        assert_eq!(locate(&grid, [4000., 100.]).as_deref(), Some("2轴"));
+        grid.x_axes.clear();
+        assert!(locate(&grid, [0., 0.]).is_none());
+        grid.y_axes = y_axes;
+        assert_eq!(locate(&grid, [100., -120.]).as_deref(), Some("<A轴 (距A轴 -120)"));
     }
 
     #[test]

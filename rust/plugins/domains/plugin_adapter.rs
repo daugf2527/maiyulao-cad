@@ -378,8 +378,17 @@ fn execute_axes_plugin(
         grid.y_axes.len(),
         grid.intersections.len()
     );
-    if let Some(ref loc) = located {
-        let _ = writeln!(summary, "Located: {}", loc.description);
+    match (locate, located.as_ref()) {
+        (_, Some(loc)) => {
+            let _ = writeln!(summary, "Located: {}", loc.description);
+        }
+        // The JSON omits `located` when the point cannot be placed; say why instead of silence
+        // (e.g. an oblique/arc-only grid has no X/Y axis to describe the point against).
+        (Some((x, y)), None) => {
+            let reason = grid.locate_unresolved_reason(x, y).unwrap_or("原因未知");
+            let _ = writeln!(summary, "Located: 未定位 ({reason})");
+        }
+        (None, None) => {}
     }
     let val = serde_json::to_value(&AxisGridWithLocated {
         grid: &grid,
