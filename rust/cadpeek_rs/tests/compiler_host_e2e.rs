@@ -61,6 +61,33 @@ fn drawing_validation_recovers_without_partial_hatches() {
 }
 
 #[test]
+fn drawing_validation_checks_each_ring_even_with_circular_holes() {
+    let ws = temp_ws();
+    let code = r#"
+        const d = new cad.Drawing({units:"mm"});
+        const box = [[0,0],[10,0],[10,10],[0,10]];
+        const circle = [[3,5],[7,5]];
+        const curved = {holes:[circle], holeBulges:[[1,1]]};
+        const cases = [
+            () => d.hatch([[0,0],[10,10],[0,10],[10,0]], curved),
+            () => d.hatch([[0,0],[10,0]], curved),
+            () => d.hatch(box, {holes:[[[12,5],[14,5]]],holeBulges:[[1,1]]}),
+            () => d.hatch(box, {holes:[circle,[[5,5],[9,5]]],holeBulges:[[1,1],[1,1]]}),
+            () => d.hatch(box, {holes:[circle],holeBulges:[[1,-1]]}),
+            () => d.hatch(box, {holes:[circle,[[1,1],[2,1]]],holeBulges:[[1,1],[0,0]]})
+        ];
+        const rejected = cases.map(f => {
+            try { f(); return false; } catch (e) { return true; }
+        });
+        const p = "bulged.dwg";
+        const saved = d.hatch(box, curved).save(p);
+        return [rejected, saved.readback_verified, cad.open(p).entities({type:"HATCH"}).length];
+    "#;
+    let out = eval_cad_script(code, &opts_in(ws.path())).unwrap();
+    assert_eq!(out["result"], serde_json::json!([vec![true; 6], true, 1]), "{out}");
+}
+
+#[test]
 fn drawing_validation_weights_use_writer_units() {
     let ws = temp_ws();
     let code = r#"

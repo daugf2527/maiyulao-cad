@@ -339,14 +339,55 @@ fn build_loops(doc: &CadDocument, handles: &[Handle], seeds: &[Vector2]) -> Resu
         }
         paths.push(path);
     }
+    loops_from_paths(paths, seeds)
+}
+
+fn loops_from_paths(
+    paths: Vec<Path>,
+    seeds: &[Vector2],
+) -> Result<(Vec<ClosedLoop>, P, f64), CadError> {
     let (origin, tol) = compute_origin_and_tol(&paths, seeds)?;
     let mut loops = Vec::with_capacity(paths.len());
-    for path in paths {
-        let pline = build_cavalier_loop(&path, origin, tol)?;
+    for (i, path) in paths.into_iter().enumerate() {
+        let pline = build_cavalier_loop(&path, origin, tol)
+            .map_err(|e| CadError::invalid_args(format!("hatch ring[{i}]: {}", e.message())))?;
         let sample = path.spans[0].at(0.5);
         loops.push(ClosedLoop { path, pline, sample });
     }
     Ok((loops, origin, tol))
+}
+
+/// Explicit HATCH rings have one shell followed by independent interior holes.
+pub(in crate::drawing) fn validate_bulged_rings<'a>(
+    rings: impl Iterator<Item = (&'a [[f64; 2]], &'a [f64])>,
+) -> Result<(), CadError> {
+    let paths = rings
+        .enumerate()
+        .map(|(i, (points, bulges))| {
+            super::super::entities::hatch_polyline(points.to_vec(), bulges.to_vec())
+                .and_then(|poly| Path::new(&poly).map_err(CadError::invalid_args))
+                .map_err(|e| CadError::invalid_args(format!("hatch ring[{i}]: {}", e.message())))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (loops, origin, tol) = loops_from_paths(paths, &[])?;
+    for (i, a) in loops.iter().enumerate() {
+        for (j, b) in loops.iter().enumerate().skip(i + 1) {
+            let expected = if i == 0 {
+                Nesting::Encloses
+            } else {
+                Nesting::Disjoint
+            };
+            let relation = loop_relation(a, b, origin, tol).map_err(|e| {
+                CadError::invalid_args(format!("hatch rings[{i},{j}]: {}", e.message()))
+            })?;
+            if relation != expected {
+                return Err(CadError::invalid_args(format!(
+                    "hatch rings[{i},{j}]: expected {expected:?}, got {relation:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn loop_relation(a: &ClosedLoop, b: &ClosedLoop, origin: P, tol: f64) -> Result<Nesting, CadError> {
