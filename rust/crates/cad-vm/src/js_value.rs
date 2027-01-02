@@ -400,7 +400,10 @@ fn preview_reference(
         HeapNode::Object(props) => {
             if let Some(ms) = heap.date_value(id) {
                 format!("Date({})", super::js_date::display(ms))
-            } else if let Ok(Some(err)) = error_string(heap, id) {
+            } else if let Ok(Some(err)) = error_string(heap, id, &mut BTreeSet::new(), 0) {
+                // The preview already holds `id` in its own `active` set, so the
+                // error text gets a fresh cycle set; `error_string` still bounds
+                // it by cycle and by MAX_TO_STRING_DEPTH.
                 clamp_chars(&err, opts.max_string_chars + 32)
             } else if let Some((pat, flags)) = heap.regex_parts(id) {
                 format!("/{pat}/{flags}")

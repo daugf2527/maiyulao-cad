@@ -2342,6 +2342,25 @@ return {
 }
 
 #[test]
+fn console_dir_of_self_named_error_stays_bounded() {
+    // console.dir previews an Error through its ToString; the preview already
+    // tracks the error for cycles, so the error text gets its own bounded cycle
+    // set instead of recursing through `name` without end.
+    let script = r#"
+const e = new Error("x");
+e.name = e;
+console.dir(e);
+const f = new Error("inner");
+f.message = [[f, 2], 1];
+console.dir(f);
+console.dir(new TypeError("plain"));
+return "done";
+"#;
+    let out = CadVm::default().eval(script, &mut NoopHost).expect("console.dir must not abort");
+    assert_eq!(out.value, json!("done"));
+}
+
+#[test]
 fn deeply_nested_brackets_fail_as_syntax_errors_before_parsing() {
     let limit = crate::compiler::MAX_SOURCE_NESTING;
     let sources = [
