@@ -347,29 +347,43 @@ fn loops_from_paths(
     seeds: &[Vector2],
 ) -> Result<(Vec<ClosedLoop>, P, f64), CadError> {
     let (origin, tol) = compute_origin_and_tol(&paths, seeds)?;
-    let mut loops = Vec::with_capacity(paths.len());
-    for (i, path) in paths.into_iter().enumerate() {
-        let pline = build_cavalier_loop(&path, origin, tol)
-            .map_err(|e| CadError::invalid_args(format!("hatch ring[{i}]: {}", e.message())))?;
-        let sample = path.spans[0].at(0.5);
-        loops.push(ClosedLoop { path, pline, sample });
-    }
+    let loops = paths
+        .into_iter()
+        .map(|path| closed_loop(path, origin, tol))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok((loops, origin, tol))
 }
 
-/// Explicit HATCH rings have one shell followed by independent interior holes.
+fn closed_loop(path: Path, origin: P, tol: f64) -> Result<ClosedLoop, CadError> {
+    let pline = build_cavalier_loop(&path, origin, tol)?;
+    let sample = path.spans[0].at(0.5);
+    Ok(ClosedLoop { path, pline, sample })
+}
+
+/// Explicit HATCH rings (`points` + `holes`) have one shell followed by
+/// independent interior holes. Errors name the ring (`hatch ring[i]`) or the
+/// pair (`hatch rings[i,j]`) that broke the rule.
+///
+/// The pairwise check is O(n²) in the ring count; the caller's 257-ring /
+/// 4096-vertex limits bound it.
 pub(in crate::drawing) fn validate_bulged_rings<'a>(
     rings: impl Iterator<Item = (&'a [[f64; 2]], &'a [f64])>,
 ) -> Result<(), CadError> {
+    let ring_error = |i: usize, e: CadError| CadError::invalid_args(format!("hatch ring[{i}]: {}", e.message()));
     let paths = rings
         .enumerate()
         .map(|(i, (points, bulges))| {
             super::super::entities::hatch_polyline(points.to_vec(), bulges.to_vec())
                 .and_then(|poly| Path::new(&poly).map_err(CadError::invalid_args))
-                .map_err(|e| CadError::invalid_args(format!("hatch ring[{i}]: {}", e.message())))
+                .map_err(|e| ring_error(i, e))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let (loops, origin, tol) = loops_from_paths(paths, &[])?;
+    let (origin, tol) = compute_origin_and_tol(&paths, &[])?;
+    let loops = paths
+        .into_iter()
+        .enumerate()
+        .map(|(i, path)| closed_loop(path, origin, tol).map_err(|e| ring_error(i, e)))
+        .collect::<Result<Vec<_>, _>>()?;
     for (i, a) in loops.iter().enumerate() {
         for (j, b) in loops.iter().enumerate().skip(i + 1) {
             let expected = if i == 0 {

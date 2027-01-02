@@ -362,6 +362,11 @@ pub(crate) fn check_hatch_boundary(raw: &Value) -> Result<(), crate::CadError> {
     hatch(spec).map(|_| ()).map_err(crate::CadError::invalid_args)
 }
 
+/// Most holes (`holes` / `hole_edges`) one `d.hatch` call takes.
+const MAX_HATCH_HOLES: usize = 256;
+/// Most ring vertices, or loop edges, one `d.hatch` call takes.
+const MAX_HATCH_VERTICES: usize = 4096;
+
 pub(super) fn hatch(spec: HatchSpec) -> Result<EntityType, String> {
     let mut hatch = Hatch::solid();
     match (spec.points, spec.edges) {
@@ -383,9 +388,9 @@ pub(super) fn hatch(spec: HatchSpec) -> Result<EntityType, String> {
             let total_verts = outer_pts.len() + holes.iter().map(|(p, _)| p.len()).sum::<usize>();
             let has_bulge = outer_b.iter().any(|&b| b != 0.0)
                 || holes.iter().any(|(_, bs)| bs.iter().any(|&b| b != 0.0));
-            if holes.len() > 256 || total_verts > 4096 {
+            if holes.len() > MAX_HATCH_HOLES || total_verts > MAX_HATCH_VERTICES {
                 return Err(format!(
-                    "hatch has {} holes and {total_verts} vertices (limits 256 and 4096)",
+                    "hatch has {} holes and {total_verts} vertices (limits {MAX_HATCH_HOLES} and {MAX_HATCH_VERTICES})",
                     holes.len()
                 ));
             }
@@ -431,12 +436,12 @@ pub(super) fn hatch(spec: HatchSpec) -> Result<EntityType, String> {
             }
         }
         (None, Some(outer_edges)) => {
-            if outer_edges.is_empty() || spec.hole_edges.len() > 256 || !spec.holes.is_empty() {
+            if outer_edges.is_empty() || spec.hole_edges.len() > MAX_HATCH_HOLES || !spec.holes.is_empty() {
                 return Err("invalid hatch edge boundary or mixed holes/hole_edges".into());
             }
             let total_edges = outer_edges.len() + spec.hole_edges.iter().map(Vec::len).sum::<usize>();
-            if total_edges > 4096 {
-                return Err("hatch edge boundary exceeds 4096 edges".into());
+            if total_edges > MAX_HATCH_VERTICES {
+                return Err(format!("hatch edge boundary exceeds {MAX_HATCH_VERTICES} edges"));
             }
             for (i, loop_edges) in std::iter::once(outer_edges).chain(spec.hole_edges).enumerate() {
                 if loop_edges.is_empty() {
