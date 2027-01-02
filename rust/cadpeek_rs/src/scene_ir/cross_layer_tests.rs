@@ -448,3 +448,470 @@ fn test_decode_cad_text_for_font_rebar_vs_latin() {
     assert_eq!(decode_cad_text_for_font("E%%13216 %%131 %%233", "arial.ttf"), "E„16 ƒ é");
     assert_eq!(decode_cad_text_for_font("%%c25%%p0.1", "arial.ttf"), "Ø25±0.1");
 }
+
+#[test]
+fn test_cross_pipeline_paperspace_wipeout_over_viewport_isolation() {
+    use acadrust::entities::{Viewport, Wipeout};
+
+    let mut doc = CadDocument::new();
+    doc.add_layout("Layout1").ok();
+    for (text, y) in [("COVERED_IN_VP1", 70.0), ("VISIBLE_BELOW_WO", 20.0)] {
+        let mut t = Text::default();
+        t.value = text.to_string();
+        t.insertion_point = Vector3::new(15.0, y, 0.0);
+        t.height = 6.0;
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
+    }
+    // Lower-rank PaperSpace WIPEOUT drawn before the viewports must NOT hide later viewport text.
+    let low_ring = vec![
+        Vector2::new(10.0, 12.0),
+        Vector2::new(95.0, 12.0),
+        Vector2::new(95.0, 35.0),
+        Vector2::new(10.0, 35.0),
+    ];
+    doc.add_entity_to_layout(
+        EntityType::Wipeout(Box::new(Wipeout::polygonal(&low_ring, 0.0))),
+        "Layout1",
+    )
+    .unwrap();
+
+    // Two side-by-side PaperSpace viewports viewing the same model text.
+    for (cx, vp_id) in [(50.0, 2), (250.0, 3)] {
+        let mut vp = Viewport::new();
+        vp.id = vp_id;
+        vp.center = Vector3::new(cx, 50.0, 0.0);
+        vp.width = 100.0;
+        vp.height = 100.0;
+        vp.view_center = Vector3::new(50.0, 50.0, 0.0);
+        vp.view_height = 100.0;
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+            .unwrap();
+    }
+    // Higher-rank PaperSpace WIPEOUT placed strictly over VP1's COVERED_IN_VP1 row.
+    let hi_ring = vec![
+        Vector2::new(10.0, 58.0),
+        Vector2::new(95.0, 58.0),
+        Vector2::new(95.0, 88.0),
+        Vector2::new(10.0, 88.0),
+    ];
+    doc.add_entity_to_layout(
+        EntityType::Wipeout(Box::new(Wipeout::polygonal(&hi_ring, 0.0))),
+        "Layout1",
+    )
+    .unwrap();
+
+    let scene = build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap();
+    assert_eq!(scene.occluded_entities_count, 1);
+    let visible_in_space = |space_prefix: &str| {
+        scene
+            .entities
+            .iter()
+            .filter(|e| !e.occluded_by_wipeout && e.space == space_prefix)
+            .filter_map(|e| e.text.as_deref())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(visible_in_space("Layout1:VP2"), vec!["VISIBLE_BELOW_WO"]);
+    let mut vp3 = visible_in_space("Layout1:VP3");
+    vp3.sort();
+    assert_eq!(vp3, vec!["COVERED_IN_VP1", "VISIBLE_BELOW_WO"]);
+}
+
+#[test]
+fn test_cross_pipeline_modelspace_wipeout_over_xclip_labels_parity() {
+    use acadrust::entities::Wipeout;
+
+    let mut doc = CadDocument::new();
+    let br_h = doc.allocate_handle();
+    let mut blk = BlockRecord::new("XBLK");
+    blk.handle = br_h;
+    doc.block_records.add(blk).unwrap();
+    for (txt, y) in [("IN_XCLIP_MASKED", 70.0), ("IN_XCLIP_VISIBLE", 20.0)] {
+        let mut t = Text::default();
+        t.common.owner_handle = br_h;
+        t.value = txt.to_string();
+        t.insertion_point = Vector3::new(15.0, y, 0.0);
+        t.height = 6.0;
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
+    }
+    let ins = Insert::new("XBLK", Vector3::new(0.0, 0.0, 0.0));
+    let ins_h = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
+    add_xclip_to_insert(
+        &mut doc,
+        ins_h,
+        vec![Vector2::new(0.0, 0.0), Vector2::new(100.0, 100.0)],
+        false,
+    );
+    let mask = vec![
+        Vector2::new(10.0, 58.0),
+        Vector2::new(95.0, 58.0),
+        Vector2::new(95.0, 88.0),
+        Vector2::new(10.0, 88.0),
+    ];
+    doc.add_entity(EntityType::Wipeout(Box::new(Wipeout::polygonal(&mask, 0.0))))
+        .unwrap();
+
+    let scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+    let scene_texts: Vec<&str> = scene
+        .entities
+        .iter()
+        .filter(|e| !e.occluded_by_wipeout)
+        .filter_map(|e| e.text.as_deref())
+        .collect();
+    assert_eq!(scene_texts, vec!["IN_XCLIP_VISIBLE"]);
+
+    let dir = make_temp_dir("wipeout_xclip_labels");
+    let dxf = dir.join("case.dxf");
+    let out_json = dir.join("labels.json");
+    DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+    let outcome = crate::svg_labels::export_labels_json(&crate::svg_labels::SvgLabelOpts {
+        path: &dxf.to_string_lossy(),
+        out_json_path: &out_json.to_string_lossy(),
+        layout: "Model",
+        auto_rotate: false,
+        bbox_override: Some((0.0, 0.0, 100.0, 100.0)),
+        rendered_width: 800,
+        rendered_height: 800,
+        rendered_bbox: [0.0, 0.0, 100.0, 100.0],
+        layers: None,
+        font_path: None,
+        shx_dir: None,
+    })
+    .expect("export_labels_json");
+    assert_eq!(outcome.label_count, 1);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&out_json).unwrap()).unwrap();
+    let labels: Vec<&str> = parsed["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .collect();
+    assert_eq!(labels, vec!["IN_XCLIP_VISIBLE"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cross_pipeline_off_vs_frozen_insert_layer0_parity() {
+    use acadrust::tables::Layer;
+
+    let mut doc = CadDocument::new();
+    let mut off_l = Layer::new("OFF_INS");
+    off_l.flags.off = true;
+    let mut frz_l = Layer::new("FRZ_INS");
+    frz_l.flags.frozen = true;
+    let vis_l = Layer::new("VIS_CHILD");
+    doc.layers.add(off_l).unwrap();
+    doc.layers.add(frz_l).unwrap();
+    doc.layers.add(vis_l).unwrap();
+
+    let br_h = doc.allocate_handle();
+    let mut blk = BlockRecord::new("MIX_BLK");
+    blk.handle = br_h;
+    doc.block_records.add(blk).unwrap();
+    for (layer, txt, y) in [("0", "INH_ZERO", 10.0), ("VIS_CHILD", "EXPLICIT_VIS", 30.0)] {
+        let mut t = Text::default();
+        t.common.owner_handle = br_h;
+        t.common.layer = layer.to_string();
+        t.value = txt.to_string();
+        t.insertion_point = Vector3::new(0.0, y, 0.0);
+        t.height = 5.0;
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
+    }
+    let mut ins_off = Insert::new("MIX_BLK", Vector3::new(0.0, 0.0, 0.0));
+    ins_off.common.layer = "OFF_INS".to_string();
+    doc.add_entity(EntityType::Insert(Box::new(ins_off))).unwrap();
+    let mut ins_frz = Insert::new("MIX_BLK", Vector3::new(100.0, 0.0, 0.0));
+    ins_frz.common.layer = "FRZ_INS".to_string();
+    doc.add_entity(EntityType::Insert(Box::new(ins_frz))).unwrap();
+
+    let scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+    let scene_texts: Vec<&str> = scene
+        .entities
+        .iter()
+        .filter_map(|e| e.text.as_deref())
+        .collect();
+    assert_eq!(scene_texts, vec!["EXPLICIT_VIS"]);
+
+    let rich = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+        .expect("rich_ir build");
+    let rich_canon = rich.to_canonical_scene();
+    let rich_texts: Vec<&str> = rich_canon
+        .entities
+        .iter()
+        .filter_map(|e| e.text.as_deref())
+        .collect();
+    assert_eq!(rich_texts, vec!["EXPLICIT_VIS"]);
+}
+
+#[test]
+fn test_cross_pipeline_rotated_text_and_attmode_parity() {
+    use acadrust::entities::{AttributeEntity, MText};
+
+    let dir = make_temp_dir("rotated_attmode_parity");
+    for (attmode, want_atts) in [
+        (0i16, vec![]),
+        (1i16, vec!["ATT_NORM"]),
+        (2i16, vec!["ATT_INV", "ATT_NORM"]),
+    ] {
+        let mut doc = CadDocument::new();
+        doc.header.attribute_visibility = attmode;
+
+        let mut t = Text::default();
+        t.value = "ROT_TEXT_45".to_string();
+        t.insertion_point = Vector3::new(10.0, 20.0, 0.0);
+        t.height = 5.0;
+        t.rotation = std::f64::consts::FRAC_PI_4;
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
+
+        let mut m = MText::default();
+        m.value = "ROT_MTEXT_30".to_string();
+        m.insertion_point = Vector3::new(80.0, 30.0, 0.0);
+        m.height = 5.0;
+        m.rotation = std::f64::consts::FRAC_PI_6;
+        doc.add_entity(EntityType::MText(Box::new(m))).unwrap();
+
+        let br_h = doc.allocate_handle();
+        let mut blk = BlockRecord::new("ATT_BLK");
+        blk.handle = br_h;
+        doc.block_records.add(blk).unwrap();
+        let mut ins = Insert::new("ATT_BLK", Vector3::new(10.0, 100.0, 0.0));
+        ins.common.layer = "TITLE_INS".to_string();
+        for (tag, val, y, invisible) in [
+            ("NORM", "ATT_NORM", 100.0, false),
+            ("INV", "ATT_INV", 115.0, true),
+        ] {
+            let mut att = AttributeEntity::default();
+            att.common.handle = doc.allocate_handle();
+            att.common.layer = "0".to_string();
+            att.tag = tag.to_string();
+            att.value = val.to_string();
+            att.height = 5.0;
+            att.insertion_point = Vector3::new(10.0, y, 0.0);
+            att.flags.invisible = invisible;
+            ins.attributes.push(att);
+        }
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
+
+        let mut expected = vec!["ROT_MTEXT_30", "ROT_TEXT_45"];
+        expected.extend(want_atts);
+        expected.sort();
+
+        let scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+        let mut scene_texts: Vec<&str> = scene
+            .entities
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .collect();
+        scene_texts.sort();
+        assert_eq!(scene_texts, expected, "scene_ir attmode={attmode}");
+        if attmode > 0 {
+            assert!(
+                scene
+                    .entities
+                    .iter()
+                    .filter(|e| e.text.as_deref().is_some_and(|t| t.starts_with("ATT_")))
+                    .all(|e| e.layer == "TITLE_INS"),
+                "Layer-0 ATTRIB must inherit non-0 parent INSERT layer TITLE_INS"
+            );
+        }
+
+        let rich = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .expect("rich_ir build");
+        let rich_canon = rich.to_canonical_scene();
+        let mut rich_texts: Vec<&str> = rich_canon
+            .entities
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .collect();
+        rich_texts.sort();
+        assert_eq!(rich_texts, expected, "rich_ir attmode={attmode}");
+
+        for text in ["ROT_TEXT_45", "ROT_MTEXT_30"] {
+            let norm_bb = scene
+                .canonical_scene()
+                .entities
+                .iter()
+                .find(|e| e.text.as_deref() == Some(text))
+                .unwrap()
+                .bbox;
+            let prim = rich
+                .primitives
+                .iter()
+                .find_map(|p| match p {
+                    crate::rich_ir::RichPrimitive::PositionedText(d) if d.text == text => Some(d),
+                    _ => None,
+                })
+                .unwrap();
+            if text == "ROT_TEXT_45" {
+                assert!((norm_bb[1] - 20.0).abs() < 1e-5, "ROT_TEXT_45 min_y: {norm_bb:?}");
+                assert!((norm_bb[2] - norm_bb[0]) > 20.0, "ROT_TEXT_45 width: {norm_bb:?}");
+                assert!((norm_bb[3] - norm_bb[1]) > 20.0, "ROT_TEXT_45 height: {norm_bb:?}");
+                assert!((prim.anchor_world[0] - 10.0).abs() < 1e-5, "ROT_TEXT_45 anchor: {:?}", prim.anchor_world);
+                assert!((prim.anchor_world[1] - 20.0).abs() < 1e-5, "ROT_TEXT_45 anchor: {:?}", prim.anchor_world);
+                assert!((prim.rotation_rad.to_degrees() - 45.0).abs() < 1e-4, "ROT_TEXT_45 angle: {}", prim.rotation_rad);
+            } else {
+                let want_ax = 80.0 + 5.0 * 30.0_f64.to_radians().sin();
+                let want_ay = 30.0 - 5.0 * 30.0_f64.to_radians().cos();
+                assert!((norm_bb[0] - 80.0).abs() < 1e-5, "ROT_MTEXT_30 min_x: {norm_bb:?}");
+                assert!((norm_bb[1] - want_ay).abs() < 1e-5, "ROT_MTEXT_30 min_y: {norm_bb:?}");
+                assert!((norm_bb[3] - norm_bb[1]) > 20.0, "ROT_MTEXT_30 height: {norm_bb:?}");
+                assert!((prim.anchor_world[0] - want_ax).abs() < 1e-5, "ROT_MTEXT_30 anchor: {:?}", prim.anchor_world);
+                assert!((prim.anchor_world[1] - want_ay).abs() < 1e-5, "ROT_MTEXT_30 anchor: {:?}", prim.anchor_world);
+                assert!((prim.rotation_rad.to_degrees() - 30.0).abs() < 1e-4, "ROT_MTEXT_30 angle: {}", prim.rotation_rad);
+            }
+        }
+
+        let dxf = dir.join(format!("attmode_{attmode}.dxf"));
+        let out_json = dir.join(format!("labels_{attmode}.json"));
+        DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+        let dxf_str = dxf.to_string_lossy();
+        let cached = crate::doc_loader::load_cad_doc_for_layout_cached(&dxf_str, "Model").unwrap();
+        let (insp, _) = crate::inspect_for_output(
+            &dxf_str, &cached, "Model", false, false, None, false,
+        )
+        .unwrap();
+        let mut insp_texts: Vec<&str> = insp.texts.iter().map(|it| it.text.as_str()).collect();
+        insp_texts.sort();
+        assert_eq!(insp_texts, expected, "inspect attmode={attmode}");
+
+        crate::svg_labels::export_labels_json(&crate::svg_labels::SvgLabelOpts {
+            path: &dxf_str,
+            out_json_path: &out_json.to_string_lossy(),
+            layout: "Model",
+            auto_rotate: false,
+            bbox_override: Some((0.0, 0.0, 200.0, 200.0)),
+            rendered_width: 800,
+            rendered_height: 800,
+            rendered_bbox: [0.0, 0.0, 200.0, 200.0],
+            layers: None,
+            font_path: None,
+            shx_dir: None,
+        })
+        .expect("export_labels_json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&out_json).unwrap()).unwrap();
+        let mut labels: Vec<&str> = parsed["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .collect();
+        labels.sort();
+        assert_eq!(labels, expected, "svg_labels attmode={attmode}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cross_pipeline_nonuniform_scaled_xclip_parity() {
+    let mut doc = CadDocument::new();
+    let br_h = doc.allocate_handle();
+    let mut blk = BlockRecord::new("NONUNIF_BLK");
+    blk.handle = br_h;
+    doc.block_records.add(blk).unwrap();
+
+    // Local x=10 maps to world x=20 (inside [0, 50]); local x=40 maps to world x=80 (outside).
+    // Local y=20 maps to world y=10 (inside [0, 20]); local y=60 maps to world y=30 (outside).
+    for (txt, lx, ly) in [
+        ("NU_KEEP", 10.0, 20.0),
+        ("NU_CLIP_X", 40.0, 20.0),
+        ("NU_CLIP_Y", 10.0, 60.0),
+    ] {
+        let mut t = Text::default();
+        t.common.owner_handle = br_h;
+        t.common.layer = "0".to_string();
+        t.value = txt.to_string();
+        t.insertion_point = Vector3::new(lx, ly, 0.0);
+        t.height = 4.0;
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
+    }
+    let mut l_in = Line::from_coords(5.0, 10.0, 0.0, 15.0, 10.0, 0.0);
+    l_in.common.owner_handle = br_h;
+    l_in.common.layer = "0".to_string();
+    let mut l_out = Line::from_coords(35.0, 10.0, 0.0, 45.0, 10.0, 0.0);
+    l_out.common.owner_handle = br_h;
+    l_out.common.layer = "0".to_string();
+    doc.add_entity(EntityType::Line(l_in)).unwrap();
+    doc.add_entity(EntityType::Line(l_out)).unwrap();
+
+    let mut ins = Insert::new("NONUNIF_BLK", Vector3::new(0.0, 0.0, 0.0));
+    ins.common.layer = "SCALED".to_string();
+    ins.set_x_scale(2.0);
+    ins.set_y_scale(0.5);
+    let ins_h = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
+    // Local clip [0, 25] x [0, 40] -> world [0, 50] x [0, 20].
+    add_xclip_to_insert(
+        &mut doc,
+        ins_h,
+        vec![Vector2::new(0.0, 0.0), Vector2::new(25.0, 40.0)],
+        false,
+    );
+
+    let scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+    let scene_texts: Vec<&str> = scene
+        .entities
+        .iter()
+        .filter_map(|e| e.text.as_deref())
+        .collect();
+    assert_eq!(scene_texts, vec!["NU_KEEP"]);
+    assert_eq!(
+        scene.entities.iter().filter(|e| e.etype == "LINE").count(),
+        1
+    );
+
+    let rich = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+        .expect("rich_ir build");
+    assert_eq!(rich.clips.len(), 1, "rich_ir must emit the non-uniformly scaled XCLIP");
+    assert!(!rich.clips[0].inverted);
+    let mut cmin = [f64::INFINITY; 2];
+    let mut cmax = [f64::NEG_INFINITY; 2];
+    for p in &rich.clips[0].polygon_world {
+        cmin[0] = cmin[0].min(p[0]);
+        cmin[1] = cmin[1].min(p[1]);
+        cmax[0] = cmax[0].max(p[0]);
+        cmax[1] = cmax[1].max(p[1]);
+    }
+    for (got, want) in [cmin[0], cmin[1], cmax[0], cmax[1]]
+        .into_iter()
+        .zip([0.0, 0.0, 50.0, 20.0])
+    {
+        assert!((got - want).abs() < 1e-6, "scaled clip bounds mismatch: {cmin:?}..{cmax:?}");
+    }
+    let rich_canon = rich.to_canonical_scene();
+    // RichSceneIR carries unclipped primitives tagged with `clip_id` (1-based into `clip_regions`);
+    // downstream consumers (`svg_labels`, `render`) clip against the exact world-space region above.
+    assert_eq!(rich_canon.entities.len(), 5, "all 3 texts + 2 lines must be emitted");
+    assert!(
+        rich_canon.entities.iter().all(|e| e.clip_id == 1),
+        "all children must reference clip_regions[0] (clip_id=1)"
+    );
+
+    let dir = make_temp_dir("nonuniform_xclip_labels");
+    let dxf = dir.join("case.dxf");
+    let out_json = dir.join("labels.json");
+    DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+    crate::svg_labels::export_labels_json(&crate::svg_labels::SvgLabelOpts {
+        path: &dxf.to_string_lossy(),
+        out_json_path: &out_json.to_string_lossy(),
+        layout: "Model",
+        auto_rotate: false,
+        bbox_override: Some((0.0, 0.0, 120.0, 60.0)),
+        rendered_width: 800,
+        rendered_height: 400,
+        rendered_bbox: [0.0, 0.0, 120.0, 60.0],
+        layers: None,
+        font_path: None,
+        shx_dir: None,
+    })
+    .expect("export_labels_json");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&out_json).unwrap()).unwrap();
+    let labels: Vec<&str> = parsed["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .collect();
+    assert_eq!(labels, vec!["NU_KEEP"]);
+    let _ = fs::remove_dir_all(&dir);
+}

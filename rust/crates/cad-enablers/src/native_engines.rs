@@ -19,6 +19,8 @@ use acadrust::types::Handle;
 use acadrust::CadDocument;
 use serde::{Deserialize, Serialize};
 
+use crate::dynamic_blocks::{extract_dynamic_block_instance_in, DynamicInsertMemo};
+
 mod crs_lex;
 
 /// Configurable host context for `acadrust::fields` (`DIESEL`, `AcVar`, `AcSm`).
@@ -608,6 +610,65 @@ pub fn run_smart_block_count_in_area(
         counts,
         overlapping_duplicates,
     }
+}
+
+/// Overlapping duplicates among the top-level `INSERT`s of one space (Model or one paper
+/// layout), the entities that space lists.
+///
+/// `acadrust::count::block_instances` reads Model only and leaves out every `*` block, so a
+/// stack on a paper sheet, or of one evaluated dynamic-block variant (`*U<n>`), was never
+/// seen (#1752). This is the same exact-overlap test on the space a caller names: one block
+/// record (by name, case-insensitive) at the same insertion point, rotation, scale factors and
+/// extrusion, each rounded to 1e-6, with the first copy seen as the original. An anonymous
+/// record takes part only when it is the evaluated representation of a dynamic block, and the
+/// anomaly names it by that definition; other anonymous blocks and external references stay
+/// out, as in acadrust. A stack never spans two spaces: call once per space.
+pub fn overlapping_insert_duplicates<'a>(
+    doc: &'a CadDocument,
+    entities: impl IntoIterator<Item = &'a EntityType>,
+) -> Vec<DuplicateBlockAnomaly> {
+    let memo = DynamicInsertMemo::new();
+    let round = |v: f64| (v * 1e6).round() as i64;
+    let mut seen: HashMap<(String, [i64; 10]), Handle> = HashMap::new();
+    let mut out = Vec::new();
+    for insert in entities.into_iter().filter_map(cad_kernel::as_insert) {
+        let Some(record) = cad_kernel::resolve_insert_block(doc, insert) else {
+            continue;
+        };
+        if record.flags.is_xref || record.flags.is_xref_overlay || record.flags.is_external {
+            continue;
+        }
+        let block_name = if record.name.starts_with('*') || record.flags.anonymous {
+            match extract_dynamic_block_instance_in(doc, insert, &memo) {
+                Some(info) if info.is_dynamic => info.canonical_block_name,
+                _ => continue,
+            }
+        } else {
+            record.name.clone()
+        };
+        let (sx, sy, sz) = (insert.x_scale(), insert.y_scale(), insert.z_scale());
+        let (p, n) = (insert.insert_point, insert.normal);
+        // The raw record, not the definition: two `*U` variants of one dynamic block differ.
+        let key = (
+            record.name.to_ascii_uppercase(),
+            [p.x, p.y, p.z, insert.rotation, sx, sy, sz, n.x, n.y, n.z].map(round),
+        );
+        let handle = insert.common.handle;
+        let Some(&original) = seen.get(&key) else {
+            seen.insert(key, handle);
+            continue;
+        };
+        out.push(DuplicateBlockAnomaly {
+            block_name,
+            duplicate_handle: format!("{:X}", handle.value()),
+            original_handle: format!("{:X}", original.value()),
+            layer: insert.common.layer.clone(),
+            insertion_point: [p.x, p.y, p.z],
+            scale: [sx.abs(), sy.abs(), sz.abs()],
+            rotation: insert.rotation,
+        });
+    }
+    out
 }
 
 // ── Database Integrity Audit (`acadrust::audit`) ───────────────────────────

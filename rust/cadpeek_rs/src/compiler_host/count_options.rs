@@ -21,6 +21,9 @@ pub(super) const MAX_EXACT_JSON_INTEGER: u64 = (1u64 << f64::MANTISSA_DIGITS) - 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct InvalidCount {
     pub(super) option: &'static str,
+    /// The largest value the option takes: `MAX_EXACT_JSON_INTEGER` for a count, less for an
+    /// option whose consumer is narrower (`u32::MAX` for a pixel size).
+    pub(super) max: u64,
     /// The JS `typeof` of a value that is not a number, or the number as JS `String()`
     /// writes it, the text the wrapper reports. The bridge hands over a script's number as a
     /// JSON integer or float of the same value, so its `f64` is that number exactly; JSON
@@ -39,18 +42,29 @@ impl InvalidCount {
             Value::Bool(_) => "boolean".to_owned(),
             Value::Null | Value::Array(_) | Value::Object(_) => "object".to_owned(),
         };
-        Self { option, actual }
+        Self { option, actual, max: MAX_EXACT_JSON_INTEGER }
+    }
+
+    /// The same refusal for an option that takes integers up to `max` only.
+    fn up_to(self, max: u64) -> Self {
+        Self { max, ..self }
     }
 
     pub(super) fn message(&self) -> String {
-        format!("InvalidArgs: {} must be a nonnegative integer", self.option)
+        if self.max == MAX_EXACT_JSON_INTEGER {
+            format!("InvalidArgs: {} must be a nonnegative integer", self.option)
+        } else {
+            format!("InvalidArgs: {} must be an integer from 0 to {}", self.option, self.max)
+        }
     }
 
     pub(super) fn how_to_fix(&self) -> String {
-        format!(
-            "Pass an integer from 0 to Number.MAX_SAFE_INTEGER for {}, or null or nothing for the default.",
-            self.option
-        )
+        let max = if self.max == MAX_EXACT_JSON_INTEGER {
+            "Number.MAX_SAFE_INTEGER".to_owned()
+        } else {
+            self.max.to_string()
+        };
+        format!("Pass an integer from 0 to {max} for {}, or null or nothing for the default.", self.option)
     }
 }
 
@@ -71,14 +85,12 @@ impl From<InvalidCount> for String {
     }
 }
 
-/// A count or page bound: absent or `null` means the default; otherwise an integer from 0
-/// to `MAX_EXACT_JSON_INTEGER`. JSON does not tell `2` from `2.0` (RFC 8259 §6), so an
-/// integral float in that range counts. A count past `usize::MAX` saturates: no window or
-/// file list can be that long.
-pub(super) fn count_option(
+/// Exact nonnegative integer from 0 to `MAX_EXACT_JSON_INTEGER`; absent or `null` gives `None`.
+/// JSON does not tell `2` from `2.0` (RFC 8259 §6), so an integral float in that range counts.
+fn exact_json_count(
     opts: Option<&Map<String, Value>>,
     key: &'static str,
-) -> Result<Option<usize>, InvalidCount> {
+) -> Result<Option<u64>, InvalidCount> {
     let Some(value) = opts.and_then(|o| o.get(key)).filter(|v| !v.is_null()) else {
         return Ok(None);
     };
@@ -92,8 +104,38 @@ pub(super) fn count_option(
         })
         .filter(|n| *n <= MAX_EXACT_JSON_INTEGER);
     exact
-        .map(|n| Some(usize::try_from(n).unwrap_or(usize::MAX)))
+        .map(Some)
         .ok_or_else(|| InvalidCount::new(key, value))
+}
+
+/// A count or page bound: absent or `null` means the default; otherwise an integer from 0
+/// to `MAX_EXACT_JSON_INTEGER`. A count past `usize::MAX` saturates: no window or file list
+/// can be that long.
+pub(super) fn count_option(
+    opts: Option<&Map<String, Value>>,
+    key: &'static str,
+) -> Result<Option<usize>, InvalidCount> {
+    Ok(exact_json_count(opts, key)?.map(|n| usize::try_from(n).unwrap_or(usize::MAX)))
+}
+
+/// A pixel size such as `max_px`: absent or `null` means the default; otherwise an integer
+/// from 0 to `u32::MAX`, the type the renderer takes. Checked directly from `u64` (never via a
+/// saturating `usize`) so 32-bit/WASM targets refuse values past `u32::MAX` too (#1736).
+/// This only guards the type: the raster renderer still clamps the long edge to 8..=4096
+/// (`render.rs`, same range as the CLI's `--max-px`), so whether scripts should refuse values
+/// outside it instead is left to a follow-up issue rather than diverging from the CLI here.
+pub(super) fn pixel_option(
+    opts: Option<&Map<String, Value>>,
+    key: &'static str,
+) -> Result<Option<u32>, InvalidCount> {
+    let max = u64::from(u32::MAX);
+    let Some(n) = exact_json_count(opts, key).map_err(|e| e.up_to(max))? else {
+        return Ok(None);
+    };
+    u32::try_from(n).map(Some).map_err(|_| {
+        let value = opts.and_then(|o| o.get(key)).unwrap_or(&Value::Null);
+        InvalidCount::new(key, value).up_to(max)
+    })
 }
 
 /// The `offset` and `limit` window, both checked before either is used.
@@ -105,6 +147,121 @@ pub(super) fn page_cursor(
         count_option(opts, "offset")?.unwrap_or(0),
         count_option(opts, "limit")?.unwrap_or(default_limit),
     ))
+}
+
+/// A script option whose JSON value does not match the expected type (`boolean`, `string`,
+/// `finite number`, or `options object`). Serializes to the same `COACH_INVALID_OPTIONS`
+/// `CoachError` shape as [`InvalidCount`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct InvalidOption {
+    pub(super) option: &'static str,
+    pub(super) expected: &'static str,
+    pub(super) actual: String,
+}
+
+impl InvalidOption {
+    fn new(option: &'static str, expected: &'static str, value: &Value) -> Self {
+        let actual = match value {
+            Value::Number(n) => n
+                .as_f64()
+                .map_or_else(|| n.to_string(), cad_vm::js_number_to_string),
+            Value::String(_) => "string".to_owned(),
+            Value::Bool(_) => "boolean".to_owned(),
+            Value::Null | Value::Array(_) | Value::Object(_) => "object".to_owned(),
+        };
+        Self {
+            option,
+            expected,
+            actual,
+        }
+    }
+
+    pub(super) fn message(&self) -> String {
+        format!("InvalidArgs: {} must be {}", self.option, self.expected)
+    }
+
+    pub(super) fn how_to_fix(&self) -> String {
+        format!(
+            "Pass {} for {}, or null or nothing for the default.",
+            self.expected, self.option
+        )
+    }
+}
+
+impl From<InvalidOption> for String {
+    fn from(err: InvalidOption) -> Self {
+        json!({
+            "code": "COACH_INVALID_OPTIONS",
+            "name": "CoachError",
+            "message": err.message(),
+            "detail": {
+                "option": err.option,
+                "actual": err.actual,
+                "how_to_fix": err.how_to_fix(),
+            },
+        })
+        .to_string()
+    }
+}
+
+/// Optional options object argument: absent or `null` gives `None`; non-objects fail.
+pub(super) fn options_object<'a>(
+    raw: Option<&'a Value>,
+    option: &'static str,
+) -> Result<Option<&'a Map<String, Value>>, InvalidOption> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) => Ok(Some(map)),
+        Some(other) => Err(InvalidOption::new(option, "an options object", other)),
+    }
+}
+
+/// Optional boolean flag keeping explicit `false` distinct from absent/`null` (for alias precedence).
+pub(super) fn opt_bool_option(
+    opts: Option<&Map<String, Value>>,
+    key: &'static str,
+) -> Result<Option<bool>, InvalidOption> {
+    match opts.and_then(|o| o.get(key)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(other) => Err(InvalidOption::new(key, "a boolean", other)),
+    }
+}
+
+/// Optional boolean flag: absent or `null` gives `false`; non-booleans fail.
+pub(super) fn bool_option(
+    opts: Option<&Map<String, Value>>,
+    key: &'static str,
+) -> Result<bool, InvalidOption> {
+    Ok(opt_bool_option(opts, key)?.unwrap_or(false))
+}
+
+/// Optional string option: absent or `null` gives `None`; non-strings fail.
+pub(super) fn str_option<'a>(
+    opts: Option<&'a Map<String, Value>>,
+    key: &'static str,
+) -> Result<Option<&'a str>, InvalidOption> {
+    match opts.and_then(|o| o.get(key)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(other) => Err(InvalidOption::new(key, "a string", other)),
+    }
+}
+
+/// Optional finite number option: absent or `null` gives `None`; non-numbers or non-finite fail.
+pub(super) fn finite_f64_option(
+    opts: Option<&Map<String, Value>>,
+    key: &'static str,
+) -> Result<Option<f64>, InvalidOption> {
+    match opts.and_then(|o| o.get(key)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .map(Some)
+            .ok_or_else(|| InvalidOption::new(key, "a finite number", &Value::Number(n.clone()))),
+        Some(other) => Err(InvalidOption::new(key, "a finite number", other)),
+    }
 }
 
 #[cfg(test)]
@@ -193,7 +350,7 @@ mod tests {
                     assert_coach_error(err.into(), "page_cursor", key, &bad, actual);
                 }
                 rejects(call_query_in_process(drawing, opts), "query", key, &bad, actual);
-                rejects(call_measure_in_process(drawing, opts), "measure", key, &bad, actual);
+                rejects(call_measure_in_process(drawing, opts, None), "measure", key, &bad, actual);
                 for (mode, flag) in [
                     ("query.all", json!({"layout": "all"})),
                     ("loops", json!({"loops": true})),
@@ -205,7 +362,7 @@ mod tests {
                     let call = if mode == "query.all" {
                         call_query_in_process(drawing, Some(&with_mode))
                     } else {
-                        call_measure_in_process(drawing, Some(&with_mode))
+                        call_measure_in_process(drawing, Some(&with_mode), None)
                     };
                     rejects(call, mode, key, &bad, actual);
                 }
@@ -287,6 +444,41 @@ mod tests {
         }
     }
 
+    /// `max_px` takes a `u32`: the last value is kept and the next is refused, never wrapped to 0
+    /// or 10 (#1736). Whatever is wrong with the value, the error names the `u32` bound.
+    #[test]
+    fn pixel_sizes_stop_at_u32_max() {
+        let max = u64::from(u32::MAX);
+        for (value, want) in [(json!(0), 0), (json!(64.0), 64), (json!(max), u32::MAX)] {
+            let opts = json!({ "max_px": value.clone() });
+            assert_eq!(pixel_option(opts.as_object(), "max_px").unwrap(), Some(want), "max_px={value}");
+        }
+        assert_eq!(pixel_option(json!({ "max_px": null }).as_object(), "max_px").unwrap(), None);
+        assert_eq!(pixel_option(None, "max_px").unwrap(), None);
+        let rejected = [
+            (json!(max + 1), "4294967296"),
+            (json!(max + 11), "4294967306"),
+            (json!((max + 1) as f64), "4294967296"),
+            (json!(MAX_EXACT_JSON_INTEGER + 1), "9007199254740992"),
+            (json!(-5), "-5"),
+            (json!(1.5), "1.5"),
+            (json!("bad"), "string"),
+            (json!(true), "boolean"),
+        ];
+        for (value, actual) in rejected {
+            let opts = json!({ "max_px": value.clone() });
+            let err = pixel_option(opts.as_object(), "max_px").expect_err(&format!("max_px={value}"));
+            assert_eq!((err.option, err.actual.as_str(), err.max), ("max_px", actual, max), "max_px={value}");
+            let body: Value = serde_json::from_str(&String::from(err)).unwrap();
+            assert_eq!(body["code"], "COACH_INVALID_OPTIONS", "max_px={value}");
+            assert_eq!(body["message"], "InvalidArgs: max_px must be an integer from 0 to 4294967295");
+            assert_eq!(
+                body["detail"]["how_to_fix"],
+                "Pass an integer from 0 to 4294967295 for max_px, or null or nothing for the default."
+            );
+        }
+    }
+
     /// `detail.actual` follows JS `Number::toString` across its notation thresholds, so the
     /// native error reads like the wrapper's for any number (expected text from Node).
     #[test]
@@ -308,5 +500,166 @@ mod tests {
             assert_eq!(body["detail"]["actual"], actual, "limit={value}");
             assert_eq!(body["detail"]["option"], "limit");
         }
+    }
+
+    fn assert_invalid_option(err: String, call: &str, key: &str, expected: &str) {
+        let body: Value = serde_json::from_str(&err)
+            .unwrap_or_else(|_| panic!("{call} gave non-CoachError for {key}: {err}"));
+        assert_eq!(body["code"], "COACH_INVALID_OPTIONS", "{call}/{key}: {body}");
+        assert_eq!(
+            body["message"],
+            format!("InvalidArgs: {key} must be {expected}"),
+            "{call}/{key}: {body}"
+        );
+    }
+
+    #[test]
+    fn strict_option_types_reject_bad_values_before_reading_disk() {
+        for bad in [json!("Model"), json!(123), json!(true), json!([])] {
+            let err = options_object(Some(&bad), "opts").unwrap_err();
+            assert_invalid_option(err.into(), "options_object", "opts", "an options object");
+        }
+        assert!(options_object(None, "opts").unwrap().is_none());
+        assert!(options_object(Some(&Value::Null), "opts").unwrap().is_none());
+
+        let absent = "/__cadpeek_nonexistent__/drawing.dxf";
+        let out = "/__cadpeek_nonexistent__/out.png";
+        for bad in [json!("true"), json!(1), json!([])] {
+            let opts = json!({ "no_rotate": bad });
+            assert_invalid_option(
+                call_inspect_in_process(absent, opts.as_object()).unwrap_err(),
+                "inspect",
+                "no_rotate",
+                "a boolean",
+            );
+            assert_invalid_option(
+                call_query_in_process(absent, opts.as_object()).unwrap_err(),
+                "query",
+                "no_rotate",
+                "a boolean",
+            );
+            assert_invalid_option(
+                call_measure_in_process(absent, opts.as_object(), None).unwrap_err(),
+                "measure",
+                "no_rotate",
+                "a boolean",
+            );
+            assert_invalid_option(
+                super::super::render_call::call_render_in_process(absent, out, opts.as_object())
+                    .unwrap_err(),
+                "render",
+                "no_rotate",
+                "a boolean",
+            );
+        }
+        for bad in [json!(123), json!(false), json!({})] {
+            let opts = json!({ "layout": bad });
+            assert_invalid_option(
+                call_inspect_in_process(absent, opts.as_object()).unwrap_err(),
+                "inspect",
+                "layout",
+                "a string",
+            );
+            assert_invalid_option(
+                call_query_in_process(absent, opts.as_object()).unwrap_err(),
+                "query",
+                "layout",
+                "a string",
+            );
+            assert_invalid_option(
+                call_measure_in_process(absent, opts.as_object(), None).unwrap_err(),
+                "measure",
+                "layout",
+                "a string",
+            );
+            assert_invalid_option(
+                super::super::render_call::call_render_in_process(absent, out, opts.as_object())
+                    .unwrap_err(),
+                "render",
+                "layout",
+                "a string",
+            );
+        }
+        for bad in [json!("0.1"), json!(true), json!([])] {
+            let opts = json!({ "gap_tol": bad });
+            assert_invalid_option(
+                call_measure_in_process(absent, opts.as_object(), None).unwrap_err(),
+                "measure",
+                "gap_tol",
+                "a finite number",
+            );
+            let opts = json!({ "scale": bad });
+            assert_invalid_option(
+                call_measure_in_process(absent, opts.as_object(), None).unwrap_err(),
+                "measure",
+                "scale",
+                "a finite number",
+            );
+        }
+        let ws = tempfile::tempdir().unwrap();
+        let eval_opts = super::super::CompilerEvalOpts {
+            workspace: Some(ws.path().to_path_buf()),
+            ..super::super::CompilerEvalOpts::default()
+        };
+        for call in [
+            r#"cad.importPdf("in.pdf", "out.dxf", "bad")"#,
+            r#"cad.inspect("in.dxf", "bad")"#,
+            r#"cad.query("in.dxf", 123)"#,
+            r#"cad.measure("in.dxf", true)"#,
+            r#"cad.render("in.dxf", "out.png", [])"#,
+            r#"cad.inspect("in.dxf", false)"#,
+            r#"cad.query("in.dxf", 0)"#,
+            r#"cad.measure("in.dxf", "")"#,
+            r#"cad.render("in.dxf", "out.png", false)"#,
+            r#"cad.importPdf("in.pdf", "out.dxf", 0)"#,
+            r#"cad.render("in.dxf", "out.png", NaN)"#,
+        ] {
+            let err = super::super::eval_cad_script(call, &eval_opts).unwrap_err();
+            assert_eq!(err["error_code"], "COACH_INVALID_OPTIONS", "{call}: {err}");
+            assert!(
+                err["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("opts must be an options object"),
+                "{call}: {err}"
+            );
+        }
+        // `source` mode in `measure` must still validate sibling options with CoachError JSON.
+        let src_err = call_measure_in_process(
+            absent,
+            json!({ "source": "1", "layout": 123 }).as_object(),
+            None,
+        )
+        .unwrap_err();
+        assert_invalid_option(src_err, "measure.source", "layout", "a string");
+        // Verify `include_hidden: false` overrides `include_hidden_layers: true` in `query`.
+        let hidden_dxf = ws.path().join("hidden.dxf");
+        let mut doc = acadrust::CadDocument::new();
+        let mut off_layer = acadrust::tables::Layer::new("HIDDEN_L");
+        off_layer.flags.off = true;
+        doc.layers.add(off_layer).unwrap();
+        let mut line = acadrust::entities::Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+        line.common.layer = "HIDDEN_L".to_string();
+        doc.add_entity(acadrust::EntityType::Line(line)).unwrap();
+        acadrust::DxfWriter::new(&doc).write_to_file(&hidden_dxf).unwrap();
+        let q_hidden = call_query_in_process(
+            hidden_dxf.to_str().unwrap(),
+            json!({ "count_only": true, "include_hidden": false, "include_hidden_layers": true }).as_object(),
+        )
+        .unwrap();
+        assert_eq!(q_hidden["total"], 0, "{q_hidden}");
+        let q_shown = call_query_in_process(
+            hidden_dxf.to_str().unwrap(),
+            json!({ "count_only": true, "include_hidden_layers": true }).as_object(),
+        )
+        .unwrap();
+        assert_eq!(q_shown["total"], 1, "{q_shown}");
+        // Verify `doc.render` also rejects falsy non-object `opts`.
+        let doc_err = super::super::eval_cad_script(
+            r#"const d = cad.open("hidden.dxf"); d.render("out.png", false);"#,
+            &eval_opts,
+        )
+        .unwrap_err();
+        assert_eq!(doc_err["error_code"], "COACH_INVALID_OPTIONS", "{doc_err}");
     }
 }

@@ -364,6 +364,13 @@ impl Widths {
     }
 }
 
+pub(super) fn hatch_polyline(
+    points: Vec<Point>,
+    bulges: Vec<f64>,
+) -> Result<EntityType, crate::CadError> {
+    polyline(points, true, Some(bulges), Widths::default()).map_err(crate::CadError::invalid_args)
+}
+
 fn polyline(
     points: Vec<Point>,
     closed: bool,

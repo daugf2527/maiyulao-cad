@@ -153,6 +153,74 @@ return {
     }
 }
 
+/// Width and height from a PNG's IHDR chunk.
+fn png_size(png: &[u8]) -> (u32, u32) {
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "not a PNG");
+    let be = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+    (be(16), be(20))
+}
+
+/// #1736: `max_px` is checked like `max_kb`, never wrapped into a `u32` or dropped, and the
+/// `render` options a script cannot honor are refused.
+#[test]
+fn max_px_is_checked_and_unused_render_options_are_refused() {
+    let ws = drawing();
+    let got = eval(
+        ws.path(),
+        r#"
+const attempt = (out, opts, doc) => {
+  try {
+    if (doc) cad.open("plan.dxf").render(out, opts); else cad.render("plan.dxf", out, opts);
+    return "rendered";
+  } catch (e) { return String(e.message || e); }
+};
+return {
+  wrap_zero: attempt("w0.jpg", { max_px: 4294967296 }),
+  wrap_ten: attempt("w10.jpg", { max_px: 4294967306 }),
+  doc_wrap: attempt("doc_w0.jpg", { max_px: 4294967296 }, true),
+  negative: attempt("neg.jpg", { max_px: -5 }),
+  text: attempt("str.jpg", { max_px: "bad" }),
+  fraction: attempt("frac.png", { max_px: 1.5 }),
+  svg_wrap: attempt("w0.svg", { max_px: 4294967296 }),
+  pdf: attempt("sized.pdf", { max_px: 500 }),
+  format: attempt("fmt.png", { format: "jpg" }),
+  same_format: attempt("same_fmt.png", { format: "png" }),
+  renderer: attempt("rend.jpg", { renderer: "invalid_backend" }),
+  doc_renderer: attempt("doc_rend.jpg", { renderer: "tiny-skia" }, true),
+  small: attempt("small.png", { max_px: 64.0 }),
+  pdf_default: attempt("plain.pdf", { max_px: null, format: null, renderer: false }),
+};
+"#,
+    );
+    for name in ["wrap_zero", "wrap_ten", "doc_wrap", "negative", "text", "fraction", "svg_wrap"] {
+        assert!(
+            got[name].as_str().is_some_and(|m| m.contains("max_px must be an integer from 0 to 4294967295")),
+            "{name}: {got}"
+        );
+    }
+    assert!(got["pdf"].as_str().is_some_and(|m| m.contains("max_px") && m.contains(".pdf")), "{got}");
+    // Refused even when the value matches what the script gets; the message says what decides it.
+    for (name, option, why) in [
+        ("format", "'format'", "extension"),
+        ("same_format", "'format'", "extension"),
+        ("renderer", "'renderer'", "built-in raster backend"),
+        ("doc_renderer", "'renderer'", "built-in raster backend"),
+    ] {
+        assert!(got[name].as_str().is_some_and(|m| m.contains(option) && m.contains(why)), "{name}: {got}");
+    }
+    assert_eq!(got["small"], "rendered", "{got}");
+    assert_eq!(got["pdf_default"], "rendered", "{got}");
+    let (w, h) = png_size(&bytes(ws.path(), "small.png"));
+    assert_eq!(w.max(h), 64, "max_px bounds the long edge: {w}x{h}");
+    assert!(bytes(ws.path(), "plain.pdf").starts_with(b"%PDF"));
+    for name in [
+        "w0.jpg", "w10.jpg", "doc_w0.jpg", "neg.jpg", "str.jpg", "frac.png", "w0.svg", "sized.pdf",
+        "fmt.png", "same_fmt.png", "rend.jpg", "doc_rend.jpg",
+    ] {
+        assert!(!ws.path().join(name).exists(), "{name} was written");
+    }
+}
+
 #[test]
 fn inspect_refuses_max_kb_in_scripts() {
     let ws = drawing();

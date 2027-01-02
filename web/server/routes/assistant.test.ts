@@ -15,7 +15,7 @@ import { MAX_FILE_BYTES } from '../../shared/chat.ts'
 const temp = mkdtempSync(path.join(tmpdir(), 'ask-test-'))
 const LOG = path.join(temp, 'log')
 const standIn = (name: string) => fileURLToPath(new URL(`../assistant/testing/${name}.mjs`, import.meta.url))
-Object.assign(process.env, { STAND_IN_LOG: LOG, MAIYULAO_CLAUDE_BIN: standIn('claude'), MAIYULAO_CAD_BIN: standIn('cad'), CLAUDE_CONFIG_DIR: temp })
+Object.assign(process.env, { STAND_IN_LOG: LOG, MAIYULAO_CLAUDE_BIN: standIn('claude'), MAIYULAO_AGY_BIN: path.join(temp, 'no-agy'), MAIYULAO_CAD_BIN: standIn('cad'), CLAUDE_CONFIG_DIR: temp })
 const { app } = await import('../app.ts')
 const { closeChats } = await import('../assistant/chats.ts')
 const { cleanUp, addUpload } = await import('../documents/store.ts')

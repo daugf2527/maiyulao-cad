@@ -29,6 +29,9 @@ use crate::writeback::{
 };
 #[cfg(test)]
 use crate::writeback::{publish_annotation, writeback_differences};
+use crate::writeback::spec_audit::{
+    NameRule, ILLEGAL_SYMBOL_CHARS, SYMBOL_LEN_EXTNAMES, SYMBOL_LEN_LEGACY,
+};
 
 // ===========================================================================
 // 1. DRAWING ENGINEERING HYGIENE (`compute_health_rs`)
@@ -1574,16 +1577,62 @@ fn verify_overlay_xref_readback(
     Ok(())
 }
 
+/// The layer annotate draws on: the trimmed `--layer` name, else `AI_REVIEW_NOTES`.
+fn review_layer_name(layer_name: Option<&str>) -> &str {
+    layer_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("AI_REVIEW_NOTES")
+}
+
+/// Refuse a review layer name `audit --spec` flags under `rule`, naming the rule it breaks (#1730).
+fn check_review_layer_name(
+    name: &str,
+    rule: NameRule,
+    version: acadrust::DxfVersion,
+) -> Result<(), crate::CadError> {
+    let Some(violation) = rule.violation(name) else {
+        return Ok(());
+    };
+    let requirement = if rule.is_legacy() {
+        format!(
+            "this {version:?} drawing keeps legacy symbol names (R14 and older, or $EXTNAMES off), where a layer name must be at most {SYMBOL_LEN_LEGACY} characters of A-Z, a-z, 0-9, $, _ and -"
+        )
+    } else {
+        format!(
+            "a layer name must be at most {SYMBOL_LEN_EXTNAMES} UTF-16 code units and contain no control characters and none of {ILLEGAL_SYMBOL_CHARS}"
+        )
+    };
+    Err(crate::CadError::invalid_args(format!(
+        "invalid review layer name '{name}': {violation}; {requirement}"
+    )))
+}
+
+/// Check a review layer this run created against the rule of the drawing as it will be
+/// written: preflight may move a legacy drawing to AC1027 (non-ASCII additions, R12 DWG
+/// downsave), where extended names apply, so this runs after it and before publication.
+fn check_new_review_layer_for_write(
+    doc: &CadDocument,
+    name: &str,
+    created: bool,
+) -> Result<(), crate::CadError> {
+    if !created {
+        return Ok(());
+    }
+    check_review_layer_name(name, NameRule::for_doc(doc), doc.version)
+}
+
 fn ensure_review_layer(
     doc: &mut CadDocument,
     layer_name: Option<&str>,
 ) -> Result<String, crate::CadError> {
-    let target_layer = layer_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("AI_REVIEW_NOTES")
-        .to_string();
+    let target_layer = review_layer_name(layer_name).to_string();
     if !doc.layers.contains(&target_layer) {
+        // The layer record this creates must pass `audit --spec`, like every other
+        // symbol-table record the writers create (#1730). A name the extended rule refuses
+        // fails in every output version; the drawing's own (possibly legacy) rule is checked
+        // once preflight has settled the output version (`check_new_review_layer_for_write`).
+        check_review_layer_name(&target_layer, NameRule::EXTENDED, doc.version)?;
         let mut layer = Layer::with_color(target_layer.clone(), Color::RED);
         if let Some(line_type) = doc.line_types.get(&layer.line_type) {
             layer.line_type.clone_from(&line_type.name);
@@ -1675,6 +1724,7 @@ fn annotate_xref_overlay_typed(
         source_doc, in_p, out_p, None,
     )?;
     let mut overlay_doc = bundle.doc;
+    let new_layer = !overlay_doc.layers.contains(review_layer_name(opts.layer_name));
     let target_layer = ensure_review_layer(&mut overlay_doc, opts.layer_name)?;
 
     let overlay_layout = "Model";
@@ -1708,6 +1758,7 @@ fn annotate_xref_overlay_typed(
         },
         &mut degraded_reasons,
     )?;
+    check_new_review_layer_for_write(&overlay_doc, &target_layer, new_layer)?;
     let omitted_arch_records = preflight.omitted_arch_records;
     let mut write_warnings = preflight.write_warnings;
     let mut lossy_entities_count = preflight.omitted_entities_count;
@@ -1871,6 +1922,7 @@ pub fn annotate_review_dxf_typed(
         };
         (rl, deg)
     };
+    let new_layer = !doc.layers.contains(review_layer_name(layer_name));
     let target_layer = ensure_review_layer(&mut doc, layer_name)?;
     let robust_bbox = compute_robust_bbox_for_doc(&doc, in_p, &raw_layout, false)
         .unwrap_or((0.0, 0.0, 100.0, 100.0));
@@ -1909,6 +1961,7 @@ pub fn annotate_review_dxf_typed(
         },
         &mut degraded_reasons,
     )?;
+    check_new_review_layer_for_write(&doc, &target_layer, new_layer)?;
     let omitted_arch_records = preflight.omitted_arch_records;
     let mut write_warnings = preflight.write_warnings;
     let mut lossy_entities_count = preflight.omitted_entities_count;
@@ -3478,6 +3531,126 @@ mod tests {
                 assert_eq!(err.code(), expected.code(), "{name} overlay={overlay}");
                 assert_eq!(err.message(), expected.message(), "{name} overlay={overlay}");
             }
+        }
+    }
+
+    /// A `--layer` name `audit --spec` would flag is refused before anything is
+    /// written, with and without overlay (#1730).
+    #[test]
+    fn annotate_refuses_review_layer_names_the_spec_audit_rejects() {
+        let invalid = crate::CadErrorCode::InvalidArgs;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("base.dxf");
+        let mut base = CadDocument::new();
+        let line = Line::from_coords(0.0, 0.0, 0.0, 100.0, 0.0, 0.0);
+        base.add_entity(EntityType::Line(line)).unwrap();
+        DxfWriter::new(&base).write_to_file(&src).unwrap();
+        let src = src.to_str().unwrap();
+        let notes = [ReviewAnnotation {
+            x: 50.0,
+            y: 10.0,
+            message: "check".to_string(),
+            radius: None,
+            severity: None,
+        }];
+        let too_long = "L".repeat(260);
+        for bad in ["REV/2027", "REV,NOTES", "A=B", "A:B", "A*", "A?", too_long.as_str()] {
+            assert!(!crate::drawing::valid_name(bad), "{bad}");
+            let mut doc = CadDocument::new();
+            let err = ensure_review_layer(&mut doc, Some(bad)).unwrap_err();
+            assert_eq!(err.code(), invalid, "{bad}");
+            assert!(!doc.layers.contains(bad), "{bad}");
+            for overlay in [false, true] {
+                let out = dir.path().join(format!("out_{overlay}.dxf"));
+                let out_s = out.to_str().unwrap();
+                let opts = AnnotateReviewOpts {
+                    layer_name: Some(bad),
+                    overlay,
+                    ..Default::default()
+                };
+                let err = annotate_review_dxf_typed(src, out_s, &notes, &opts).unwrap_err();
+                assert_eq!(err.code(), invalid, "{bad} overlay={overlay}");
+                assert!(err.message().contains("invalid review layer name"), "{err}");
+                assert!(!out.exists(), "{bad} overlay={overlay}");
+            }
+        }
+        for good in ["REV-2027", "墙 REV", "Owner's notes"] {
+            let mut doc = CadDocument::new();
+            assert_eq!(ensure_review_layer(&mut doc, Some(good)).unwrap(), good);
+            assert!(doc.layers.contains(good), "{good}");
+        }
+    }
+
+    /// The LAYER findings `audit --spec` reports on the written drawing for `layer`.
+    fn review_layer_spec_findings(out: &Path, layer: &str) -> Vec<String> {
+        let reread = DxfReader::from_file(out).unwrap().read().unwrap();
+        crate::writeback::spec_audit::audit_dxf_spec(&reread)
+            .findings
+            .into_iter()
+            .filter(|f| f.section == "LAYER" && f.code.starts_with("symbol_name_"))
+            .filter(|f| f.message.contains(layer))
+            .map(|f| f.code.to_string())
+            .collect()
+    }
+
+    /// A legacy (R14) source keeps legacy symbol names, so a `--layer` name only the legacy
+    /// rule flags is refused, unless the drawing as written takes extended names: an overlay
+    /// is written as AC1032, and a non-ASCII addition moves the write to AC1027 (#1730).
+    #[test]
+    fn annotate_checks_review_layer_names_against_the_written_drawings_rule() {
+        let invalid = crate::CadErrorCode::InvalidArgs;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r14.dxf");
+        let mut base = CadDocument::with_version(DxfVersion::AC1014);
+        let line = Line::from_coords(0.0, 0.0, 0.0, 100.0, 0.0, 0.0);
+        base.add_entity(EntityType::Line(line)).unwrap();
+        DxfWriter::new(&base).write_to_file(&src).unwrap();
+        let src = src.to_str().unwrap();
+        let source = DxfReader::from_file(src).unwrap().read().unwrap();
+        assert!(NameRule::for_doc(&source).is_legacy());
+        let run = |layer: &str, message: &str, overlay: bool| {
+            let out = dir.path().join(format!("out_{overlay}.dxf"));
+            let _ = fs::remove_file(&out);
+            let notes = [ReviewAnnotation {
+                x: 50.0,
+                y: 10.0,
+                message: message.to_string(),
+                radius: None,
+                severity: None,
+            }];
+            let opts = AnnotateReviewOpts {
+                layer_name: Some(layer),
+                overlay,
+                ..Default::default()
+            };
+            (annotate_review_dxf_typed(src, out.to_str().unwrap(), &notes, &opts), out)
+        };
+        let legacy_too_long = "L".repeat(32);
+        for bad in ["REV 2027", "Owner's notes", "REV.1", legacy_too_long.as_str()] {
+            assert_eq!(NameRule::EXTENDED.violation(bad), None, "{bad}");
+            let (res, out) = run(bad, "check", false);
+            let err = res.unwrap_err();
+            assert_eq!(err.code(), invalid, "{bad}");
+            assert!(err.message().contains("invalid review layer name"), "{err}");
+            assert!(err.message().contains("legacy symbol names"), "{err}");
+            assert!(!out.exists(), "{bad}");
+            let (res, out) = run(bad, "check", true);
+            assert_eq!(res.unwrap().layer, bad);
+            assert!(review_layer_spec_findings(&out, bad).is_empty(), "{bad} overlay");
+        }
+        let legacy_max = "L".repeat(31);
+        for good in ["AI_REVIEW_NOTES", "REV-2027", "$PLAN_01", legacy_max.as_str()] {
+            let (res, out) = run(good, "check", false);
+            assert_eq!(res.unwrap().layer, good);
+            assert!(review_layer_spec_findings(&out, good).is_empty(), "{good}");
+        }
+        for (layer, message) in [("REV 2027", "墙体 check"), ("墙 REV", "check")] {
+            let (res, out) = run(layer, message, false);
+            let outcome = res.unwrap();
+            assert_eq!(outcome.layer, layer);
+            let reread = DxfReader::from_file(&out).unwrap().read().unwrap();
+            assert!(!NameRule::for_doc(&reread).is_legacy(), "{layer}");
+            assert!(review_layer_spec_findings(&out, layer).is_empty(), "{layer}");
         }
     }
 

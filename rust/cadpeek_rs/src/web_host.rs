@@ -674,6 +674,8 @@ fn measure_in_request(
         xlsx: None,
         only: None,
     };
+    // Same flag contract as CLI `measure` and `cad.measure`: rooms refuse `layout=all` (#1726).
+    request.flags.validate()?;
     if layout.eq_ignore_ascii_case("all") {
         let layouts = list_target_layouts_for_all_file(file).map_err(CadError::from)?;
         return request.write_all(&layouts, |_| Ok(None), ValueJson);
@@ -694,6 +696,7 @@ fn audit_in_request(doc_path: &Path, layout: &str, spec: bool) -> Result<Value, 
     let eff_domain = rule_pack_ctx::resolve_audit_domain("core", &pack).to_string();
     let native_opts = AuditNativeOpts {
         dwg_path: Some(doc_path),
+        layout: None,
         standards_path: None,
         layer_state_path: None,
         accore_plugin_path: None,
@@ -758,7 +761,10 @@ fn audit_in_request(doc_path: &Path, layout: &str, spec: bool) -> Result<Value, 
         file,
         &prepared.signals,
         &prepared.metrics,
-        &native_opts,
+        &AuditNativeOpts {
+            layout: Some(&eff_layout),
+            ..native_opts
+        },
         &env_opts,
         true,
     )?;
