@@ -383,16 +383,29 @@ pub(super) fn hatch(spec: HatchSpec) -> Result<EntityType, String> {
             let total_verts = outer_pts.len() + holes.iter().map(|(p, _)| p.len()).sum::<usize>();
             let has_bulge = outer_b.iter().any(|&b| b != 0.0)
                 || holes.iter().any(|(_, bs)| bs.iter().any(|&b| b != 0.0));
-            let min_verts = if has_bulge { 2 } else { 3 };
-            if holes.len() > 256
-                || total_verts > 4096
-                || std::iter::once(&outer_pts)
-                    .chain(holes.iter().map(|(p, _)| p))
-                    .any(|r| r.len() < min_verts)
-            {
-                return Err("invalid hatch ring or too many vertices".into());
+            if holes.len() > 256 || total_verts > 4096 {
+                return Err(format!(
+                    "hatch has {} holes and {total_verts} vertices (limits 256 and 4096)",
+                    holes.len()
+                ));
             }
-            if !has_bulge {
+            if has_bulge {
+                super::hatch_loop::validate_bulged_rings(
+                    std::iter::once((outer_pts.as_slice(), outer_b.as_slice()))
+                        .chain(holes.iter().map(|(p, b)| (p.as_slice(), b.as_slice()))),
+                )
+                .map_err(|e| e.message().to_owned())?;
+            } else {
+                for (i, ring) in std::iter::once(&outer_pts)
+                    .chain(holes.iter().map(|(p, _)| p))
+                    .enumerate()
+                {
+                    if ring.len() < 3 {
+                        return Err(format!(
+                            "hatch ring[{i}] needs at least 3 vertices after removing duplicates"
+                        ));
+                    }
+                }
                 let polygon = Polygon::new(
                     LineString::from(outer_pts.clone()),
                     holes.iter().map(|(h, _)| LineString::from(h.clone())).collect(),
