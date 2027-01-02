@@ -472,6 +472,8 @@ def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> d
     owners: dict[str, str] = {}
     round_trip: dict[str, str] = {}
     contents: dict[str, str] = {}
+    types: dict[str, str] = {}
+    entries: dict[str, list[tuple[str, str]]] = {}
     last = None
     with dxf_path.open(encoding="utf-8", errors="surrogateescape") as stream:
         for grp in group_tags(ascii_tags_loader(stream)):
@@ -493,6 +495,17 @@ def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> d
                         owners[handle] = str(t.value).upper()
                 keys = sorted(str(t.value) for t in grp if t.code == 3)
                 contents[handle] = _content_signature(grp)
+                types[handle] = str(last)
+                if last == "DICTIONARY":
+                    # Each entry is a name (3) and the handle (350 or 360) it maps to.
+                    name, listed = None, []
+                    for t in grp:
+                        if t.code == 3:
+                            name = str(t.value)
+                        elif t.code in {350, 360} and name is not None:
+                            listed.append((name, str(t.value).upper()))
+                            name = None
+                    entries[handle] = listed
                 if last == "DICTIONARY" and "ACAD_XREC_ROUNDTRIP" in keys:
                     round_trip[handle] = "+".join(keys)
                 has_dstyle = "ACAD" in xdata_apps and any(str(t.value) == "DSTYLE" for t in grp if t.code == 1000)
@@ -529,11 +542,62 @@ def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> d
             del per_handle[handle]
         else:
             row["dict_360"] = tuple(reference(h) for h in row["dict_360"])
-    return {"layers": layers, "seqends": seqends, "handles": per_handle, "owners": owners, "contents": contents}
+    return {
+        "layers": layers,
+        "seqends": seqends,
+        "handles": per_handle,
+        "owners": owners,
+        "contents": contents,
+        "types": types,
+        "entries": entries,
+    }
 
 
-def _export_objects_left_in_place(s0: dict[str, Any], s1: dict[str, Any], first_new: int, added: set[str]) -> int:
-    """How many objects past `first_new` do not behave as objects the export made.
+# The named XRECORDs the drawing writes into the named objects dictionary besides the entities an
+# edit adds (rust/cadpeek_rs/src/drawing/lineage/storage.rs, area.rs, pdf.rs). A first write allocates
+# its handle after the added entities, and no receipt change lists it.
+EDIT_RECORD_KEYS = frozenset({"MAIYULAO_LINEAGE_V1", "MAIYULAO_NET_AREAS_V1", "MAIYULAO_PDF_PARENTS_V1"})
+
+
+def _named_objects_root(snapshot: dict[str, Any]) -> str | None:
+    roots = [h for h, t in snapshot["types"].items() if t == "DICTIONARY" and snapshot["owners"].get(h) == "0"]
+    return roots[0] if len(roots) == 1 else None
+
+
+def _records_the_edit_wrote(s0: dict[str, Any], s1: dict[str, Any]) -> set[str]:
+    """The handles of the named XRECORDs an edit first wrote, as the after export shows them.
+
+    Each is held the way `storage::write_named` writes one: an XRECORD the named objects dictionary
+    owns and lists once, under one of `EDIT_RECORD_KEYS` listed once, owning nothing. A key the before
+    export's dictionary already lists is rewritten in place, so it is no new record.
+    """
+    root = _named_objects_root(s1)
+    if root is None:
+        return set()
+    listed = s1["entries"].get(root, [])
+    before_root = _named_objects_root(s0)
+    had = {name.upper() for name, _ in s0["entries"].get(before_root, [])} if before_root else set()
+    names = Counter(name.upper() for name, _ in listed)
+    targets = Counter(h for _, h in listed)
+    owning = set(s1["owners"].values())
+    return {
+        h
+        for name, h in listed
+        if name.upper() in EDIT_RECORD_KEYS
+        and name.upper() not in had
+        and names[name.upper()] == 1
+        and targets[h] == 1
+        and s1["types"].get(h) == "XRECORD"
+        and s1["owners"].get(h) == root
+        and h not in owning
+    }
+
+
+def _export_objects_left_in_place(
+    s0: dict[str, Any], s1: dict[str, Any], first_new: int, added: set[str]
+) -> tuple[int, int]:
+    """How many objects past `first_new` do not behave as objects the export made, and how many
+    objects past it in the after export are neither one of those nor anything the edit wrote.
 
     Leaving them out rests on the edit allocating past every handle of the source DWG. Check it on
     the exports themselves rather than on the allocator: an object the export made moves up with the
@@ -545,7 +609,10 @@ def _export_objects_left_in_place(s0: dict[str, Any], s1: dict[str, Any], first_
     export's data for an added entity, and records the edit writes besides the entities its receipt
     lists, such as the `MAIYULAO_LINEAGE_V1` XRECORD a first edit of an AC1021+ DWG adds to the named
     objects dictionary (#1306). They take handles among the moved objects, so the before objects are
-    matched in order as a subsequence of the after ones rather than pair by pair.
+    matched in order as a subsequence of the after ones rather than pair by pair. Every after object
+    the match leaves over must then be one of those: owned by an added entity, or a record
+    `_records_the_edit_wrote` accepts. Anything else, such as an unknown record between two moved
+    objects, is counted as unexplained.
     """
 
     def past(snapshot: dict[str, Any]) -> list[tuple[int, str]]:
@@ -559,17 +626,21 @@ def _export_objects_left_in_place(s0: dict[str, Any], s1: dict[str, Any], first_
             at = s1["owners"][at]
         return at in added
 
-    after = [(v, s1["contents"][h]) for v, h in past(s1) if not owned_by_added(h)]
+    after = [(v, h, s1["contents"][h]) for v, h in past(s1) if not owned_by_added(h)]
     misplaced = 0
+    matched: set[int] = set()
     at = 0
     for v0, h0 in past(s0):
         # Both lists ascend, so the earliest match leaves the most room for the objects after it.
-        j = next((j for j in range(at, len(after)) if after[j][0] > v0 and after[j][1] == s0["contents"][h0]), None)
+        j = next((j for j in range(at, len(after)) if after[j][0] > v0 and after[j][2] == s0["contents"][h0]), None)
         if j is None:
             misplaced += 1
         else:
+            matched.add(j)
             at = j + 1
-    return misplaced
+    wrote = _records_the_edit_wrote(s0, s1)
+    unexplained = sum(1 for j, (_, h, _) in enumerate(after) if j not in matched and h not in wrote)
+    return misplaced, unexplained
 
 
 def oda_batch_convert_to_dxf(oda_bin: str, dwg_map: dict[str, Path], timeout: int = 90) -> dict[str, Path]:
@@ -599,7 +670,9 @@ def oda_strict_compare_pair(
     `added_handles` are the handles the edit allocated (`added_handles_from_receipt`). An edit
     allocates past every handle of the source DWG, so the first of them also bounds which handles
     in either export belong to objects the export made itself. `export_objects_left_in_place`
-    counts the objects past it that kept their handle or changed, which that bound cannot explain.
+    counts the objects past it that kept their handle or changed, which that bound cannot explain,
+    and `unexplained_new_objects` the after objects past it that are neither those moved objects,
+    nor owned by an added entity, nor a record the edit writes (`EDIT_RECORD_KEYS`).
     """
     excl = {h.upper() for h in added_handles}
     values = [v for v in map(_handle_value, excl) if v is not None]
@@ -630,11 +703,14 @@ def oda_strict_compare_pair(
     n0 = len(s0["layers"])
     layers_preserved = s1["layers"][:n0] == s0["layers"]
     lost_seqends = sum((s0["seqends"] - s1["seqends"]).values())
-    left_in_place = _export_objects_left_in_place(s0, s1, first_new, excl) if first_new is not None else 0
+    left_in_place, unexplained = (
+        _export_objects_left_in_place(s0, s1, first_new, excl) if first_new is not None else (0, 0)
+    )
     clean = (
         layers_preserved
         and lost_seqends == 0
         and left_in_place == 0
+        and unexplained == 0
         and retyped_or_layer == 0
         and lw_370_drift == 0
         and dict_360_drift == 0
@@ -651,5 +727,6 @@ def oda_strict_compare_pair(
         "xdata_1001_drift": xdata_drift,
         "dim_dstyle_lost": dstyle_lost,
         "export_objects_left_in_place": left_in_place,
+        "unexplained_new_objects": unexplained,
         "shared_handles_checked": len(shared),
     }

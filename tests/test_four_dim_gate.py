@@ -305,10 +305,16 @@ class TestReforgedFourDimGate(unittest.TestCase):
             circle_data: bool = False,
             stray: bool = False,
             lineage: str = "",
+            lineage_as: tuple[str, str, str] = ("XRECORD", "C", "MAIYULAO_LINEAGE_V1"),
+            hole: int | None = None,
             drop_spare: bool = False,
         ) -> Path:
-            made = [f"{first + i:X}" for i in range(5)]
+            # `hole` leaves a handle among the export's own objects for the extra record: A, extra, B.
+            made = [f"{first + i + (hole is not None and i >= hole):X}" for i in range(5)]
+            if hole is not None:
+                lineage = f"{first + hole:X}"
             notes, record, spare, other, circle_notes = made
+            kind, owner, key = lineage_as
             target = points_at if isinstance(points_at, str) else made[points_at]
             entities = pairs(0, "LINE", 5, "50", 102, "{ACAD_XDICTIONARY", 360, target, 102, "}")
             entities += pairs(330, "1F", 100, "AcDbEntity", 8, layer)
@@ -323,8 +329,10 @@ class TestReforgedFourDimGate(unittest.TestCase):
                 + pairs(0, "SECTION", 2, "ENTITIES")
                 + entities
                 + pairs(0, "ENDSEC", 0, "SECTION", 2, "OBJECTS")
+                + pairs(0, "DICTIONARY", 5, "C", 330, "0", 100, "AcDbDictionary", 3, "OWN", 350, "60")
+                + (pairs(3, key, 350, lineage) if lineage and key else "")
                 + pairs(0, "DICTIONARY", 5, "60", 330, "C", 100, "AcDbDictionary", 3, "OWN", 360, "61")
-                + (pairs(0, "XRECORD", 5, lineage, 330, "C", 100, "AcDbXrecord", 1, "journal") if lineage else "")
+                + (pairs(0, kind, 5, lineage, 330, owner, 100, "AcDbXrecord", 1, "journal") if lineage else "")
                 + pairs(0, "XRECORD", 5, "61", 330, "60", 100, "AcDbXrecord", 1, "own")
                 + pairs(0, "DICTIONARY", 5, notes, 330, "50", 100, "AcDbDictionary", 3, "NOTES", 360, record)
                 + pairs(0, "XRECORD", 5, record, 330, notes, 100, "AcDbXrecord", 1, "notes")
@@ -352,7 +360,10 @@ class TestReforgedFourDimGate(unittest.TestCase):
             after = export(root / "after.dxf", 0x102, added=True)
             clean = oda_strict_compare_pair(before, after, {"100", "101"})
             self.assertTrue(clean["strict_clean"], clean)
-            self.assertEqual((clean["shared_handles_checked"], clean["export_objects_left_in_place"]), (4, 0))
+            self.assertEqual(
+                (clean["shared_handles_checked"], clean["export_objects_left_in_place"], clean["unexplained_new_objects"]),
+                (5, 0, 0),
+            )
             # What the export writes for an added entity is no object of the before export.
             with_data = export(root / "with_data.dxf", 0x102, added=True, circle_data=True)
             self.assertTrue(oda_strict_compare_pair(before, with_data, {"100", "101"})["strict_clean"])
@@ -400,7 +411,12 @@ class TestReforgedFourDimGate(unittest.TestCase):
             with_journal = oda_strict_compare_pair(before, journal, {"100", "101"})
             self.assertTrue(with_journal["strict_clean"], with_journal)
             self.assertEqual(
-                (with_journal["shared_handles_checked"], with_journal["export_objects_left_in_place"]), (4, 0)
+                (
+                    with_journal["shared_handles_checked"],
+                    with_journal["export_objects_left_in_place"],
+                    with_journal["unexplained_new_objects"],
+                ),
+                (5, 0, 0),
             )
             # With it there the audit still sees a source object kept in place, an object of the export
             # that changed or went missing, and an untouched entity repointed or moved to another layer.
@@ -419,6 +435,31 @@ class TestReforgedFourDimGate(unittest.TestCase):
             journal.write_text(text.replace("1\nspare\n", "1\nedited\n"), encoding="utf-8")
             edited = oda_strict_compare_pair(before, journal, {"100", "101"})
             self.assertEqual((edited["strict_clean"], edited["export_objects_left_in_place"]), (False, 1), edited)
+
+            # The record the edit wrote may sit between two moved objects of the export: A, record, B.
+            for key in ("MAIYULAO_LINEAGE_V1", "MAIYULAO_NET_AREAS_V1", "MAIYULAO_PDF_PARENTS_V1"):
+                with self.subTest(between=key):
+                    wrote = export(root / "between.dxf", 0x102, added=True, hole=2, lineage_as=("XRECORD", "C", key))
+                    ok = oda_strict_compare_pair(before, wrote, {"100", "101"})
+                    self.assertTrue(ok["strict_clean"], ok)
+                    self.assertEqual((ok["export_objects_left_in_place"], ok["unexplained_new_objects"]), (0, 0), ok)
+            # Any other object there still matches A and B in order, but is none of what the edit writes:
+            # a record the named objects dictionary does not list, one of another type, one another
+            # dictionary owns, one under a key the drawing does not write, and one under a key the
+            # before export already had, which an edit rewrites in place.
+            had_lineage = export(root / "had_lineage.dxf", 0x100, lineage="40")
+            for base, lineage_as in (
+                (before, ("XRECORD", "C", "")),
+                (before, ("ACDBPLACEHOLDER", "C", "MAIYULAO_LINEAGE_V1")),
+                (before, ("XRECORD", "60", "MAIYULAO_LINEAGE_V1")),
+                (before, ("XRECORD", "C", "SOMEONE_ELSE_V1")),
+                (had_lineage, ("XRECORD", "C", "MAIYULAO_LINEAGE_V1")),
+            ):
+                with self.subTest(unknown=lineage_as, had=base is had_lineage):
+                    unknown = export(root / "unknown.dxf", 0x102, added=True, hole=2, lineage_as=lineage_as)
+                    other = oda_strict_compare_pair(base, unknown, {"100", "101"})
+                    self.assertFalse(other["strict_clean"], other)
+                    self.assertEqual((other["export_objects_left_in_place"], other["unexplained_new_objects"]), (0, 1), other)
 
     def test_sampler_excludes_libredwg_tokens_and_assigns_tiers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
