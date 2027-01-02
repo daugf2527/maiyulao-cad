@@ -155,9 +155,15 @@ pub fn project_fields(val: &mut Value, fields_csv: &str) {
     });
 }
 
+const ENUMERATE_LAYOUTS: &str = " --layout all";
+
 // Recovery hints are copyable across shells. Only print conventional layout
 // names literally; uncommon names need the user's shell-specific quoting.
 fn inspect_recovery_layout_arg(layout: &str) -> String {
+    // Quoting a selector cannot make it address a literal tab (#1753).
+    if layout.eq_ignore_ascii_case("auto") || layout.eq_ignore_ascii_case("all") {
+        return ENUMERATE_LAYOUTS.to_owned();
+    }
     if !layout.starts_with('-')
         && layout.chars().all(|c| {
             c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | '(' | ')' | '\'')
@@ -190,7 +196,7 @@ fn recovery_args_for(
         .or_else(|| obj.get("active_layout").and_then(Value::as_str));
     let layout_arg = layout
         .filter(|_| explicit_layout)
-        .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("all"))
+        .filter(|l| !l.is_empty())
         .map_or_else(String::new, inspect_recovery_layout_arg);
     let occluded_arg = if ctx.include_occluded {
         " --include-occluded"
@@ -753,6 +759,13 @@ fn compact_boilerplate_and_probe(obj: &mut Map<String, Value>, st: &mut BudgetSt
     }
 }
 
+fn recovery_field(key: &str) -> &str {
+    match key {
+        "frames[].design_notes" | "sub_views" => "frames",
+        _ => key,
+    }
+}
+
 fn attach_budget_hints(
     obj: &mut Map<String, Value>,
     budget_tokens: usize,
@@ -765,6 +778,18 @@ fn attach_budget_hints(
     obj.insert("budget_pruned".into(), serde_json::json!(st.pruned));
     if st.hints.is_empty() {
         return;
+    }
+    let enumerate = st.layout_arg == ENUMERATE_LAYOUTS;
+    if enumerate {
+        // A query page can contain only Model rows. Recover the field per layout
+        // and include raw names so decoded aliases cannot obscure the target tab.
+        for (key, hint) in &mut st.hints {
+            let field = recovery_field(key);
+            *hint = format!(
+                "maiyulao-cad inspect \"{}\" --fields raw_layout,{field} --full --json{}{}",
+                st.ctx.file_hint, st.layout_arg, st.occluded_arg
+            );
+        }
     }
     // Keep lossless retrieval hints compact so metadata itself never blows the budget.
     let hints_val = serde_json::json!(st.hints);
@@ -783,12 +808,20 @@ fn attach_budget_hints(
     }
     // Preserve the full input path so compact `reload` never opens a sibling file with
     // the same basename in cwd (#1550).
-    let fields_csv: Vec<&str> = st
-        .hints
-        .keys()
-        .map(String::as_str)
-        .filter(|k| !k.contains('['))
-        .collect();
+    let mut fields_csv = Vec::new();
+    if enumerate {
+        fields_csv.push("raw_layout");
+    }
+    for key in st.hints.keys() {
+        if enumerate {
+            let field = recovery_field(key);
+            if !fields_csv.contains(&field) {
+                fields_csv.push(field);
+            }
+        } else if !key.contains('[') {
+            fields_csv.push(key.as_str());
+        }
+    }
     let mut compact_hints = BTreeMap::new();
     if !fields_csv.is_empty() {
         compact_hints.insert(
@@ -854,10 +887,15 @@ fn make_room_for_text_recovery(
 /// Layout name a `layouts_inspected` entry was inspected under, read the same way
 /// `recovery_args_for` reads it (`raw_layout`, then `active_layout`).
 fn inspected_entry_layout(entry: &Map<String, Value>) -> Option<String> {
-    ["raw_layout", "active_layout"]
-        .iter()
-        .filter_map(|k| entry.get(*k).and_then(Value::as_str))
-        .find(|l| !l.is_empty() && !l.eq_ignore_ascii_case("all"))
+    // A raw tab named "all" is distinct from the multi-layout envelope marker.
+    entry.get("raw_layout")
+        .and_then(Value::as_str)
+        .filter(|l| !l.is_empty())
+        .or_else(|| {
+            entry.get("active_layout")
+                .and_then(Value::as_str)
+                .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("all"))
+        })
         .map(str::to_owned)
 }
 
@@ -1247,6 +1285,8 @@ mod tests {
         assert_eq!(inspected_entry_layout(&entry), None);
         entry.insert("raw_layout".into(), json!(""));
         assert_eq!(inspected_entry_layout(&entry), None);
+        entry.insert("raw_layout".into(), json!("ALL"));
+        assert_eq!(inspected_entry_layout(&entry).as_deref(), Some("ALL"));
         entry.insert("raw_layout".into(), json!("Sheet 1"));
         assert_eq!(inspected_entry_layout(&entry).as_deref(), Some("Sheet 1"));
     }

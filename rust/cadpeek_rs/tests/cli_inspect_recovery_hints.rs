@@ -354,3 +354,47 @@ fn other_layout_hints_route_selector_and_shell_sensitive_names() {
         }
     }
 }
+
+#[test]
+fn budget_hints_enumerate_literal_selector_tabs() {
+    let tmp = hermetic_tempdir();
+    let mut doc = CadDocument::new();
+    add_texts(&mut doc, None, "MODEL", 221);
+    // Distinct totals identify projected entries even when --fields omits raw_layout.
+    let tabs = [("auto", "AUTO", 41), ("ALL", "ALLTAB", 42), ("Plan A", "PLAN", 43)];
+    for (raw, prefix, count) in [("%%097uto", "ALIAS", 40)].into_iter().chain(tabs) {
+        doc.add_layout(raw).unwrap();
+        add_texts(&mut doc, Some(raw), prefix, count);
+    }
+    DxfWriter::new(&doc).write_to_file(tmp.path().join("tabs.dxf")).unwrap();
+
+    for fields in ["", "--fields texts"] {
+        let args = split_hint_argv(&format!(
+            "inspect tabs.dxf --layout all --include-occluded --budget-tokens 850 --json {fields}"
+        ));
+        let limited = run_in_dir(tmp.path(), &args);
+        let sheets = limited["inspect"]["layouts_inspected"].as_array().unwrap();
+        for (raw, prefix, count) in tabs {
+            let sheet = sheets.iter().find(|s| s["texts_total"] == count).unwrap();
+            let hint = pick_recovery_hint(sheet);
+            let args = split_hint_argv(hint);
+            assert!(args.iter().any(|arg| arg == "--include-occluded"), "{hint}");
+            let replay = run_in_dir(tmp.path(), &args);
+            assert_eq!(replay["doc_id"], limited["doc_id"], "{hint}");
+            let mut texts = if raw == "Plan A" {
+                assert!(hint.contains("--layout \"Plan A\""), "{hint}");
+                extracted_texts(&replay)
+            } else {
+                assert!(args.windows(2).any(|pair| pair == ["--layout", "all"]), "{hint}");
+                let all = replay["inspect"]["layouts_inspected"].as_array().unwrap();
+                let tab = all.iter().find(|s| s["raw_layout"] == raw).unwrap();
+                tab["texts"].as_array().unwrap().iter()
+                    .map(|t| t["text"].as_str().unwrap().to_owned())
+                    .collect()
+            };
+            texts.sort();
+            let expected: Vec<_> = (0..count).map(|i| format!("{prefix}_{i:03}")).collect();
+            assert_eq!(texts, expected, "{raw}: {hint}");
+        }
+    }
+}
