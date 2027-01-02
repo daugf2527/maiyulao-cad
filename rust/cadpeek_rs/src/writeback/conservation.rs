@@ -77,6 +77,16 @@ fn paired<T>(a: &[T], b: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
 /// readback mismatch.
 const SPLINE_SOLVE_REL: f64 = 1e-9;
 
+/// ULP allowance, against the same coordinate magnitude, between a two-point
+/// fit's degree-elevated net and the clamped cubic a writer materializes for
+/// it. Both round in the endpoints' absolute coordinates (the elevation's
+/// interpolation, and the writer's dense collocation solve), not in the size
+/// of each resulting value: an interior control whose component cancels to
+/// about zero, as on a segment that crosses an axis, still carries rounding
+/// of the endpoints' magnitude. The bound stays far below [`SPLINE_SOLVE_REL`]
+/// so that a distant origin cannot hide a displaced interior control.
+const FIT_LINE_ULPS: f64 = 64.0;
+
 /// A writer may materialize a fit-only curve as explicit control points.
 /// Matching fit vertices alone cannot establish the shape between them.
 pub(crate) fn same_spline_shape(
@@ -99,16 +109,22 @@ pub(crate) fn same_spline_shape(
         .flatten()
         .flat_map(|p| &p[..3])
         .fold(0.0_f64, |m, v| m.max(v.abs()));
-    let tol = SPLINE_SOLVE_REL * magnitude;
+    let tol = if materialized_line {
+        FIT_LINE_ULPS * f64::EPSILON * magnitude
+    } else {
+        SPLINE_SOLVE_REL * magnitude
+    };
     let same = |p: &[f64; 4], q: &[f64; 4]| {
-        if materialized_line {
-            return p.iter().zip(q).all(|(&v, &w)| close(v, w));
-        }
+        let weight = if materialized_line {
+            close(p[3], q[3])
+        } else {
+            close_tol(p[3], q[3], SPLINE_SOLVE_REL)
+        };
         p[..3]
             .iter()
             .zip(&q[..3])
             .all(|(&v, &w)| close(v, w) || (v - w).abs() <= tol)
-            && close_tol(p[3], q[3], SPLINE_SOLVE_REL)
+            && weight
     };
     !a.is_empty()
         && magnitude.is_finite()
@@ -1371,6 +1387,57 @@ mod tests {
         cubic.control_points[1] = p(3.);
         cubic.weights = vec![1., 0.5, 1., 1.];
         assert!(!matches(&cubic));
+    }
+
+    /// PR #1871 review: writer rounding follows the endpoints' magnitude, so an
+    /// interior component that cancels to about zero must not fail readback.
+    #[test]
+    fn fit_line_readback_bounds_rounding_by_the_endpoints_not_each_value() {
+        for origin in [0., 2.5e3, 1e6] {
+            // Both segments cross y = 0 at an interior control, and the vertical one
+            // also has x = 0 at the origin: components that cancel while the
+            // endpoints' magnitude does not.
+            for (a, b) in [((origin, -3.), (origin + 9., 6.)), ((origin, -3.), (origin, 6.))] {
+                let (a, b) = (Vector3::new(a.0, a.1, 0.), Vector3::new(b.0, b.1, 0.));
+                let fit = Spline::from_fit_points(vec![a, b]);
+                let third = (b - a) * (1. / 3.);
+                let net = [a, a + third, b - third, b];
+                let cubic = |net: &[Vector3]| {
+                    let mut sp = Spline::from_control_points(3, net.to_vec());
+                    sp.knots = vec![0., 0., 0., 0., 1., 1., 1., 1.];
+                    sp
+                };
+                let m = [a, b].iter().flat_map(|p| [p.x, p.y]).fold(1f64, |m, v| m.max(v.abs()));
+                // A few dozen ULP of the endpoints' magnitude: the dense solve's rounding,
+                // far beyond the 64 ULP `close` allows a value near zero.
+                let rounding = 40. * f64::EPSILON * m;
+                let mut rounded = net;
+                rounded[1].y += rounding;
+                rounded[2].x -= rounding;
+                if m > 1. {
+                    assert!(!close(net[1].y, rounded[1].y), "origin {origin}");
+                }
+                assert!(same_spline_shape(&fit, &cubic(&rounded), std::convert::identity), "origin {origin}");
+                assert!(same_spline_shape(&cubic(&rounded), &fit, std::convert::identity), "origin {origin}");
+                // A displacement of a millionth of the segment stays an edit, also at 1e6.
+                let mut moved = net;
+                moved[1].y += 9e-6;
+                assert!(!same_spline_shape(&fit, &cubic(&moved), std::convert::identity), "origin {origin}");
+
+                // The real writer: save the fit-only curve and read the materialized cubic back.
+                let mut doc = CadDocument::new();
+                doc.version = acadrust::DxfVersion::AC1015;
+                let h = doc.add_entity(EntityType::Spline(Box::new(fit))).unwrap();
+                let temp = tempfile::tempdir().unwrap();
+                let path = temp.path().join("line.dxf");
+                DxfWriter::new(&doc).write_to_file(&path).unwrap();
+                let reread = acadrust::DxfReader::from_file(&path).unwrap().read().unwrap();
+                let after = reread.get_entity(h).unwrap();
+                let EntityType::Spline(sp) = after else { panic!("{after:?}") };
+                assert!(!sp.control_points.is_empty(), "origin {origin}: writer kept the curve fit-only");
+                assert!(same_payload(doc.get_entity(h).unwrap(), after), "origin {origin}: {sp:?}");
+            }
+        }
     }
 
     #[test]
