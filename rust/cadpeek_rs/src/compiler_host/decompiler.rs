@@ -2,7 +2,7 @@
 //! `{ snapshot_version, units, layers, blocks, entities, code, structure, loss_report }` payload
 //! where `code` is an executable `new cad.Drawing(...)` JavaScript skeleton for round-trip editing.
 
-use crate::scene_ir::NormalizedScene;
+use crate::scene_ir::{NormalizedScene, OwnLineweight};
 use acadrust::{types::Transparency, CadDocument, Color, EntityType};
 use petgraph::unionfind::UnionFind;
 use rstar::primitives::GeomWithData;
@@ -77,13 +77,20 @@ pub(super) fn fmt_color_opt(color: Option<u8>) -> String {
     }
 }
 
-/// Format an explicit lineweight suffix for JS option object literals. ByLayer and Default are
-/// what `d.*` writes when the option is left out.
-pub(super) fn fmt_lineweight_opt(weight: acadrust::types::LineWeight) -> String {
+/// Omitting an entity weight selects ByLayer. Default uses the drawing's
+/// default weight even when its layer has a different explicit width.
+pub(super) fn entity_lineweight(weight: acadrust::types::LineWeight) -> Option<OwnLineweight> {
     match weight {
-        acadrust::types::LineWeight::Value(n) => format!(", lineweight: {n}"),
-        acadrust::types::LineWeight::ByBlock => ", lineweight: \"ByBlock\"".to_owned(),
-        acadrust::types::LineWeight::ByLayer | acadrust::types::LineWeight::Default => String::new(),
+        acadrust::types::LineWeight::ByLayer => None,
+        other => Some(other.into()),
+    }
+}
+
+pub(super) fn fmt_lineweight_opt(weight: acadrust::types::LineWeight) -> String {
+    match entity_lineweight(weight) {
+        Some(OwnLineweight::Hundredths(n)) => format!(", lineweight: {n}"),
+        Some(OwnLineweight::Named(name)) => format!(", lineweight: {}", js_str(name)),
+        None => String::new(),
     }
 }
 

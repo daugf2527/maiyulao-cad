@@ -2014,6 +2014,25 @@ mod tests {
     }
 
     #[test]
+    fn decompiler_keeps_own_lineweight_in_entity_records() {
+        use acadrust::entities::{EntityType, Line};
+        use acadrust::types::LineWeight;
+
+        for (weight, expected) in [
+            (LineWeight::ByLayer, None),
+            (LineWeight::ByBlock, Some(json!("ByBlock"))),
+            (LineWeight::Value(0), Some(json!(0))),
+            (LineWeight::Default, Some(json!("Default"))),
+        ] {
+            let mut line = Line::from_coords(0., 0., 0., 10., 0., 0.);
+            line.common.line_weight = weight;
+            let mut record = json!({});
+            decompiler_ext::record_stroke(&EntityType::Line(line), &mut record);
+            assert_eq!(record.get("lineweight"), expected.as_ref(), "{weight:?}");
+        }
+    }
+
+    #[test]
     fn decompiler_keeps_layer_and_object_lineweights() {
         let dir = std::env::temp_dir().join(format!("cadpeek_decompile_lineweight_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2027,6 +2046,7 @@ d.line(0, 0, 100, 0, { layer: "WALL", color: 3, lineweight: 30 });
 d.circle(0, 0, 5, { layer: "WALL", lineweight: "ByBlock" });
 d.text(0, 10, "A", { layer: "NOPLOT", height: 2, lineweight: 18 });
 d.line(0, 20, 10, 20, { layer: "WALL" });
+d.line(0, 30, 10, 30, { layer: "WALL", lineweight: "Default" });
 d.save("weights.dxf");
 const doc = cad.open("weights.dxf", { layout: "Model", auto_rotate: false });
 const dec = doc.decompile();
@@ -2041,6 +2061,7 @@ return dec.code;
             r#"d.line(0, 0, 100, 0, { layer: "WALL", color: 3, lineweight: 30 });"#,
             r#"d.circle(0, 0, 5, { layer: "WALL", lineweight: "ByBlock" });"#,
             r#"d.line(0, 20, 10, 20, { layer: "WALL" });"#,
+            r#"d.line(0, 30, 10, 30, { layer: "WALL", lineweight: "Default" });"#,
         ] {
             assert!(code.contains(expected), "missing {expected}: {code}");
         }
