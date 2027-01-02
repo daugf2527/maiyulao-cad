@@ -386,7 +386,12 @@ fn parse_bar_token(tok: &[char], reasons: &mut Vec<&'static str>) -> Option<Vec<
         c.i += 1;
     }
     let mut items = Vec::new();
-    // A lone erection group such as `(2Φ12)` before `;` is a complete top-bar entry (22G101-1).
+    // A token may open with a parenthesised erection group, so a lone `(2Φ12)` is a complete
+    // top-bar entry (22G101-1 `(2Φ12);4Φ22`). Like `(…)` inside a `+` chain, this applies
+    // wherever the token sits: an erection group after `;` keeps its role and gets no
+    // position (`build_mark` only positions plain groups), so it never counts as a bottom bar.
+    // The reversed `(2Φ12)+2Φ20` is accepted on purpose as a lenient reading of the canonical
+    // `2Φ20+(2Φ12)`; each term keeps its own role either way.
     let first = if role.is_none() && c.peek() == Some('(') {
         parse_group_term(&mut c)?
     } else {
@@ -870,6 +875,27 @@ mod tests {
     }
 
     #[test]
+    fn lone_erection_group_is_anchored_like_a_bare_group() {
+        // #1778: a header-less `(2Φ12)` is a mark on its standard diameter, exactly like `2Φ12`.
+        for s in ["(2Φ12)", "2Φ12"] {
+            let p = parse_mark_text(s).unwrap_or_else(|| panic!("{s:?} should be a mark"));
+            assert!(p.member.is_none() && p.unparsed.is_empty(), "{s:?}");
+            let got: Vec<_> = p.groups.iter().map(|(seg, g)| (*seg, g.count, g.bar.diameter_mm)).collect();
+            assert_eq!(got, vec![(0, 2, 12)], "{s:?}");
+        }
+        assert_eq!(parse_mark_text("(2Φ12)").unwrap().groups[0].1.role, Some("erection"));
+        // After `;` a parenthesised group stays an erection bar with no position, never `bottom`.
+        let e = text("1", "", [0.0, 0.0], 1.0);
+        let m = build_mark(&e, &parse_mark_text("KL1(2) 250x500 2Φ20;(2Φ12)").unwrap(), Some("beam"), None);
+        let got: Vec<_> = m.longitudinal.iter().map(|g| (g.count, g.bar.diameter_mm, g.position, g.role)).collect();
+        assert_eq!(got, vec![(2, 20, Some("top"), None), (2, 12, None, Some("erection"))]);
+        // Non-standard diameters, missing counts or bars and unbalanced parentheses stay prose.
+        for s in ["(2Φ100)", "(Φ12)", "(2)", "(2Φ12", "2Φ12)", "(DN100)", "(4Φ)"] {
+            assert!(parse_mark_text(s).is_none(), "false positive on {s:?}");
+        }
+    }
+
+    #[test]
     fn partially_understood_marks_stay_degraded() {
         let p = parse_mark_text("KL1(2) 300×700 Y500×250").unwrap();
         assert_eq!(p.unparsed, vec!["Y500×250".to_string()]);
@@ -901,6 +927,7 @@ mod tests {
             let got: Vec<_> = m.longitudinal.iter().map(|g| (g.count, g.bar.diameter_mm, g.position, g.role)).collect();
             assert_eq!(got, want, "{s:?}");
         }
+        // The reversed `(2Φ12)+2Φ20` is tolerated on purpose; canonical 22G101 is `2Φ20+(2Φ12)`.
         let p = parse_mark_text("(2Φ12)+2Φ20;4Φ22").unwrap();
         let roles: Vec<_> = p.groups.iter().map(|(seg, g)| (*seg, g.role)).collect();
         assert_eq!(roles, vec![(0, Some("erection")), (0, None), (1, None)]);
