@@ -644,3 +644,114 @@ fn zero_negative_linetype_render_terminates() {
     let (_, zoom_bytes) = render("z.jpg", &["--bbox=0,-1,10,1", "--max-px", "4096"]);
     assert!(zoom_bytes.starts_with(&JPEG_MAGIC), "z.jpg: not a JPEG");
 }
+
+// ---- #1777：`--gcp` 镜像 / 矛盾控制点，以及 `--gcp` + `--epsg`（合法或非法），都必须在 CLI 端到端
+// fail-closed（exit 2 + INVALID_ARGS）且不创建输出目录；自洽控制点照常成功且场地尺寸不坍缩。
+/// 100 × 100（$INSUNITS=6，米）闭合 LWPOLYLINE 场地，即 issue 复现脚本里的 site.dxf。
+const GCP_SITE_DXF: &str = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n6\n0\nENDSEC\n\
+0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n\
+10\n0.0\n20\n0.0\n10\n100.0\n20\n0.0\n10\n100.0\n20\n100.0\n10\n0.0\n20\n100.0\n\
+0\nENDSEC\n0\nEOF\n";
+
+const GCP_CONSISTENT: [&str; 6] = [
+    "--gcp",
+    "0,0,120.0000,30.0000",
+    "--gcp",
+    "100,0,120.0010,30.0000",
+    "--gcp",
+    "0,100,120.0000,30.0009",
+];
+
+#[test]
+fn gcp_mirrored_contradictory_or_with_epsg_fail_closed_end_to_end() {
+    let tmp = hermetic_tempdir();
+    let site = tmp.path().join("site.dxf");
+    std::fs::write(&site, GCP_SITE_DXF).expect("write site.dxf");
+    let site_s = path_str(&site);
+    let geojson = |name: &str, extra: &[&str]| -> (Output, PathBuf) {
+        let dest = tmp.path().join(name);
+        let out = {
+            let mut args = vec!["render", site_s, "-o", path_str(&dest), "--tiles", "--format", "geojson"];
+            args.extend_from_slice(extra);
+            args.push("--json");
+            run(&args)
+        };
+        (out, dest)
+    };
+    let fail_closed = |name: &str, extra: &[&str], needle: &str| {
+        let (out, dest) = geojson(name, extra);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{name}: must exit 2: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v = parse_json(name, &out.stdout);
+        assert_eq!(v["ok"].as_bool(), Some(false), "{name}: {v}");
+        assert_eq!(v["error_code"].as_str(), Some("INVALID_ARGS"), "{name}: {v}");
+        let msg = v["message"].as_str().unwrap_or_default();
+        assert!(msg.contains(needle), "{name}: message {msg:?} lacks {needle:?}");
+        assert!(!dest.exists(), "{name}: a fail-closed run must not create the output directory");
+    };
+
+    // Case A：左右镜像的四个角点（issue 原样），曾以 exit 0 把 ~96 m 场地压成 0.2 mm
+    fail_closed(
+        "mirrored",
+        &[
+            "--gcp",
+            "0,0,120.0000,30.0000",
+            "--gcp",
+            "100,0,119.9990,30.0000",
+            "--gcp",
+            "100,100,119.9990,30.0008660254",
+            "--gcp",
+            "0,100,120.0000,30.0008660254",
+        ],
+        "InvalidGCP: control points are mirrored",
+    );
+    // 对角两点对调：旋转和反射都解释不了
+    fail_closed(
+        "swapped",
+        &[
+            "--gcp",
+            "0,0,119.9990,30.0000",
+            "--gcp",
+            "100,0,120.0000,30.0000",
+            "--gcp",
+            "100,100,119.9990,30.0008660254",
+            "--gcp",
+            "0,100,120.0000,30.0008660254",
+        ],
+        "InvalidGCP: control points are inconsistent",
+    );
+    // Case B：--gcp 不再吞掉 --epsg，无论 --epsg 是否受支持
+    for ep in ["99999", "3857"] {
+        let mut extra = GCP_CONSISTENT.to_vec();
+        extra.extend_from_slice(&["--epsg", ep]);
+        fail_closed(
+            &format!("gcp_epsg_{ep}"),
+            &extra,
+            "--gcp and --epsg are mutually exclusive",
+        );
+    }
+
+    // 对照：同一组自洽控制点单独使用时成功，且导出宽度保持 ~100 m 量级（含 2% 边距），没有坍缩
+    let (out, _) = geojson("consistent", &GCP_CONSISTENT);
+    assert!(
+        out.status.success(),
+        "consistent: exit {:?}: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = parse_json("consistent", &out.stdout);
+    assert_eq!(v["ok"].as_bool(), Some(true), "consistent: {v}");
+    assert_eq!(v["epsg_source"].as_str(), Some("gcp"), "consistent: {v}");
+    let bb: Vec<f64> = v["wgs84_bbox"]
+        .as_array()
+        .expect("consistent: wgs84_bbox")
+        .iter()
+        .map(|x| x.as_f64().expect("numeric wgs84_bbox"))
+        .collect();
+    let width_m = (bb[2] - bb[0]) * 111_319.49 * 30.0_f64.to_radians().cos();
+    assert!((90.0..120.0).contains(&width_m), "consistent: exported width {width_m} m");
+}

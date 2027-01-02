@@ -239,7 +239,7 @@ pub(crate) fn scan_ir_missing_glyphs(
                         !name.is_empty()
                             && reg
                                 .get(name)
-                                .and_then(|f| f.encode_char(ch).and_then(|c| f.decode_glyph(c, 1.0, 1.0)))
+                                .and_then(|f| reg.encode_char(f, ch).and_then(|c| f.decode_glyph(c, 1.0, 1.0)))
                                 .is_some()
                     };
                     has_glyph(&d.primary_font) || has_glyph(&d.big_font)
@@ -4185,10 +4185,7 @@ impl<'a> PreparedFrameRenderBatch<'a> {
         let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
         let (font_pair, _) = load_font_with_source_checked(opts.font_path);
         let font = font_pair.map(|(f, _)| f);
-        let shx_reg = cached_shx_registry_for_drawing(
-            opts.shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
-            Some(path),
-        );
+        let shx_reg = shx_registry_for_render(opts.shx_dir, path, doc);
         Ok(Self {
             doc,
             path,
@@ -4279,14 +4276,18 @@ impl<'a> PreparedFrameRenderBatch<'a> {
 
 /// SHX registry for a render of `path`: explicit `--shx-dir`, then SHX fonts bundled beside
 /// the drawing (same discovery as `inspect`/`query`), then the configured SHX directories and standard dirs.
-fn shx_registry_for_render(
+/// Big-font glyph codes are read in the drawing's `$DWGCODEPAGE` (#1758), as the scene's
+/// text boxes measure them.
+pub(crate) fn shx_registry_for_render(
     shx_dir: Option<&str>,
     path: &Path,
+    doc: &CadDocument,
 ) -> Arc<crate::shx_font::ShxFontRegistry> {
-    cached_shx_registry_for_drawing(
+    let reg = cached_shx_registry_for_drawing(
         shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
         Some(path),
-    )
+    );
+    crate::shx_font::ShxFontRegistry::for_code_page(&reg, &doc.header.code_page)
 }
 
 /// Composite 3D ACIS solids when no layer filter is active and return `(tris, shaded_handles)`.
@@ -4653,7 +4654,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
     );
     ir.check_publish_limits()?;
     let font = font_pair.map(|(f, _)| f);
-    let shx_reg = shx_registry_for_render(opts.shx_dir, path);
+    let shx_reg = shx_registry_for_render(opts.shx_dir, path, &doc);
     let missing_glyphs = scan_ir_missing_glyphs(
         &ir,
         font.as_ref().map(|f| f.as_ref()),

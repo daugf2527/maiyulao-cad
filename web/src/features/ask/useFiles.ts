@@ -14,7 +14,7 @@ export type Files = {
 }
 
 /** The files on the question that is being written. */
-export function useFiles(): Files {
+export function useFiles({ pdf = true } = {}): Files {
   const [all, setAll] = useState<Attached[]>([])
   const [reading, setReading] = useState(0)
   const [problems, setProblems] = useState<Files['problems']>([])
@@ -35,7 +35,7 @@ export function useFiles(): Files {
     for (const file of files) {
       try {
         if (now.current.length >= MAX_FILES) throw new FileError('tooMany')
-        const read = await readFile(file)
+        const read = await readFile(file, { pdf })
         if (mine !== list.current) return
         // Another drop may have filled the list while this one was read.
         if (now.current.length >= MAX_FILES) throw new FileError('tooMany')

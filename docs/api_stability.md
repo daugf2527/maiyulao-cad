@@ -1,5 +1,7 @@
 # cad_eval API 稳定性与弃用政策
 
+> **Status:** active · **Owner:** @daugf2527 · **Last verified:** 2026-12-30 · **Applies to:** v13.5.0
+
 用户和 AI 都在 `cad_eval`（MCP）/ `maiyulao-cad eval`（CLI）上写脚本。本文说明哪些接口是稳定承诺、怎样弃用和移除，以及版本号怎样随之变化。接口清单以机器可读的 [`api_surface.json`](./api_surface.json) 为准，CI 门禁 [`scripts/ci/verify_api_stability.py`](../scripts/ci/verify_api_stability.py) 每次提交都会核对代码、`cad.dts()`、CHANGELOG 与面向 AI 的文档是否和它一致。
 
 ## 1. 接口分级
