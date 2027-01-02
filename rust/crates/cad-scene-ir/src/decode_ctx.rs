@@ -945,3 +945,67 @@ mod single_line_visible_text_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod field_cache_selection_tests {
+    use super::{field_tree_has_evaluator, select_field_text};
+    use acadrust::objects::{Field, ObjectType};
+    use acadrust::CadDocument;
+
+    #[test]
+    fn formula_field_prefers_usable_cache_and_repairs_empty_or_hash_cache() {
+        // Usable saved cache stays authoritative over buggy live evaluation (`$0.00`).
+        assert_eq!(select_field_text(true, || Some("$0.00".into()), || "$3024.00".into()), "$3024.00");
+        // Empty cache or `####` cache falls back to usable live evaluation.
+        assert_eq!(select_field_text(true, || Some("$378.00".into()), String::new), "$378.00");
+        assert_eq!(select_field_text(true, || Some("$378.00".into()), || "####".into()), "$378.00");
+        // Unusable live value keeps original cache rather than inventing text.
+        assert_eq!(select_field_text(true, || Some("####".into()), || "####".into()), "####");
+        assert_eq!(select_field_text(true, || None, String::new), "");
+    }
+
+    #[test]
+    fn non_formula_field_stays_live_first_and_keeps_cache_when_live_unusable() {
+        assert_eq!(select_field_text(false, || Some("NEW".into()), || "OLD".into()), "NEW");
+        assert_eq!(select_field_text(false, || Some("####".into()), || "OLD".into()), "OLD");
+        assert_eq!(select_field_text(false, || None, || "LITERAL".into()), "LITERAL");
+    }
+
+    #[test]
+    fn evaluator_scan_distinguishes_non_acexpr_and_breaks_cycles() {
+        let mut doc = CadDocument::new();
+        let h1 = doc.allocate_handle();
+        let h2 = doc.allocate_handle();
+        let mut f1 = Field::default();
+        f1.handle = h1;
+        f1.evaluator_id = "AcVar".into();
+        f1.child_fields.push(h2);
+        let mut f2 = Field::default();
+        f2.handle = h2;
+        f2.evaluator_id = "AcDiesel".into();
+        f2.child_fields.push(h1);
+        doc.objects.insert(h1, ObjectType::Field(Box::new(f1)));
+        doc.objects.insert(h2, ObjectType::Field(Box::new(f2)));
+        assert!(!field_tree_has_evaluator(&doc, h1, "AcExpr"));
+        assert!(field_tree_has_evaluator(&doc, h1, "AcDiesel"));
+        // Exact match only: evaluator prefix/substring must not match "AcExpr".
+        let h3 = doc.allocate_handle();
+        let mut f3 = Field::default();
+        f3.handle = h3;
+        f3.evaluator_id = "AcExpr2".into();
+        doc.objects.insert(h3, ObjectType::Field(Box::new(f3)));
+        assert!(!field_tree_has_evaluator(&doc, h3, "AcExpr"));
+        let h4 = doc.allocate_handle();
+        let mut f4 = Field::default();
+        f4.handle = h4;
+        f4.evaluator_id = "AcVar".into();
+        let h5 = doc.allocate_handle();
+        let mut f5 = Field::default();
+        f5.handle = h5;
+        f5.evaluator_id = "AcExpr".into();
+        f4.child_fields.push(h5);
+        doc.objects.insert(h4, ObjectType::Field(Box::new(f4)));
+        doc.objects.insert(h5, ObjectType::Field(Box::new(f5)));
+        assert!(field_tree_has_evaluator(&doc, h4, "AcExpr"));
+    }
+}
