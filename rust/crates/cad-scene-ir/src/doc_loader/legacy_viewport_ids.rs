@@ -112,7 +112,7 @@ mod tests {
         layout.handle = doc.allocate_handle();
         layout.block_record = other;
         layout.viewport = overall;
-        doc.objects.insert(layout.handle, ObjectType::Layout(layout));
+        doc.objects.insert(layout.handle, ObjectType::Layout(Box::new(layout)));
         for (name, handle) in [("1", active_overall), ("", active_model), ("", model), ("", overall)] {
             vx(&mut doc, name, handle);
         }
