@@ -3,7 +3,7 @@
 //! (#1594, #1605, #1606).
 
 use acadrust::{
-    entities::{Text, Viewport},
+    entities::{Line, Text, Viewport},
     objects::ObjectType,
     types::Vector3,
     CadDocument, DxfReader, DxfWriter, EntityType,
@@ -86,7 +86,7 @@ fn eval_script(ws: &Path, code: &str) {
     );
 }
 
-fn move_second_table_to_layout(doc: &mut CadDocument, layout_name: &str) {
+fn move_table_to_layout(doc: &mut CadDocument, index: usize, layout_name: &str) {
     let layout_h = doc.add_layout(layout_name).unwrap();
     let target_br = match doc.objects.get(&layout_h) {
         Some(ObjectType::Layout(l)) => l.block_record,
@@ -95,8 +95,8 @@ fn move_second_table_to_layout(doc: &mut CadDocument, layout_name: &str) {
     let table_h = doc
         .entities()
         .filter(|e| matches!(e, EntityType::Table(_)))
-        .nth(1)
-        .expect("second ACAD_TABLE")
+        .nth(index)
+        .expect("ACAD_TABLE")
         .common()
         .handle;
     if let Some(model_br) = doc.block_records.get_mut("*Model_Space") {
@@ -118,6 +118,57 @@ fn move_second_table_to_layout(doc: &mut CadDocument, layout_name: &str) {
 }
 
 #[test]
+fn hybrid_stitches_only_continuations_from_the_same_layout() {
+    let tmp = hermetic_tempdir();
+    eval_script(
+        tmp.path(),
+        r#"
+const d = new cad.Drawing({units:"mm"});
+for (const [x,id] of [[0,"MODEL"],[240,"SECOND"],[360,"OTHER"]]) {
+    d.table([x,60], [["ID","Type","Qty"],[id,"Beam","1"],[id,"Wall","2"]],
+            {row_height:20,column_width:30});
+}
+return d.save("seed.dxf").ok;
+"#,
+    );
+    let mut doc = DxfReader::from_file(tmp.path().join("seed.dxf")).unwrap().read().unwrap();
+    doc.header.show_model_space = true;
+    // Both tabs display as TabA. Only the first owns a grid and a native continuation.
+    move_table_to_layout(&mut doc, 1, "Tab%%065");
+    move_table_to_layout(&mut doc, 2, "TabA");
+    let x = 120.0;
+    let mut add = |ent| doc.add_entity_to_layout(ent, "Tab%%065").unwrap();
+    for i in 0..=3 {
+        let col = x + 30.0 * f64::from(i);
+        let row = 20.0 * f64::from(i);
+        add(EntityType::Line(Line::from_coords(col, 0.0, 0.0, col, 60.0, 0.0)));
+        add(EntityType::Line(Line::from_coords(x, row, 0.0, x + 90.0, row, 0.0)));
+    }
+    for (i, &value) in ["ID", "Type", "Qty", "A", "Beam", "1", "B", "Wall", "2"].iter().enumerate() {
+        let pos = Vector3::new(x + 4.0 + 30.0 * (i % 3) as f64, 46.0 - 20.0 * (i / 3) as f64, 0.0);
+        let mut text = Text::with_value(value, pos);
+        text.height = 3.5;
+        add(EntityType::Text(Box::new(text)));
+    }
+    DxfWriter::new(&doc).write_to_file(tmp.path().join("tabs.dxf")).unwrap();
+    let args = ["inspect", "tabs.dxf", "--full", "--json"].map(str::to_owned);
+    let report = run_json(&args, tmp.path());
+    let data = &report["inspect"];
+    let grids = data["grid_tables"].as_array().unwrap();
+    assert_eq!(grids.len(), 1);
+    assert_eq!(grids[0]["space"], "TabA");
+    let native = data["native_tables"].as_array().unwrap();
+    assert_eq!(native.len(), 3);
+    assert_eq!(native.iter().filter(|n| n["space"] == "TabA").count(), 2);
+    let stitched = data["stitched_tables"].as_array().unwrap();
+    assert_eq!(stitched.len(), 1);
+    assert_eq!(stitched[0]["part_count"], 2);
+    let rows = stitched[0]["grid"].as_array().unwrap();
+    let ids: Vec<_> = rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+    assert_eq!(ids, ["ID", "A", "B", "SECOND", "SECOND"]);
+}
+
+#[test]
 fn auto_hybrid_native_tables_recovery_hint_queries_all_layouts() {
     let tmp = hermetic_tempdir();
     eval_script(
@@ -131,7 +182,7 @@ return d.save("seed.dxf").ok;
     );
     let seed = tmp.path().join("seed.dxf");
     let mut doc = DxfReader::from_file(&seed).unwrap().read().unwrap();
-    move_second_table_to_layout(&mut doc, "PaperA");
+    move_table_to_layout(&mut doc, 1, "PaperA");
     doc.header.show_model_space = true;
     let dxf = tmp.path().join("hybrid_tables.dxf");
     DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
@@ -179,7 +230,7 @@ return d.save("seed.dxf").ok;
         .unwrap()
         .read()
         .unwrap();
-    move_second_table_to_layout(&mut doc, "PaperA");
+    move_table_to_layout(&mut doc, 1, "PaperA");
     doc.header.show_model_space = true;
     for id in [2, 3] {
         let mut vp = Viewport::new();
@@ -282,7 +333,7 @@ return d.save("seed.dxf").ok;
         .unwrap()
         .read()
         .unwrap();
-    move_second_table_to_layout(&mut doc, "PaperA");
+    move_table_to_layout(&mut doc, 1, "PaperA");
     doc.add_layout("PaperB").unwrap();
     doc.header.show_model_space = false;
     let add_vp = |doc: &mut CadDocument, id, cx: f64, layout: &str| {

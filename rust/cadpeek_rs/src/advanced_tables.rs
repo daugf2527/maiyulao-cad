@@ -534,13 +534,15 @@ pub struct StitchedTableItem {
 }
 
 struct TableChunk<'a> {
+    space: Option<&'a str>,
     table_title: Option<&'a str>,
     bbox: [f64; 4],
     col_count: usize,
     grid: &'a [Vec<String>],
 }
 
-/// Stitch horizontally side-by-side or vertically stacked continuation tables sharing an `R00` header.
+/// Stitch adjacent continuation tables sharing an `R00` header within one source layout.
+/// Distinct layout names can decode to the same display label, so pass each layout separately.
 ///
 /// Only multi-part groups (`part_count >= 2`) are emitted; repeated `R00` headers are deduplicated.
 pub fn stitch_split_tables_rs(
@@ -551,6 +553,7 @@ pub fn stitch_split_tables_rs(
     for gt in grid_tables {
         if gt.grid.len() >= 2 && gt.col_count >= 2 {
             chunks.push(TableChunk {
+                space: gt.space.as_deref(),
                 table_title: gt.table_title.as_deref(),
                 bbox: gt.bbox,
                 col_count: gt.col_count,
@@ -561,6 +564,7 @@ pub fn stitch_split_tables_rs(
     for nt in native_tables {
         if nt.grid.len() >= 2 && nt.col_count >= 2 {
             chunks.push(TableChunk {
+                space: nt.space.as_deref(),
                 table_title: nt.table_title.as_deref(),
                 bbox: nt.bbox,
                 col_count: nt.col_count,
@@ -646,12 +650,17 @@ pub fn stitch_split_tables_rs(
         });
     }
 
-    out.sort_by(|a, b| {
+    sort_stitched_tables(&mut out);
+    out
+}
+
+/// Preserve the report's spatial order after collecting each layout independently.
+pub(crate) fn sort_stitched_tables(tables: &mut [StitchedTableItem]) {
+    tables.sort_by(|a, b| {
         b.part_bboxes[0][3]
             .total_cmp(&a.part_bboxes[0][3])
             .then_with(|| a.part_bboxes[0][0].total_cmp(&b.part_bboxes[0][0]))
     });
-    out
 }
 
 fn extract_spanning_title(row: &[String]) -> Option<String> {
@@ -694,6 +703,10 @@ fn normalize_stitch_table_title(raw: &str) -> String {
 }
 
 fn are_sibling_table_chunks(a: &TableChunk<'_>, b: &TableChunk<'_>) -> bool {
+    // A paper layout can contain its own tables and several projected viewport copies.
+    if a.space != b.space {
+        return false;
+    }
     let col_diff = (a.col_count as isize - b.col_count as isize).abs();
     if col_diff > 1 {
         return false;
@@ -3029,6 +3042,26 @@ mod tests {
         )
         .expect("rotated table frame must align cleanly with unrotated scene.entity_rtree");
         assert_eq!(rot_info.formatted, "Item/Spec");
+    }
+
+    #[test]
+    fn test_stitch_never_uses_another_viewport_as_a_bridge() {
+        let chunk = |x, space: Option<&str>| {
+            let mut table = make_grid_table(
+                [x, 0.0, x + 100.0, 60.0],
+                vec![vec!["ID", "Type", "Qty"], vec!["1", "Beam", "2"]],
+                None,
+            );
+            table.space = space.map(str::to_owned);
+            table
+        };
+        let vp = Some("Sheet:VP2");
+        for middle in [None, Some("Sheet:VP3")] {
+            let tables = [chunk(0.0, vp), chunk(140.0, middle), chunk(280.0, vp)];
+            assert!(stitch_split_tables_rs(&tables, &[]).is_empty());
+        }
+        let tables = [chunk(0.0, vp), chunk(140.0, vp), chunk(280.0, vp)];
+        assert_eq!(stitch_split_tables_rs(&tables, &[])[0].part_count, 3);
     }
 
     #[test]

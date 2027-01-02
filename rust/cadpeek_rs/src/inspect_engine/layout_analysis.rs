@@ -295,6 +295,7 @@ pub(crate) struct LayoutSemanticResult {
     pub text_rows: Vec<TextRowItem>,
     pub vertical_labels: Vec<VerticalLabelItem>,
     pub grid_tables: Vec<GridTableItem>,
+    pub stitched_tables: Vec<advanced_tables::StitchedTableItem>,
     pub grid_tables_total: usize,
     pub grid_tables_truncated: bool,
     pub grid_tables_skipped_reason: Option<String>,
@@ -726,6 +727,7 @@ pub(crate) fn analyze_layout_semantics(
         return Ok(LayoutSemanticResult {
             text_rows,
             vertical_labels,
+            stitched_tables: advanced_tables::stitch_split_tables_rs(&grid_tables, input.native_tables),
             grid_tables,
             grid_tables_total,
             grid_tables_truncated,
@@ -767,6 +769,7 @@ pub(crate) fn analyze_layout_semantics(
     Ok(LayoutSemanticResult {
         text_rows,
         vertical_labels,
+        stitched_tables: advanced_tables::stitch_split_tables_rs(&grid_tables, input.native_tables),
         grid_tables,
         grid_tables_total,
         grid_tables_truncated,

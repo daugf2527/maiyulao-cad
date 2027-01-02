@@ -596,21 +596,23 @@ fn collect_paper_layouts_summary(
         if !hybrid {
             continue;
         }
-        accum.native_tables.extend(ps_native_tables);
         sem.grid_tables_total += ps_gt_tot;
-        if ps_gt_trunc || sem.grid_tables.len() + ps_grid_tables.len() > 64 {
-            sem.grid_tables_truncated = true;
-        }
-        for gt in ps_grid_tables {
-            if sem.grid_tables.len() >= 64 {
-                sem.grid_tables_truncated = true;
-                break;
-            }
-            sem.grid_tables.push(gt);
-        }
+        let remaining = 64usize.saturating_sub(sem.grid_tables.len());
+        sem.grid_tables_truncated |= ps_gt_trunc || ps_grid_tables.len() > remaining;
+        ps_grid_tables.truncate(remaining);
+        // Stitch only the published chunks, while the source tab is still unambiguous.
+        sem.stitched_tables.extend(crate::advanced_tables::stitch_split_tables_rs(
+            &ps_grid_tables,
+            &ps_native_tables,
+        ));
+        accum.native_tables.extend(ps_native_tables);
+        sem.grid_tables.extend(ps_grid_tables);
         sem.design_notes.extend(ps_notes);
     }
 
+    if hybrid && !paper_layouts_summary.is_empty() {
+        crate::advanced_tables::sort_stitched_tables(&mut sem.stitched_tables);
+    }
     Ok(paper_layouts_summary)
 }
 
@@ -845,7 +847,7 @@ fn inspect_with_rows_inner(
         entity_rows_total: accum.entity_rows_total,
         geodata: diag.geodata,
         diagonal_headers: diag.diagonal_headers,
-        stitched_tables: diag.stitched_tables,
+        stitched_tables: sem.stitched_tables,
         ole_tables: sem.ole_tables,
         xref_status: diag.xref_status,
         missing_shx_fonts: diag.missing_shx_fonts,
