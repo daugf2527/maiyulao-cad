@@ -1606,14 +1606,6 @@ pub(crate) fn probe_dimension_consensus_scale(doc: &CadDocument) -> DimensionSca
     probe_scene_primitives(collect_scene_primitives(doc, &HashSet::new()))
 }
 
-/// [`probe_dimension_consensus_scale`] over one sheet's own entities, such as a later PDF page
-/// materialized into its `Page N` layout rather than `*Model_Space` (issue #1733).
-pub(crate) fn probe_dimension_consensus_scale_of<'a>(
-    entities: impl Iterator<Item = &'a EntityType>,
-) -> DimensionScaleProbe {
-    probe_scene_primitives(collect_scene_primitives_from(entities, &HashSet::new()))
-}
-
 fn probe_scene_primitives(prims: ScenePrims) -> DimensionScaleProbe {
     let mut used_texts = HashSet::new();
     let mut used_terms = HashSet::new();
