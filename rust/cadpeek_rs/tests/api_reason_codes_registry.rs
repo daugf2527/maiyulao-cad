@@ -18,7 +18,7 @@
 use cad_plugin_api::reason_codes::{
     classify, from_str, ReasonCode, ALL, FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6, FROZEN_V7,
     FROZEN_V8, FROZEN_V9, FROZEN_V10, FROZEN_V11, FROZEN_V12, FROZEN_V13, FROZEN_V14, FROZEN_V15,
-    FROZEN_V16, FROZEN_V17, REASON_CODES_VERSION,
+    FROZEN_V16, FROZEN_V17, FROZEN_V18, REASON_CODES_VERSION,
 };
 use std::collections::HashSet;
 use syn::visit::Visit;
@@ -26,9 +26,9 @@ use std::path::{Path, PathBuf};
 
 /// 冻结快照列表：第 n 项是 REASON_CODES_VERSION 为 n 时的完整码表。注册表每在 ALL 末尾追加一批码，就同时
 /// 递增 REASON_CODES_VERSION、新增 FROZEN_V{n}，并把它追加到这里
-const SNAPSHOTS: [&[&str]; 17] = [
+const SNAPSHOTS: [&[&str]; 18] = [
     FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6, FROZEN_V7, FROZEN_V8, FROZEN_V9, FROZEN_V10,
-    FROZEN_V11, FROZEN_V12, FROZEN_V13, FROZEN_V14, FROZEN_V15, FROZEN_V16, FROZEN_V17,
+    FROZEN_V11, FROZEN_V12, FROZEN_V13, FROZEN_V14, FROZEN_V15, FROZEN_V16, FROZEN_V17, FROZEN_V18,
 ];
 
 const RESERVED: [&str; 4] = [
@@ -215,6 +215,7 @@ fn families_are_closed() {
     assert_eq!(ReasonCode::VirtualRoomsUnprojectedTarchExcluded.family().as_str(), "unsupported");
     assert_eq!(ReasonCode::VirtualRoomsExtractionFailed.family().as_str(), "other");
     assert_eq!(ReasonCode::VirtualRoomsNamedFacesBelowMinPartArea.family().as_str(), "topology");
+    assert_eq!(ReasonCode::VirtualRoomsNamedPlanClosedNoRoom.family().as_str(), "topology");
     assert_eq!(ReasonCode::Unclassified.family().as_str(), "other");
 }
 
@@ -303,6 +304,7 @@ fn version_matches_frozen_snapshots() {
         &FROZEN_V17[FROZEN_V16.len()..],
         &["canonical_fill_fallback", "canonical_fill_overlay_fallback"]
     );
+    assert_eq!(&FROZEN_V18[FROZEN_V17.len()..], &["virtual_rooms_named_plan_closed_no_room"]);
     for (i, pair) in SNAPSHOTS.windows(2).enumerate() {
         let (older, newer) = (pair[0], pair[1]);
         assert!(newer.len() > older.len(), "snapshot {} appends no code to snapshot {}", i + 2, i + 1);
@@ -418,6 +420,10 @@ fn classify_known_templates() {
         ),
         ("canonical_fill_fallback(3)", "canonical_fill_fallback"),
         ("canonical_fill_overlay_fallback(2)", "canonical_fill_overlay_fallback"),
+        (
+            "virtual_rooms_named_plan_closed_no_room(labels=3,wall_pairs=0)",
+            "virtual_rooms_named_plan_closed_no_room",
+        ),
         ("dwg_version_upgrade(AC1015->AC1027)", "dwg_version_upgrade"),
         ("with_axes_layout_unavailable(Layout1: no grid)", "with_axes_layout_unavailable"),
         ("  unknown_entities(4)  ", "unknown_entities"),
@@ -447,6 +453,8 @@ fn classify_unknown_is_unclassified() {
         "virtual_rooms_named_faces_below_min_part_area_m2(count=1)",
         "Virtual_Rooms_Extraction_Failed(io)",
         "virtual_rooms_(1)",
+        "virtual_rooms_named_plan_closed(labels=1,wall_pairs=0)",
+        "virtual_rooms_named_plan_closed_no_rooms(labels=1,wall_pairs=0)",
         "top1_text_height",
     ] {
         assert_eq!(classify(raw), ReasonCode::Unclassified, "{raw:?}");
@@ -911,6 +919,7 @@ fn virtual_room_reasons_surface_in_degraded_hints() {
         serde_json::json!("virtual_rooms_face_clip_cap_skipped(skipped=1,max_clips=140,cap=128)"),
         serde_json::json!("virtual_rooms_geometry_contract_invalid(rooms=2)"),
         serde_json::json!("virtual_rooms_named_faces_below_min_part_area(count=1,min_room_area_m2=0.5)"),
+        serde_json::json!("virtual_rooms_named_plan_closed_no_room(labels=3,wall_pairs=0)"),
         serde_json::json!("virtual_rooms_new_unknown(limit=1)"),
     ];
     let hints = _rust_core::agent_hints::degraded_hints(&reasons);
@@ -918,6 +927,7 @@ fn virtual_room_reasons_surface_in_degraded_hints() {
         ReasonCode::VirtualRoomsFaceClipCapSkipped,
         ReasonCode::VirtualRoomsGeometryContractInvalid,
         ReasonCode::VirtualRoomsNamedFacesBelowMinPartArea,
+        ReasonCode::VirtualRoomsNamedPlanClosedNoRoom,
         ReasonCode::Unclassified,
     ];
     assert_eq!(hints.len(), expected.len());

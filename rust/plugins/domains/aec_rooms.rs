@@ -487,6 +487,13 @@ fn room_label_candidate<'a>(s: &'a str, usage: LabelUse<'_>) -> (&'a str, i32) {
     (text, room_label_score(text, usage))
 }
 
+// Whether a text names a room as plan evidence. Single-line detection (`has_arch_signal`)
+// and the named-plan-closed-no-room degradation both ask this, so one never counts a
+// label the other ignores: a wrapped tag is judged by the line that names the room.
+fn names_room_for_plan_evidence(text: &str) -> bool {
+    room_label_candidate(text, LabelUse::PlanEvidence).1 > 0
+}
+
 // A level or finish can support single-line room detection without
 // becoming the name of the room. Evidence never consults project rules.
 fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
@@ -1238,6 +1245,12 @@ fn angle_bucket_neighbors(b: i32) -> [i32; 3] {
 
 mod obstacles;
 mod spaces;
+mod wall_evidence;
+
+/// Step 2 bridges a sub-doorway collinear pocket that both wall faces share (a parallel
+/// match) up to this multiple of `drafting_gap_max`; wall evidence joins strips across the
+/// same pocket (#1316).
+const PARALLEL_POCKET_FACTOR: f64 = 1.7;
 
 /// Optional context for [`extract_rooms_on_layers_with_context`].
 pub(crate) struct RoomExtractContext<'a> {
@@ -3180,6 +3193,8 @@ fn extract_rooms_on_layers_with_budget(
         };
         let (total_m2, area_m2_unavailable_reason) =
             compute_rooms_total_m2(&virtual_rooms, unit_inferred);
+        // Too few candidates to close anything (an open 3-stroke outline): still say so (#1316).
+        wall_evidence::note_unclosed_named_plan(&mut degradation, &virtual_rooms, &room_texts, 0);
         return Ok(VirtualRoomsReport {
             unit_to_mm,
             unit_inferred,
@@ -3471,6 +3486,7 @@ fn extract_rooms_on_layers_with_budget(
         }
     };
     let mut wall_pairs_detected = 0usize;
+    let mut accepted_pairs: Vec<wall_evidence::PairSpan> = Vec::new();
 
     let heavy_pair_min_lw = compute_bimodal_heavy_pen_wall_cutoff(explicit_wall_count, &primary_pair_cands, &is_comb_hatch, &cand_segs);
 
@@ -3484,6 +3500,7 @@ fn extract_rooms_on_layers_with_budget(
         confirmed_wall[i] = true;
         confirmed_wall[j] = true;
         wall_pairs_detected += 1;
+        accepted_pairs.push((i, j, u_i, ov_lo, ov_hi));
         push_wall_strip(
             WallStrip {
                 source_pair: Some([cand_segs[i].scene_row, cand_segs[j].scene_row]),
@@ -3638,6 +3655,7 @@ fn extract_rooms_on_layers_with_budget(
                 confirmed_wall[i] = true;
                 confirmed_wall[j] = true;
                 wall_pairs_detected += 1;
+                accepted_pairs.push((i, j, u_i, ov_lo, ov_hi));
                 push_wall_strip(strip, &mut wall_strips, &mut seen_strip_keys, &mut wall_strip_cap_hit);
             } else if strip.pier_faces(si, sj, strip_key_inv) {
                 piers.push((i, j, strip));
@@ -3653,6 +3671,7 @@ fn extract_rooms_on_layers_with_budget(
                 confirmed_wall[i] = true;
                 confirmed_wall[j] = true;
                 wall_pairs_detected += 1;
+                accepted_pairs.push((i, j, strip.u, strip.t_min, strip.t_max));
                 push_wall_strip(strip, &mut wall_strips, &mut seen_strip_keys, &mut wall_strip_cap_hit);
             }
         }
@@ -3670,6 +3689,27 @@ fn extract_rooms_on_layers_with_budget(
     let mut virtual_bridges: Vec<([f64; 2], [f64; 2])> = Vec::new();
     let mut single_line_mode = false;
 
+    let col_reach = w_min.max(100.0 * mm_to_unit); // Step 2's `col_near` reach
+    // Pairs that show no double-line plan must not switch a single-line plan to pair closure (#1316);
+    // strips join with Step 2's tolerances and through columns, so framed plans keep pair closure.
+    let join = wall_evidence::StripJoin::step2(
+        snap_tol,
+        drafting_gap_max,
+        col_reach,
+        (min_island_area_cad, max_island_area_cad),
+        (g_min, g_max),
+    );
+    let rings: Vec<&[[f64; 2]]> = island_polys.iter().map(|(pts, _)| pts.as_slice()).collect();
+    let cols = wall_evidence::ColumnMedia { col_segs: &col_segs, islands: &rings };
+    if wall_pairs_detected > 0 && !step1_budget_hit && !wall_evidence::double_line_plan_evidence(&cand_segs, &accepted_pairs, join, cols) {
+        crate::cad_trace!("rooms.pairs_not_plan_evidence", "pairs" => wall_pairs_detected);
+        confirmed_wall.iter_mut().for_each(|c| *c = false);
+        wall_strips.clear();
+        // The cleared strips no longer count against the cap: only pair closure reads it today,
+        // but a single-line plan must not inherit a cap notice from strips it dropped.
+        wall_strip_cap_hit = false;
+        wall_pairs_detected = 0;
+    }
     if wall_pairs_detected == 0 {
         let mut sl_indices: Vec<usize> = Vec::new();
         if !step1_budget_hit {
@@ -3678,9 +3718,7 @@ fn extract_rooms_on_layers_with_budget(
                 .iter()
                 .any(|s| s.lineweight_mm.is_some_and(|lw| lw >= 0.30));
             let has_arch_signal = cand_explicit_wall_count >= 3
-                || room_texts
-                    .iter()
-                    .any(|rt| room_label_candidate(&rt.text, LabelUse::PlanEvidence).1 > 0)
+                || room_texts.iter().any(|rt| names_room_for_plan_evidence(&rt.text))
                 || !door_arcs.is_empty()
                 || !opening_hints.is_empty()
                 || has_heavy_stroke;
@@ -3708,6 +3746,8 @@ fn extract_rooms_on_layers_with_budget(
                 let grid_overhang = (300.0 * mm_to_unit).max(w_min);
                 sl_indices =
                     filter_overhanging_gridlines(&cand_segs, &sl_indices, snap_tol, grid_overhang);
+                let door = wall_evidence::Doorway { snap: snap_tol, g_min, g_max, cos_face: sl_cos_face };
+                sl_indices = wall_evidence::drop_floating_strokes(&cand_segs, &sl_indices, door);
             }
         }
         if sl_indices.len() >= 3 || cand_segs.iter().filter(|s| s.curved_wall).count() >= 3 {
@@ -3745,6 +3785,7 @@ fn extract_rooms_on_layers_with_budget(
             let (total_m2, area_m2_unavailable_reason) =
                 compute_rooms_total_m2(&virtual_rooms, unit_inferred);
             let door_openings = collect_door_openings(&door_arcs, &[], &door_ctx);
+            wall_evidence::note_unclosed_named_plan(&mut degradation, &virtual_rooms, &room_texts, 0);
             return Ok(VirtualRoomsReport {
                 unit_to_mm,
                 unit_inferred,
@@ -4088,8 +4129,7 @@ fn extract_rooms_on_layers_with_budget(
             .collect::<Vec<_>>(),
     );
     let col_near = |p0: [f64; 2], p1: [f64; 2]| -> bool {
-        let tol = w_min.max(100.0 * mm_to_unit);
-        has_col_seg_near(&col_segs, &col_seg_tree, p0, p1, tol, tol + w_max)
+        has_col_seg_near(&col_segs, &col_seg_tree, p0, p1, col_reach, col_reach + w_max)
     };
 
     let door_arc_tree = RTree::bulk_load(
@@ -4228,7 +4268,7 @@ fn extract_rooms_on_layers_with_budget(
         } else {
             // Sub-doorway colinear pocket (e.g. structural column interrupting a straight wall)
             (parallel_match.is_some()
-                && (gap.span <= drafting_gap_max * 1.7 || col_near(gap.p0, gap.p1)))
+                && (gap.span <= drafting_gap_max * PARALLEL_POCKET_FACTOR || col_near(gap.p0, gap.p1)))
                 || (gap.span <= col_pocket_max * 0.4 && col_near(gap.p0, gap.p1))
                 || (has_jamb_at(gap.p0) && has_jamb_at(gap.p1) && gap.span <= col_pocket_max * 0.5)
         };
@@ -5299,6 +5339,7 @@ fn extract_rooms_on_layers_with_budget(
     // extraction.  The canonical geometry remains the only computation source.  A malformed
     // projection is reported as degradation for this room and never becomes a global render
     // failure or an empty-room result.
+    wall_evidence::note_unclosed_named_plan(&mut degradation, &virtual_rooms, &room_texts, wall_pairs_detected);
     for room in &virtual_rooms {
         if !room.validate_geometry_contract() {
             degradation.push(format!(
@@ -5533,6 +5574,81 @@ mod tests {
         let rep = extract_virtual_rooms_from_doc(&doc, "small.dxf", "Model", false, None).unwrap();
         assert_eq!(rep.virtual_rooms.len(), 1, "{:?}", rep.virtual_rooms);
         assert!((rep.virtual_rooms[0].area_m2.unwrap() - 0.49).abs() < 0.005);
+    }
+
+    /// 10 m x 8 m single-line hall with no wall layer: outline, `extra` LINEs and its name all
+    /// on layer 0, as in a flattened or PDF-imported plan (#1316).
+    fn layer0_hall(extra: &[((f64, f64), (f64, f64))]) -> VirtualRoomsReport {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4; // mm
+        add_poly(&mut doc, &[(0., 0.), (10000., 0.), (10000., 8000.), (0., 8000.)], true, "0");
+        for &(a, b) in extra {
+            let mut line = Line::from_coords(a.0, a.1, 0.0, b.0, b.1, 0.0);
+            line.common.layer = "0".to_string();
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        }
+        doc.add_entity(EntityType::Text(Box::new(
+            Text::with_value("大厅".to_string(), Vector3::new(4600., 3900., 0.)).with_height(300.),
+        )))
+        .unwrap();
+        extract_virtual_rooms_from_doc(&doc, "hall.dxf", "Model", false, None).unwrap()
+    }
+
+    #[test]
+    fn layer0_clutter_pairs_keep_a_single_line_hall() {
+        // Symbol strokes 150 mm inside the walls and a radiator 100 mm off the wall pair with
+        // the outline in Step 1, yet they show no double-line plan: the hall must stay one
+        // 80 m2 room, and floating symbol strokes must not be bridged into 2 m ghost rooms.
+        let plus = |cx: f64, cy: f64| [((cx - 150., cy), (cx + 150., cy)), ((cx, cy - 150.), (cx, cy + 150.))];
+        let mut touching = plus(150., 4000.).to_vec();
+        touching.extend(plus(5000., 7850.));
+        let floating: Vec<_> =
+            [(2000., 2000.), (5000., 2000.), (8000., 6000.)].iter().flat_map(|&(x, y)| plus(x, y)).collect();
+        let radiator = vec![
+            ((3000., 100.), (4000., 100.)),
+            ((4000., 100.), (4000., 180.)),
+            ((4000., 180.), (3000., 180.)),
+            ((3000., 180.), (3000., 100.)),
+        ];
+        for (ctx, extra) in [("touching", touching), ("floating", floating), ("radiator", radiator)] {
+            let rep = layer0_hall(&extra);
+            assert_eq!(rep.wall_pairs_detected, 0, "{ctx}");
+            assert_eq!(rep.virtual_rooms.len(), 1, "{ctx}: {:?}", rep.virtual_rooms);
+            let hall = &rep.virtual_rooms[0];
+            assert_eq!(hall.name.as_deref(), Some("大厅"), "{ctx}");
+            assert!((hall.area_m2.unwrap() - 80.0).abs() < 1e-6, "{ctx}: {:?}", hall.area_m2);
+            assert!(!rep.degradation.degraded, "{ctx}: {:?}", rep.degradation);
+        }
+    }
+
+    #[test]
+    fn layer0_named_plan_that_closes_no_room_is_degraded() {
+        // An open outline names a hall but encloses nothing: the empty result must say so,
+        // whether it has too few strokes to try closure (3, the early exit) or enough to try
+        // and fail (4); without a room name the same linework stays undegraded.
+        let three: &[(f64, f64)] = &[(0., 8000.), (0., 0.), (10000., 0.), (10000., 8000.)];
+        let four: &[(f64, f64)] = &[(0., 8000.), (0., 0.), (10000., 0.), (10000., 8000.), (9000., 8000.)];
+        for (ctx, outline) in [("3 strokes", three), ("4 strokes", four)] {
+            for named in [true, false] {
+                let mut doc = CadDocument::new();
+                doc.header.insertion_units = 4;
+                add_poly(&mut doc, outline, false, "0");
+                if named {
+                    doc.add_entity(EntityType::Text(Box::new(
+                        Text::with_value("大厅".to_string(), Vector3::new(4600., 3900., 0.)).with_height(300.),
+                    )))
+                    .unwrap();
+                }
+                let rep = extract_virtual_rooms_from_doc(&doc, "open.dxf", "Model", false, None).unwrap();
+                assert!(rep.virtual_rooms.is_empty(), "{ctx}: {:?}", rep.virtual_rooms);
+                let reasons = &rep.degradation.degraded_reasons;
+                let flagged = reasons.iter().any(|r| r.starts_with("virtual_rooms_named_plan_closed_no_room("));
+                assert_eq!(flagged, named, "{ctx} named={named}: {reasons:?}");
+                if named {
+                    assert!(rep.degradation.degraded, "{ctx}: {reasons:?}");
+                }
+            }
+        }
     }
 
     #[test]
