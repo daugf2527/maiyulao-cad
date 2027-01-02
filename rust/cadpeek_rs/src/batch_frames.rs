@@ -198,7 +198,8 @@ pub struct SplitFrameExportItem {
 pub struct PreviousOutputs {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retained: Vec<String>,
-    /// The previous manifest could not be read, or listed paths outside this directory.
+    /// The previous manifest could not be read, listed paths outside this directory, or left more
+    /// stale files than one manifest tracks (the newest are kept in `retained`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unverified: bool,
 }

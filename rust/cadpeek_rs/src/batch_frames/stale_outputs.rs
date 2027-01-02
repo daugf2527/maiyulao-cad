@@ -21,7 +21,10 @@ const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
 const COMBINED_PDF: &str = "frames_all.pdf";
 const OUTPUT_EXTS: [&str; 3] = ["jpg", "png", "pdf"];
 /// Every name one export can own: one file per format for each kept frame, plus the combined PDF.
+/// [`previous`] rejects a manifest that carries more, so [`reconcile_entries`] never writes more.
 const MAX_RETAINED: usize = MAX_KEPT_FRAMES * OUTPUT_EXTS.len() + 1;
+/// Symlink hops [`write_json_atomic`] follows before giving up, like the kernel's SYMLOOP_MAX.
+const MAX_SYMLINK_HOPS: usize = 40;
 
 #[derive(Clone, Deserialize)]
 struct Previous {
@@ -152,13 +155,6 @@ fn reconcile_entries(
         .chain([&new.combined_pdf_path])
         .filter_map(|s| s.as_deref().map(Path::new))
         .collect();
-    // A frame that failed this time has no replacement; its previous file is still the newest.
-    let failed: HashSet<usize> = new
-        .items
-        .iter()
-        .filter(|item| item.error.is_some())
-        .map(|item| item.index)
-        .collect();
     let mut report = PreviousOutputs::default();
     let mut owned: Vec<(PathBuf, String, Option<usize>)> = Vec::new();
     for item in &old.items {
@@ -200,20 +196,24 @@ fn reconcile_entries(
         if !seen.insert(name.clone()) {
             continue;
         }
+        // `new.ok` already requires every frame to have rendered (a frame that failed has no
+        // replacement, so its previous file is still the newest). The combined PDF is the one
+        // output that can fail while `ok` holds: beside a custom `export_pdf_path` it is optional.
         let retire = match retire_policy {
-            Some(combined_failed) => {
-                let replaced = match frame {
-                    Some(index) => !failed.contains(&index),
-                    None => !combined_failed,
-                };
-                new.ok && replaced
-            }
+            Some(combined_failed) => new.ok && (frame.is_some() || !combined_failed),
             None => false,
         };
         let path = root.join(&name);
         if still_stale(&path, &current, retire).unwrap_or(true) {
             report.retained.push(path.to_string_lossy().into_owned());
         }
+    }
+    // Repeated failed exports that rename sheets can leave more stale files than one manifest may
+    // carry. Writing them all would make the next read reject this manifest and orphan every one,
+    // so keep the newest names (the previous export's own outputs come first) and flag the rest.
+    if report.retained.len() > MAX_RETAINED {
+        report.retained.truncate(MAX_RETAINED);
+        report.unverified = true;
     }
     report
 }
@@ -264,26 +264,60 @@ fn write_manifest(outcome: &SplitFramesOutcome) -> Result<(), crate::CadError> {
 /// or a full disk leaves either the previous manifest or the new one, never a truncated file that
 /// the next export could only report as `unverified`. Every rewrite of a split-frame manifest
 /// after [`publish`] (CAD export sync, MCP twin) goes through here.
+///
+/// Like the `fs::write` it replaced, it writes through a symlinked `target` (the rename lands on
+/// the link's final target, so the link survives) and, on Unix, keeps an existing file's mode.
 pub(crate) fn write_json_atomic(target: &Path, json_text: &str) -> io::Result<()> {
     use std::io::Write;
+    let target = resolve_symlinks(target)?;
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = tempfile::Builder::new();
-    // Keep the mode `fs::write` gave the manifest (0o666 minus umask), not tempfile's 0o600.
+    // A new manifest gets the mode `fs::write` gave it (0o666 minus umask), not tempfile's 0o600.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(fs::Permissions::from_mode(0o666));
     }
     let mut tmp = builder.tempfile_in(parent)?;
+    // An existing manifest keeps its own mode, as the in-place `fs::write` left it.
+    #[cfg(unix)]
+    if let Some(mode) = fs::metadata(&target)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.permissions())
+    {
+        tmp.as_file().set_permissions(mode)?;
+    }
     tmp.write_all(json_text.as_bytes())?;
     tmp.flush()?;
     tmp.as_file().sync_all()?;
-    tmp.persist(target).map_err(|e| e.error)?;
+    tmp.persist(&target).map_err(|e| e.error)?;
     Ok(())
+}
+
+/// Follow `path` through any chain of symlinks to the file a write through it would reach. A
+/// dangling link resolves to its missing target, which the write then creates, as `fs::write` does.
+fn resolve_symlinks(path: &Path) -> io::Result<PathBuf> {
+    let mut path = path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = fs::read_link(&path)?;
+                // `join` keeps an absolute link target as is.
+                path = match path.parent() {
+                    Some(dir) => dir.join(link),
+                    None => link,
+                };
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => return Ok(path),
+        }
+    }
+    Err(io::Error::other("too many levels of symbolic links"))
 }
 
 #[cfg(test)]
@@ -443,6 +477,101 @@ mod tests {
         write_json_atomic(&target, "{\"a\":1}").unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"{\"a\":1}");
         assert_eq!(mode(target.as_path()), mode(plain.as_path()));
+    }
+
+    #[test]
+    fn failed_exports_never_write_more_retained_entries_than_the_next_read_accepts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let template = sample_outcome(root, true, None, "X");
+        // The previous export kept every frame, one file per format, and already carried a full
+        // set of retained names from an even earlier export with different sheet numbers.
+        let mut old = template.clone();
+        old.items = (1..=MAX_KEPT_FRAMES)
+            .map(|index| {
+                let stem = frame_stem(index, Some("OLD"), None);
+                let mut item = template.items[0].clone();
+                item.index = index;
+                item.drawing_no = Some("OLD".to_owned());
+                let path = |ext: &str| {
+                    let path = root.join(format!("{stem}.{ext}"));
+                    fs::write(&path, b"x").unwrap();
+                    Some(path.to_string_lossy().into_owned())
+                };
+                item.jpg_path = path("jpg");
+                item.png_path = path("png");
+                item.pdf_path = path("pdf");
+                item
+            })
+            .collect();
+        fs::write(root.join(COMBINED_PDF), b"x").unwrap();
+        let carried: Vec<String> = (1..=MAX_RETAINED)
+            .map(|n| {
+                let path = root.join(format!("{}.pdf", frame_stem(n, Some("OLDER"), None)));
+                fs::write(&path, b"x").unwrap();
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+        old.previous_outputs = Some(PreviousOutputs {
+            retained: carried,
+            unverified: false,
+        });
+        fs::write(root.join("frames.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(previous(root).unwrap().is_some());
+
+        // Renamed sheets fail again: nothing may be retired, and everything still on disk is stale.
+        let mut failed = sample_outcome(root, false, Some("boom"), "NEW");
+        publish(root, &mut failed, true).unwrap();
+        let report = failed.previous_outputs.clone().unwrap();
+        assert_eq!(report.retained.len(), MAX_RETAINED);
+        assert!(report.unverified, "untracked stale files must be reported");
+        let newest = root.join(format!("{}.jpg", frame_stem(1, Some("OLD"), None)));
+        assert_eq!(report.retained[0], newest.to_string_lossy());
+        assert!(newest.is_file());
+
+        // The manifest it wrote must still be readable, so the next export can retire those files.
+        assert!(previous(root).unwrap().is_some(), "own manifest rejected on the next read");
+        let mut next = sample_outcome(root, true, None, "NEW");
+        fs::write(root.join(format!("{}.pdf", frame_stem(1, Some("NEW"), None))), b"new").unwrap();
+        publish(root, &mut next, false).unwrap();
+        assert!(!newest.exists(), "a tracked stale file is retired after a successful export");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_manifest_write_goes_through_a_symlink_and_keeps_existing_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let out = dir.path().join("out");
+        fs::create_dir(&store).unwrap();
+        fs::create_dir(&out).unwrap();
+        let real = store.join("frames.json");
+        fs::write(&real, b"{}").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
+        // out/frames.json -> out/hop.json -> ../store/frames.json (relative hops).
+        symlink("hop.json", out.join("frames.json")).unwrap();
+        symlink("../store/frames.json", out.join("hop.json")).unwrap();
+
+        let link = out.join("frames.json");
+        write_json_atomic(&link, "{\"a\":1}").unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(fs::symlink_metadata(out.join("hop.json")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&real).unwrap(), b"{\"a\":1}");
+        assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o640);
+
+        // A dangling link creates its target, as `fs::write` did.
+        let dangling = out.join("dangling.json");
+        symlink("../store/new.json", &dangling).unwrap();
+        write_json_atomic(&dangling, "{}").unwrap();
+        assert!(fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(store.join("new.json")).unwrap(), b"{}");
+
+        // A link loop is an error, not a hang or a replaced link.
+        let looped = out.join("loop.json");
+        symlink("loop.json", &looped).unwrap();
+        assert!(write_json_atomic(&looped, "{}").is_err());
+        assert!(fs::symlink_metadata(&looped).unwrap().file_type().is_symlink());
     }
 
     #[test]
