@@ -1389,3 +1389,215 @@ fn a_small_fit_spline_far_from_the_origin_still_goes_through_its_edited_points()
         }
     }
 }
+
+const SQUARE: [[f64; 2]; 4] = [[0., 0.], [100., 0.], [100., 100.], [0., 100.]];
+
+/// A closed fit spline with end tangents, its first fit point stated again at the end.
+fn closed_with_tangents() -> Spline {
+    let mut sp = Spline::from_fit_points(curve(&SQUARE));
+    sp.fit_points.push(sp.fit_points[0]);
+    sp.flags.closed = true;
+    sp.begin_tangent = Vector3::UNIT_X;
+    sp.end_tangent = Vector3::UNIT_Y * -1.0;
+    sp
+}
+
+#[test]
+fn a_closed_fit_spline_with_tangents_keeps_its_closing_segment() {
+    // A point in the middle of the last segment, from (0,100) back to (0,0).
+    let closing = drawn(&closed_with_tangents())
+        .into_iter()
+        .filter(|p| p.y > 40. && p.y < 60. && p.x < 50.)
+        .map(|p| [p.x, p.y])
+        .next()
+        .expect("the closing segment is drawn");
+    let edits = [
+        (
+            DXF,
+            json!({"fit_point_edits": [{"index": 1, "move": [110, 0]}]}),
+        ),
+        (
+            ("dwg", DxfVersion::AC1032),
+            json!({"control_point_edits": [{"index": 1, "weight": 2}]}),
+        ),
+    ];
+    for (format, fields) in edits {
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, h) = one(EntityType::Spline(Box::new(closed_with_tangents())));
+        let src = save(dir.path(), doc, format);
+        let (out, result) = run_with(&src, "edited", json!([set(h, fields)]), true);
+        ok(result);
+        let s = spline(&read(&out), h);
+        let last = s.control_points[s.control_points.len() - 1];
+        assert_eq!((last.x, last.y), (0., 0.), "{format:?}");
+        let end = *drawn(&s).last().unwrap();
+        assert!(end.length() < 1e-9, "{format:?} {end:?}");
+        if format.0 == "dxf" {
+            // The control points are the curve of the fit points.
+            let mut fit_only = s.clone();
+            fit_only.control_points.clear();
+            fit_only.knots.clear();
+            same_curve_anywhere(&s, &fit_only);
+        } else {
+            // A weight near the start leaves the closing segment where it was.
+            passes_through(&s, &[closing]);
+        }
+    }
+}
+
+/// Each sample of one curve lies on the other, however each is sampled.
+#[track_caller]
+fn same_curve_anywhere(a: &Spline, b: &Spline) {
+    passes_through(a, &xy(&drawn(b)));
+    passes_through(b, &xy(&drawn(a)));
+}
+
+#[test]
+fn a_periodic_spline_with_uneven_knots_is_not_opened_in_dwg_or_dxf() {
+    for format in FORMATS {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sp = periodic_spline(&[]);
+        sp.knots = vec![0., 1., 5., 6., 20., 21., 22.];
+        let (doc, h) = one(EntityType::Spline(Box::new(sp)));
+        let src = save(dir.path(), doc, format);
+        refused_with(
+            &src,
+            json!([set(h, json!({"closed": false}))]),
+            "uneven knots",
+            true,
+        );
+    }
+}
+
+/// Edit a fit point of the spline at `h` strictly, which refuses any loss.
+#[track_caller]
+fn strict_fit_edit(src: &std::path::Path, h: Handle, case: &str) {
+    let fields = json!({"fit_point_edits": [{"index": 1, "move": [50, 90]}]});
+    let name = format!("strict-{}", case.replace(' ', "-"));
+    let (_, result) = run_with(src, &name, json!([set(h, fields)]), true);
+    assert!(
+        result.status.success(),
+        "{case}: {}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+}
+
+#[test]
+fn a_fit_spline_reversed_by_an_edit_still_holds_the_curve_of_its_fit_points() {
+    let dir = tempfile::tempdir().unwrap();
+    let (doc, h) = one(EntityType::Spline(Box::new(fit_spline())));
+    // The DXF writer solves the control points of the source.
+    let written = save(dir.path(), doc, DXF);
+    // A refit writes our own control points.
+    let fields = json!({"fit_point_edits": [{"index": 2, "move": [130, 10]}]});
+    let (ours, _) = edit(&written, "ours", json!([set(h, fields)]));
+    let reverse = json!([set(h, json!({"reverse": true}))]);
+    for (case, src) in [("writer", written), ("ours", ours)] {
+        let mut path = src;
+        for turn in 1..=3 {
+            let (out, _) = edit(&path, &format!("{case}{turn}"), reverse.clone());
+            strict_fit_edit(&out, h, &format!("{case} turned {turn} times"));
+            path = out;
+        }
+    }
+}
+
+#[test]
+fn both_ends_move_together_after_the_writers_curve_is_reversed() {
+    for (grid, extreme) in ROUGH_SOLVES {
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, h) = one(EntityType::Spline(Box::new(rough_fit_spline(
+            grid, extreme,
+        ))));
+        let src = save(dir.path(), doc, DXF);
+        let (src, _) = edit(&src, "turned", json!([set(h, json!({"reverse": true}))]));
+        let last = spline(&read(&src), h).control_points.len() - 1;
+        let to = at([-0.5, -0.5], extreme);
+        let (out, _) = edit(&src, "cv0", move_control(h, 0, to));
+        let s = spline(&read(&out), h);
+        assert_eq!(s.control_points[last], s.control_points[0], "{extreme:?}");
+    }
+}
+
+#[test]
+fn a_spline_added_through_fit_points_holds_no_fit_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = save(dir.path(), CadDocument::new(), ("dwg", DxfVersion::AC1032));
+    let add =
+        |closed: bool| json!({"op": "add", "type": "spline", "fit_points": FIT, "closed": closed});
+    let (out, _) = edit(&src, "added", json!([add(false), add(true)]));
+    let doc = read(&out);
+    let splines: Vec<(Handle, Spline)> = doc
+        .entities()
+        .filter_map(|e| match e {
+            EntityType::Spline(s) => Some((s.common.handle, (**s).clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(splines.len(), 2);
+    for (h, s) in &splines {
+        assert!(s.fit_points.is_empty());
+        // A Bezier chain: each inner knot three times.
+        assert_eq!(s.knots[4], s.knots[6]);
+        refused(
+            &out,
+            json!([set(
+                *h,
+                json!({"fit_point_edits": [{"index": 0, "move": [1, 1]}]})
+            )]),
+            "no fit data",
+        );
+        let (closed, why) = if s.flags.closed {
+            (false, "its ends would still meet")
+        } else {
+            (true, "uneven knots")
+        };
+        refused(&out, json!([set(*h, json!({"closed": closed}))]), why);
+    }
+}
+
+/// A cubic through tilted points, not level in Z.
+fn tilted() -> Vec<Vector3> {
+    CVS.iter()
+        .map(|&[x, y]| Vector3::new(x, y, x / 2.))
+        .collect()
+}
+
+#[test]
+fn a_moved_point_takes_the_planar_flag_of_a_tilted_spline_with_it() {
+    let mut controls = Spline::from_control_points(3, tilted());
+    controls.flags.planar = true;
+    let mut fit = Spline::from_fit_points(tilted());
+    fit.flags.planar = true;
+    let mut level = control_spline();
+    level.flags.planar = true;
+    let moved = json!([{"index": 2, "move": [40, 140]}]);
+    let cases = [
+        (controls, json!({"control_point_edits": moved}), false),
+        (fit.clone(), json!({"control_point_edits": moved}), false),
+        (fit, json!({"fit_point_edits": moved}), false),
+        (level, json!({"control_point_edits": moved}), true),
+    ];
+    for (sp, fields, planar) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, h) = one(EntityType::Spline(Box::new(sp)));
+        let src = save(dir.path(), doc, DXF);
+        assert!(spline(&read(&src), h).flags.planar);
+        let (out, _) = edit(&src, "moved", json!([set(h, fields.clone())]));
+        assert_eq!(spline(&read(&out), h).flags.planar, planar, "{fields}");
+    }
+}
+
+#[test]
+fn opening_a_fit_spline_drops_the_tangent_of_the_closing_point() {
+    for format in [DXF, ("dwg", DxfVersion::AC1032)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, h) = one(EntityType::Spline(Box::new(closed_with_tangents())));
+        let src = save(dir.path(), doc, format);
+        let (out, _) = edit(&src, "open", json!([set(h, json!({"closed": false}))]));
+        let s = spline(&read(&out), h);
+        assert_eq!(xy(&s.fit_points), SQUARE, "{format:?}");
+        assert_eq!(s.begin_tangent, Vector3::UNIT_X, "{format:?}");
+        assert_eq!(s.end_tangent, Vector3::ZERO, "{format:?}");
+    }
+}

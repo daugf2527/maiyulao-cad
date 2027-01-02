@@ -45,9 +45,13 @@ fn interpolate(sp: &Spline, points: &[Vector3]) -> Result<(Vec<Vector3>, Vec<f64
         ));
     }
     let [start, end] = cad_kernel::curves::fit_end_tangents(sp);
+    // The rule the renderer draws by: a closed curve is smooth through its seam only without
+    // end tangents. With one, it runs through the fit points as stored, and the kernel must not
+    // be told it is closed, or it drops the repeat of the first point and with it a segment.
+    let smooth_seam = (sp.flags.closed || sp.flags.periodic) && start.is_none() && end.is_none();
     let chain = cad_kernel::curves::fit_cubic_to_clamped_nurbs(
         points,
-        sp.flags.closed,
+        smooth_seam,
         start,
         end,
         sp.knot_parameterization,
@@ -166,6 +170,34 @@ fn stores(sp: &Spline, controls: &[Vector3], knots: &[f64]) -> bool {
     sp.weights.iter().all(|&w| w == 1.0) && sp.control_points == controls && sp.knots == knots
 }
 
+/// A control net and its knots.
+type Net = (Vec<Vector3>, Vec<f64>);
+
+/// The net of a clamped curve run the other way, as `reverse` writes it.
+fn reverse_net((mut controls, mut knots): Net) -> Net {
+    controls.reverse();
+    if let (Some(&first), Some(&last)) = (knots.first(), knots.last()) {
+        knots = knots.iter().rev().map(|k| first + last - k).collect();
+    }
+    (controls, knots)
+}
+
+/// Whether the stored net is what `compute` gives for the fit data, directly or after `reverse`
+/// turned the spline round. Turned knots can differ in the last bits from knots computed from
+/// the turned fit points, so the net before the turn is computed and turned the same way. Two
+/// turns need not give the first knots back either.
+fn computed_from_fit_data(sp: &Spline, compute: impl Fn(&Spline) -> Option<Net>) -> bool {
+    let is_stored = |(controls, knots): &Net| stores(sp, controls, knots);
+    let as_computed =
+        compute(sp).is_some_and(|net| is_stored(&net) || is_stored(&reverse_net(reverse_net(net))));
+    as_computed || {
+        let mut before_turn = sp.clone();
+        before_turn.fit_points.reverse();
+        reverse_tangents(&mut before_turn);
+        compute(&before_turn).is_some_and(|net| is_stored(&reverse_net(net)))
+    }
+}
+
 /// Whether the DXF writer computed the stored curve from the fit data. Its solve can be off by
 /// more than round-off far from the origin, so its net is computed again rather than compared
 /// with ours at a wider tolerance, which would hide a curve that was changed. The net also has
@@ -173,9 +205,10 @@ fn stores(sp: &Spline, controls: &[Vector3], knots: &[f64]) -> bool {
 fn solved_by_writer(sp: &Spline) -> bool {
     !sp.control_points.is_empty()
         && !sp.fit_points.is_empty()
-        && dxf_spline_from_fit(sp).is_some_and(|(fit, written)| {
-            stores(sp, &written.control_points, &written.knots)
-                && same_spline_shape(&fit, sp, |p| p)
+        && computed_from_fit_data(sp, |data| {
+            let (fit, written) = dxf_spline_from_fit(data)?;
+            same_spline_shape(&fit, &written, |p| p)
+                .then_some((written.control_points, written.knots))
         })
 }
 
@@ -184,8 +217,7 @@ fn solved_by_writer(sp: &Spline) -> bool {
 /// again loses it.
 fn holds_another_curve(sp: &Spline) -> bool {
     !sp.control_points.is_empty()
-        && !interpolate(sp, &sp.fit_points)
-            .is_ok_and(|(controls, knots)| stores(sp, &controls, &knots))
+        && !computed_from_fit_data(sp, |data| interpolate(data, &data.fit_points).ok())
         && !solved_by_writer(sp)
 }
 
@@ -231,6 +263,10 @@ fn refit(sp: &mut Spline, req: &Request, outcome: &mut Outcome) -> Result<(), Ca
     points = edited;
     check_fit(&points, closed)?;
     outcome.replaced_stored_curve = holds_another_curve(sp);
+    if !closed && repeated {
+        // The end tangent belongs to the closing point, which opening takes away.
+        sp.end_tangent = Vector3::ZERO;
+    }
     if closed && !was_closed {
         // A closed spline runs smoothly through its start; end tangents would fix a corner.
         sp.begin_tangent = Vector3::ZERO;
@@ -452,15 +488,21 @@ fn unwrapped(sp: &Spline) -> Option<usize> {
     (sp.knots[1] > sp.knots[0] && even_steps(&sp.knots) && again).then_some(n)
 }
 
+fn uneven_on_open() -> CadError {
+    invalid("cannot open this spline: it has uneven knots, which opening cannot keep")
+}
+
 fn open_controls(sp: &mut Spline) -> Result<(), CadError> {
     if periodic_form(sp) {
         if !even_steps(&sp.knots) {
-            return Err(invalid(
-                "cannot open this spline: it has uneven knots, which opening cannot keep",
-            ));
+            return Err(uneven_on_open());
         }
         uniform_clamped(sp);
     } else if let Some(points) = periodic_controls(sp) {
+        // The inner knots of the clamped form are the knots of the periodic one.
+        if !even_steps(&sp.knots[3..sp.knots.len() - 3]) {
+            return Err(uneven_on_open());
+        }
         sp.control_points = points;
         uniform_clamped(sp);
     } else if let Some(n) = unwrapped(sp) {
@@ -513,11 +555,11 @@ fn reverse_controls(sp: &mut Spline) -> Result<(), CadError> {
         }
         return Ok(());
     }
-    sp.control_points.reverse();
     sp.weights.reverse();
-    if let (Some(&first), Some(&last)) = (sp.knots.first(), sp.knots.last()) {
-        sp.knots = sp.knots.iter().rev().map(|k| first + last - k).collect();
-    }
+    (sp.control_points, sp.knots) = reverse_net((
+        std::mem::take(&mut sp.control_points),
+        std::mem::take(&mut sp.knots),
+    ));
     Ok(())
 }
 
@@ -547,6 +589,18 @@ fn reshape_controls(sp: &mut Spline, req: &Request) -> Result<bool, CadError> {
     Ok(reshaped)
 }
 
+/// A point moved in x and y can leave the plane of a spline that is not level in Z, so the
+/// spline no longer says it is planar.
+fn forget_plane_if_tilted(sp: &mut Spline, req: &Request) {
+    let moved = req.fit_point_edits.iter().any(|e| e.moved.is_some())
+        || req.control_point_edits.iter().any(|e| e.moved.is_some());
+    let mut heights = sp.control_points.iter().chain(&sp.fit_points).map(|p| p.z);
+    let first = heights.next();
+    if moved && heights.any(|z| Some(z) != first) {
+        sp.flags.planar = false;
+    }
+}
+
 pub(super) fn apply(sp: &mut Spline, req: &Request) -> Result<Outcome, CadError> {
     let mut outcome = Outcome::default();
     let fit = !sp.fit_points.is_empty();
@@ -574,9 +628,56 @@ pub(super) fn apply(sp: &mut Spline, req: &Request) -> Result<Outcome, CadError>
             *sp = before;
         }
     }
+    if outcome.reshaped {
+        forget_plane_if_tilted(sp, req);
+    }
     if outcome.reshaped && !sp.control_points.is_empty() {
         cad_kernel::curves::spline_controls(sp, |p| p)
             .map_err(|code| invalid(format!("the edited spline is not valid ({code})")))?;
     }
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Bezier nets of the curve, as the renderer traces it.
+    fn nets(sp: &Spline) -> Vec<[f64; 4]> {
+        cad_kernel::curves::spline_controls(sp, |p| p)
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn interpolate_gives_the_curve_the_renderer_draws() {
+        let square = [[0., 0.], [100., 0.], [100., 100.], [0., 100.]];
+        let tangents = [Vector3::ZERO, Vector3::UNIT_X];
+        for bits in 0..32 {
+            let flag = |bit: u32| bits & (1 << bit) != 0;
+            let mut sp =
+                Spline::from_fit_points(square.map(|[x, y]| Vector3::new(x, y, 0.)).to_vec());
+            if flag(0) {
+                sp.fit_points.push(sp.fit_points[0]);
+            }
+            sp.flags.closed = flag(1);
+            sp.flags.periodic = flag(2);
+            sp.begin_tangent = tangents[usize::from(flag(3))];
+            sp.end_tangent = tangents[usize::from(flag(4))] * -1.0;
+            let Ok((controls, knots)) = interpolate(&sp, &sp.fit_points) else {
+                panic!("case {bits} is not fitted");
+            };
+            let mut stored = Spline::from_control_points(3, controls);
+            stored.knots = knots;
+            let (got, want) = (nets(&stored), nets(&sp));
+            assert_eq!(got.len(), want.len(), "case {bits}");
+            let near = got
+                .iter()
+                .zip(&want)
+                .all(|(a, b)| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9));
+            assert!(near, "case {bits}: {got:?} != {want:?}");
+        }
+    }
 }

@@ -400,13 +400,28 @@ A DXF stores a periodic spline as a clamped one with three more control points,
 and point numbers count what is stored. A periodic spline with weights in the
 periodic form of a DWG cannot be edited through its control points.
 
-`reverse` turns the stored spline round exactly. A change of fit points or
-closure computes a fit spline again from its fit points. If the stored curve is
-not exactly the one computed from them (another program, parameterization,
-tolerance or weights), this is reported as
-`spline_refit_replaced_stored_curve` in `degraded_reasons`, and a strict edit
-refuses. Closing or opening is refused when it would lose uneven knots, and
-opening is refused when the ends would still meet.
+`reverse` turns the stored curve round without computing it again: points and
+weights keep their values, and the knots are counted from the other end, so they
+can differ in the last bits. A change of fit points or closure computes a fit
+spline again from its fit points. If the stored curve is not exactly the one
+computed from them (another program, parameterization, tolerance or weights),
+this is reported as `spline_refit_replaced_stored_curve` in `degraded_reasons`,
+and a strict edit refuses. A fit spline that an earlier `move` or other transform
+has shifted can be reported the same way although only round-off differs. Closing
+or opening is refused when it would lose uneven knots, and opening is refused
+when the ends would still meet.
+
+Opening a closed fit spline takes away the closing point and the end tangent that
+belonged to it; the start tangent stays. A closed fit spline with end tangents
+runs through its stored fit points, and has a closing segment only if the first
+point is stored again at the end. Moving a point of a spline that is not level in
+Z clears its planar flag.
+
+A spline that `add` made from `fit_points` holds no fit data, only control points
+with each inner knot three times. `fit_point_edits` and `fit_tolerance` are
+refused on it; edit its control points. Closing it can be refused because its
+knots are uneven, and one added closed without tangents cannot be opened,
+because its ends would still meet.
 
 ### Split or rejoin an associated straight support
 
