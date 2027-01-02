@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts" / "ci"))
@@ -68,10 +69,19 @@ class ParseHeaderTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.HeaderError, "按 UTC 计.*最晚 2026-12-31"):
             _parse(GOOD.replace("2026-12-30", "2027-01-01"))
 
+    def test_default_clock_is_utc_date(self):
+        # 前后各取一次 UTC 日期把调用夹住：即使恰好跨过 UTC 零点，结果也只能是其中之一。
+        before = dt.datetime.now(dt.timezone.utc).date()
+        got = gate._utc_today()
+        after = dt.datetime.now(dt.timezone.utc).date()
+        self.assertIn(got, {before, after})
+
     def test_default_today_is_utc_date(self):
-        # 默认 today 取 UTC 日期；容忍 1 天后，“UTC 明天”的身份证总能通过，后天一定失败。
-        utc_today = dt.datetime.now(dt.timezone.utc).date()
-        with tempfile.TemporaryDirectory() as tmp:
+        # 不传 --today 时 main() 用 _utc_today()；容忍 1 天后，“UTC 明天”的身份证总能通过，后天一定失败。
+        # 时钟固定为同一天，main() 与断言读的是同一个“今天”，跨 UTC 零点也不会偶发失败。
+        utc_today = dt.date(2026, 12, 31)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(gate, "_utc_today", return_value=utc_today):
             root = _git_repo(Path(tmp), {"docs/a.md": _doc(GOOD.replace(
                 "2026-12-30", (utc_today + dt.timedelta(days=1)).isoformat()))})
             with redirect_stdout(io.StringIO()):

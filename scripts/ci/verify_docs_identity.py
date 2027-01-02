@@ -24,9 +24,10 @@
    身份证；身份证一旦出现，格式错误一律报错（失败关闭，不做“看不懂就放过”）。
 2. 存量缺证文档登记在 ``docs_identity_baseline.txt``，是只减不增的棘轮：登记项补上身份证、
    被删除、或落入豁免范围时，必须同步从基线删掉；基线不得重复登记。新文档不能进基线：
-   传 ``--base-ref REF``（CI 在 ``pull_request`` 上传 ``origin/$BASE_REF``）时，与 ``REF`` 上的
-   基线做集合比较，出现 ``REF`` 上没有的条目即报 ``[DOC-ID-BASELINE]``；``REF`` 解析不到时
-   失败关闭；``REF`` 上还没有基线文件（门禁首次上线）时，改用 ``REF`` 上已跟踪的 ``.md`` 集合
+   传 ``--base-ref REF`` 时，与 ``REF`` 上的基线做集合比较（CI 在 ``pull_request`` 与 ``merge_group``
+   上先 ``git fetch`` 基准分支 / 合并队列的 base 提交，钉成 ``BASE_SHA`` 再传入，与 reason-codes
+   冻结门禁读同一提交；``push`` 到 ``main`` 时不传，只做自洽校验），出现 ``REF`` 上没有的条目即报
+   ``[DOC-ID-BASELINE]``；``REF`` 解析不到时失败关闭；``REF`` 上还没有基线文件（门禁首次上线）时，改用 ``REF`` 上已跟踪的 ``.md`` 集合
    比较——基线只能登记基准分支上已存在的存量文档，本 PR 新建的文档同样不能借首发进基线。
 3. ``archived`` 只能出现在 ``archive/`` 目录下；``archive/`` 下的文档靠目录即可表明已归档，
    不强制带证，但若带证则状态必须是 ``archived``。
@@ -305,6 +306,11 @@ def _base_baseline(repo: Path, ref: str) -> list[str]:
     return [p for p in listed.stdout.split("\0") if p.endswith(".md")]
 
 
+def _utc_today() -> dt.date:
+    """默认的“今天”：当前 UTC 日期。单独成函数，测试可替换为固定日期，避免跨 UTC 零点偶发失败。"""
+    return dt.datetime.now(dt.timezone.utc).date()
+
+
 def _current_version(repo: Path) -> tuple[int, int, int]:
     raw = json.loads((repo / "package.json").read_text(encoding="utf-8"))["version"]
     version = _parse_version("v" + raw)
@@ -322,14 +328,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument(
         "--base-ref", default=None,
-        help="基准分支的 git ref（如 origin/main）；给出时拒绝相对它新增的基线登记",
+        help="基准的 git ref 或提交 SHA（如 origin/main；CI 传钉住的 BASE_SHA）；给出时拒绝相对它新增的基线登记",
     )
     ap.add_argument("--max-age-days", type=int, default=DEFAULT_MAX_AGE_DAYS)
     ap.add_argument("--strict-staleness", action="store_true")
     args = ap.parse_args(argv)
 
     repo: Path = args.repo.resolve()
-    today: dt.date = args.today or dt.datetime.now(dt.timezone.utc).date()
+    today: dt.date = args.today or _utc_today()
     baseline = parse_baseline((repo / BASELINE_REL).read_text(encoding="utf-8"))
     report = check(
         _tracked_markdown(repo),
