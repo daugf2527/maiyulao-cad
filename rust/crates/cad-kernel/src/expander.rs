@@ -175,7 +175,7 @@ pub fn effective_child_layer<'a>(raw_layer: &'a str, parent_layer: &'a str, dept
 
 /// Wrap a new block reference for insertion into the document.
 pub fn insert_entity(reference: Insert) -> EntityType {
-    EntityType::Insert(reference)
+    EntityType::Insert(Box::new(reference))
 }
 
 /// Single workspace accessor extracting `&Insert` from an `EntityType`.
@@ -2296,7 +2296,7 @@ mod tests {
         ins.column_count = 3;
         ins.row_spacing = 50.0;
         ins.column_spacing = 40.0;
-        let ent = EntityType::Insert(ins);
+        let ent = EntityType::Insert(Box::new(ins));
         assert!(is_insert(&ent));
         let ins_ref = as_insert(&ent).unwrap();
         let (se3, trunc) = expand_insert_cells_se3(ins_ref, Vector3::ZERO, None, MAX_MINSERT_DIM);
@@ -2475,16 +2475,16 @@ mod tests {
         let mut t1 = make_text("FIRST", 10.0, 0.0, 2.5);
         t1.common.layer = "0".to_string();
         t1.common.color = Color::ByBlock;
-        let h_t1 = doc.add_entity(EntityType::Text(t1)).unwrap();
+        let h_t1 = doc.add_entity(EntityType::Text(Box::new(t1))).unwrap();
 
         let mut t2 = make_text("SECOND", 20.0, 0.0, 2.5);
         t2.common.layer = "0".to_string();
         t2.common.color = Color::ByLayer;
-        let h_t2 = doc.add_entity(EntityType::Text(t2)).unwrap();
+        let h_t2 = doc.add_entity(EntityType::Text(Box::new(t2))).unwrap();
 
         let mut t_hid = make_text("HIDDEN", 30.0, 0.0, 2.5);
         t_hid.common.layer = "FROZEN_LY".to_string();
-        let h_hid = doc.add_entity(EntityType::Text(t_hid)).unwrap();
+        let h_hid = doc.add_entity(EntityType::Text(Box::new(t_hid))).unwrap();
 
         br.entity_handles.extend([h_t1, h_t2, h_hid]);
         doc.block_records.add(br).unwrap();
@@ -2500,7 +2500,7 @@ mod tests {
         let mut ins = Insert::new("ANNO_BLK", Vector3::new(100.0, 200.0, 0.0));
         ins.common.layer = "NOPLOT_LY".to_string();
         ins.common.color = Color::Index(5);
-        let h_ins = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let h_ins = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         let root_ents = vec![doc.get_entity(h_ins).unwrap()];
         let layer_states = build_layer_states(&doc);
         let sort_index = crate::sort_order::SortOrderIndex::build(&doc);
@@ -2601,7 +2601,7 @@ mod tests {
         let mut inner_t = Text::new();
         inner_t.value = "INNER".to_string();
         inner_t.height = 2.0;
-        let h_child = doc.add_entity(EntityType::Text(inner_t)).unwrap();
+        let h_child = doc.add_entity(EntityType::Text(Box::new(inner_t))).unwrap();
         // Remove block-local entity from *Model_Space (add_entity appends to *Model_Space)
         doc.block_records
             .get_mut("*Model_Space")
@@ -2616,7 +2616,7 @@ mod tests {
         att.insertion_point = Vector3::new(500.0, 500.0, 0.0);
         ins.attributes.push(att);
         // h_ins lives in *Model_Space (automatically registered by add_entity)
-        let _h_ins = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let _h_ins = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
         let mut vp = Viewport::new();
         vp.id = 2;
@@ -2634,17 +2634,17 @@ mod tests {
         xr_t.value = "FROM_XREF".to_string();
         xr_t.insertion_point = Vector3::new(3.0, 4.0, 0.0);
         xr_t.height = 1.0;
-        let _h_xr_txt = xref_doc.add_entity(EntityType::Text(xr_t)).unwrap();
+        let _h_xr_txt = xref_doc.add_entity(EntityType::Text(Box::new(xr_t))).unwrap();
         let xref_layers = build_layer_states(&xref_doc);
 
         let mut xr_br = BlockRecord::new("EXT_REF");
         xr_br.flags.is_xref = true;
         doc.block_records.add(xr_br).unwrap();
         let h_xr_ins = doc
-            .add_entity(EntityType::Insert(Insert::new(
+            .add_entity(EntityType::Insert(Box::new(Insert::new(
                 "EXT_REF",
                 Vector3::new(10.0, 20.0, 0.0),
-            )))
+            ))))
             .unwrap();
         // Place XREF insert only in PaperSpace list, not in *Model_Space
         doc.block_records
@@ -2843,7 +2843,7 @@ mod tests {
                     acadrust::types::Vector3::new(dx, 0.0, 0.0),
                 );
                 ins.common.handle = acadrust::Handle::NULL;
-                let ih = doc.add_entity(EntityType::Insert(ins)).expect("add insert");
+                let ih = doc.add_entity(EntityType::Insert(Box::new(ins))).expect("add insert");
                 br.entity_handles.push(ih);
             }
             doc.block_records.add(br).expect("add block");
@@ -2854,7 +2854,7 @@ mod tests {
             acadrust::types::Vector3::new(0.0, 0.0, 0.0),
         );
         let rh = doc
-            .add_entity(EntityType::Insert(root_ins))
+            .add_entity(EntityType::Insert(Box::new(root_ins)))
             .expect("add root insert");
         let root = doc.get_entity(rh).expect("root entity");
         let ents = [root];
@@ -2901,13 +2901,13 @@ mod tests {
             ins.common.handle = acadrust::Handle::NULL;
             outer
                 .entity_handles
-                .push(doc.add_entity(EntityType::Insert(ins)).expect("nested insert"));
+                .push(doc.add_entity(EntityType::Insert(Box::new(ins))).expect("nested insert"));
         }
         doc.block_records.add(outer).expect("add OUTER");
         let roots: Vec<_> = ["OUTER", "OUTER", "MISSING_TOP", "missing_top", "LEAF"]
             .into_iter()
             .map(|name| {
-                doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::ZERO)))
+                doc.add_entity(EntityType::Insert(Box::new(Insert::new(name, Vector3::ZERO))))
                     .expect("root insert")
             })
             .collect();
@@ -2988,7 +2988,7 @@ mod tests {
             ins.common.layer = layer.into();
             outer
                 .entity_handles
-                .push(doc.add_entity(EntityType::Insert(ins)).expect("nested insert"));
+                .push(doc.add_entity(EntityType::Insert(Box::new(ins))).expect("nested insert"));
         }
         doc.block_records.add(outer).expect("add OUTER");
         let roots: Vec<_> = [("OUTER", "Walls"), ("MISSING_TOP", "WALLS"), ("MISSING_ZERO", "0")]
@@ -2996,7 +2996,7 @@ mod tests {
             .map(|(name, layer)| {
                 let mut ins = Insert::new(name, Vector3::ZERO);
                 ins.common.layer = layer.into();
-                doc.add_entity(EntityType::Insert(ins)).expect("root insert")
+                doc.add_entity(EntityType::Insert(Box::new(ins))).expect("root insert")
             })
             .collect();
         let ents: Vec<_> = roots
@@ -3163,10 +3163,10 @@ mod tests {
 
         let mut ins_off = acadrust::entities::Insert::new("MIXED", Vector3::new(0.0, 0.0, 0.0));
         ins_off.common.layer = "OFF_CONT".to_string();
-        let h_off = doc.add_entity(EntityType::Insert(ins_off)).expect("add ins_off");
+        let h_off = doc.add_entity(EntityType::Insert(Box::new(ins_off))).expect("add ins_off");
         let mut ins_frz = acadrust::entities::Insert::new("MIXED", Vector3::new(5.0, 0.0, 0.0));
         ins_frz.common.layer = "FRZ_CONT".to_string();
-        let h_frz = doc.add_entity(EntityType::Insert(ins_frz)).expect("add ins_frz");
+        let h_frz = doc.add_entity(EntityType::Insert(Box::new(ins_frz))).expect("add ins_frz");
 
         struct CollectSink {
             insert_hidden: Vec<(String, bool)>,
@@ -3216,7 +3216,7 @@ mod tests {
         // checking A must NOT permanently cache `false` for B.
         let mut br_a = acadrust::tables::BlockRecord::new("CYC_A");
         let ins_b = acadrust::entities::Insert::new("CYC_B", acadrust::types::Vector3::ZERO);
-        br_a.entity_handles.push(doc.add_entity(EntityType::Insert(ins_b)).expect("ins_b"));
+        br_a.entity_handles.push(doc.add_entity(EntityType::Insert(Box::new(ins_b))).expect("ins_b"));
         let mut line_on = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
         line_on.common.layer = "EXPLICIT".to_string();
         br_a.entity_handles.push(doc.add_entity(EntityType::Line(line_on)).expect("line_on"));
@@ -3224,7 +3224,7 @@ mod tests {
 
         let mut br_b = acadrust::tables::BlockRecord::new("CYC_B");
         let ins_a = acadrust::entities::Insert::new("CYC_A", acadrust::types::Vector3::ZERO);
-        br_b.entity_handles.push(doc.add_entity(EntityType::Insert(ins_a)).expect("ins_a"));
+        br_b.entity_handles.push(doc.add_entity(EntityType::Insert(Box::new(ins_a))).expect("ins_a"));
         doc.block_records.add(br_b).expect("add B");
 
         cache.clear();
@@ -3260,8 +3260,8 @@ mod tests {
         let mut lone = acadrust::entities::AttributeEntity::new("NO".to_string(), "S-01".to_string());
         lone.insertion_point = Vector3::new(7.0, 8.0, 0.0);
         single.attributes.push(lone);
-        let h_grid = doc.add_entity(EntityType::Insert(ins)).expect("minsert");
-        let h_single = doc.add_entity(EntityType::Insert(single)).expect("single insert");
+        let h_grid = doc.add_entity(EntityType::Insert(Box::new(ins))).expect("minsert");
+        let h_single = doc.add_entity(EntityType::Insert(Box::new(single))).expect("single insert");
         let ls = build_layer_states(&doc);
 
         struct AttSink {

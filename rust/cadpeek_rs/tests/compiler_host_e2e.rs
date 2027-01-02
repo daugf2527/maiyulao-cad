@@ -257,14 +257,14 @@ fn e2e_frozen_layer_summary_and_include_hidden_288() {
     t_vis.height = 10.0;
     t_vis.insertion_point = Vector3::new(0.0, 0.0, 0.0);
     t_vis.common.layer = "0".to_owned();
-    doc.add_entity(EntityType::Text(t_vis)).expect("add visible text");
+    doc.add_entity(EntityType::Text(Box::new(t_vis))).expect("add visible text");
 
     let mut t_hid = Text::new();
     t_hid.value = "HIDDEN_LABEL".to_owned();
     t_hid.height = 10.0;
     t_hid.insertion_point = Vector3::new(50.0, 0.0, 0.0);
     t_hid.common.layer = "FROZEN_NOTES".to_owned();
-    doc.add_entity(EntityType::Text(t_hid)).expect("add frozen text");
+    doc.add_entity(EntityType::Text(Box::new(t_hid))).expect("add frozen text");
 
     acadrust::DxfWriter::new(&doc)
         .write_to_file(&dxf_path)
@@ -303,7 +303,7 @@ fn e2e_summary_bbox_is_null_with_reason_when_nothing_is_visible_373() {
     hidden.value = "HIDDEN_LABEL".to_owned();
     hidden.height = 10.0;
     hidden.common.layer = "FROZEN_NOTES".to_owned();
-    doc.add_entity(EntityType::Text(hidden)).expect("add frozen text");
+    doc.add_entity(EntityType::Text(Box::new(hidden))).expect("add frozen text");
     acadrust::DxfWriter::new(&doc)
         .write_to_file(ws.path().join("all_hidden.dxf"))
         .expect("write fixture dxf");
@@ -369,7 +369,7 @@ fn write_blocks_on_hidden_layers(path: &Path, with_visible: bool) {
     let nest = add_block(&mut doc, "NEST");
     let mut nested = insert("MARK", "0", 0.0, 0.0);
     nested.common.owner_handle = nest;
-    doc.add_entity(EntityType::Insert(nested)).expect("add nested insert");
+    doc.add_entity(EntityType::Insert(Box::new(nested))).expect("add nested insert");
 
     let visible = with_visible.then(|| insert("MARK", "ON", 2000.0, 0.0));
     let hidden = [
@@ -378,7 +378,7 @@ fn write_blocks_on_hidden_layers(path: &Path, with_visible: bool) {
         insert("MARK", "FROZEN", 5000.0, 5000.0),
     ];
     for insert in visible.into_iter().chain(hidden) {
-        doc.add_entity(EntityType::Insert(insert)).expect("add insert");
+        doc.add_entity(EntityType::Insert(Box::new(insert))).expect("add insert");
     }
     acadrust::DxfWriter::new(&doc).write_to_file(path).expect("write fixture dxf");
 }

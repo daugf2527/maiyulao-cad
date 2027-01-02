@@ -860,7 +860,7 @@ mod tests {
         let mut attr = AttributeEntity::new("TAG".to_string(), "VAL".to_string());
         attr.common.handle = Handle::new(0x4100);
         ins.attributes.push(attr);
-        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let dup_attr_path = dir.path().join("dup_attr.dxf");
         let mut tx = WritebackTransaction::new(&dup_attr_path, false, PublishMode::CreateNew);

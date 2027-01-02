@@ -2162,7 +2162,7 @@ mod tests {
         for i in 0..levels {
             let mut inner = acadrust::entities::Insert::new(&name, acadrust::Vector3::ZERO);
             inner.common.layer = "Doors".into();
-            let h = doc.add_entity(EntityType::Insert(inner)).unwrap();
+            let h = doc.add_entity(EntityType::Insert(Box::new(inner))).unwrap();
             // A sibling on a different layer must not inflate the recovered
             // area from 100 to 104 when the enclosing INSERT is frozen.
             let sibling = (kind == GhostRef::NestedXref)
@@ -2180,7 +2180,7 @@ mod tests {
         let mut ins = acadrust::entities::Insert::new(&name, acadrust::Vector3::new(5., 5., 0.));
         // The INSERT names the layer in another case than the layer table does.
         ins.common.layer = "Ghost".into();
-        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         for (i, (id, px)) in [(2, 50.0), (3, 150.0)].into_iter().enumerate() {
             let mut vp = Viewport::new();
             vp.id = id;
@@ -2336,10 +2336,10 @@ mod tests {
                 .map(|[x, y]| acadrust::types::Vector2::new(x, y));
             let mut mask = acadrust::entities::Wipeout::polygonal(&cover, 0.);
             mask.common.layer = "GHOST".into();
-            doc.add_entity(EntityType::Wipeout(mask)).unwrap();
+            doc.add_entity(EntityType::Wipeout(Box::new(mask))).unwrap();
             if second_mask {
                 let visible = acadrust::entities::Wipeout::polygonal(&cover, 0.);
-                doc.add_entity(EntityType::Wipeout(visible)).unwrap();
+                doc.add_entity(EntityType::Wipeout(Box::new(visible))).unwrap();
             }
             let paper = build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap();
             let (bd, _) = paperspace_measure_with_opts(&doc, "Layout1", &paper, &Default::default()).unwrap();
@@ -2357,7 +2357,7 @@ mod tests {
         std::fs::write(&host, []).unwrap();
         doc.block_records.get_mut("XR").unwrap().xref_path = "host.dxf".into();
         let visible = acadrust::entities::Insert::new("XR", acadrust::Vector3::ZERO);
-        doc.add_entity(EntityType::Insert(visible)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(visible))).unwrap();
         let mut paper = build_normalized_scene_tracked(
             &doc,
             &host,

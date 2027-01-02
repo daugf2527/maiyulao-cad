@@ -6,6 +6,7 @@ in <0.2s and is also collected automatically by pytest in CI.
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import tempfile
 import unittest
@@ -199,6 +200,245 @@ parse.workspace = true
             self.assertTrue(any("tools/ws/member/Cargo.toml" in e and "dependencies.parse" in e
                                 and "`lopdf`" in e for e in errors))
             self.assertFalse(any("dependencies.engine" in e and "tools/ws/member" in e for e in errors))
+
+    def test_windows_workspace_paths_resolve_parser_aliases_on_every_runner(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "tools/ws/Cargo.toml", """
+[workspace]
+members = ["member"]
+[workspace.dependencies]
+reader = { package = "lopdf", version = "0.48" }
+hayro = { package = "other-crate", version = "1" }
+""")
+            for workspace in ("..", "..\\", ".\\..", "./..\\"):
+                with self.subTest(workspace=workspace):
+                    _write(root, "tools/ws/member/Cargo.toml", f"""
+[package]
+name = "member"
+version = "0.1.0"
+workspace = '{workspace}'
+[dependencies]
+reader.workspace = true
+hayro.workspace = true
+""")
+                    errors = vag.check_shadow_parser_dependencies(root)
+                    self.assertEqual(len(errors), 1, errors)
+                    self.assertIn("tools/ws/member/Cargo.toml [dependencies.reader]", errors[0])
+                    self.assertIn("`lopdf`", errors[0])
+
+    def test_case_folded_workspace_path_resolves_like_cargo_on_windows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "rust/cadpeek_rs/Cargo.toml", """
+[workspace.dependencies]
+drawing = { package = "acadrust", version = "1" }
+""")
+            for workspace in ("..\\..\\CadPeek_rs", "../../CADPEEK_RS", "..\\..\\cadpeek_rs"):
+                with self.subTest(workspace=workspace):
+                    _write(root, "rust/crates/cad-web/Cargo.toml", f"""
+[package]
+name = "cad-web"
+version = "0.1.0"
+workspace = '{workspace}'
+[dependencies]
+drawing.workspace = true
+""")
+                    errors = vag.check_shadow_parser_dependencies(root)
+                    # The alias is resolved (no workspace error) and the renamed parser is caught.
+                    self.assertEqual(len(errors), 1, errors)
+                    self.assertIn("rust/crates/cad-web/Cargo.toml [dependencies.drawing]", errors[0])
+                    self.assertIn("`acadrust`", errors[0])
+
+    def test_case_folded_workspace_path_prefers_exact_and_rejects_ambiguity(self) -> None:
+        member = {"package": {"workspace": "../WS"}}
+        ws = {"workspace": {}}
+        # An exact key wins over a case-folded sibling.
+        self.assertEqual(
+            vag._workspace_root("tools/m/Cargo.toml",
+                                {"tools/m/Cargo.toml": member, "tools/WS/Cargo.toml": ws,
+                                 "tools/ws/Cargo.toml": ws}),
+            "tools/WS/Cargo.toml",
+        )
+        # Two workspace roots that differ only by case cannot be told apart: fail closed.
+        member = {"package": {"workspace": "../Ws"}}
+        with self.assertRaises(ValueError):
+            vag._workspace_root("tools/m/Cargo.toml",
+                                {"tools/m/Cargo.toml": member, "tools/WS/Cargo.toml": ws,
+                                 "tools/ws/Cargo.toml": ws})
+        # A case-folded match that is not a `[workspace]` is never chosen.
+        with self.assertRaises(ValueError):
+            vag._workspace_root("tools/m/Cargo.toml",
+                                {"tools/m/Cargo.toml": member, "tools/ws/Cargo.toml": {"package": {}}})
+
+    def test_unresolvable_explicit_workspace_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "tools/ws/Cargo.toml", """
+[workspace]
+members = ["member"]
+[workspace.dependencies]
+reader = { package = "lopdf", version = "0.48" }
+""")
+            # A sibling crate that exists but is not a workspace root.
+            _write(root, "tools/ws/plain/Cargo.toml", """
+[package]
+name = "plain"
+version = "0.1.0"
+""")
+            for workspace in (
+                "'/abs/tools/ws'",        # absolute POSIX path
+                "'C:\\repo\\tools\\ws'",  # absolute Windows path
+                "'../missing'",           # path that does not exist
+                "'../../../..'",          # escapes the repository
+                "'../plain'",             # manifest without [workspace]
+                "true",                   # not a path string
+            ):
+                with self.subTest(workspace=workspace):
+                    _write(root, "tools/ws/member/Cargo.toml", f"""
+[package]
+name = "member"
+version = "0.1.0"
+workspace = {workspace}
+[dependencies]
+reader.workspace = true
+hayro-direct = {{ package = "hayro", version = "1" }}
+""")
+                    errors = vag.check_shadow_parser_dependencies(root)
+                    self.assertEqual(len(errors), 3, errors)
+                    self.assertTrue(any(
+                        e.startswith("[P2-SHADOW-PARSER-FULL] tools/ws/member/Cargo.toml:")
+                        and "package.workspace" in e for e in errors), errors)
+                    # The inherited alias is not read as the crate name `reader`.
+                    self.assertTrue(any("dependencies.reader" in e and "workspace = true" in e
+                                        for e in errors), errors)
+                    # Own declarations are still scanned after the workspace error.
+                    self.assertTrue(any("dependencies.hayro-direct" in e and "`hayro`" in e
+                                        for e in errors), errors)
+
+    def test_drive_qualified_and_rooted_workspace_paths_fail_closed_before_folding(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # `C:\..\..\ws` under `tools/member` would lexically fold into this in-repo workspace.
+            _write(root, "tools/ws/Cargo.toml", """
+[workspace]
+[workspace.dependencies]
+reader = { package = "other-crate", version = "1" }
+""")
+            for workspace in ("C:\\..\\..\\ws", "C:/../../ws", "c:..\\ws", "\\..\\ws",
+                              "\\\\server\\share\\ws", "\\\\?\\C:\\ws"):
+                with self.subTest(workspace=workspace):
+                    _write(root, "tools/member/Cargo.toml", f"""
+[package]
+name = "member"
+version = "0.1.0"
+workspace = '{workspace}'
+[dependencies]
+reader.workspace = true
+""")
+                    errors = vag.check_shadow_parser_dependencies(root)
+                    self.assertEqual(len(errors), 2, errors)
+                    self.assertTrue(any("tools/member/Cargo.toml:" in e and "absolute path" in e
+                                        for e in errors), errors)
+                    self.assertTrue(any("dependencies.reader" in e and "workspace = true" in e
+                                        for e in errors), errors)
+                    with self.assertRaises(ValueError):
+                        vag._workspace_root("tools/member/Cargo.toml", {
+                            "tools/member/Cargo.toml": {"package": {"workspace": workspace}},
+                            "tools/ws/Cargo.toml": {"workspace": {}},
+                        })
+
+    def _symlink_or_skip(self, target: Path, link: Path) -> None:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"directory symlinks unavailable: {exc}")
+
+    def test_symlinked_workspace_path_uses_the_link_target_not_a_case_folded_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "rust/cadpeek_rs/Cargo.toml", """
+[workspace.dependencies]
+reader = { package = "lopdf", version = "0.48" }
+""")
+            # A different workspace whose name folds to the link's name.
+            _write(root, "tools/WS/Cargo.toml", """
+[workspace]
+[workspace.dependencies]
+reader = { package = "other-crate", version = "1" }
+""")
+            self._symlink_or_skip(root / "rust/cadpeek_rs", root / "tools/ws")
+            _write(root, "tools/member/Cargo.toml", """
+[package]
+name = "member"
+version = "0.1.0"
+workspace = "../ws"
+[dependencies]
+reader.workspace = true
+""")
+            errors = vag.check_shadow_parser_dependencies(root)
+            # The link opens the scanned main workspace, so the renamed `lopdf` is caught.
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("tools/member/Cargo.toml [dependencies.reader]", errors[0])
+            self.assertIn("`lopdf`", errors[0])
+
+    def test_workspace_path_through_unscanned_or_dangling_link_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside = Path(td) / "target" / "real"  # skipped directory, never scanned
+            _write(root, "target/real/Cargo.toml", """
+[workspace]
+[workspace.dependencies]
+reader = { package = "lopdf", version = "0.48" }
+""")
+            _write(root, "tools/WS/Cargo.toml", """
+[workspace]
+[workspace.dependencies]
+reader = { package = "other-crate", version = "1" }
+""")
+            _write(root, "tools/member/Cargo.toml", """
+[package]
+name = "member"
+version = "0.1.0"
+workspace = "../ws"
+[dependencies]
+reader.workspace = true
+""")
+            for label, target in (("unscanned", outside), ("dangling", root / "missing")):
+                with self.subTest(link=label):
+                    link = root / "tools/ws"
+                    if os.path.lexists(link):
+                        os.unlink(link)
+                    self._symlink_or_skip(target, link)
+                    errors = vag.check_shadow_parser_dependencies(root)
+                    # Never silently resolved to the case-folded `tools/WS` sibling.
+                    self.assertEqual(len(errors), 2, errors)
+                    self.assertTrue(any("tools/member/Cargo.toml:" in e and "package.workspace" in e
+                                        for e in errors), errors)
+                    self.assertTrue(any("dependencies.reader" in e and "workspace = true" in e
+                                        for e in errors), errors)
+
+    def test_inherited_alias_missing_from_workspace_is_not_read_as_a_crate_name(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "tools/ws/Cargo.toml", """
+[workspace]
+[workspace.dependencies]
+present = "1"
+""")
+            _write(root, "tools/ws/member/Cargo.toml", """
+[dependencies]
+present.workspace = true
+reader = { workspace = true, optional = true }
+[dev-dependencies]
+lopdf.workspace = true
+""")
+            errors = vag.check_shadow_parser_dependencies(root)
+            self.assertEqual(len(errors), 2, errors)
+            for location in ("[dependencies.reader]", "[dev-dependencies.lopdf]"):
+                self.assertTrue(any("tools/ws/member/Cargo.toml " + location in e
+                                    and "does not define it" in e for e in errors), (location, errors))
 
     def test_main_manifest_is_scanned_against_its_declared_parsers(self) -> None:
         with tempfile.TemporaryDirectory() as td:

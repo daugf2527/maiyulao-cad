@@ -56,7 +56,7 @@ fn insert_links_agree_across_scene_enabler_and_measure() {
         }
         let definition = doc.block_records.get(parent).unwrap().handle;
         let first = doc
-            .add_entity(EntityType::Insert(Insert::new("*U1", Vector3::ZERO)))
+            .add_entity(EntityType::Insert(Box::new(Insert::new("*U1", Vector3::ZERO))))
             .unwrap();
         attach_representation(&mut doc, first, definition);
 
@@ -64,11 +64,11 @@ fn insert_links_agree_across_scene_enabler_and_measure() {
         let mut tag = ExtendedDataRecord::new("AcDbBlockRepBTag");
         tag.add_value(XDataValue::Handle(definition));
         second.common.extended_data.add_record(tag);
-        doc.add_entity(EntityType::Insert(second)).unwrap();
-        doc.add_entity(EntityType::Insert(Insert::new(
+        doc.add_entity(EntityType::Insert(Box::new(second))).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new(
             "*U3",
             Vector3::new(20.0, 0.0, 0.0),
-        )))
+        ))))
         .unwrap();
 
         let scene = scene_ir::build_normalized_scene(&doc, "Model", &[]).unwrap();
@@ -152,7 +152,7 @@ fn definition_graph_decides_direct_references_in_every_track() {
     }
 
     fn add_insert(doc: &mut CadDocument, name: &str, x: f64) {
-        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(x, 0.0, 0.0)))).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new(name, Vector3::new(x, 0.0, 0.0))))).unwrap();
     }
 
     /// `saved_link: false` leaves the dictionary reachable only through its owner,
@@ -312,7 +312,7 @@ fn shared_index_answers_every_insert_like_the_unindexed_lookup() {
         let rep = doc.allocate_handle();
         let mut insert = Insert::new(name, Vector3::ZERO);
         insert.common.xdictionary_handle = Some(xdict);
-        let owner = doc.add_entity(EntityType::Insert(insert)).unwrap();
+        let owner = doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
         let mut dict = Dictionary::new();
         dict.handle = xdict;
         dict.owner = owner;
@@ -338,7 +338,7 @@ fn shared_index_answers_every_insert_like_the_unindexed_lookup() {
         if let Some(record) = xdata {
             insert.common.extended_data.add_record(record);
         }
-        doc.add_entity(EntityType::Insert(insert)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     }
 
     // Repeated static references are what made a large drawing walk its
@@ -564,7 +564,7 @@ fn unresolvable_inserts_resolve_to_nothing_in_every_entry_point() {
     assert!(!info.is_dynamic);
     assert_eq!(info.definition_handle, None);
     assert_eq!(info.canonical_block_name, "Missing");
-    doc.add_entity(EntityType::Insert(orphan)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(orphan))).unwrap();
     assert!(cad_enablers::extract_all_dynamic_blocks(&doc).is_empty());
 }
 
@@ -619,7 +619,7 @@ fn resolved_insert_hands_on_the_graph_its_definition_was_decided_by() {
             tag.add_value(XDataValue::Handle(parent));
             insert.common.extended_data.add_record(tag);
         }
-        doc.add_entity(EntityType::Insert(insert)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     }
     let parent_graph = graph_ptr(cad_kernel::dynamic_evaluation_graph(&doc, parent, None));
     assert!(parent_graph.is_some());
@@ -774,7 +774,7 @@ fn block_record_tag_names_a_parent_found_only_by_its_owner() {
         assert!(cad_kernel::dynamic_evaluation_graph(&doc, parent, None).is_some());
 
         for name in ["*U1", "*U2", "*U3", "*U4", "*U5", "*U6", "*U7", "*U8", "*U9"] {
-            doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::ZERO))).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(Insert::new(name, Vector3::ZERO)))).unwrap();
         }
 
         let shared = cad_kernel::DynamicBlockIndex::default();
@@ -833,7 +833,7 @@ fn block_record_tag_names_a_parent_found_only_by_its_owner() {
             let name = format!("*U{}", 100 + i);
             let record = add_record(&mut doc, &name, true);
             tag_record(&mut doc, record, &[one.clone(), h(parent)]);
-            doc.add_entity(EntityType::Insert(Insert::new(&name, Vector3::ZERO))).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(Insert::new(&name, Vector3::ZERO)))).unwrap();
         }
         let index = cad_kernel::DynamicBlockIndex::default();
         let resolved = doc
@@ -868,12 +868,12 @@ fn block_rows_follow_the_record_space_when_a_paper_layout_is_named_model() {
         let mut tag = ExtendedDataRecord::new("AcDbBlockRepBTag");
         tag.add_value(XDataValue::Handle(definition));
         insert.common.extended_data.add_record(tag);
-        EntityType::Insert(insert)
+        EntityType::Insert(Box::new(insert))
     };
     doc.add_paper_space_entity(tagged("*U1", 0.0)).unwrap();
     doc.add_paper_space_entity(tagged("*U2", 10.0)).unwrap();
     // An untagged *U name proves nothing: it stays its own static row.
-    doc.add_paper_space_entity(EntityType::Insert(Insert::new("*U3", Vector3::new(20.0, 0.0, 0.0))))
+    doc.add_paper_space_entity(EntityType::Insert(Box::new(Insert::new("*U3", Vector3::new(20.0, 0.0, 0.0)))))
         .unwrap();
     doc.add_entity(tagged("*U1", 0.0)).unwrap();
 
@@ -942,7 +942,7 @@ fn record_link_fallback_keeps_static_dxf_blocks_static_and_sibling_links() {
     for i in 0..32 {
         let name = format!("B{i}");
         add_record(&mut doc, &name);
-        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::ZERO)))
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new(name, Vector3::ZERO))))
             .unwrap();
     }
     let index = cad_kernel::DynamicBlockIndex::default();
@@ -967,7 +967,7 @@ fn record_link_fallback_keeps_static_dxf_blocks_static_and_sibling_links() {
     dict.handle = doc.allocate_handle();
     sibling.common.xdictionary_handle = Some(dict.handle);
     let dict_handle = dict.handle;
-    dict.owner = doc.add_entity(EntityType::Insert(sibling)).unwrap();
+    dict.owner = doc.add_entity(EntityType::Insert(Box::new(sibling))).unwrap();
     doc.block_representations.insert(dict_handle, parent);
     doc.objects.insert(dict_handle, ObjectType::Dictionary(dict));
 
@@ -1022,7 +1022,7 @@ fn block_definition_export_agrees_with_an_owner_only_graph() {
                 tag.add_value(XDataValue::Handle(parent));
                 insert.common.extended_data.add_record(tag);
             }
-            doc.add_entity(EntityType::Insert(insert)).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
         }
         // The defect: the native test misses a DWG record's owner-only dictionary.
         if dwg {

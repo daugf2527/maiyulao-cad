@@ -458,9 +458,9 @@ mod tests {
         array.row_count = 2;
         array.column_count = 2;
         array.mark_as_minsert();
-        doc.add_entity(EntityType::Insert(array)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(array))).unwrap();
         for _ in 0..2 {
-            doc.add_entity(EntityType::Insert(Insert::new("outer", Vector3::ZERO)))
+            doc.add_entity(EntityType::Insert(Box::new(Insert::new("outer", Vector3::ZERO))))
                 .unwrap();
         }
         initialize(&mut doc).unwrap();
@@ -619,12 +619,12 @@ mod tests {
         doc.add_entity(EntityType::LwPolyline(tick)).unwrap();
         let mut nested = Insert::new("shared", Vector3::ZERO);
         nested.common.owner_handle = graphics;
-        doc.add_entity(EntityType::Insert(nested)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(nested))).unwrap();
         let mut dim = DimensionLinear::new(Vector3::ZERO, Vector3::UNIT_X);
         dim.base.block_name = "*D1".into();
         doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim))))
             .unwrap();
-        doc.add_entity(EntityType::Insert(Insert::new("shared", Vector3::UNIT_X)))
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new("shared", Vector3::UNIT_X))))
             .unwrap();
 
         let path = Path::new("ticks.dxf");

@@ -2042,7 +2042,7 @@ mod tests {
         let mut ins = acadrust::entities::Insert::new("MEASURE", Vector3::new(800., 900., 0.));
         ins.set_x_scale(-2.);
         ins.rotation = std::f64::consts::FRAC_PI_4;
-        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
         let scene = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).unwrap();
         assert_eq!(scene.dim_samples.len(), 1);

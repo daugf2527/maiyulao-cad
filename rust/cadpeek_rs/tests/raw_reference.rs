@@ -115,7 +115,7 @@ fn nonplanar_spline_keeps_raw_and_placed_controls() {
     sp.dwg_flags1 = 0x200;
     sp.dxf_flags = 0x401;
     sp.cv_frame_visible = true;
-    doc.add_entity(EntityType::Spline(sp)).unwrap();
+    doc.add_entity(EntityType::Spline(Box::new(sp))).unwrap();
     let scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
     let e = &scene.entities[0];
     let source = e.spatial.as_ref().unwrap();
@@ -1116,11 +1116,11 @@ fn nested_xref_instances() {
             EntityType::Line(Line::from_coords(3., 5., z, 9., 6., 2.)),
             EntityType::Circle(Circle::from_coords(3., 5., z, 2.)),
             EntityType::Point(Point::from_coords(8., 2., z)),
-            EntityType::Spline(Spline::from_control_points(2, vec![
+            EntityType::Spline(Box::new(Spline::from_control_points(2, vec![
                 Vector3::new(0., 0., z),
                 Vector3::new(1., 2., z),
                 Vector3::new(2., 0., z),
-            ])),
+            ]))),
         ] {
             e.as_entity_mut().common_mut().owner_handle = owner;
             child.add_entity(e).unwrap();
@@ -1133,7 +1133,7 @@ fn nested_xref_instances() {
         inner.rotation = 0.3;
         inner.set_x_scale(-2.);
         inner.set_y_scale(1.5);
-        child.add_entity(EntityType::Insert(inner)).unwrap();
+        child.add_entity(EntityType::Insert(Box::new(inner))).unwrap();
         let mut xref = BlockRecord::new(name);
         xref.flags.is_xref = true;
         xref.xref_path = format!("{name}.dxf");
@@ -1146,7 +1146,7 @@ fn nested_xref_instances() {
         host.block_records.add(xref).unwrap();
         let mut outer = Insert::new(name, Vector3::new(10., 40., 22.));
         outer.normal = Vector3::new(0., 0.6, 0.8);
-        host.add_entity(EntityType::Insert(outer)).unwrap();
+        host.add_entity(EntityType::Insert(Box::new(outer))).unwrap();
     }
     let path = dir.path().join("host.dxf");
     DxfWriter::new(&host).write_to_file(&path).unwrap();
@@ -1258,7 +1258,7 @@ fn query_document_provenance() {
         block.flags.is_xref = true;
         block.xref_path = format!("{name}.dxf");
         doc.block_records.add(block).unwrap();
-        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::ZERO)))
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new(name, Vector3::ZERO))))
             .unwrap();
     };
     attach(&mut middle, "LEAF");
@@ -1383,7 +1383,7 @@ fn cylinder_projection() {
     let drawing = dir.path().join("cylinder.dxf");
     let mut doc = CadDocument::new();
     let sat = build_cylinder([13., 17., 0.], 3., 5.);
-    doc.add_entity(EntityType::Solid3D(Solid3D::from_sat(&sat.to_sat_string())))
+    doc.add_entity(EntityType::Solid3D(Box::new(Solid3D::from_sat(&sat.to_sat_string()))))
         .unwrap();
     DxfWriter::new(&doc).write_to_file(&drawing).unwrap();
     let got = measured(&drawing);

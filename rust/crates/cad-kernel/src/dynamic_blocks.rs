@@ -467,7 +467,7 @@ mod tests {
     fn add_insert(doc: &mut CadDocument, xdict: Handle) -> Handle {
         let mut insert = Insert::new("*U1", Vector3::ZERO);
         insert.common.xdictionary_handle = Some(xdict);
-        doc.add_entity(EntityType::Insert(insert)).unwrap()
+        doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap()
     }
 
     fn insert_of(doc: &CadDocument, handle: Handle) -> &Insert {

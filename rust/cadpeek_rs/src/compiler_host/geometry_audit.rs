@@ -1076,7 +1076,7 @@ mod tests {
         doc.set_object_xdata_record(handles[1], tag);
         for (name, x) in [("*U1", 0.0), ("Bench", 10.0)] {
             let insert = acadrust::entities::Insert::new(name, acadrust::Vector3::new(x, 0.0, 0.0));
-            doc.add_entity(EntityType::Insert(insert)).expect("insert");
+            doc.add_entity(EntityType::Insert(Box::new(insert))).expect("insert");
         }
         doc
     }

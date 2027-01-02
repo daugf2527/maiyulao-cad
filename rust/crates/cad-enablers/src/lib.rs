@@ -1,4 +1,4 @@
-//! Native AutoCAD engine enablers backed directly by `acadrust` 0.6.9.
+//! Native AutoCAD engine enablers backed directly by `acadrust` 0.7.0.
 //!
 //! Exposes seven native AutoCAD capabilities without external runtimes:
 //! 1. [`dynamic_blocks`]: Dynamic block parameters, visibility states, lookup &

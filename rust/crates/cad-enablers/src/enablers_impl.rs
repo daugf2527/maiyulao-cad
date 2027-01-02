@@ -6,6 +6,7 @@
 //! 3. [`Civil3dEnabler`]: AutoCAD Civil 3D (`AECC_*`) TIN surfaces, alignments, profiles, pipes.
 //! 4. [`Map3dEnabler`]: AutoCAD Map 3D (`DMMAP*`, `ADE_OBJECTDATA`, `ACMAP*`) GIS feature entities.
 
+use crate::vertical_classes::is_architecture_name;
 use acadrust::classes::aec;
 use acadrust::classes::aec::arch::ArchKind;
 use acadrust::classes::aec::civil::CivilKind;
@@ -14,11 +15,6 @@ use acadrust::classes::map3d;
 use acadrust::entities::proxy_graphics::{
     CheckedProxyGraphicRecord, CheckedProxyGraphics, ProxyGraphicCommand,
 };
-
-fn is_architecture_name(dxf_name: &str) -> bool {
-    let upper = dxf_name.trim().to_ascii_uppercase();
-    upper.starts_with("AEC") || upper.starts_with("AAEC") || upper.starts_with("ABST_")
-}
 use acadrust::entities::{EntityType, ExtendedEntityData};
 use acadrust::objects::ObjectDataValue;
 use acadrust::CadDocument;
@@ -1440,8 +1436,8 @@ mod tests {
         let mut with_raw = UnknownEntity::new("TCH_TEXT");
         with_raw.raw_dwg_data = Some(vec![0xA5, 0x5A, 0x13, 0x37]);
         with_raw.dwg_handle_bits = 17;
-        doc.add_entity(EntityType::Unknown(with_raw)).unwrap();
-        doc.add_entity(EntityType::Unknown(UnknownEntity::new("TCH_TEXT")))
+        doc.add_entity(EntityType::Unknown(Box::new(with_raw))).unwrap();
+        doc.add_entity(EntityType::Unknown(Box::new(UnknownEntity::new("TCH_TEXT"))))
             .unwrap();
 
         let rep = decode_document_custom_entities(&doc, &HashMap::new(), 100, 16);
@@ -1474,7 +1470,7 @@ mod tests {
 
         let reg = default_enabler_registry();
 
-        // 1. Civil 3D must NOT be hijacked by AcadArch even though `arch::is_architecture_name` checks `AEC*`
+        // 1. Civil 3D must NOT be hijacked by AcadArch even though `is_architecture_name` matches `AEC*`
         assert_eq!(
             reg.lookup_all("AECC_TIN_SURFACE", "AeccDbSurfaceTin"),
             vec!["enabler-civil3d"]
@@ -1587,7 +1583,7 @@ mod tests {
         doc.add_entity(p_unmatched).unwrap();
 
         // (c) Unmatched bare UnknownEntity with no proxy graphics
-        doc.add_entity(EntityType::Unknown(UnknownEntity::new("CUSTOM_BARE_FOO")))
+        doc.add_entity(EntityType::Unknown(Box::new(UnknownEntity::new("CUSTOM_BARE_FOO"))))
             .unwrap();
 
         let rep = decode_document_custom_entities(&doc, &HashMap::new(), 100, 16);
@@ -1674,16 +1670,16 @@ mod tests {
     fn test_decode_cap_counts_all_entities_while_bounding_samples() {
         use acadrust::entities::UnknownEntity;
         let mut doc = CadDocument::new();
-        doc.add_entity(EntityType::Unknown(UnknownEntity::new("TCH_WALL")))
+        doc.add_entity(EntityType::Unknown(Box::new(UnknownEntity::new("TCH_WALL"))))
             .unwrap();
-        doc.add_entity(EntityType::Unknown(UnknownEntity::new("CUSTOM_FOO")))
+        doc.add_entity(EntityType::Unknown(Box::new(UnknownEntity::new("CUSTOM_FOO"))))
             .unwrap();
         for _ in 0..4 {
-            doc.add_entity(EntityType::Unknown(UnknownEntity::new("TCH_WALL")))
+            doc.add_entity(EntityType::Unknown(Box::new(UnknownEntity::new("TCH_WALL"))))
                 .unwrap();
         }
         for _ in 0..2 {
-            doc.add_entity(EntityType::Unknown(UnknownEntity::new("CUSTOM_FOO")))
+            doc.add_entity(EntityType::Unknown(Box::new(UnknownEntity::new("CUSTOM_FOO"))))
                 .unwrap();
         }
         let rep = decode_document_custom_entities(&doc, &HashMap::new(), 2, 1);
@@ -1712,15 +1708,15 @@ mod tests {
         use acadrust::entities::UnknownEntity;
         let mut doc = CadDocument::new();
         for _ in 0..20 {
-            doc.add_entity(EntityType::Unknown(UnknownEntity::new("TCH_WALL")))
+            doc.add_entity(EntityType::Unknown(Box::new(UnknownEntity::new("TCH_WALL"))))
                 .unwrap();
         }
         for _ in 0..5 {
-            doc.add_entity(EntityType::Unknown(UnknownEntity::new("TCH_PIPE")))
+            doc.add_entity(EntityType::Unknown(Box::new(UnknownEntity::new("TCH_PIPE"))))
                 .unwrap();
         }
         for _ in 0..3 {
-            doc.add_entity(EntityType::Unknown(UnknownEntity::new("VENDOR_BAR")))
+            doc.add_entity(EntityType::Unknown(Box::new(UnknownEntity::new("VENDOR_BAR"))))
                 .unwrap();
         }
         let rep = decode_document_custom_entities(&doc, &HashMap::new(), 100, 1);

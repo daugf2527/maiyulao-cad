@@ -19,11 +19,11 @@ fn write_drawing(path: &Path) {
     let owner = block.handle;
     doc.block_records.add(block).unwrap();
     let sat = build_box([0.0, 0.0, 0.0], 30.0, 40.0, 50.0);
-    let mut solid = EntityType::Solid3D(Solid3D::from_sat(&sat.to_sat_string()));
+    let mut solid = EntityType::Solid3D(Box::new(Solid3D::from_sat(&sat.to_sat_string())));
     solid.as_entity_mut().common_mut().owner_handle = owner;
     doc.add_entity(solid).unwrap();
     for x in [0.0, 100.0] {
-        doc.add_entity(EntityType::Insert(Insert::new("PART", Vector3::new(x, 0.0, 0.0))))
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new("PART", Vector3::new(x, 0.0, 0.0)))))
             .unwrap();
     }
     DxfWriter::new(&doc).write_to_file(path).unwrap();

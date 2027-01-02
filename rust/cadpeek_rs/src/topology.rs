@@ -5242,7 +5242,7 @@ mod tests {
         doc.add_entity(EntityType::LwPolyline(frame)).unwrap();
         let txt = Text::with_value("SITE PLAN".to_string(), Vector3::new(0.6, 0.08, 0.0))
             .with_height(0.02);
-        doc.add_entity(EntityType::Text(txt)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(txt))).unwrap();
         DxfWriter::new(&doc).write_to_file(&p).unwrap();
 
         let res = frames_impl(p.to_str().unwrap(), "auto", false, None, None, "color", 800, 100)
@@ -5279,11 +5279,11 @@ mod tests {
         for (x, y) in [(30.0, 0.0), (32.0, 0.0), (32.0, 3.0), (30.0, 3.0)] {
             p2.vertices.push(Vertex2D::new(Vector3::new(x, y, 0.0)));
         }
-        doc.add_entity(EntityType::Polyline2D(p2)).unwrap();
+        doc.add_entity(EntityType::Polyline2D(Box::new(p2))).unwrap();
 
         // Full Ellipse at (40, 2) with major=(2,0), ratio=0.5 -> area = pi*2*1 ~ 6.28
         let el = Ellipse::from_center_axes(Vector3::new(40.0, 2.0, 0.0), Vector3::new(2.0, 0.0, 0.0), 0.5);
-        doc.add_entity(EntityType::Ellipse(el)).unwrap();
+        doc.add_entity(EntityType::Ellipse(Box::new(el))).unwrap();
 
         // Closed Spline
         let sp = Spline::from_control_points(
@@ -5295,18 +5295,18 @@ mod tests {
                 Vector3::new(50.0, 2.0, 0.0),
             ],
         );
-        doc.add_entity(EntityType::Spline(sp)).unwrap();
+        doc.add_entity(EntityType::Spline(Box::new(sp))).unwrap();
 
         // Area text inside square -> matches 100 m2
         doc.add_entity(EntityType::Text(
-            Text::with_value("S=100.0 m2".to_string(), Vector3::new(5.0, 5.0, 0.0))
-                .with_height(0.5),
+            Box::new(Text::with_value("S=100.0 m2".to_string(), Vector3::new(5.0, 5.0, 0.0))
+                .with_height(0.5)),
         ))
         .unwrap();
         // Distant area text at (500, 500) -> must NOT blindly match the 100 m2 square!
         doc.add_entity(EntityType::Text(
-            Text::with_value("S=100.0 m2".to_string(), Vector3::new(500.0, 500.0, 0.0))
-                .with_height(0.5),
+            Box::new(Text::with_value("S=100.0 m2".to_string(), Vector3::new(500.0, 500.0, 0.0))
+                .with_height(0.5)),
         ))
         .unwrap();
 
@@ -5337,8 +5337,8 @@ mod tests {
     fn test_audit_suppresses_descriptive_and_schematic_dim_false_positives() {
         let mut doc = CadDocument::new();
         doc.add_entity(EntityType::Text(
-            Text::with_value("8#施工支洞开挖支护程序示意图".to_string(), Vector3::new(0.0, 20.0, 0.0))
-                .with_height(3.0),
+            Box::new(Text::with_value("8#施工支洞开挖支护程序示意图".to_string(), Vector3::new(0.0, 20.0, 0.0))
+                .with_height(3.0)),
         ))
         .unwrap();
 
@@ -5387,11 +5387,11 @@ mod tests {
             doc.add_entity(EntityType::Line(ln)).unwrap();
         }
         let ins = Insert::new("BIG_BLK", Vector3::new(100.0, 200.0, 0.0));
-        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
         let mut ld = Leader::new();
         ld.vertices = vec![Vector3::new(105.0, 203.0, 0.0), Vector3::new(115.0, 215.0, 0.0)];
-        doc.add_entity(EntityType::Leader(ld)).unwrap();
+        doc.add_entity(EntityType::Leader(Box::new(ld))).unwrap();
 
         let out = audit_doc(&doc, "auto", false).unwrap();
         assert_eq!(out.leader_bindings.len(), 1);
@@ -5473,10 +5473,10 @@ mod tests {
             let mut bln = Line::from_coords(0.0, 0.0, 0.0, blk_line_x2, 0.0, 0.0);
             bln.common.owner_handle = blk_h;
             doc.add_entity(EntityType::Line(bln)).unwrap();
-            doc.add_entity(EntityType::Insert(Insert::new(
+            doc.add_entity(EntityType::Insert(Box::new(Insert::new(
                 "BLK_EDIT",
                 Vector3::new(1000.0, 1000.0, 0.0),
-            )))
+            ))))
             .unwrap();
 
             // 3. Table cell edit
@@ -5605,29 +5605,29 @@ mod tests {
         ] {
             doc_a
                 .add_entity(EntityType::Text(
-                    Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(0.3),
+                    Box::new(Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(0.3)),
                 ))
                 .unwrap();
             let (tx, ty) = xform(x, y);
             doc_b
                 .add_entity(EntityType::Text(
-                    Text::with_value(txt.to_string(), Vector3::new(tx, ty, 0.0))
-                        .with_height(300.0),
+                    Box::new(Text::with_value(txt.to_string(), Vector3::new(tx, ty, 0.0))
+                        .with_height(300.0)),
                 ))
                 .unwrap();
         }
         // 1 edited room label at the same landmark position
         doc_a
             .add_entity(EntityType::Text(
-                Text::with_value("ROOM-101".to_string(), Vector3::new(2.5, 6.0, 0.0))
-                    .with_height(0.3),
+                Box::new(Text::with_value("ROOM-101".to_string(), Vector3::new(2.5, 6.0, 0.0))
+                    .with_height(0.3)),
             ))
             .unwrap();
         let (rtx, rty) = xform(2.5, 6.0);
         doc_b
             .add_entity(EntityType::Text(
-                Text::with_value("ROOM-102".to_string(), Vector3::new(rtx, rty, 0.0))
-                    .with_height(300.0),
+                Box::new(Text::with_value("ROOM-102".to_string(), Vector3::new(rtx, rty, 0.0))
+                    .with_height(300.0)),
             ))
             .unwrap();
 
@@ -5712,7 +5712,7 @@ mod tests {
                 ("会议室 36.0㎡", room_x, 3.0),
             ] {
                 doc.add_entity(EntityType::Text(
-                    Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(0.25),
+                    Box::new(Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(0.25)),
                 ))
                 .unwrap();
             }
@@ -6304,10 +6304,10 @@ mod tests {
         let mut ld = Leader::new();
         ld.common.layer = "ANNO".to_string();
         ld.vertices = vec![Vector3::new(500.0, 400.0, 0.0), Vector3::new(510.0, 410.0, 0.0)];
-        doc.add_entity(EntityType::Leader(ld)).unwrap();
+        doc.add_entity(EntityType::Leader(Box::new(ld))).unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("FAR_TITLE_TEXT".to_string(), Vector3::new(920.0, 40.0, 0.0))
-                .with_height(4.0),
+            Box::new(Text::with_value("FAR_TITLE_TEXT".to_string(), Vector3::new(920.0, 40.0, 0.0))
+                .with_height(4.0)),
         ))
         .unwrap();
 
@@ -6341,13 +6341,13 @@ mod tests {
         }
         doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("说明：其余尺寸均以cm计".to_string(), Vector3::new(0.0, 70.0, 0.0))
-                .with_height(3.0),
+            Box::new(Text::with_value("说明：其余尺寸均以cm计".to_string(), Vector3::new(0.0, 70.0, 0.0))
+                .with_height(3.0)),
         ))
         .unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("开挖面积 0.50m²".to_string(), Vector3::new(50.0, 25.0, 0.0))
-                .with_height(3.0),
+            Box::new(Text::with_value("开挖面积 0.50m²".to_string(), Vector3::new(50.0, 25.0, 0.0))
+                .with_height(3.0)),
         ))
         .unwrap();
         let out = audit_doc_filtered(&doc, "Model", false, None, None, &[]).unwrap();
@@ -6392,7 +6392,7 @@ mod tests {
             att.insertion_point = Vector3::new(2.5, 2.5, 0.0);
             att.common.layer = "E-XFMR".to_string();
             ins.attributes.push(att);
-            doc.add_entity(EntityType::Insert(ins)).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
             let mut ml = MultiLeader::default();
             ml.content_type = LeaderContentType::MText;
@@ -6411,7 +6411,7 @@ mod tests {
             let mut tol = Tolerance::default();
             tol.text = tol_txt.to_string();
             tol.insertion_point = Vector3::new(10.0, 4.0, 0.0);
-            doc.add_entity(EntityType::Tolerance(tol)).unwrap();
+            doc.add_entity(EntityType::Tolerance(Box::new(tol))).unwrap();
 
             let mut ole = Ole2Frame::default();
             ole.source_application = "Excel.Sheet.8".to_string();
@@ -6451,7 +6451,7 @@ mod tests {
             let mut doc = CadDocument::new();
             let mut tol = acadrust::entities::Tolerance::default();
             tol.text = text.to_string();
-            doc.add_entity(EntityType::Tolerance(tol)).unwrap();
+            doc.add_entity(EntityType::Tolerance(Box::new(tol))).unwrap();
             let path = dir.path().join(name);
             DxfWriter::new(&doc).write_to_file(&path).unwrap();
             path
@@ -6646,8 +6646,8 @@ mod tests {
 
         let mut doc = CadDocument::new();
         doc.add_entity(EntityType::Text(
-            Text::with_value("8#开挖支护程序示意图".to_string(), Vector3::new(0.0, 200.0, 0.0))
-                .with_height(10.0),
+            Box::new(Text::with_value("8#开挖支护程序示意图".to_string(), Vector3::new(0.0, 200.0, 0.0))
+                .with_height(10.0)),
         ))
         .unwrap();
 
@@ -6712,7 +6712,7 @@ mod tests {
             ins.column_count = cols;
             ins.row_spacing = 50.0;
             ins.column_spacing = 50.0;
-            doc.add_entity(EntityType::Insert(ins)).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
             doc
         };
 
@@ -6814,7 +6814,7 @@ mod tests {
                 Vector3::new(100.0, 100.0, 0.0),
             ];
             sp.knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
-            d.add_entity(EntityType::Spline(sp)).unwrap();
+            d.add_entity(EntityType::Spline(Box::new(sp))).unwrap();
             d
         };
         let p_s1 = dir.join("sp1.dxf");

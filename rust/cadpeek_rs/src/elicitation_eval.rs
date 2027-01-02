@@ -1564,7 +1564,7 @@ mod tests {
         t.value = "ROOM A".into();
         t.height = 200.0;
         t.insertion_point = Vector3::new(1000.0, 1500.0, 0.0);
-        doc.add_entity(EntityType::Text(t)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
 
         let mut da = DimensionAligned::default();
         da.base.definition_point = Vector3::new(1000.0, 0.0, 0.0);
@@ -1651,7 +1651,7 @@ mod tests {
         txt.value = "####".into();
         txt.height = 5.0;
         txt.insertion_point = Vector3::new(10.0, 20.0, 0.0);
-        let txt_h = doc.add_entity(EntityType::Text(txt)).unwrap();
+        let txt_h = doc.add_entity(EntityType::Text(Box::new(txt))).unwrap();
 
         let field_h = doc.allocate_handle();
         let xdict_h = doc.allocate_handle();
@@ -1741,14 +1741,14 @@ mod tests {
         txt.height = 2.5;
         txt.insertion_point = Vector3::new(1.0, 1.0, 0.0);
         txt.common.owner_handle = br_h;
-        doc_400.add_entity(EntityType::Text(txt)).unwrap();
+        doc_400.add_entity(EntityType::Text(Box::new(txt))).unwrap();
 
         let mut ins = Insert::new("GRID_CELL", Vector3::new(0.0, 0.0, 0.0));
         ins.row_count = 20;
         ins.column_count = 20;
         ins.row_spacing = 10.0;
         ins.column_spacing = 10.0;
-        doc_400.add_entity(EntityType::Insert(ins)).unwrap();
+        doc_400.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
         let view_400 = build_scene_summary(&doc_400, &SceneSummarySignals::default(), None, None);
         assert_eq!(
@@ -1780,14 +1780,14 @@ mod tests {
         txt_over.height = 2.0;
         txt_over.insertion_point = Vector3::new(0.5, 0.5, 0.0);
         txt_over.common.owner_handle = br_over_h;
-        doc_over.add_entity(EntityType::Text(txt_over)).unwrap();
+        doc_over.add_entity(EntityType::Text(Box::new(txt_over))).unwrap();
 
         let mut ins_over = Insert::new("OVER_CELL", Vector3::new(0.0, 0.0, 0.0));
         ins_over.row_count = 205;
         ins_over.column_count = 2;
         ins_over.row_spacing = 10.0;
         ins_over.column_spacing = 10.0;
-        doc_over.add_entity(EntityType::Insert(ins_over)).unwrap();
+        doc_over.add_entity(EntityType::Insert(Box::new(ins_over))).unwrap();
 
         let view_over = build_scene_summary(&doc_over, &SceneSummarySignals::default(), None, None);
         assert_eq!(
@@ -1818,12 +1818,12 @@ mod tests {
         cyc_doc.block_records.add(cyc_br).unwrap();
         let mut self_ins = Insert::new("SELF_LOOP", Vector3::new(0.0, 0.0, 0.0));
         self_ins.common.owner_handle = cyc_h;
-        cyc_doc.add_entity(EntityType::Insert(self_ins)).unwrap();
+        cyc_doc.add_entity(EntityType::Insert(Box::new(self_ins))).unwrap();
         cyc_doc
-            .add_entity(EntityType::Insert(Insert::new(
+            .add_entity(EntityType::Insert(Box::new(Insert::new(
                 "SELF_LOOP",
                 Vector3::new(0.0, 0.0, 0.0),
-            )))
+            ))))
             .unwrap();
         let view_cyc = build_scene_summary(&cyc_doc, &SceneSummarySignals::default(), None, None);
         assert!(
@@ -1848,7 +1848,7 @@ mod tests {
         hidden_txt.value = "C30 OLD".into();
         hidden_txt.height = 2.0;
         hidden_txt.insertion_point = Vector3::new(10.0, 10.0, 0.0);
-        doc.add_entity(EntityType::Text(hidden_txt)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(hidden_txt))).unwrap();
 
         let mask = [
             Vector2::new(0.0, 0.0),
@@ -1857,14 +1857,14 @@ mod tests {
             Vector2::new(0.0, 40.0),
             Vector2::new(0.0, 0.0),
         ];
-        doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&mask, 0.0)))
+        doc.add_entity(EntityType::Wipeout(Box::new(Wipeout::polygonal(&mask, 0.0))))
             .unwrap();
 
         let mut live_txt = Text::default();
         live_txt.value = "LIVE NOTE".into();
         live_txt.height = 2.0;
         live_txt.insertion_point = Vector3::new(100.0, 10.0, 0.0);
-        doc.add_entity(EntityType::Text(live_txt)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(live_txt))).unwrap();
 
         let view = build_scene_summary(&doc, &SceneSummarySignals::default(), None, None);
         assert_eq!(
@@ -1908,7 +1908,7 @@ mod tests {
             t.value = (*txt).into();
             t.height = 5.0;
             t.insertion_point = acadrust::types::Vector3::new((i as f64) * 20.0, 0.0, 0.0);
-            doc.add_entity(EntityType::Text(t)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
         }
 
         let signals = SceneSummarySignals {

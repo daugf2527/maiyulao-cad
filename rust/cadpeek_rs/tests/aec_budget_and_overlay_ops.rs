@@ -100,11 +100,11 @@ fn build_multi_room_doc(cols: usize, rows: usize, dx: f64, dy: f64) -> CadDocume
             );
             // Room label
             doc.add_entity(EntityType::Text(
-                Text::with_value(
+                Box::new(Text::with_value(
                     format!("OFFICE_{r}_{c}"),
                     Vector3::new(ox + 2200.0, oy + 1600.0, 0.0),
                 )
-                .with_height(180.0),
+                .with_height(180.0)),
             ))
             .unwrap();
         }

@@ -170,7 +170,7 @@ fn b7_block_annotative_full_mat2d_rotation_and_scale_parity() {
     // Inner block containing a plain text at local (10, 0), height 4.0
     let mut inner_br = BlockRecord::new("INNER_SYM");
     let h_inner_txt = doc
-        .add_entity(EntityType::Text(make_text("SCALED_ROT", 10.0, 0.0, 4.0)))
+        .add_entity(EntityType::Text(Box::new(make_text("SCALED_ROT", 10.0, 0.0, 4.0))))
         .unwrap();
     remove_from_model_space(&mut doc, h_inner_txt);
     inner_br.entity_handles.push(h_inner_txt);
@@ -181,7 +181,7 @@ fn b7_block_annotative_full_mat2d_rotation_and_scale_parity() {
     // evaluate_entity_annotative_shift (losing rotation and 2x scale completely!).
     let mut outer_br = BlockRecord::new("OUTER_SYM");
     let sub_ins = Insert::new("INNER_SYM", Vector3::new(0.0, 0.0, 0.0));
-    let h_sub_ins = doc.add_entity(EntityType::Insert(sub_ins)).unwrap();
+    let h_sub_ins = doc.add_entity(EntityType::Insert(Box::new(sub_ins))).unwrap();
     remove_from_model_space(&mut doc, h_sub_ins);
     attach_scale_context(
         &mut doc,
@@ -201,7 +201,7 @@ fn b7_block_annotative_full_mat2d_rotation_and_scale_parity() {
 
     // Root insert at (100, 200)
     let root_ins = Insert::new("OUTER_SYM", Vector3::new(100.0, 200.0, 0.0));
-    doc.add_entity(EntityType::Insert(root_ins)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(root_ins))).unwrap();
 
     let inspect = inspect_doc_rs("anno_block.dxf", &doc, ProbeInfo::default(), "Model", false)
         .expect("inspect_doc_rs");
@@ -259,7 +259,7 @@ fn b7_paperspace_top_level_annotative_visibility_and_mat2d_parity() {
     assert!(doc.set_drawing_variable("ANNOALLVISIBLE", "0"));
 
     // Keep ModelSpace non-empty so `auto` selects Model and runs PaperSpace summary discovery.
-    doc.add_entity(EntityType::Text(make_text("MODEL_ANCHOR", 0.0, 0.0, 5.0)))
+    doc.add_entity(EntityType::Text(Box::new(make_text("MODEL_ANCHOR", 0.0, 0.0, 5.0))))
         .unwrap();
 
     let (layout_name, ps_br_h) = ensure_paper_layout(&mut doc);
@@ -429,7 +429,7 @@ fn b7_multileader_single_source_entity_geom_parity() {
     ins.set_x_scale(2.0);
     ins.set_y_scale(2.0);
     ins.rotation = std::f64::consts::FRAC_PI_2;
-    doc.add_entity(EntityType::Insert(ins)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
     let inspect = inspect_doc_rs("ml.dxf", &doc, ProbeInfo::default(), "Model", false)
         .expect("inspect_doc_rs");
@@ -480,10 +480,10 @@ fn xclip_per_cell_and_insert_attribs_unclipped_autocad_protocol_parity() {
 
     let mut br = BlockRecord::new("PANEL_BLK");
     let h_in = doc
-        .add_entity(EntityType::Text(make_text("INSIDE_CLIP", 10.0, 10.0, 2.0)))
+        .add_entity(EntityType::Text(Box::new(make_text("INSIDE_CLIP", 10.0, 10.0, 2.0))))
         .unwrap();
     let h_out = doc
-        .add_entity(EntityType::Text(make_text("OUTSIDE_CLIP", 40.0, 10.0, 2.0)))
+        .add_entity(EntityType::Text(Box::new(make_text("OUTSIDE_CLIP", 40.0, 10.0, 2.0))))
         .unwrap();
     remove_from_model_space(&mut doc, h_in);
     remove_from_model_space(&mut doc, h_out);
@@ -500,7 +500,7 @@ fn xclip_per_cell_and_insert_attribs_unclipped_autocad_protocol_parity() {
     att.insertion_point = Vector3::new(500.0, 500.0, 0.0);
     att.height = 3.0;
     ins.attributes.push(att);
-    let h_ins = doc.add_entity(EntityType::Insert(ins)).unwrap();
+    let h_ins = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
     attach_xclip(
         &mut doc,
         h_ins,
@@ -590,13 +590,13 @@ fn paperspace_viewport_hidden_frame_and_vpfrozen_parity() {
     doc.layers.add(vp_fz_ly).unwrap();
 
     // ModelSpace entities: one inside VP, one outside VP, one on VPFROZEN layer
-    doc.add_entity(EntityType::Text(make_text("VP_IN_MODEL", 50.0, 50.0, 4.0)))
+    doc.add_entity(EntityType::Text(Box::new(make_text("VP_IN_MODEL", 50.0, 50.0, 4.0))))
         .unwrap();
-    doc.add_entity(EntityType::Text(make_text("VP_OUT_MODEL", 500.0, 500.0, 4.0)))
+    doc.add_entity(EntityType::Text(Box::new(make_text("VP_OUT_MODEL", 500.0, 500.0, 4.0))))
         .unwrap();
     let mut fz_t = make_text("VP_FROZEN_MODEL", 55.0, 55.0, 4.0);
     fz_t.common.layer = "VP_FZ_LAYER".to_string();
-    doc.add_entity(EntityType::Text(fz_t)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(fz_t))).unwrap();
 
     let (layout_name, ps_br_h) = ensure_paper_layout(&mut doc);
 
@@ -662,11 +662,11 @@ fn block_cycle_layer0_color_inheritance_and_draw_order_parity() {
     let mut ta = make_text("TEXT_A", 1.0, 2.0, 3.0);
     ta.common.layer = "0".to_string();
     ta.common.color = Color::ByBlock;
-    let h_ta = doc.add_entity(EntityType::Text(ta)).unwrap();
+    let h_ta = doc.add_entity(EntityType::Text(Box::new(ta))).unwrap();
     remove_from_model_space(&mut doc, h_ta);
 
     let ins_b = Insert::new("CYC_B", Vector3::new(10.0, 0.0, 0.0));
-    let h_ins_b = doc.add_entity(EntityType::Insert(ins_b)).unwrap();
+    let h_ins_b = doc.add_entity(EntityType::Insert(Box::new(ins_b))).unwrap();
     remove_from_model_space(&mut doc, h_ins_b);
     br_a.entity_handles.extend([h_ta, h_ins_b]);
     doc.block_records.add(br_a).unwrap();
@@ -675,11 +675,11 @@ fn block_cycle_layer0_color_inheritance_and_draw_order_parity() {
     let mut tb = make_text("TEXT_B", 4.0, 5.0, 3.0);
     tb.common.layer = "0".to_string();
     tb.common.color = Color::ByLayer;
-    let h_tb = doc.add_entity(EntityType::Text(tb)).unwrap();
+    let h_tb = doc.add_entity(EntityType::Text(Box::new(tb))).unwrap();
     remove_from_model_space(&mut doc, h_tb);
 
     let ins_a_back = Insert::new("CYC_A", Vector3::new(5.0, 0.0, 0.0));
-    let h_ins_a_back = doc.add_entity(EntityType::Insert(ins_a_back)).unwrap();
+    let h_ins_a_back = doc.add_entity(EntityType::Insert(Box::new(ins_a_back))).unwrap();
     remove_from_model_space(&mut doc, h_ins_a_back);
     br_b.entity_handles.extend([h_tb, h_ins_a_back]);
     doc.block_records.add(br_b).unwrap();
@@ -695,7 +695,7 @@ fn block_cycle_layer0_color_inheritance_and_draw_order_parity() {
     let mut root = Insert::new("CYC_A", Vector3::new(100.0, 200.0, 0.0));
     root.common.layer = "A-WALL".to_string();
     root.common.color = Color::Index(5);
-    doc.add_entity(EntityType::Insert(root)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(root))).unwrap();
 
     let inspect = inspect_doc_rs("cycle.dxf", &doc, ProbeInfo::default(), "Model", false)
         .expect("inspect cycle doc");
@@ -735,7 +735,7 @@ fn nonuniform_insert_text_height_follows_baseline_normal_parity() {
 
         let mut inner_br = BlockRecord::new("NU_INNER");
         let h_line = doc
-            .add_entity(EntityType::Text(make_text("inner_anchor", 0.0, -60.0, 1.0)))
+            .add_entity(EntityType::Text(Box::new(make_text("inner_anchor", 0.0, -60.0, 1.0))))
             .unwrap();
         remove_from_model_space(&mut doc, h_line);
         inner_br.entity_handles.push(h_line);
@@ -749,7 +749,7 @@ fn nonuniform_insert_text_height_follows_baseline_normal_parity() {
         ] {
             let mut t = make_text(value, 0.0, y, 2.5);
             t.rotation = angle;
-            let h = doc.add_entity(EntityType::Text(t)).unwrap();
+            let h = doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
             remove_from_model_space(&mut doc, h);
             outer_br.entity_handles.push(h);
         }
@@ -772,7 +772,7 @@ fn nonuniform_insert_text_height_follows_baseline_normal_parity() {
         def.flags.constant = true;
         def.height = 2.5;
         def.rotation = FRAC_PI_2;
-        let h_def = doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+        let h_def = doc.add_entity(EntityType::AttributeDefinition(Box::new(def))).unwrap();
         remove_from_model_space(&mut doc, h_def);
         outer_br.entity_handles.push(h_def);
 
@@ -781,7 +781,7 @@ fn nonuniform_insert_text_height_follows_baseline_normal_parity() {
         att.insertion_point = Vector3::new(0.0, 20.0, 0.0);
         att.height = 2.5;
         nested.attributes.push(att);
-        let h_nested = doc.add_entity(EntityType::Insert(nested)).unwrap();
+        let h_nested = doc.add_entity(EntityType::Insert(Box::new(nested))).unwrap();
         remove_from_model_space(&mut doc, h_nested);
         outer_br.entity_handles.push(h_nested);
         doc.block_records.add(outer_br).unwrap();
@@ -790,7 +790,7 @@ fn nonuniform_insert_text_height_follows_baseline_normal_parity() {
         root.set_x_scale(sx);
         root.set_y_scale(sy);
         root.rotation = 0.3;
-        doc.add_entity(EntityType::Insert(root)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(root))).unwrap();
 
         let inspect = inspect_doc_rs("nonuniform.dxf", &doc, ProbeInfo::default(), "Model", false)
             .expect("inspect_doc_rs");

@@ -1776,7 +1776,7 @@ fn populate_dim_graphics(doc: &mut CadDocument, dim_ent: &EntityType, owner: Han
                 let u = delta.normalize() * arrow_size;
                 let v = Vector3::new(-u.y, u.x, 0.0) * (1.0 / 6.0);
                 let tip = r.definition_point;
-                parts.push(EntityType::Solid(Solid::triangle(tip, tip + u + v, tip + u - v)));
+                parts.push(EntityType::Solid(Box::new(Solid::triangle(tip, tip + u + v, tip + u - v))));
             }
         }
     }

@@ -2859,7 +2859,7 @@ mod tests {
             t.value = format!("ITEM_{i}");
             t.insertion_point = acadrust::types::Vector3::new(i as f64 * 10.0, 0.0, 0.0);
             t.height = 3.0;
-            doc.add_entity(acadrust::EntityType::Text(t)).unwrap();
+            doc.add_entity(acadrust::EntityType::Text(Box::new(t))).unwrap();
         }
         let mut res = crate::inspect_doc_rs(
             "synthetic.dxf",

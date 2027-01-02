@@ -1,6 +1,6 @@
 //! Native CAD Protocol Schema Layer & Mathematical First-Principles Extractors (v3).
 //!
-//! Directly consumes `acadrust-0.6.9` official DWG/DXF protocol structures:
+//! Directly consumes `acadrust-0.7.0` official DWG/DXF protocol structures:
 //! 1. `doc.classes: DxfClassCollection` -> `ProxyBannerRegistry` (exact Zombie proxy banner filter)
 //! 2. `INSERT.attributes` JOIN `BlockRecord.ATTDEF(tag, prompt, default_value, flags.constant)`
 //!    + `ObjectType::Field` (`ACAD_FIELD`) + `doc.summary_info` (`DWGPROPS`)
@@ -3905,7 +3905,7 @@ mod tests {
 
         ins.attributes.push(att_title);
         ins.attributes.push(att_no);
-        let ent = EntityType::Insert(ins);
+        let ent = EntityType::Insert(Box::new(ins));
 
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
         let layer_states = crate::build_layer_states(&doc);
@@ -4078,7 +4078,7 @@ mod tests {
                     acadrust::types::Vector3::new(if i % 2 == 0 { 0.0 } else { 841.0 }, 0.0, 0.0),
                 );
                 ins.common.handle = doc.allocate_handle();
-                owned_ents.push(EntityType::Insert(ins));
+                owned_ents.push(EntityType::Insert(Box::new(ins)));
             }
             let ent_refs: Vec<&EntityType> = owned_ents.iter().collect();
             let mut capped = false;

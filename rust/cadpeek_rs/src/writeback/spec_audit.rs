@@ -780,7 +780,7 @@ mod tests {
         let mut el = Ellipse::new();
         el.common.handle = doc.allocate_handle();
         el.minor_axis_ratio = 1.5;
-        doc.add_entity(EntityType::Ellipse(el)).expect("add ellipse");
+        doc.add_entity(EntityType::Ellipse(Box::new(el))).expect("add ellipse");
 
         let report = audit_dxf_spec(&doc);
         let codes: HashSet<&str> = report.findings.iter().map(|f| f.code).collect();
@@ -827,7 +827,7 @@ mod tests {
         sp.control_points = vec![Vector3::ZERO; 4];
         sp.knots = vec![0.0, 1.0];
         sp.weights = vec![1.0, -1.0];
-        doc.add_entity(EntityType::Spline(sp)).expect("add spline");
+        doc.add_entity(EntityType::Spline(Box::new(sp))).expect("add spline");
 
         let mut orphan = Dictionary::new();
         orphan.handle = doc.allocate_handle();
@@ -897,7 +897,7 @@ mod tests {
         txt.value = "中文".to_owned();
         txt.horizontal_alignment = TextHorizontalAlignment::Center;
         txt.alignment_point = None;
-        doc.add_entity(EntityType::Text(txt)).expect("add text");
+        doc.add_entity(EntityType::Text(Box::new(txt))).expect("add text");
 
         let report = audit_dxf_spec(&doc);
         let codes: HashSet<&str> = report.findings.iter().map(|f| f.code).collect();

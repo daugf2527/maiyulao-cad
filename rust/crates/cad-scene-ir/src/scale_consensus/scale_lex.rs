@@ -150,8 +150,10 @@ pub(super) enum SheetQualifier {
 /// hyphenated label `DETAIL A-1:50`), one component of a chained ratio (`20:1:50`), a side
 /// written in full-width digits (`１:１００`), or a denominator an ordinary space leaves ambiguous
 /// (`1:1 250` reads as `1:1` and as `1:1250`). `sheet` preserves any `@ ...` qualifier.
-/// `comma_listed` is true when a comma immediately follows a prior ratio (`1:50,20:10`), so a
-/// tagged list inherits the line's scale tag. `before` is the slice preceding the numerator.
+/// `comma_listed` is true when a `,` or full-width `，` follows a prior whole ratio token, with or
+/// without whitespace around it (`1:50,20:10`, `1:50 , 20:10`, `1：50，20：10`,
+/// `1:1\u{202f}000 , 20:10`, but not `REV:2 ，12:30`), so a tagged list inherits the line's scale
+/// tag. `before` is the slice preceding the numerator.
 pub(super) struct PrintedRatio<'a> {
     pub before: &'a str,
     pub left: &'a str,
@@ -190,6 +192,7 @@ pub(super) fn printed_ratios(s: &str) -> impl Iterator<Item = PrintedRatio<'_>> 
             .strip_suffix(COLONS)
             .is_some_and(|prefix| prefix.trim_end().ends_with(is_digit))
             || after.trim_start().starts_with(COLONS);
+        let comma_listed = after_comma_ratio(before);
         let fragment = wide
             || spaced
             || numerator.len() > 5
@@ -208,7 +211,7 @@ pub(super) fn printed_ratios(s: &str) -> impl Iterator<Item = PrintedRatio<'_>> 
             right: denominator,
             fragment,
             sheet: iso_sheet(after),
-            comma_listed: after_comma_ratio(before),
+            comma_listed,
         })
     })
 }
@@ -244,8 +247,9 @@ fn thousands_groups<'a>(lead: &str, after: &'a str) -> Option<(String, &'a str)>
 }
 
 /// Reject decimal or locale-grouped denominators (`1:100.5`, `1:2.500`, `1:1,000`, `1:1,5`,
-/// `1:50.20:10`). Only `,` may separate a compact list of ratios (`1:50,1:50`, `1:50,20:10`);
-/// `.` before digits is never treated as a list separator.
+/// `1:50.20:10`). A `,` followed by the next ratio separates a compact list (`1:50,1:50`,
+/// `1:50,20:10`); full-width `，` is never a decimal mark, so it is always a list separator
+/// (`1：50，20：10`). `.` before digits is never treated as a list separator.
 fn decimal_or_grouped_tail(after: &str) -> bool {
     if let Some(suffix) = after.strip_prefix('.') {
         return suffix.starts_with(is_digit);
@@ -258,9 +262,14 @@ fn decimal_or_grouped_tail(after: &str) -> bool {
 }
 
 /// Reject decimal or locale-grouped numerators (`1,2:1`, `1.2:1`, `1,000:1`, `.5:1`, `,5:1`,
-/// `1:50.20:10`) without discarding comma list separators after a prior ratio (`1:50,1:50`)
-/// or abbreviations/labels (`No.1:50`, `SCALE,1:50`).
+/// `1:50.20:10`) without discarding abbreviations/labels (`No.1:50`, `SCALE,1:50`) or the next
+/// item of a ratio list (`1:50,1:50`, `1:50 , 20:10`, `1：50，20：10`): a comma right after a
+/// complete ratio is a list separator, never a decimal or thousands mark, so this function
+/// settles that case itself and callers need no separate exemption.
 fn decimal_or_grouped_numerator(before: &str) -> bool {
+    if after_comma_ratio(before) {
+        return false;
+    }
     if let Some(head) = before.strip_suffix('.') {
         let prev_digits = head.trim_end_matches(is_digit);
         return prev_digits.len() < head.len()
@@ -271,19 +280,47 @@ fn decimal_or_grouped_numerator(before: &str) -> bool {
     };
     let prev_digits = head.trim_end_matches(is_digit);
     if prev_digits.len() < head.len() {
+        // Digits that follow a colon (`REV:2,1:50`, `12:30,1:50`) end a label value or a time,
+        // not the integer part of a decimal numerator; only [`after_comma_ratio`] decides
+        // whether they also start a tagged list.
         return !prev_digits.trim_end().ends_with(COLONS);
     }
     !head.chars().next_back().is_some_and(char::is_alphabetic)
 }
 
-/// True when `before` ends with a comma after a prior ratio (`1:50,20:10` or `1:50, 20:10`),
-/// so a tagged line's comma-separated ratio inherits the line's scale tag.
+/// A comma between ratios carries the scale tag across both compact and spaced lists
+/// (`1:50,20:10`, `1:50 , 20:10`, `1：50，20：10`, `1:1\u{202f}000 , 20:10`). The text before the
+/// comma must end with a whole ratio token ([`ends_with_ratio`]), so a label value
+/// (`REV:2 ，12:30`) does not pull a following time into the list.
 fn after_comma_ratio(before: &str) -> bool {
-    let Some(head) = before.trim_end().strip_suffix(',') else {
+    let Some(head) = before.trim_end().strip_suffix([',', '，']) else {
         return false;
     };
-    let prev_digits = head.trim_end_matches(is_digit);
-    prev_digits.len() < head.len() && prev_digits.trim_end().ends_with(COLONS)
+    ends_with_ratio(head.trim_end())
+}
+
+/// True when `head` ends with a whole `a:b` token as [`printed_ratios`] lexes it: digit runs on
+/// both sides of the last colon, the denominator's ISO 80000-1 thousands groups joined by
+/// [`thousands_groups`], and nothing after it. `REV:2` has no numerator digits and `1:50.5` or
+/// `1:1 000` leave a tail, so neither is a ratio a list can continue.
+fn ends_with_ratio(head: &str) -> bool {
+    let Some((at, colon)) = head.rmatch_indices(COLONS).next() else {
+        return false;
+    };
+    let left = head[..at].trim_end();
+    let right = head[at + colon.len()..].trim_start();
+    let numerator = &left[left.trim_end_matches(is_digit).len()..];
+    let after = right.trim_start_matches(is_digit);
+    let lead = &right[..right.len() - after.len()];
+    if numerator.is_empty() || lead.is_empty() {
+        return false;
+    }
+    let joined = if numerator.is_ascii() && lead.is_ascii() {
+        thousands_groups(lead, after).map(|(_, rest)| rest)
+    } else {
+        None
+    };
+    joined.unwrap_or(after).is_empty()
 }
 
 /// `1:1 000`, `1:1 250`, `1:50 100`: after a one-to-three-digit denominator, whitespace and then
@@ -485,4 +522,59 @@ fn imperial_at(s: &str, start: usize) -> Option<(ImperialCaps<'_>, usize)> {
     let span = |(a, b): (usize, usize)| &s[a..b];
     let caps = (whole.get().map(span), span(num.get()), den.get().map(span), span(feet.get()));
     Some((caps, end.get()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimal_or_grouped_numerator_exempts_ratio_list_items_on_its_own() {
+        // The slice before the next list item: a comma (ASCII or full-width, spaced or not)
+        // right after a complete ratio separates the list.
+        let listed = [
+            "1:50,",
+            "1:50 ,",
+            "1:50, ",
+            "SCALE 1:50,",
+            "1\u{ff1a}50\u{ff0c}",
+            "1:50 \u{ff0c} ",
+            "SCALE 1:1\u{202f}000 , ",
+            "SCALE 1:1\u{a0}000\u{a0},\u{a0}",
+        ];
+        for before in listed {
+            assert!(after_comma_ratio(before), "{before:?}");
+            assert!(!decimal_or_grouped_numerator(before), "{before:?}");
+        }
+        // A label value or an unfinished ratio before the comma is no list: `REV:2` has no
+        // numerator, `1:50.5` and `1:1 000` leave a tail, and a bare number has no colon.
+        let unlisted =
+            ["SCALE 1:50 REV:2 \u{ff0c}", "REV:2,", "REV: 2 , ", "1:50.5, ", "1:1 000 , ", "12,", ":50,"];
+        for before in unlisted {
+            assert!(!after_comma_ratio(before), "{before:?}");
+        }
+        // Digits after a colon still end a label value or a time rather than a decimal's integer
+        // part, so the next ratio stays votable (`REV:2,1:50`) though it is not listed.
+        assert!(!decimal_or_grouped_numerator("REV:2,"));
+        // Decimal or locale-grouped numerators still reject (`1,2:1`, `,5:1`, `1.2:1`, `.5:1`,
+        // `1:50.20:10`).
+        for before in ["SCALE 1,", "SCALE ,", "1.", "SCALE .", "1:50."] {
+            assert!(decimal_or_grouped_numerator(before), "{before:?}");
+        }
+        // Labels and abbreviations are not numbers (`No.1:50`, `SCALE,1:50`).
+        for before in ["No.", "SCALE,", "SCALE ", ""] {
+            assert!(!decimal_or_grouped_numerator(before), "{before:?}");
+        }
+    }
+
+    #[test]
+    fn printed_ratios_mark_list_items_listed_and_votable() {
+        let flags = |s: &str| printed_ratios(s).map(|r| (r.fragment, r.comma_listed)).collect::<Vec<_>>();
+        assert_eq!(flags("SCALE 1:50,1:50"), vec![(false, false), (false, true)]);
+        assert_eq!(flags("SCALE 1:50 \u{ff0c} 20:10"), vec![(false, false), (false, true)]);
+        assert_eq!(flags("SCALE 1,2:1"), vec![(true, false)]);
+        assert_eq!(flags("SCALE 1:1\u{202f}000 , 20:10"), vec![(false, false), (false, true)]);
+        assert_eq!(flags("SCALE 1:50 REV:2 \u{ff0c}12:30"), vec![(false, false), (false, false)]);
+        assert_eq!(flags("REV:2,1:50"), vec![(false, false)]);
+    }
 }

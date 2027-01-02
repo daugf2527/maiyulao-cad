@@ -462,7 +462,7 @@ pub(super) fn add_item(
             if let Some(show) = show_frame {
                 doc.set_wipeout_frame(if show { 1 } else { 0 });
             }
-            EntityType::Wipeout(acadrust::entities::Wipeout::polygonal(&ring, 0.0))
+            EntityType::Wipeout(Box::new(acadrust::entities::Wipeout::polygonal(&ring, 0.0)))
         }
         Line { from, to } => {
             if from == to {
@@ -533,7 +533,7 @@ pub(super) fn add_item(
                 super::properties::justify(&mut t, &j)?;
             }
             TextFormat { width_factor, oblique_deg, backward, upside_down }.apply(&mut t).map_err(|e| e.message().to_owned())?;
-            EntityType::Text(t)
+            EntityType::Text(Box::new(t))
         }
         Attdef {
             tag,
@@ -560,7 +560,7 @@ pub(super) fn add_item(
             def.set_invisible(invisible);
             // A left/baseline ATTDEF has only an insertion point (DXF 72=74=0).
             def.alignment_point = Vector3::ZERO;
-            EntityType::AttributeDefinition(def)
+            EntityType::AttributeDefinition(Box::new(def))
         }
         Insert {
             block,
@@ -678,7 +678,7 @@ pub(super) fn add_item(
                     .with_creation_type(acadrust::entities::LeaderCreationType::NoAnnotation);
             leader.text_height = style.dimtxt;
             leader.arrow_size = style.dimasz;
-            EntityType::Leader(leader)
+            EntityType::Leader(Box::new(leader))
         }
         Multileader {
             points,

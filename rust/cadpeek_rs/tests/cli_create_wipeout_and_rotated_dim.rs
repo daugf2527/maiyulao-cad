@@ -239,7 +239,7 @@ fn label_mask() -> EntityType {
 
     let ring = [(-10., -10.), (30., -10.), (30., 10.), (-10., 10.)]
         .map(|(x, y)| Vector2::new(x, y));
-    EntityType::Wipeout(Wipeout::polygonal(&ring, 0.))
+    EntityType::Wipeout(Box::new(Wipeout::polygonal(&ring, 0.)))
 }
 
 #[test]
@@ -257,14 +257,14 @@ fn masked_xref_text_cannot_remove_a_host_row_with_the_same_handle() {
     block.xref_path = "child.dxf".into();
     host.block_records.add(block).unwrap();
     let insert = Insert::new("CHILD", Vector3::ZERO);
-    host.add_entity(EntityType::Insert(insert)).unwrap();
+    host.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     let text = Text::with_value("HOST", Vector3::ZERO).with_height(1.);
-    let handle = host.add_entity(EntityType::Text(text)).unwrap();
+    let handle = host.add_entity(EntityType::Text(Box::new(text))).unwrap();
 
     let mut child = CadDocument::new();
     let mut label = Text::with_value("CHILD", Vector3::ZERO).with_height(1.);
     label.common.handle = handle;
-    child.add_entity(EntityType::Text(label)).unwrap();
+    child.add_entity(EntityType::Text(Box::new(label))).unwrap();
     child.add_entity(label_mask()).unwrap();
     DxfWriter::new(&child).write_to_file(dir.path().join("child.dxf")).unwrap();
     let path = dir.path().join("host.dxf");
@@ -296,8 +296,8 @@ fn wipeout_only_hides_the_covered_insert_occurrence() {
         let mut label = Text::with_value("HOST", Vector3::ZERO).with_height(1.);
         label.common.owner_handle = block.handle;
         doc.block_records.add(block).unwrap();
-        doc.add_entity(EntityType::Text(label)).unwrap();
-        let insert = |x| EntityType::Insert(Insert::new("LABEL", Vector3::new(x, 0., 0.)));
+        doc.add_entity(EntityType::Text(Box::new(label))).unwrap();
+        let insert = |x| EntityType::Insert(Box::new(Insert::new("LABEL", Vector3::new(x, 0., 0.))));
         doc.add_entity(insert(0.)).unwrap();
         doc.add_entity(label_mask()).unwrap();
         doc.add_entity(insert(x)).unwrap();

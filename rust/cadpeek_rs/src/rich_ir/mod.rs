@@ -1,5 +1,5 @@
 //! v9.0 Style-Aware Rich Scene Intermediate Representation (`RichSceneIR`)
-//! and 6 Core Fidelity Engines powered by `acadrust 0.6.9`:
+//! and 6 Core Fidelity Engines powered by `acadrust 0.7.0`:
 //!
 //! 1. `SortOrderIndex` (`SORTENTSTABLE` / `DRAWORDER`) — exact AutoCAD draw-order preservation.
 //! 2. `linetype` (`LineTypeComplexData`) — municipal/civil complex text & shape linetypes.
@@ -1367,7 +1367,7 @@ mod tests {
         t.value = "VISIBLE_ON_TOP".to_string();
         t.insertion_point = Vector3::new(50.0, 50.0, 0.0);
         t.height = 10.0;
-        let h_text = doc.add_entity(EntityType::Text(t)).unwrap();
+        let h_text = doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
 
         let mut hatch = Hatch::new();
         hatch.is_solid = true;
