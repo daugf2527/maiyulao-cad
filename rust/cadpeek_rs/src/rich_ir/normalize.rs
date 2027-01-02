@@ -1889,12 +1889,12 @@ struct RichBuildCtx<'a> {
     /// Extra linetype scale multiplier for PaperSpace viewports when `PSLTSCALE == 0`
     /// (`1.0` in ModelSpace and when `PSLTSCALE == 1`).
     vp_lt_scale: f64,
-    /// `scale_est` of the matrix the current walk starts from (`1.0` at the top level, the
-    /// viewport matrix inside a PaperSpace viewport, the page matrix inside an underlay).
-    /// An entity's placement scale divided by it is the accumulated block `INSERT` scale,
-    /// which scales linetype dashes like the geometry: AutoCAD generates dashes in block
+    /// The matrix the current walk starts from (identity at the top level, the viewport
+    /// matrix inside a PaperSpace viewport, the page matrix inside an underlay). An entity's
+    /// placement relative to it is the accumulated block `INSERT` transform, whose scale
+    /// scales linetype dashes like the geometry: AutoCAD generates dashes in block
     /// coordinates and transforms the block as a whole (#1815).
-    lt_frame_scale: f64,
+    lt_frame: LtFrame,
     vp_frozen_layers: HashSet<String>,
     /// Per-viewport layer property overrides (`ADSK_XREC_LAYER_{COLOR,ALPHA,LINEWT,LINETYPE}_OVR`),
     /// populated while traversing a PaperSpace viewport and cleared afterward.
@@ -1996,6 +1996,80 @@ impl<'a> PolylineStyle<'a> {
     fn with_constant_width(mut self, constant_width_world: f64) -> Self {
         self.constant_width_world = constant_width_world;
         self
+    }
+}
+
+/// The matrix a walk starts from, kept in the form that recovers an entity's accumulated
+/// block `INSERT` transform `B` from its placement `frame * B` (#1815).
+#[derive(Clone, Copy, Debug)]
+struct LtFrame {
+    /// Inverse of the frame's 3x3 linear part (row-major). `None` when that part is singular
+    /// or nearly so: a viewport looking along the XY plane (VIEWDIR ⟂ Z) keeps no depth axis,
+    /// so `B` cannot be recovered from the placement.
+    inv_linear: Option<[f64; 9]>,
+    /// `scale_est` of the frame's XY projection, the divisor of the projected fallback.
+    projected_scale: f64,
+}
+
+impl LtFrame {
+    const TOP_LEVEL: Self = Self {
+        inv_linear: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+        projected_scale: 1.0,
+    };
+
+    fn new(frame: &Mat4) -> Self {
+        let m = &frame.0;
+        let (a, b, c) = (m[0], m[1], m[2]);
+        let (d, e, f) = (m[4], m[5], m[6]);
+        let (g, h, i) = (m[8], m[9], m[10]);
+        let det = a * (e * i - f * h) + b * (f * g - d * i) + c * (d * h - e * g);
+        // Relative to the row norms, `det` is the sine of the view's elevation for a viewport
+        // frame, so the bound only rejects views within a hair of edge-on.
+        let rows = a.hypot(b).hypot(c) * d.hypot(e).hypot(f) * g.hypot(h).hypot(i);
+        let inv_linear = (det.is_finite() && rows.is_finite() && det.abs() > 1e-6 * rows).then(|| {
+            let r = 1.0 / det;
+            [
+                (e * i - f * h) * r,
+                (c * h - b * i) * r,
+                (b * f - c * e) * r,
+                (f * g - d * i) * r,
+                (a * i - c * g) * r,
+                (c * d - a * f) * r,
+                (d * h - e * g) * r,
+                (b * g - a * h) * r,
+                (a * e - b * d) * r,
+            ]
+        });
+        Self { inv_linear, projected_scale: SceneMat2D::projected(*frame).scale_est() }
+    }
+
+    /// Accumulated block `INSERT` scale of an entity placed by `placement`: the mean length of
+    /// the block's local X and Y axes in `B`, measured in 3D so that neither a tilted viewport
+    /// (VIEWDIR) nor a block rotated out of the XY plane foreshortens it. `1.0` for top-level
+    /// entities and for degenerate matrices. An edge-on viewport falls back to the ratio of the
+    /// projected scales.
+    ///
+    /// Known approximation: a non-uniform `INSERT` contributes the mean of its axis scales.
+    /// AutoCAD stretches a member's dashes by the scale along that member's own direction (a
+    /// horizontal line in a block inserted at (4, 6) dashes at 4x, not 5x); one scalar per
+    /// style cannot follow the direction of every segment.
+    fn insert_scale(&self, placement: &Mat4) -> f64 {
+        let m = &placement.0;
+        let s = match self.inv_linear {
+            Some(n) => {
+                let axis = |col: usize| {
+                    let (x, y, z) = (m[col], m[4 + col], m[8 + col]);
+                    (n[0] * x + n[1] * y + n[2] * z)
+                        .hypot(n[3] * x + n[4] * y + n[5] * z)
+                        .hypot(n[6] * x + n[7] * y + n[8] * z)
+                };
+                0.5 * (axis(0) + axis(1))
+            }
+            None => SceneMat2D::projected(*placement).scale_est() / self.projected_scale,
+        };
+        // Round-off in the inverse must not give an unscaled member a style of its own, apart
+        // from the entities drawn straight into the frame.
+        if (s - 1.0).abs() <= 1e-12 || !s.is_finite() || s <= 0.0 { 1.0 } else { s }
     }
 }
 
@@ -3801,12 +3875,10 @@ impl<'a> RichBuildCtx<'a> {
         }, stack);
     }
 
-    /// Accumulated block `INSERT` scale of an entity placed by a matrix of `placement_scale`
-    /// (`scale_est`, so a non-uniform scale contributes its mean), relative to the frame the
-    /// current walk starts from. `1.0` for top-level entities and for degenerate matrices.
-    fn insert_lt_scale(&self, placement_scale: f64) -> f64 {
-        let s = placement_scale / self.lt_frame_scale;
-        if s.is_finite() && s > 0.0 { s } else { 1.0 }
+    /// Accumulated block `INSERT` scale of an entity placed by `placement`, relative to the
+    /// frame the current walk starts from (see [`LtFrame::insert_scale`]).
+    fn insert_lt_scale(&self, placement: &Mat4) -> f64 {
+        self.lt_frame.insert_scale(placement)
     }
 
     fn emit_placed_entity(
@@ -3849,7 +3921,7 @@ impl<'a> RichBuildCtx<'a> {
         let world_lt_scale = ent_lt_scale
             * self.global_lt_scale
             * self.vp_lt_scale
-            * self.insert_lt_scale(mat.scale_est());
+            * self.insert_lt_scale(&world);
         let style_id = self.styles.intern_ref(
             eff_layer,
             eff_color,
@@ -6171,7 +6243,7 @@ fn table_blk_stale_for_live_field(
         // Dashes are part of the page. No viewport adjusts them.
         let dash_scale = SceneMat2D::projected(mat).scale_est();
         let lt_scale = std::mem::replace(&mut self.vp_lt_scale, dash_scale);
-        let lt_frame = std::mem::replace(&mut self.lt_frame_scale, dash_scale);
+        let lt_frame = std::mem::replace(&mut self.lt_frame, LtFrame::new(&mat));
         let in_underlay = std::mem::replace(&mut self.in_underlay_page, true);
         self.visit_attached_model_space(prep, WalkCtx {
             mat: &mat,
@@ -6183,7 +6255,7 @@ fn table_blk_stale_for_live_field(
         });
         self.in_underlay_page = in_underlay;
         self.vp_lt_scale = lt_scale;
-        self.lt_frame_scale = lt_frame;
+        self.lt_frame = lt_frame;
         self.parent_alpha = alpha;
         self.origin_path = origin;
     }
@@ -6711,7 +6783,7 @@ fn normalize_layout<'a>(
         layout_font,
         global_lt_scale,
         vp_lt_scale: 1.0,
-        lt_frame_scale: 1.0,
+        lt_frame: LtFrame::TOP_LEVEL,
         vp_frozen_layers: HashSet::new(),
         vp_layer_overrides: HashMap::new(),
         parent_alpha: 255,
@@ -7234,8 +7306,7 @@ fn walk_single_paperspace_viewport<'a>(
     } else {
         vp_mat.linear_scale_est().max(1e-4)
     };
-    let old_lt_frame_scale =
-        std::mem::replace(&mut ctx.lt_frame_scale, SceneMat2D::projected(vp_mat).scale_est());
+    let old_lt_frame = std::mem::replace(&mut ctx.lt_frame, LtFrame::new(&vp_mat));
     ctx.subpixel_cull = env.opts.allow_subpixel_cull && vp_ctx.msp_ent_count > 60_000;
     ctx.mega_guard = env.opts.allow_mega_guard && vp_ctx.msp_ent_count > 250_000;
     let before = ctx.primitives.len();
@@ -7323,7 +7394,7 @@ fn walk_single_paperspace_viewport<'a>(
     ctx.subpixel_cull = old_subpixel;
     ctx.mega_guard = old_mega;
     ctx.vp_lt_scale = old_vp_lt_scale;
-    ctx.lt_frame_scale = old_lt_frame_scale;
+    ctx.lt_frame = old_lt_frame;
     ctx.anno_active_scale_name = old_anno_scale;
     ctx.vp_layer_overrides.clear();
     ctx.vp_frozen_layers.clear();
@@ -7979,9 +8050,7 @@ impl<'a, 'b> RichWalkSink<'a, 'b> {
             let world_lt_scale = st.lt_scale
                 * self.ctx.global_lt_scale
                 * self.ctx.vp_lt_scale
-                * self
-                    .ctx
-                    .insert_lt_scale(SceneMat2D::projected(visit.child_world).scale_est());
+                * self.ctx.insert_lt_scale(&visit.child_world);
             let style_id = self.ctx.styles.intern_ref(
                 eff_layer,
                 eff_color,
@@ -8345,6 +8414,71 @@ mod tests {
 
     mod leader_block;
 
+    /// A viewport frame as `scene_ir::viewport_placement` composes it: the DCS keeps `+Z` as its
+    /// third row, so it is singular only for a view along the XY plane.
+    fn viewport_frame(view_dir: Vector3) -> Mat4 {
+        let b = Mat4::from_ocs_arbitrary_axis(view_dir).0;
+        let dcs = Mat4([
+            b[0], b[4], b[8], 0.0, //
+            b[1], b[5], b[9], 0.0, //
+            0.0, 0.0, 1.0, 0.0, //
+            0.0, 0.0, 0.0, 1.0,
+        ]);
+        Mat4::translation(5.0, 7.0, 0.0)
+            .mul(&Mat4::scale(0.5, 0.5, 1.0))
+            .mul(&Mat4::rotation_z(0.3))
+            .mul(&dcs)
+    }
+
+    /// #1815 review: inside a tilted (VIEWDIR) viewport the ratio of projected scales is not the
+    /// `INSERT` scale of a rotated block; the frame's inverse recovers it exactly.
+    #[test]
+    fn lt_frame_recovers_the_insert_scale_of_rotated_blocks_in_a_tilted_viewport() {
+        let frame = viewport_frame(Vector3::new(1.0, -2.0, 0.5));
+        let lt = LtFrame::new(&frame);
+        assert!(lt.inv_linear.is_some());
+        let rotated = Mat4::translation(40.0, -3.0, 2.0)
+            .mul(&Mat4::rotation_z(0.7))
+            .mul(&Mat4::scale(3.0, 3.0, 3.0));
+        let stood_up = Mat4::from_ocs_arbitrary_axis(Vector3::new(0.0, 1.0, 0.0))
+            .mul(&Mat4::scale(3.0, 3.0, 3.0));
+        let nested = Mat4::rotation_z(1.1)
+            .mul(&Mat4::scale(1.5, 1.5, 1.5))
+            .mul(&Mat4::from_ocs_arbitrary_axis(Vector3::new(1.0, 0.0, 0.0)))
+            .mul(&Mat4::scale(2.0, 2.0, 2.0));
+        for block in [rotated, stood_up, nested] {
+            let placement = frame.mul(&block);
+            let got = lt.insert_scale(&placement);
+            assert!((got - 3.0).abs() < 1e-9, "{got}");
+            let projected = SceneMat2D::projected(placement).scale_est() / lt.projected_scale;
+            assert!((projected - 3.0).abs() > 0.1, "the projected ratio is foreshortened: {projected}");
+        }
+        // Block-local Z never counts: only the axes a planar member's dashes run along.
+        let thin = frame.mul(&Mat4::scale(4.0, 4.0, 0.25));
+        assert!((lt.insert_scale(&thin) - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lt_frame_top_level_edge_on_and_degenerate_placements() {
+        let top = LtFrame::TOP_LEVEL;
+        assert_eq!(top.insert_scale(&Mat4::IDENTITY), 1.0);
+        assert_eq!(top.insert_scale(&Mat4::scale(10.0, 10.0, 1.0)), 10.0);
+        assert_eq!(top.insert_scale(&Mat4::scale(-2.0, 2.0, 1.0)), 2.0, "mirroring keeps the scale");
+        // A block stood up out of the XY plane keeps its full scale at the top level too.
+        let stood_up = Mat4::from_ocs_arbitrary_axis(Vector3::new(0.0, 1.0, 0.0))
+            .mul(&Mat4::scale(3.0, 3.0, 3.0));
+        assert!((top.insert_scale(&stood_up) - 3.0).abs() < 1e-12);
+        assert_eq!(top.insert_scale(&Mat4::scale(0.0, 0.0, 0.0)), 1.0);
+        assert_eq!(top.insert_scale(&Mat4::scale(f64::NAN, 1.0, 1.0)), 1.0);
+        // An edge-on viewport has no depth axis to invert; it keeps the projected ratio.
+        let side = viewport_frame(Vector3::new(1.0, 0.0, 0.0));
+        let lt = LtFrame::new(&side);
+        assert!(lt.inv_linear.is_none());
+        let got = lt.insert_scale(&side.mul(&Mat4::scale(2.0, 2.0, 2.0)));
+        assert!((got - 2.0).abs() < 1e-9, "{got}");
+        assert!(LtFrame::new(&Mat4::scale(0.0, 0.0, 0.0)).inv_linear.is_none());
+    }
+
     #[test]
     fn hatch_limit_tracks_accepted_paths_and_whole_hatch_skips() {
         use acadrust::entities::hatch::{BoundaryEdge, BoundaryPath, BoundaryPathFlags, LineEdge, PolylineEdge};
@@ -8477,7 +8611,7 @@ mod tests {
             layout_font: None,
             global_lt_scale: 1.0,
             vp_lt_scale: 1.0,
-            lt_frame_scale: 1.0,
+            lt_frame: LtFrame::TOP_LEVEL,
             vp_frozen_layers: HashSet::new(),
             vp_layer_overrides: HashMap::new(),
             parent_alpha: 255,

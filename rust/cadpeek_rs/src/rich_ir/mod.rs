@@ -71,7 +71,9 @@ pub struct StyleEntry {
     /// Canonical IEEE-754 `f64::to_bits()` representation of the positive finite world linetype
     /// scale (`ent_scale * $LTSCALE * vp_lt_scale * insert_scale`, where `vp_lt_scale` applies
     /// only when `$PSLTSCALE == 0` and `insert_scale` is the accumulated block `INSERT` scale,
-    /// which AutoCAD applies to dashes like the geometry, #1815). Storing exact `f64`
+    /// which AutoCAD applies to dashes like the geometry, #1815; a non-uniform `INSERT`
+    /// contributes the mean of its axis scales, an approximation of AutoCAD's stretch along
+    /// each segment's direction). Storing exact `f64`
     /// bits preserves `Eq + Hash` without `0.001` quantization truncation or `u32` overflow on
     /// micron-scale mechanical or large-coordinate geodetic drawings (`#276`).
     pub linetype_scale_bits: u64,

@@ -390,7 +390,7 @@ fn insert_scale_scales_the_dashes_of_block_members() {
     doc.block_records.add(outer).unwrap();
     doc.add_entity(insert("DASHBLK", 0., (2., 2.), Some(outer_block))).unwrap();
 
-    // Model-space reference, 10x, unevenly scaled (mean of 2 and 3) and nested 2x inside 5x.
+    // Model-space reference, 10x, unevenly scaled and nested 2x inside 5x.
     doc.add_entity(dashed_line(300., 0., None)).unwrap();
     doc.add_entity(insert("DASHBLK", 50., (10., 10.), None)).unwrap();
     doc.add_entity(insert("DASHBLK", 100., (2., 3.), None)).unwrap();
@@ -420,12 +420,20 @@ fn insert_scale_scales_the_dashes_of_block_members() {
         }
     }
     got.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // A non-uniform INSERT is a known approximation, not AutoCAD's semantics: AutoCAD stretches
+    // the dashes along each member's own direction (this horizontal line would dash at 2x), while
+    // one style scale can only carry a single factor (the mean of the axes today). Pin only what
+    // any faithful model keeps: the factor lies between the smallest and the largest axis scale.
+    let uneven = got.iter().position(|g| g.0 == 100.).expect("the unevenly scaled block");
+    let (_, uneven_scale, uneven_dash) = got.remove(uneven);
+    assert!((2.0..=3.0).contains(&uneven_scale), "{uneven_scale}");
+    let uneven_dash = uneven_dash.expect("still dashed");
+    assert!((20.0..=30.0).contains(&uneven_dash[0]), "{uneven_dash:?}");
     assert_eq!(
         got,
         vec![
             (0., 1., Some(vec![10., 5.])),
             (50., 10., Some(vec![100., 50.])),
-            (100., 2.5, Some(vec![25., 12.5])),
             (150., 10., Some(vec![100., 50.])),
         ],
         "{:?}",
