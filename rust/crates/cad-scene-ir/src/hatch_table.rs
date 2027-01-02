@@ -209,6 +209,26 @@ impl MergedTableLayout {
         )
     }
 
+    /// The table's four outer corners in table WCS, honoring `horizontal_direction` and the
+    /// row flow direction (the same grid `cell_bounds` reads), in ring order.
+    pub fn outer_corners_world(&self) -> [(f64, f64); 4] {
+        let (x0, x1) = (self.xs[0], self.xs[self.n_cols]);
+        let (y0, y1) = (self.ys[0], self.ys[self.n_rows]);
+        [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| self.to_world(x, y))
+    }
+
+    /// Axis-aligned bounds of the whole table after `project`, taken over the projected outer
+    /// corners rather than over a pre-projection AABB, so a rotated table under a rotated
+    /// placement keeps its exact extent (#1710).
+    pub fn world_bounds(&self, project: impl Fn(f64, f64) -> (f64, f64)) -> [f64; 4] {
+        let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for (x, y) in self.outer_corners_world() {
+            let (x, y) = project(x, y);
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+        }
+        b
+    }
+
     /// Horizontal border segments in table WCS `((x0, y0), (x1, y1))`, honoring `horizontal_direction` & `rows_flow_up`.
     pub fn horiz_segments_world(&self) -> Vec<((f64, f64), (f64, f64))> {
         self.horiz_segments()
@@ -1020,6 +1040,29 @@ mod tests {
         assert!((p_col.0 - 10.0).abs() < 1e-6 && (p_col.1 - 70.0).abs() < 1e-6);
         let p_row = layout.to_world(10.0, 30.0);
         assert!((p_row.0 - 0.0).abs() < 1e-6 && (p_row.1 - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_world_bounds_projects_outer_corners_1710() {
+        let mut tb = Table::default();
+        tb.insertion_point = acadrust::types::Vector3::new(0.0, 0.0, 0.0);
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        tb.horizontal_direction = acadrust::types::Vector3::new(s, s, 0.0);
+        let mut c0 = acadrust::entities::TableColumn::default();
+        c0.width = 100.0;
+        tb.columns = vec![c0];
+        let mut r0 = TableRow::default();
+        r0.height = 40.0;
+        r0.cells = vec![TableCell::default()];
+        tb.rows = vec![r0];
+        let layout = MergedTableLayout::from_table(&tb).expect("layout");
+        // A further 45 deg placement (net 90 deg): columns run +Y, rows (flowing down) run +X.
+        let (c, sn) = (s, s);
+        let b = layout.world_bounds(|x, y| (100.0 + c * x - sn * y, 100.0 + sn * x + c * y));
+        let want = [100.0, 100.0, 140.0, 200.0];
+        for (g, w) in b.iter().zip(want) {
+            assert!((g - w).abs() < 1e-9, "got {b:?}, want {want:?}");
+        }
     }
 
     /// Signed height of the first row of a one-row table whose style flows
