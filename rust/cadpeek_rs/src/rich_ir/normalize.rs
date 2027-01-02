@@ -98,6 +98,8 @@ pub struct PreparedLayout<'a> {
     pub sort_index: SortOrderIndex<'a>,
     pub ordered_ents: Vec<&'a EntityType>,
     pub ps_viewports: Vec<&'a acadrust::entities::Viewport>,
+    /// Positions in ordered_ents, independent of viewport frame visibility and crop.
+    ps_viewport_indices: Vec<usize>,
     pub visible_entities: usize,
     pub visible_texts: usize,
     pub has_image: bool,
@@ -260,7 +262,8 @@ impl<'a> PreparedLayout<'a> {
                 let ordered_ents = sort_index
                     .entity_view(cached.block_record_handle, raw_ents.into())
                     .into_owned();
-                let ps_viewports = paper_viewports(&cached.raw_layout, &ordered_ents);
+                let (ps_viewport_indices, ps_viewports) =
+                    paper_viewports(&cached.raw_layout, &ordered_ents);
                 return Ok(Self {
                     raw_layout: cached.raw_layout.clone(),
                     decoded_layout: cached.decoded_layout.clone(),
@@ -273,6 +276,7 @@ impl<'a> PreparedLayout<'a> {
                     sort_index,
                     ordered_ents,
                     ps_viewports,
+                    ps_viewport_indices,
                     visible_entities: cached.visible_entities,
                     visible_texts: cached.visible_texts,
                     has_image: cached.has_image,
@@ -442,7 +446,7 @@ impl<'a> PreparedLayout<'a> {
         let mut visible_texts = 0usize;
         let mut boxes = Vec::new();
         let mut box_is_text = Vec::new();
-        let ps_viewports = paper_viewports(&raw_layout, &ordered_ents);
+        let (ps_viewport_indices, ps_viewports) = paper_viewports(&raw_layout, &ordered_ents);
         let mut has_image = false;
 
         let anno_scale = cad_enablers::document_annotation_scale(doc).name;
@@ -524,6 +528,7 @@ impl<'a> PreparedLayout<'a> {
             sort_index,
             ordered_ents,
             ps_viewports,
+            ps_viewport_indices,
             visible_entities,
             visible_texts,
             has_image,
@@ -653,17 +658,18 @@ fn union_box_opt(
 fn paper_viewports<'a>(
     raw_layout: &str,
     ordered_ents: &[&'a EntityType],
-) -> Vec<&'a acadrust::entities::Viewport> {
+) -> (Vec<usize>, Vec<&'a acadrust::entities::Viewport>) {
     if raw_layout.eq_ignore_ascii_case("Model") {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     ordered_ents
         .iter()
-        .filter_map(|e| match e {
-            EntityType::Viewport(vpe) if is_renderable_ps_viewport(vpe) => Some(vpe.as_ref()),
+        .enumerate()
+        .filter_map(|(i, e)| match e {
+            EntityType::Viewport(vpe) if is_renderable_ps_viewport(vpe) => Some((i, vpe.as_ref())),
             _ => None,
         })
-        .collect()
+        .unzip()
 }
 
 fn append_ps_viewport_boxes(
@@ -1925,6 +1931,7 @@ struct RichBuildCtx<'a> {
     trace_path: Vec<String>,
     next_label_group: u32,
     viewport_rendered: bool,
+    viewport_entities: usize,
     wide_dash_fallbacks: WideDashFallbacks,
     unsupported_count: usize,
     unsupported_kinds: Vec<&'static str>,
@@ -6219,11 +6226,7 @@ impl<'a> RichBuildCtx<'a> {
                     });
                 }
             }
-            EntityType::Viewport(_) => {
-                if !self.viewport_rendered {
-                    self.note_unsupported("VIEWPORT");
-                }
-            }
+            EntityType::Viewport(_) => self.viewport_entities += 1,
             EntityType::RasterImage(img) => {
                 self.emit_raster_image_or_placeholder(img, mat, alpha_u8, eff_layer, style_id, clip_id);
             }
@@ -6677,6 +6680,7 @@ fn normalize_layout<'a>(
         }),
         next_label_group: 0,
         viewport_rendered: false,
+        viewport_entities: 0,
         wide_dash_fallbacks: WideDashFallbacks::default(),
         unsupported_count: 0,
         unsupported_kinds: Vec::new(),
@@ -6715,30 +6719,7 @@ fn normalize_layout<'a>(
         .map(|x| x.block_name.to_ascii_lowercase())
         .collect();
 
-    // 1. PaperSpace Viewports (ModelSpace rendered through each active VPCLIP + VPFROZEN)
-    // Driven by the single workspace `SceneWalker` with shared Layer 1 `ModelBBoxIndex` culling
-    // and `rstar::RTree` viewport handle pruning for `Paint`/`Pdf`.
-    if !prepared.raw_layout.eq_ignore_ascii_case("Model") && !prepared.ps_viewports.is_empty() {
-        walk_paperspace_viewports(&VpPassEnv {
-            doc,
-            prepared,
-            opts,
-            root_sort_index: &root_sort_index,
-            root_xclip_index: &root_xclip_index,
-            root_xref_map: &root_xref_map,
-            xref_by_id: &xref_by_id,
-            active_prep: &active_prep,
-            walk_opts,
-            track_hidden_layers,
-            cos_a,
-            sin_a,
-            do_rot,
-            xref_names_lower: &xref_names_lower,
-        }, &mut ctx, &mut stack);
-    }
-
-    // 2. Top-level layout entities (in SORTENTSTABLE draw order, via `SceneWalker`)
-    walk_top_level_layout(&TopPassEnv {
+    walk_layout(&LayoutPassEnv {
         doc,
         prepared,
         opts,
@@ -6751,8 +6732,17 @@ fn normalize_layout<'a>(
         walk_opts,
         track_hidden_layers,
         rad,
+        cos_a,
+        sin_a,
         do_rot,
+        xref_names_lower: &xref_names_lower,
     }, &mut ctx, &mut stack);
+
+    // A sheet can start with its inactive viewport before any projection is drawn.
+    if !ctx.viewport_rendered && ctx.viewport_entities > 0 {
+        ctx.unsupported_count += ctx.viewport_entities;
+        ctx.unsupported_kinds.push("VIEWPORT");
+    }
 
     if ctx.sources.invalid {
         ctx.note_unsupported("INVALID_ENTITY_LINEAGE");
@@ -6925,24 +6915,7 @@ fn kernel_color_to_rich(color: cad_kernel::expander::ResolvedEntityColor) -> Res
     }
 }
 
-struct VpPassEnv<'a, 'b> {
-    doc: &'a CadDocument,
-    prepared: &'a PreparedLayout<'a>,
-    opts: &'b RichBuildOptions,
-    root_sort_index: &'b Arc<SortOrderIndex<'a>>,
-    root_xclip_index: &'b Arc<crate::scene_ir::XClipIndex>,
-    root_xref_map: &'b Arc<HashMap<String, Arc<PreparedRichXref<'a>>>>,
-    xref_by_id: &'b [Option<&'a Arc<PreparedRichXref<'a>>>],
-    active_prep: &'b std::cell::Cell<usize>,
-    walk_opts: cad_kernel::expander::WalkOptions,
-    track_hidden_layers: bool,
-    cos_a: f64,
-    sin_a: f64,
-    do_rot: bool,
-    xref_names_lower: &'b HashSet<String>,
-}
-
-struct TopPassEnv<'a, 'b> {
+struct LayoutPassEnv<'a, 'b> {
     doc: &'a CadDocument,
     prepared: &'a PreparedLayout<'a>,
     opts: &'b RichBuildOptions,
@@ -6955,7 +6928,10 @@ struct TopPassEnv<'a, 'b> {
     walk_opts: cad_kernel::expander::WalkOptions,
     track_hidden_layers: bool,
     rad: f64,
+    cos_a: f64,
+    sin_a: f64,
     do_rot: bool,
+    xref_names_lower: &'b HashSet<String>,
 }
 
 fn populate_vp_layer_overrides(doc: &CadDocument, vp_h: Handle, ctx: &mut RichBuildCtx<'_>) {
@@ -7101,7 +7077,7 @@ fn push_vp_clip_region(
 }
 
 struct SingleVpCtx<'a, 'e, 'm> {
-    env: &'m VpPassEnv<'a, 'e>,
+    env: &'m LayoutPassEnv<'a, 'e>,
     vpe: &'a acadrust::entities::Viewport,
     layer_name_by_handle: &'m HashMap<Handle, String>,
     msp_ent_count: usize,
@@ -7251,11 +7227,30 @@ fn walk_single_paperspace_viewport<'a>(
     ctx.vp_frozen_layers.clear();
 }
 
-fn walk_paperspace_viewports<'a>(
-    env: &VpPassEnv<'a, 'a>,
+fn walk_layout<'a>(
+    env: &LayoutPassEnv<'a, 'a>,
     ctx: &mut RichBuildCtx<'a>,
     stack: &mut Vec<String>,
 ) {
+    let prepared = env.prepared;
+    let indices = env.opts.cull_bbox.filter(|_| !env.track_hidden_layers).and_then(|cb| {
+        prepared
+            .spatial_cache(env.doc)
+            .top_rtree
+            .as_ref()
+            .map(|rt| rt.query_indices(&[cb]))
+    });
+    let filtered: Option<Vec<_>> = indices.as_ref().map(|hits| {
+        hits.iter()
+            .filter_map(|&i| prepared.ordered_ents.get(i).copied())
+            .collect()
+    });
+    let ents = filtered.as_deref().unwrap_or(&prepared.ordered_ents);
+    if prepared.ps_viewports.is_empty() {
+        walk_top_level_layout(env, ctx, stack, ents);
+        return;
+    }
+
     let layer_name_by_handle: HashMap<Handle, String> = env
         .doc
         .layers
@@ -7277,7 +7272,15 @@ fn walk_paperspace_viewports<'a>(
         ),
     > = HashMap::new();
 
-    for &vpe in &env.prepared.ps_viewports {
+    // A projection paints at its VIEWPORT's SORTENTS position. Split the sorted
+    // crop hits there even if the viewport frame itself was culled or switched off.
+    let mut start = 0;
+    for (&rank, &vpe) in prepared.ps_viewport_indices.iter().zip(&prepared.ps_viewports) {
+        let end = indices.as_ref().map_or(rank, |hits| hits.partition_point(|&i| i < rank));
+        if start < end {
+            walk_top_level_layout(env, ctx, stack, &ents[start..end]);
+        }
+        start = end;
         walk_single_paperspace_viewport(
             SingleVpCtx {
                 env,
@@ -7291,12 +7294,16 @@ fn walk_paperspace_viewports<'a>(
             stack,
         );
     }
+    if start < ents.len() {
+        walk_top_level_layout(env, ctx, stack, &ents[start..]);
+    }
 }
 
 fn walk_top_level_layout<'a>(
-    env: &TopPassEnv<'a, 'a>,
+    env: &LayoutPassEnv<'a, 'a>,
     ctx: &mut RichBuildCtx<'a>,
     stack: &mut Vec<String>,
+    top_ents_slice: &[&'a EntityType],
 ) {
     let need_top_cull = env.opts.cull_bbox.is_some() || ctx.subpixel_cull;
     let top_sc = need_top_cull.then(|| env.prepared.spatial_cache(env.doc));
@@ -7314,21 +7321,6 @@ fn walk_top_level_layout<'a>(
         },
     );
     let top_rot_mat = (need_top_cull && env.do_rot).then(|| Mat4::rotation_z(env.rad));
-    let filtered_top_ents: Option<Vec<&EntityType>> = if !env.track_hidden_layers {
-        env.opts.cull_bbox.and_then(|cb| {
-            top_sc.and_then(|sc| sc.top_rtree.as_ref()).map(|rt| {
-                rt.query_indices(&[cb])
-                    .into_iter()
-                    .filter_map(|i| env.prepared.ordered_ents.get(i).copied())
-                    .collect()
-            })
-        })
-    } else {
-        None
-    };
-    let top_ents_slice: &[&EntityType] = filtered_top_ents
-        .as_deref()
-        .unwrap_or(&env.prepared.ordered_ents);
     let mut walker = cad_kernel::expander::SceneWalker::new(env.walk_opts)
         .with_sort_index(env.root_sort_index.as_ref());
     let mut hooks = RichWalkHooks {
@@ -8423,6 +8415,7 @@ mod tests {
             trace_path: Vec::new(),
             next_label_group: 0,
             viewport_rendered: false,
+            viewport_entities: 0,
             wide_dash_fallbacks: WideDashFallbacks::default(),
             unsupported_count: 0,
             unsupported_kinds: Vec::new(),
