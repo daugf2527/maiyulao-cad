@@ -91,7 +91,9 @@ pub(super) struct Batch {
     /// center mark. Each member is also bound on its own as `id.0`, `id.1`, ...
     groups: HashMap<String, Vec<Handle>>,
     created: Vec<(usize, String, Option<String>, Handle)>,
-    /// The script line that drew the entity with this index in `created`, in a traced run.
+    /// Script lines keyed by input index. Deferred entities and operations are recorded
+    /// in every run; immediate entities only when `cad_trace` is enabled, since their
+    /// failures are reported at once with the line in hand.
     pub source_lines: HashMap<usize, u64>,
     pub modified: HashSet<Handle>,
     pub added_blocks: HashSet<String>,
@@ -614,40 +616,21 @@ impl Batch {
         let base = self.next_input_index();
         for (i, mut raw) in (offset..).zip(ops) {
             crate::cache_version::check_cancelled()?;
-            if let Some(obj) = raw.as_object_mut() {
-                for (op_key, idx_key) in [
-                    ("continue_from_op", "continue_from"),
-                    ("baseline_from_op", "baseline_from"),
-                ] {
-                    if let Some(v) = obj.remove(op_key) {
-                        if obj.contains_key(idx_key) {
-                            return Err(format!(
-                                "InvalidArgs: operations[{i}]: use {idx_key} or {op_key}, not both"
-                            ));
-                        }
-                        let op_idx: usize = v
-                            .as_u64()
-                            .ok_or_else(|| {
-                                format!(
-                                    "InvalidArgs: operations[{i}]: {op_key} must be an earlier operation index"
-                                )
-                            })?
-                            .try_into()
-                            .map_err(|_| {
-                                format!("InvalidArgs: operations[{i}]: invalid {op_key} index")
-                            })?;
-                        obj.insert(idx_key.into(), json!(base.saturating_add(op_idx)));
-                    }
-                }
-            }
             let checkpoint = self.lineage.len();
-            let mut ctx = dispatch::OpContext { index: base + i, editing, single_edit, seen: &mut seen };
-            let result = self.apply_op(doc, raw, &mut ctx);
+            let index = base + i;
+            let mut ctx = dispatch::OpContext { index, editing, single_edit, seen: &mut seen };
+            let result = dispatch::rebase_operation_refs(&mut raw, base)
+                .and_then(|()| self.apply_op(doc, raw, &mut ctx));
             let change = result.map_err(|e| {
                 self.lineage.truncate(checkpoint);
-                format!("InvalidArgs: operations[{i}]: {}", e.message())
+                super::with_script_line(
+                    format_args!("InvalidArgs: operations[{i}]: {}", e.message()),
+                    self.source_lines.get(&index).copied(),
+                )
             })?;
-            self.targets.check(i, &self.lineage[checkpoint..])?;
+            self.targets.check(i, &self.lineage[checkpoint..]).map_err(|(next, e)| {
+                super::with_script_line(e, self.source_lines.get(&(base + next)).copied())
+            })?;
             if crate::cad_trace::is_enabled() { self.trace_ends.push(self.lineage.len()); }
             self.changes.push(change);
         }
@@ -689,6 +672,43 @@ mod tests {
 
     fn entity(doc: &CadDocument, batch: &Batch, id: &str) -> EntityType {
         doc.get_entity(batch.reference(id).unwrap()).unwrap().clone()
+    }
+
+    #[test]
+    fn drawing_validation_operation_lines_use_the_input_index() {
+        let mut doc = CadDocument::new();
+        let mut batch = Batch::new();
+        batch.run(&mut doc, vec![outline("outer", 0., 10.)], false).unwrap();
+        batch.source_lines.insert(0, 7);
+        let invalid = json!({"op":"add", "continue_from_op":"bad"});
+        let message = "InvalidArgs: operations[0]: continue_from_op must be an earlier operation index";
+        let error = batch.run(&mut doc, vec![invalid.clone()], false).unwrap_err();
+        assert_eq!(error, message);
+        batch.source_lines.insert(1, 12);
+        let error = batch.run(&mut doc, vec![invalid], false).unwrap_err();
+        assert_eq!(error, format!("{message} (script line 12)"));
+    }
+
+    #[test]
+    fn stale_target_errors_cite_the_later_operation_line() {
+        let setup = |lines: &[(usize, u64)]| {
+            let add = json!({"op":"add","id":"wall","type":"line","layer":"0","from":[0,0],"to":[100,0]});
+            let (doc, mut batch) = run(&[add]).unwrap();
+            let wall = batch.reference("wall").unwrap().value();
+            batch.targets = crate::drawing::lineage::Targets::targeted_at(wall, 1);
+            batch.source_lines.extend(lines.iter().copied());
+            (doc, batch)
+        };
+        let ops = || {
+            vec![json!({"op":"delete","ref":"wall","etype":"LINE"}), shift("wall", "LINE", 5.)]
+        };
+        let message = "StaleSource: operations[1] targets an identity retired by operations[0]";
+        let (mut doc, mut batch) = setup(&[]);
+        assert_eq!(batch.run(&mut doc, ops(), false).unwrap_err(), message);
+        // The add used input index 0, so operations[0] is input 1 and operations[1] is input 2.
+        let (mut doc, mut batch) = setup(&[(1, 4), (2, 9)]);
+        let error = batch.run(&mut doc, ops(), false).unwrap_err();
+        assert_eq!(error, format!("{message} (script line 9)"));
     }
 
     #[test]

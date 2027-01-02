@@ -134,6 +134,37 @@ fn drawing_validation_retains_source_for_late_failures() {
     }
 }
 
+#[test]
+fn drawing_validation_reports_the_operation_call_before_save() {
+    let ws = temp_ws();
+    let right = "const a=d.addLine(0,0,100,0), b=d.addLine(100,0,100,100);";
+    let parallel = "const a=d.addLine(0,0,100,0), b=d.addLine(0,10,100,10);";
+    let edit = "d.fillet(a,b,10);";
+    let frameless = "await Promise.resolve().then(d.fillet.bind(d,a,b,10));";
+    let hatch = "d.hatch({refs:['missing']});";
+    let line = "d.line(0,50,100,50);";
+    let missing = "operations[1]: unknown or forward reference missing (script line 4)";
+    let cases = [
+        (parallel, edit, line, "operations[0]: no unique corner (script line 3)"),
+        (right, edit, hatch, missing),
+        (right, frameless, hatch, missing),
+        (parallel, frameless, line, "operations[0]: no unique corner"),
+        (right, edit, "d.radialDim('nope');", "operations[1]: unknown or forward reference nope (script line 4)"),
+        (
+            right, edit,
+            "d.add({type:'hatch',refs:['missing'],baseline_from_op:1,baseline_from:0});",
+            "operations[1]: use baseline_from or baseline_from_op, not both (script line 4)",
+        ),
+    ];
+    for (lines, fillet, next, expected) in cases {
+        let code = format!("const d = new cad.Drawing();\n{lines}\n{fillet}\n{next}\nd.save('late.dxf');");
+        let err = eval_cad_script(&code, &opts_in(ws.path())).unwrap_err();
+        let message = err["message"].as_str().unwrap();
+        assert!(message.ends_with(&format!("InvalidArgs: {expected}")), "{err}");
+        assert!(!ws.path().join("late.dxf").exists());
+    }
+}
+
 /// Untraced runs record each draw's own line, so a first draw run from a promise job
 /// (no script frame) neither borrows a line nor turns attribution off for later draws.
 #[test]

@@ -92,6 +92,15 @@ pub(crate) const MAX_DRAWING_ENTITIES: usize = 120_000;
 /// Maximum number of cells accepted by a single drawing table.
 pub(crate) const MAX_TABLE_CELLS: usize = 4096;
 
+/// Append the script line that issued a drawing request to its error, when known.
+/// Shared by entity (`session`) and operation (`batch`) failures.
+fn with_script_line(message: impl std::fmt::Display, line: Option<u64>) -> String {
+    match line {
+        Some(line) => format!("{message} (script line {line})"),
+        None => message.to_string(),
+    }
+}
+
 pub fn create_from_file(input: &str, out: &str) -> Result<Value, String> {
     create_from_file_with_version_typed(input, out, None).map_err(String::from)
 }
