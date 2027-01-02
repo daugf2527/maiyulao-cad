@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { api } from './api.ts'
+import { en } from '../i18n/en.ts'
+import { api, ApiError, errorText } from './api.ts'
 
 test('many objects are asked for in several requests, because a server refuses a long address', async () => {
   const handles = Array.from({ length: 4096 }, (_, i) => (0x10000 + i).toString(16).toUpperCase())
@@ -19,4 +20,12 @@ test('many objects are asked for in several requests, because a server refuses a
   await api.objects('one', 'Model', [])
   await api.objects('one', 'Model', ['A1'])
   assert.equal(urls.length, 2)
+})
+
+test('a problem of Antigravity is told in its words', () => {
+  const problem = new ApiError('AI_NOT_SEALED', 'x')
+  assert.match(errorText(problem, en), /Claude Code/)
+  problem.program = 'agy'
+  assert.doesNotMatch(errorText(problem, en), /Claude/)
+  assert.match(errorText(problem, en), /Antigravity/)
 })

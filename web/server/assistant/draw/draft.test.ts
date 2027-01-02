@@ -13,7 +13,7 @@ const temp = mkdtempSync(path.join(tmpdir(), 'draft-test-'))
 const LOG = path.join(temp, 'log')
 const standIn = (name: string) => fileURLToPath(new URL(`../testing/${name}.mjs`, import.meta.url))
 Object.assign(process.env, {
-  STAND_IN_LOG: LOG, MAIYULAO_CLAUDE_BIN: standIn('claude'), MAIYULAO_CAD_BIN: standIn('cad'), CLAUDE_CONFIG_DIR: temp, MAIYULAO_WEB_SETTINGS: path.join(temp, 'web.json'),
+  STAND_IN_LOG: LOG, MAIYULAO_CLAUDE_BIN: standIn('claude'), MAIYULAO_AGY_BIN: path.join(temp, 'no-agy'), MAIYULAO_CAD_BIN: standIn('cad'), CLAUDE_CONFIG_DIR: temp, MAIYULAO_WEB_SETTINGS: path.join(temp, 'web.json'),
 })
 // Read only now, because they look at the names above when they start.
 const { app } = await import('../../app.ts')

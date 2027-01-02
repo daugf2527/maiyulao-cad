@@ -17,6 +17,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 - **网页版 AI 直接在图纸上绘图**: 聊天新增 `draw` 工具, AI 编写 `cad_eval` JavaScript, 在图纸副本上运行; 页面逐个显示新对象作为草稿, 按「保留」后才作为一次修改写入, 可一次撤销。「保留」只写入已经显示的对象; 超过 2000 个对象时, 由页面上的卡片询问能否继续。目前只能在 `Model` 的现有图层上新增对象, 不能移动、修改或删除; 聊天仍需要 Node 辅助程序。
 - **`fillet`/`chamfer` 支持多段线端段与圆弧 (`#488`)**: 支持 LINE 与开放 LWPOLYLINE 的端段，结果为一条多段线，保留多段线句柄并删除 LINE；圆角写为 bulge，倒角写为直线段；仅图层不同时可用 `layer` 指定结果图层。`fillet` 另支持 LINE 与 ARC、ARC 与 ARC：两个源对象保留句柄，并新增原生相切 ARC；有多个解时用 `picks` 选择，无法唯一确定时报错。两个对象之间的圆角/倒角也接受法向为 (0,0,-1) 的 LINE、ARC 与 LWPOLYLINE（`-Z` 拉伸），结果写回源对象所在一侧的坐标。含 ARC 的圆角与 LINE 并入多段线时，`layer` 拒绝锁定图层；含 ARC 的尖角（`radius` 为 0）不新增对象，给出 `layer` 会报错。两条 LINE 之间的连接线保持原有行为：`layer` 可为锁定图层，尖角时忽略 `layer`。`compiler.d.ts` 补齐单条多段线写法及 `all`、`layer` 选项。
 - **原地编辑已有多段线 (`#818`,PEDIT 部分)**: 编辑操作 `set` 可按句柄修改 LWPOLYLINE 和 2D POLYLINE:闭合/打开、反向、统一宽度、分段宽度、凸度、插入/移动/删除顶点与 PLINEGEN(`vertex_edits`,凸度和宽度随各自线段)。顶点编号从 0 起,按该操作执行前的顺序计数。顶点未带宽度、按默认宽度绘制的 2D POLYLINE,编辑后宽度写到各顶点上,画法不变。关联填充和标注按现有规则跟随,或解除并在 `degraded_reasons` 中报告(`strict` 则拒绝)。不含 PEDIT 拟合/样条曲线平滑、三维多段线和样条(SPLINE)编辑,这些请求会被明确拒绝。
+- **网页版聊天可选用 Antigravity**: 除 Claude Code 外, 可在侧栏或聊天中切换到本机安装的 Antigravity (`agy` 1.5.25 及以上的 1.5 版), 使用自己的 Google 登录; 提问、指出位置、绘图草稿等功能相同, 暂不支持网页搜索和 PDF。切换程序会开始新对话。每次提问前先检查 Antigravity 自带的工具已被禁用, 未通过则不发送问题; 这项检查每次会多用一个很小的请求。
 
 ### 修复
 

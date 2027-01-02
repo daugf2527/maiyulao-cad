@@ -9,7 +9,7 @@ import { cleanEnvironment } from './environment.ts'
 import { askProgram, startProgram, stopProgram } from './program.ts'
 
 const LIMIT_MS = 5 * 60 * 1000
-const OPTIONS: Record<SignIn, string> = { plan: '--claudeai', console: '--console' }
+const OPTIONS: Partial<Record<SignIn, string>> = { plan: '--claudeai', console: '--console' }
 
 /** Two at the same time would wait for the same browser, so a new one ends the one before. */
 let last: { stop: AbortController; ended: Promise<unknown> } | undefined
@@ -39,8 +39,10 @@ export async function signInWith(program: string, way: SignIn, signal: AbortSign
 
 async function run(program: string, way: SignIn, signal: AbortSignal, limit: number) {
   signal.throwIfAborted()
+  const flag = OPTIONS[way]
+  if (!flag) throw new AiError('AI_SIGN_IN_FAILED', 'Unsupported sign-in option for Claude Code.')
   const env = cleanEnvironment()
-  const child = startProgram(program, ['auth', 'login', OPTIONS[way]], { cwd: os.tmpdir(), env })
+  const child = startProgram(program, ['auth', 'login', flag], { cwd: os.tmpdir(), env })
   child.stdin.end()
   child.stdout.resume()
   child.stderr.resume()

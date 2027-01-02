@@ -1,15 +1,16 @@
-import { useEffect, useEffectEvent, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from 'react'
+import { useEffect, useEffectEvent, useImperativeHandle, useRef, useState, type Ref } from 'react'
 import { createPortal } from 'react-dom'
 import { SparklesIcon, XIcon } from 'lucide-react'
-import { ANTHROPIC, type Shown } from '../../../shared/chat'
-import { useI18n } from '../../i18n/useI18n'
+import { CAN, type ProgramId, type Shown } from '../../../shared/chat'
+import { forProgram } from '../../i18n/forProgram'
+import { I18nContext, useI18n } from '../../i18n/useI18n'
 import { ApiError } from '../../lib/api'
 import type { DraftNews } from '../../lib/types'
 import { IconButton } from '../../ui/Buttons'
 import { fluidHeight } from '../../ui/fluidSize'
 import { ScrollArea } from '../../ui/ScrollArea'
-import { Problem } from '../../ui/Status'
 import { BarMotion } from './BarMotion'
+import { BeforeAsking } from './BeforeAsking'
 import { Composer } from './Composer'
 import { Conversation } from './Conversation'
 import { FileTray } from './FileRow'
@@ -18,9 +19,9 @@ import { RequestCard, type Progress } from './RequestCard'
 import { RestBar } from './RestBar'
 import { takeLostKeyboard } from './keyboard'
 import { withMentions, type Mention } from './mentions'
-import { modelChoice } from './modelChoice'
-import { Notice, SetUp } from './SetUp'
+import { activeProgramStatus, modelChoice } from './modelChoice'
 import type { About } from './messages'
+import { choose, onChoice, tellChat, type Lock } from './switching'
 import { useChat } from './useChat'
 import { useDrop } from './useDrop'
 import { useEdit } from './useEdit'
@@ -70,22 +71,30 @@ const isOutdated = (problem: unknown) => problem instanceof ApiError && ['AI_SIG
 
 /** The chat with an AI about the open drawing. It starts in the bar on the drawing, and goes on in the panel. Loaded with the first click on the bar. */
 export default function Ask({ about, changing, inPanel, panel, wide, first, signIn, onWide, onOpen, onClose, onFollow, onStart, onShow, onProblem, onDraft, onDoing, onEscape, isDrawing, undecided, maySend, ref }: Props) {
-  const { t } = useI18n()
-  const { ask } = t
+  const i18n = useI18n()
   const status = useStatus()
   const { settings, isPending, change } = useSettings(onProblem)
   const [draft, setDraft] = useState('')
   const [mentions, setMentions] = useState<Mention[]>([])
-  const files = useFiles()
-  const edit = useEdit()
+  /** Once a chat has begun, its program stays. */
+  const [fixed, setFixed] = useState<ProgramId>()
   const [progress, setProgress] = useState<Progress>()
   const picker = useRef<HTMLInputElement>(null)
-  const choice = modelChoice(status.data ?? { state: 'missing' }, settings, change)
+  const active = activeProgramStatus(status.data, fixed ?? settings.program)
+  const { pdf } = CAN[active.id]
+  const files = useFiles({ pdf })
+  const edit = useEdit({ pdf })
+  // Everything in the chat speaks of the program that answers.
+  const t = forProgram(i18n.t, active.id)
+  const words = { ...i18n, t }
+  const { ask } = t
+  const choice = modelChoice(active, settings, change, active.id)
   // Another service is another question.
-  const service = status.data?.runsOn ?? ANTHROPIC
-  const isReady = status.data?.state === 'ready' && settings.agreed.includes(service)
+  const service = active.runsOn ?? active.service
+  const isReady = status.data !== undefined && active.state === 'ready' && settings.agreed.includes(service)
   const canSend = isReady && !status.isPlaceholderData && !status.isError
   const chat = useChat({
+    program: active.id,
     service: canSend ? service : undefined,
     about, changing, shown: inPanel || wide, model: choice.model?.id, effort: choice.effort, search: choice.search, onFollow, onStart, onDraft,
     onUndone: (message) => {
@@ -96,6 +105,17 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, sign
     },
   })
   const { messages, running, request } = chat
+  const began = messages[0]?.program
+  if (began !== fixed) setFixed(began)
+  const locked: Lock | undefined = request ? 'question' : running ? 'answer' : undecided ? 'draft' : undefined
+  useEffect(() => tellChat({ program: fixed, locked }), [fixed, locked])
+  useEffect(() => () => tellChat({}), [])
+  const chosen = useEffectEvent((program: ProgramId) => {
+    if (!began || program === began) return
+    edit.close()
+    chat.startNew()
+  })
+  useEffect(() => onChoice((program) => chosen(program)), [])
   useImperativeHandle(ref, () => ({ stop: chat.stop }))
   const bar = useRef<HTMLDivElement>(null)
   const question = useRef<HTMLParagraphElement>(null)
@@ -114,22 +134,23 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, sign
   const isEmpty = draft.trim() === '' && mentions.length === 0 && files.all.length === 0
   useLeaveDock(dock, isDockOpen, isEmpty, () => onWide(false))
 
-  const retry = () => void status.refetch()
-  /** What has to be done before the first question. */
-  const todo: ReactNode =
-    status.isError ? <Problem error={status.error} onRetry={retry} />
-    : !status.data || status.isPlaceholderData || isPending || isReady ? null
-    : status.data.state !== 'ready' ? <SetUp state={status.data.state} signIn={signIn} checking={status.isFetching} onCheck={retry} />
-    : (
-      <Notice
-        service={service}
-        pays={status.data.pays}
-        onAgree={() => {
-          change({ agree: service })
-          bar.current?.querySelector('textarea')?.focus()
-        }}
-      />
-    )
+  const needsSetup = status.isError || Boolean(status.data && !status.isPlaceholderData && !isPending && !isReady)
+  const todo = needsSetup && (
+    <BeforeAsking
+      status={status}
+      active={active}
+      service={service}
+      signIn={signIn}
+      onSwitch={(program) => {
+        change({ program })
+        choose(program)
+      }}
+      onAgree={() => {
+        change({ agree: service })
+        bar.current?.querySelector('textarea')?.focus()
+      }}
+    />
+  )
 
   // The account or service can change while the page is open.
   const { refetch } = status
@@ -192,6 +213,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, sign
       canSend={canSend}
       asked={messages.length > 0}
       selected={about.selected.length}
+      refused={pdf ? undefined : files.all.find(({ type }) => type === 'application/pdf')?.name}
       onSend={send}
       onStop={chat.stop}
       undecided={undecided}
@@ -217,7 +239,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, sign
   }
 
   return (
-    <>
+    <I18nContext value={words}>
       {/* Not in the question field: that goes away when the AI asks something, and the window of the system may still be open. */}
       <input
         ref={picker}
@@ -256,7 +278,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, sign
           </div>
           {todo || messages.length === 0 ? (
             <ScrollArea className="flex min-h-0 flex-1 flex-col items-start gap-2 p-4">
-              {todo ?? <><p className="mb-1 text-muted">{ask.intro}</p>{exampleButtons}</>}
+              {todo || <><p className="mb-1 text-muted">{ask.intro}</p>{exampleButtons}</>}
             </ScrollArea>
           ) : (
             <Conversation
@@ -272,7 +294,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, sign
                 chat.again(id)
                 toQuestion()
               }}
-              pays={status.data?.pays === 'use'}
+              pays={active.pays === 'use'}
             />
           )}
           {inPanel && (
@@ -296,6 +318,6 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, sign
         panel,
       )}
       <BarMotion bar={bar} question={question} place={inPanel ? 'panel' : 'dock'} wide={wide} asked={messages.length} first={first} />
-    </>
+    </I18nContext>
   )
 }

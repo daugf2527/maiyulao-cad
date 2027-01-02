@@ -25,7 +25,7 @@ export type Turn = {
   instructions: string
   model?: string
   effort?: string
-  /** Allows web search, and nothing else of the web. Without it, the program must not have any. Each search has to ask the tool `permit` first. */
+  /** Allows web search, and nothing else of the web. Without it, the program must not have any. Each search has to ask the person first. */
   search: boolean
   /** What the earlier answers left behind. It must stay as it is, because the person can go back to it: the answer goes into a copy. */
   session?: Session
@@ -57,6 +57,8 @@ export type Turn = {
 export type Adapter = {
   /** Asks the AI nothing, so it costs nothing. */
   status: () => Promise<AiStatus>
+  /** For a program whose `status` goes to its service: whether it is there, without starting it. */
+  installed?: () => Promise<boolean>
   /** Starts the program's own sign-in, and ends when the person is signed in. Throws an `AiError` when that did not work. */
   signIn: (way: SignIn, signal: AbortSignal) => Promise<void>
   /** Ends when the answer is complete. Throws an `AiError` for a problem the page can explain. */

@@ -12,7 +12,7 @@ const temp = mkdtempSync(path.join(tmpdir(), 'chat-test-'))
 const LOG = path.join(temp, 'log')
 const standIn = (name: string) => fileURLToPath(new URL(`testing/${name}.mjs`, import.meta.url))
 Object.assign(process.env, {
-  STAND_IN_LOG: LOG, MAIYULAO_CLAUDE_BIN: standIn('claude'), MAIYULAO_CAD_BIN: standIn('cad'), CLAUDE_CONFIG_DIR: temp, ANTHROPIC_API_KEY: 'stray',
+  STAND_IN_LOG: LOG, MAIYULAO_CLAUDE_BIN: standIn('claude'), MAIYULAO_AGY_BIN: path.join(temp, 'no-agy'), MAIYULAO_CAD_BIN: standIn('cad'), CLAUDE_CONFIG_DIR: temp, ANTHROPIC_API_KEY: 'stray',
   MAIYULAO_WEB_SETTINGS: path.join(temp, 'home', 'web.json'),
 })
 // Read only now, because they look at the names above when they start.
@@ -113,7 +113,12 @@ test('nothing goes on when Claude Code has a tool that it must not have', async 
 })
 
 test('the models come from Claude Code, and the person chooses the model and the effort', async () => {
-  const status = async () => (await (await request('/assistant')).json()) as AiStatus
+  const status = async () => {
+    const { program, programs, ...rest } = (await (await request('/assistant')).json()) as AiStatus
+    assert.equal(program, 'claude')
+    assert.ok(Array.isArray(programs) && programs.length >= 1)
+    return rest
+  }
   const efforts = ['low', 'high']
   assert.deepEqual(await status(), {
     state: 'ready', model: 'sonnet', models: [
@@ -456,10 +461,10 @@ test('every problem has its own code', async () => {
 
   process.env.MAIYULAO_CLAUDE_BIN = path.join(temp, 'nothing')
   assert.equal((await codeOf('Hello'))?.code, 'AI_MISSING')
-  assert.deepEqual(await (await request('/assistant')).json(), { state: 'missing' } satisfies AiStatus)
+  assert.equal(((await (await request('/assistant')).json()) as AiStatus).state, 'missing')
   process.env.MAIYULAO_CLAUDE_BIN = standIn('claude')
   process.env.STAND_IN_SIGNED_OUT = '1'
-  assert.deepEqual(await (await request('/assistant')).json(), { state: 'signed-out' } satisfies AiStatus)
+  assert.equal(((await (await request('/assistant')).json()) as AiStatus).state, 'signed-out')
   delete process.env.STAND_IN_SIGNED_OUT
   assert.equal(((await (await request('/assistant')).json()) as AiStatus).state, 'ready')
 })
@@ -735,7 +740,7 @@ const logins = () => logged().filter((entry) => entry.login)
 
 test('the page starts the sign-in of Claude Code, and knows then who pays', async () => {
   process.env.STAND_IN_SIGNED_OUT = '1'
-  assert.deepEqual(await status(), { state: 'signed-out' })
+  assert.equal((await status()).state, 'signed-out')
   assert.equal((await post('/assistant/sign-in', { way: '--bad' })).status, 422)
   for (const [way, option, pays] of [['plan', '--claudeai', 'plan'], ['console', '--console', 'use']]) {
     assert.equal(await signInProblem(post('/assistant/sign-in', { way })), undefined)

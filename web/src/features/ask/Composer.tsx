@@ -52,6 +52,8 @@ type Props = {
   /** The chat has begun, so the next question is a follow-up. */
   asked: boolean
   selected: number
+  /** A file on the question that the AI program cannot read. */
+  refused?: string
   onSend: () => void
   onStop: () => void
   onNew?: () => void
@@ -65,10 +67,10 @@ type Props = {
 
 /** Where the person writes a question, with everything that they can set for it. */
 export function Composer({
-  ref, floats, docId, layout, draft, onDraft, mentions, onMentions, files, onPickFiles, isOver, choice, running, ready, canSend, asked, selected, onSend, onStop, onNew, onLeave, undecided, onEscape,
+  ref, floats, docId, layout, draft, onDraft, mentions, onMentions, files, onPickFiles, isOver, choice, running, ready, canSend, asked, selected, refused, onSend, onStop, onNew, onLeave, undecided, onEscape,
 }: Props) {
   const { ask } = useI18n().t
-  const { models, model, effort, search } = choice
+  const { models, model, effort, search, canSearch } = choice
   const listId = useId()
   const root = useRef<HTMLDivElement>(null)
   const box = useRef<HTMLTextAreaElement>(null)
@@ -158,7 +160,7 @@ export function Composer({
       { id: 'files', name: ask.addFiles, icon: <PaperclipIcon className={ICON} />, note: ask.fileKinds, pick: () => onPickFiles() },
       { id: 'names', name: ask.addNames, icon: <AtSignIcon className={ICON} />, note: '@', pick: () => open('names') },
       { id: 'questions', name: ask.addQuestion, icon: <SlashIcon className={ICON} />, note: '/', pick: () => open('questions') },
-      { id: 'search', name: ask.steps.search, icon: <GlobeIcon className={ICON} />, checked: search, pick: () => choice.change({ search: !search }) },
+      ...(canSearch ? [{ id: 'search', name: ask.steps.search, icon: <GlobeIcon className={ICON} />, checked: search, pick: () => choice.change({ search: !search }) }] : []),
       ...(onNew ? [{ id: 'new', name: ask.startNew, icon: <SquarePenIcon className={ICON} />, pick: onNew }] : []),
     ]
   })()
@@ -170,7 +172,7 @@ export function Composer({
     backToText()
   }
 
-  const isComplete = canSend && !running && !files.isReading && draft.trim() !== '' && withMentions(draft, mentions, ask).length <= MAX_QUESTION
+  const isComplete = canSend && !running && !files.isReading && !refused && draft.trim() !== '' && withMentions(draft, mentions, ask).length <= MAX_QUESTION
   const atMost = effort !== undefined && effort === model?.efforts.at(-1)
   const effortName = effort ? (lookUp(ask.efforts, effort) ?? effort) : ask.defaultEffort
 
@@ -239,6 +241,7 @@ export function Composer({
       {isOver && <DropHint />}
       <div ref={fluidHeight} className="relative">
         <FileTray className="px-1.5 pt-1.5" files={files} onRemoved={backToText} />
+        {refused && <p role="alert" className="px-3 pt-1.5 text-xs text-bad">{ask.badFile.noPdf(refused)}</p>}
         <MentionRow mentions={mentions} onChange={(next) => {
           onMentions(next)
           backToText()

@@ -1,6 +1,6 @@
 import { Hono, type Context } from 'hono'
 import {
-  IMAGE_TYPES, MAX_FILE_BYTES, MAX_FILE_TEXT, MAX_FILES, MAX_KEPT, MAX_QUESTION, MAX_SELECTED, PERMISSIONS, SIGN_INS, type ChatFile, type Question, type Reply, type SettingsChange,
+  IMAGE_TYPES, isProgram, MAX_FILE_BYTES, MAX_FILE_TEXT, MAX_FILES, MAX_KEPT, MAX_QUESTION, MAX_SELECTED, PERMISSIONS, SIGN_INS, type ChatFile, type Question, type Reply, type SettingsChange,
 } from '../../shared/chat.ts'
 import { aiStatus, askChat, decide, endChat, replyTo, restChat, signIn } from '../assistant/chats.ts'
 import { eventStream } from '../assistant/eventStream.ts'
@@ -52,18 +52,18 @@ function parseReply({ permission, answers }: Json): Reply {
 
 const isId = (value: unknown): value is string => typeof value === 'string' && ID.test(value)
 
-function parseQuestion({ chat, turn, after, question, layout, selected, service, model, effort, search, draws, files }: Json): Question {
-  if (!isId(chat) || !isId(turn) || !Array.isArray(after) || !after.every(isId) || typeof question !== 'string' || !question.trim() || !Array.isArray(selected) || typeof service !== 'string' || !service || !isOption(model) || !isOption(effort)) {
+function parseQuestion({ chat, turn, after, program, question, layout, selected, service, model, effort, search, draws, files }: Json): Question {
+  if (!isId(chat) || !isId(turn) || !Array.isArray(after) || !after.every(isId) || (program !== undefined && !isProgram(program)) || typeof question !== 'string' || !question.trim() || !Array.isArray(selected) || typeof service !== 'string' || !service || !isOption(model) || !isOption(effort)) {
     throw badRequest()
   }
   if (question.length > MAX_QUESTION || after.length > MAX_KEPT || selected.length > MAX_SELECTED) throw tooBig()
-  return { chat, turn, after, service, files: parseFiles(files), model, effort, search: search === true, draws: draws === true, question: question.trim(), layout: nameOf(layout), selected: selected.filter((handle) => typeof handle === 'string' && HANDLE.test(handle)) }
+  return { chat, turn, after, ...(program && { program }), service, files: parseFiles(files), model, effort, search: search === true, draws: draws === true, question: question.trim(), layout: nameOf(layout), selected: selected.filter((handle) => typeof handle === 'string' && HANDLE.test(handle)) }
 }
 
-function parseChange({ agree, search, model, effort }: Json): SettingsChange {
+function parseChange({ program, agree, search, model, effort }: Json): SettingsChange {
   const isAgree = agree === undefined || (typeof agree === 'string' && agree.length > 0 && agree.length <= 200)
-  if (!isAgree || (search !== undefined && typeof search !== 'boolean') || !isOption(model) || !(effort === null || isOption(effort))) throw badRequest()
-  return { agree, search, model, effort }
+  if ((program !== undefined && !isProgram(program)) || !isAgree || (search !== undefined && typeof search !== 'boolean') || !isOption(model) || !(effort === null || isOption(effort))) throw badRequest()
+  return { ...(program && { program }), agree, search, model, effort }
 }
 
 function chatOf(c: Context): string {
@@ -78,13 +78,17 @@ const streamed = (work: Parameters<typeof eventStream>[0]) =>
 
 /** The chat with an AI about the open drawing. What the AI draws is a draft, and only the person can keep it. */
 export const assistantRoutes = new Hono()
-  .get('/assistant', async (c) => c.json(await aiStatus()))
+  .get('/assistant', async (c) => {
+    const raw = c.req.query('program')
+    if (raw !== undefined && !isProgram(raw)) throw badRequest()
+    return c.json(await aiStatus(raw))
+  })
   /** Ends when the person is signed in, which can take minutes. The page stops it by leaving. */
   .post('/assistant/sign-in', async (c) => {
-    const { way } = await bodyOf(c)
+    const { way, program } = await bodyOf(c)
     const chosen = SIGN_INS.find((one) => one === way)
-    if (!chosen) throw badRequest()
-    return streamed((send, left) => signIn(chosen, AbortSignal.any([left, c.req.raw.signal]), send))
+    if (!chosen || (program !== undefined && !isProgram(program))) throw badRequest()
+    return streamed((send, left) => signIn(program, chosen, AbortSignal.any([left, c.req.raw.signal]), send))
   })
   .get('/assistant/settings', async (c) => c.json(await readSettings()))
   .post('/assistant/settings', async (c) => c.json(await changeSettings(parseChange(await bodyOf(c)))))
