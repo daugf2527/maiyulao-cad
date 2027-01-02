@@ -1584,6 +1584,15 @@ fn ensure_review_layer(
         .unwrap_or("AI_REVIEW_NOTES")
         .to_string();
     if !doc.layers.contains(&target_layer) {
+        // The layer record this creates must pass `audit --spec`, like every other
+        // symbol-table record the writers create (#1730).
+        if !crate::drawing::valid_name(&target_layer) {
+            return Err(crate::CadError::invalid_args(format!(
+                "invalid review layer name '{target_layer}': a layer name must be at most {} UTF-16 code units and contain no control characters and none of {}",
+                crate::writeback::spec_audit::SYMBOL_LEN_EXTNAMES,
+                crate::writeback::spec_audit::ILLEGAL_SYMBOL_CHARS
+            )));
+        }
         let mut layer = Layer::with_color(target_layer.clone(), Color::RED);
         if let Some(line_type) = doc.line_types.get(&layer.line_type) {
             layer.line_type.clone_from(&line_type.name);
@@ -3478,6 +3487,53 @@ mod tests {
                 assert_eq!(err.code(), expected.code(), "{name} overlay={overlay}");
                 assert_eq!(err.message(), expected.message(), "{name} overlay={overlay}");
             }
+        }
+    }
+
+    /// A `--layer` name `audit --spec` would flag is refused before anything is
+    /// written, with and without overlay (#1730).
+    #[test]
+    fn annotate_refuses_review_layer_names_the_spec_audit_rejects() {
+        let invalid = crate::CadErrorCode::InvalidArgs;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("base.dxf");
+        let mut base = CadDocument::new();
+        let line = Line::from_coords(0.0, 0.0, 0.0, 100.0, 0.0, 0.0);
+        base.add_entity(EntityType::Line(line)).unwrap();
+        DxfWriter::new(&base).write_to_file(&src).unwrap();
+        let src = src.to_str().unwrap();
+        let notes = [ReviewAnnotation {
+            x: 50.0,
+            y: 10.0,
+            message: "check".to_string(),
+            radius: None,
+            severity: None,
+        }];
+        let too_long = "L".repeat(260);
+        for bad in ["REV/2027", "REV,NOTES", "A=B", "A:B", "A*", "A?", too_long.as_str()] {
+            assert!(!crate::drawing::valid_name(bad), "{bad}");
+            let mut doc = CadDocument::new();
+            let err = ensure_review_layer(&mut doc, Some(bad)).unwrap_err();
+            assert_eq!(err.code(), invalid, "{bad}");
+            assert!(!doc.layers.contains(bad), "{bad}");
+            for overlay in [false, true] {
+                let out = dir.path().join(format!("out_{overlay}.dxf"));
+                let out_s = out.to_str().unwrap();
+                let opts = AnnotateReviewOpts {
+                    layer_name: Some(bad),
+                    overlay,
+                    ..Default::default()
+                };
+                let err = annotate_review_dxf_typed(src, out_s, &notes, &opts).unwrap_err();
+                assert_eq!(err.code(), invalid, "{bad} overlay={overlay}");
+                assert!(err.message().contains("invalid review layer name"), "{err}");
+                assert!(!out.exists(), "{bad} overlay={overlay}");
+            }
+        }
+        for good in ["REV-2027", "墙 REV", "Owner's notes"] {
+            let mut doc = CadDocument::new();
+            assert_eq!(ensure_review_layer(&mut doc, Some(good)).unwrap(), good);
+            assert!(doc.layers.contains(good), "{good}");
         }
     }
 
