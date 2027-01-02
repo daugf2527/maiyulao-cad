@@ -4715,7 +4715,7 @@ return dec.code;
     fn decompiler_writes_ellipse_parameters_that_round_trip_exactly() {
         use acadrust::types::Vector3;
         use std::f64::consts::{PI, TAU};
-        let opts = |s: f64, e: f64| decompiler_ext::ellipse_param_opts(s, e).expect("finite span");
+        let opts = |s: f64, e: f64| decompiler_ext::ellipse_param_opts(s, e).expect("finite span").options;
         // Positive: a full turn from 0 is the Drawing default and writes nothing,
         // also when it arrives mirrored as [-TAU, -0] or one ULP off TAU.
         assert_eq!(opts(0.0, TAU), "");
@@ -4738,6 +4738,10 @@ return dec.code;
         }
         assert_ne!(opts(0.0, TAU - 1e-7), opts(0.0, TAU), "a near-full arc is not promoted to a full ellipse");
         assert!(decompiler_ext::ellipse_param_opts(0.0, f64::NAN).is_none());
+        assert!(decompiler_ext::ellipse_param_opts(1.0, 1.0).is_none());
+        assert!(decompiler_ext::ellipse_param_opts(-f64::MAX, f64::MAX).is_none());
+        // A tiny negative gap can round to a full turn when unwrapped.
+        assert!(decompiler_ext::ellipse_param_opts(1.0, 1.0 - 32.0 * f64::EPSILON).is_none());
 
         // The emitted call: a full ellipse carries no parameters, mirrored or not.
         let mut el = acadrust::entities::Ellipse::new();

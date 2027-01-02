@@ -665,38 +665,42 @@ fn js_opts(opts: &Value, stroke: &str) -> String {
     }
 }
 
-/// The `startParamRad`/`endParamRad` options that redraw the parameter span
-/// `[start, end]` exactly.
-///
-/// A complete turn is judged by the kernel's own rule (`positive_sweep`), the
-/// same one `entities()`, `measure` and the area code use, so the decompiler
-/// never disagrees with them about what is closed. A full ellipse starting at
-/// parameter 0 is the `cad.Drawing` default and writes no parameters at all;
-/// one that starts elsewhere keeps its start and spans exactly `start + TAU`.
-/// Every other span is written with round-trip exact numbers, so a near-full
-/// open arc stays open and a closed one never decays into an arc (#878).
-pub(super) fn ellipse_param_opts(start: f64, end: f64) -> Option<String> {
+pub(super) struct EllipseParams {
+    start: f64,
+    end: f64,
+    pub(super) options: String,
+}
+
+/// Keep the entity record and the drawing call on the same positive interval.
+/// Preserve the exact endpoints of ordinary arcs, including mirrored ones (#878).
+pub(super) fn ellipse_param_opts(start: f64, end: f64) -> Option<EllipseParams> {
+    use cad_kernel::transform::positive_sweep;
     use std::f64::consts::TAU;
-    if !start.is_finite() || !end.is_finite() {
-        return None;
-    }
-    if cad_kernel::transform::positive_sweep(start, end) == Some(TAU) {
-        let s0 = start.rem_euclid(TAU);
-        let s0 = if s0 >= TAU { 0.0 } else { s0 };
-        if s0 == 0.0 {
-            return Some(String::new());
+
+    let sweep = positive_sweep(start, end)?;
+    let (start, end) = if sweep == TAU || end < start || end - start > TAU {
+        // Drawing requires an increasing interval of at most one turn (#1717).
+        let s = start.rem_euclid(TAU);
+        let s = if s >= TAU { 0.0 } else { s };
+        let e = s + sweep;
+        // Rounding a wrapped open arc must not silently close it.
+        if sweep != TAU && positive_sweep(s, e)? == TAU {
+            return None;
         }
-        return Some(format!(
+        (s, e)
+    } else {
+        (start, end)
+    };
+    let options = if sweep == TAU && start == 0.0 {
+        String::new()
+    } else {
+        format!(
             ", startParamRad: {}, endParamRad: {}",
-            fmt_num_roundtrip(s0)?,
-            fmt_num_roundtrip(s0 + TAU)?
-        ));
-    }
-    Some(format!(
-        ", startParamRad: {}, endParamRad: {}",
-        fmt_num_roundtrip(start)?,
-        fmt_num_roundtrip(end)?
-    ))
+            fmt_num_roundtrip(start)?,
+            fmt_num_roundtrip(end)?
+        )
+    };
+    Some(EllipseParams { start, end, options })
 }
 
 /// An ELLIPSE keeps its center and major axis in WCS, but a mirrored -Z normal
@@ -723,7 +727,7 @@ fn emit_ellipse(
     if ratio <= 0.0 || ratio > 1.0 {
         return Err(invalid);
     }
-    let params = ellipse_param_opts(start, end).ok_or(invalid)?;
+    let EllipseParams { start, end, options: params } = ellipse_param_opts(start, end).ok_or(invalid)?;
     let rec = json!({
         "handle": handle,
         "type": "ellipse",
