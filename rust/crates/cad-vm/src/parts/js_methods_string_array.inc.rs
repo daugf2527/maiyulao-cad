@@ -218,6 +218,74 @@ fn default_sort(heap: &Heap, items: Vec<VmValue>) -> Result<Vec<VmValue>> {
     Ok(sorted)
 }
 
+/// Deepest array nesting `Array.prototype.flat` descends into.
+const FLAT_MAX_NESTING: usize = 10_000;
+/// Elements `Array.prototype.flat` may examine or copy in one call. A cycle
+/// flattened to a large finite depth produces no output yet keeps walking, so
+/// the output limit alone does not end it.
+const FLAT_MAX_WORK: usize = 4 * ARRAY_LIMIT;
+
+/// FlattenIntoArray over an explicit work stack rather than the Rust call
+/// stack, which the instruction budget never sees: `a.push(a); a.flat(Infinity)`
+/// and arrays nested tens of thousands deep end in a catchable RangeError,
+/// where engines overflow their call stack, instead of aborting the thread.
+fn flatten_array(heap: &Heap, id: HeapId, depth: f64) -> Result<Vec<VmValue>> {
+    struct Level {
+        id: HeapId,
+        items: Vec<VmValue>,
+        holes: BTreeSet<usize>,
+        next: usize,
+        depth: f64,
+    }
+    let unbounded = depth.is_infinite() && depth > 0.0;
+    // With an unbounded depth an array met again inside itself can never
+    // finish, so it is reported at once rather than after the nesting limit.
+    let mut open = BTreeSet::from([id]);
+    let items = array_items(heap, id)?;
+    let mut work = items.len();
+    let mut stack = vec![Level { id, items, holes: heap.holes(id), next: 0, depth }];
+    let mut out = Vec::new();
+    loop {
+        let Some(level) = stack.last_mut() else { break };
+        if level.next >= level.items.len() {
+            if let Some(done) = stack.pop() {
+                open.remove(&done.id);
+            }
+            continue;
+        }
+        let index = level.next;
+        level.next += 1;
+        if level.holes.contains(&index) {
+            continue;
+        }
+        let item = level.items[index].clone();
+        let item_depth = level.depth;
+        work += 1;
+        ensure!(work <= FLAT_MAX_WORK, "RangeError: Array.prototype.flat exceeds the runtime work limit");
+        match item {
+            VmValue::Reference(inner) if item_depth >= 1.0 && matches!(heap.get(inner)?, HeapNode::Array(_)) => {
+                ensure!(
+                    !unbounded || open.insert(inner),
+                    "RangeError: Maximum call stack size exceeded (Array.prototype.flat reached a cyclic array)"
+                );
+                ensure!(
+                    stack.len() < FLAT_MAX_NESTING,
+                    "RangeError: Maximum call stack size exceeded (Array.prototype.flat nesting exceeds {FLAT_MAX_NESTING} levels)"
+                );
+                let items = array_items(heap, inner)?;
+                work += items.len();
+                ensure!(work <= FLAT_MAX_WORK, "RangeError: Array.prototype.flat exceeds the runtime work limit");
+                stack.push(Level { id: inner, items, holes: heap.holes(inner), next: 0, depth: item_depth - 1.0 });
+            }
+            other => {
+                out.push(other);
+                ensure!(out.len() <= ARRAY_LIMIT, "RangeError: array exceeds the runtime limit");
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Array.prototype methods that take no callback. Callback methods are
 /// compiled into the calling frame so that callbacks can suspend.
 fn array_method(heap: &mut Heap, id: HeapId, name: &str, args: &[VmValue]) -> Result<VmValue> {
@@ -310,7 +378,9 @@ fn array_method(heap: &mut Heap, id: HeapId, name: &str, args: &[VmValue]) -> Re
                 parts.push(if !present(index) || matches!(item, VmValue::Undefined | VmValue::Null) {
                     String::new()
                 } else {
-                    to_string(heap, item)?
+                    // The receiver is the outer level: an element that leads
+                    // back to it joins as empty, and nesting stays bounded.
+                    to_string_within(heap, item, id)?
                 });
             }
             text_result(parts.join(&separator))?
@@ -426,24 +496,7 @@ fn array_method(heap: &mut Heap, id: HeapId, name: &str, args: &[VmValue]) -> Re
                 VmValue::Undefined => 1.0,
                 value => integer_or_infinity(to_number(heap, &value)?),
             };
-            fn flatten(heap: &Heap, id: HeapId, depth: f64, out: &mut Vec<VmValue>) -> Result<()> {
-                let holes = heap.holes(id);
-                for (index, item) in array_items(heap, id)?.into_iter().enumerate() {
-                    if holes.contains(&index) {
-                        continue;
-                    }
-                    match item {
-                        VmValue::Reference(inner) if depth >= 1.0 && matches!(heap.get(inner)?, HeapNode::Array(_)) => {
-                            flatten(heap, inner, depth - 1.0, out)?
-                        }
-                        other => out.push(other),
-                    }
-                    ensure!(out.len() <= ARRAY_LIMIT, "RangeError: array exceeds the runtime limit");
-                }
-                Ok(())
-            }
-            let mut out = Vec::new();
-            flatten(heap, id, depth, &mut out)?;
+            let out = flatten_array(heap, id, depth)?;
             new_array(heap, out)?
         }
         "sort" | "toSorted" => {

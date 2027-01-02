@@ -448,3 +448,197 @@ fn test_decode_cad_text_for_font_rebar_vs_latin() {
     assert_eq!(decode_cad_text_for_font("E%%13216 %%131 %%233", "arial.ttf"), "E„16 ƒ é");
     assert_eq!(decode_cad_text_for_font("%%c25%%p0.1", "arial.ttf"), "Ø25±0.1");
 }
+
+#[test]
+fn test_cross_pipeline_paperspace_wipeout_over_viewport_isolation() {
+    use acadrust::entities::{Viewport, Wipeout};
+
+    let mut doc = CadDocument::new();
+    doc.add_layout("Layout1").ok();
+    for (text, y) in [("COVERED_IN_VP1", 70.0), ("VISIBLE_BELOW_WO", 20.0)] {
+        let mut t = Text::default();
+        t.value = text.to_string();
+        t.insertion_point = Vector3::new(15.0, y, 0.0);
+        t.height = 6.0;
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
+    }
+    // Lower-rank PaperSpace WIPEOUT drawn before the viewports must NOT hide later viewport text.
+    let low_ring = vec![
+        Vector2::new(10.0, 12.0),
+        Vector2::new(95.0, 12.0),
+        Vector2::new(95.0, 35.0),
+        Vector2::new(10.0, 35.0),
+    ];
+    doc.add_entity_to_layout(
+        EntityType::Wipeout(Box::new(Wipeout::polygonal(&low_ring, 0.0))),
+        "Layout1",
+    )
+    .unwrap();
+
+    // Two side-by-side PaperSpace viewports viewing the same model text.
+    for (cx, vp_id) in [(50.0, 2), (250.0, 3)] {
+        let mut vp = Viewport::new();
+        vp.id = vp_id;
+        vp.center = Vector3::new(cx, 50.0, 0.0);
+        vp.width = 100.0;
+        vp.height = 100.0;
+        vp.view_center = Vector3::new(50.0, 50.0, 0.0);
+        vp.view_height = 100.0;
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+            .unwrap();
+    }
+    // Higher-rank PaperSpace WIPEOUT placed strictly over VP1's COVERED_IN_VP1 row.
+    let hi_ring = vec![
+        Vector2::new(10.0, 58.0),
+        Vector2::new(95.0, 58.0),
+        Vector2::new(95.0, 88.0),
+        Vector2::new(10.0, 88.0),
+    ];
+    doc.add_entity_to_layout(
+        EntityType::Wipeout(Box::new(Wipeout::polygonal(&hi_ring, 0.0))),
+        "Layout1",
+    )
+    .unwrap();
+
+    let scene = build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap();
+    assert_eq!(scene.occluded_entities_count, 1);
+    let visible_in_space = |space_prefix: &str| {
+        scene
+            .entities
+            .iter()
+            .filter(|e| !e.occluded_by_wipeout && e.space == space_prefix)
+            .filter_map(|e| e.text.as_deref())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(visible_in_space("Layout1:VP2"), vec!["VISIBLE_BELOW_WO"]);
+    let mut vp3 = visible_in_space("Layout1:VP3");
+    vp3.sort();
+    assert_eq!(vp3, vec!["COVERED_IN_VP1", "VISIBLE_BELOW_WO"]);
+}
+
+#[test]
+fn test_cross_pipeline_modelspace_wipeout_over_xclip_labels_parity() {
+    use acadrust::entities::Wipeout;
+
+    let mut doc = CadDocument::new();
+    let br_h = doc.allocate_handle();
+    let mut blk = BlockRecord::new("XBLK");
+    blk.handle = br_h;
+    doc.block_records.add(blk).unwrap();
+    for (txt, y) in [("IN_XCLIP_MASKED", 70.0), ("IN_XCLIP_VISIBLE", 20.0)] {
+        let mut t = Text::default();
+        t.common.owner_handle = br_h;
+        t.value = txt.to_string();
+        t.insertion_point = Vector3::new(15.0, y, 0.0);
+        t.height = 6.0;
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
+    }
+    let ins = Insert::new("XBLK", Vector3::new(0.0, 0.0, 0.0));
+    let ins_h = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
+    add_xclip_to_insert(
+        &mut doc,
+        ins_h,
+        vec![Vector2::new(0.0, 0.0), Vector2::new(100.0, 100.0)],
+        false,
+    );
+    let mask = vec![
+        Vector2::new(10.0, 58.0),
+        Vector2::new(95.0, 58.0),
+        Vector2::new(95.0, 88.0),
+        Vector2::new(10.0, 88.0),
+    ];
+    doc.add_entity(EntityType::Wipeout(Box::new(Wipeout::polygonal(&mask, 0.0))))
+        .unwrap();
+
+    let scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+    let scene_texts: Vec<&str> = scene
+        .entities
+        .iter()
+        .filter(|e| !e.occluded_by_wipeout)
+        .filter_map(|e| e.text.as_deref())
+        .collect();
+    assert_eq!(scene_texts, vec!["IN_XCLIP_VISIBLE"]);
+
+    let dir = make_temp_dir("wipeout_xclip_labels");
+    let dxf = dir.join("case.dxf");
+    let out_json = dir.join("labels.json");
+    DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+    let outcome = crate::svg_labels::export_labels_json(&crate::svg_labels::SvgLabelOpts {
+        path: &dxf.to_string_lossy(),
+        out_json_path: &out_json.to_string_lossy(),
+        layout: "Model",
+        auto_rotate: false,
+        bbox_override: Some((0.0, 0.0, 100.0, 100.0)),
+        rendered_width: 800,
+        rendered_height: 800,
+        rendered_bbox: [0.0, 0.0, 100.0, 100.0],
+        layers: None,
+        font_path: None,
+        shx_dir: None,
+    })
+    .expect("export_labels_json");
+    assert_eq!(outcome.label_count, 1);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&out_json).unwrap()).unwrap();
+    let labels: Vec<&str> = parsed["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["text"].as_str())
+        .collect();
+    assert_eq!(labels, vec!["IN_XCLIP_VISIBLE"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cross_pipeline_off_vs_frozen_insert_layer0_parity() {
+    use acadrust::tables::Layer;
+
+    let mut doc = CadDocument::new();
+    let mut off_l = Layer::new("OFF_INS");
+    off_l.flags.off = true;
+    let mut frz_l = Layer::new("FRZ_INS");
+    frz_l.flags.frozen = true;
+    let vis_l = Layer::new("VIS_CHILD");
+    doc.layers.add(off_l).unwrap();
+    doc.layers.add(frz_l).unwrap();
+    doc.layers.add(vis_l).unwrap();
+
+    let br_h = doc.allocate_handle();
+    let mut blk = BlockRecord::new("MIX_BLK");
+    blk.handle = br_h;
+    doc.block_records.add(blk).unwrap();
+    for (layer, txt, y) in [("0", "INH_ZERO", 10.0), ("VIS_CHILD", "EXPLICIT_VIS", 30.0)] {
+        let mut t = Text::default();
+        t.common.owner_handle = br_h;
+        t.common.layer = layer.to_string();
+        t.value = txt.to_string();
+        t.insertion_point = Vector3::new(0.0, y, 0.0);
+        t.height = 5.0;
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
+    }
+    let mut ins_off = Insert::new("MIX_BLK", Vector3::new(0.0, 0.0, 0.0));
+    ins_off.common.layer = "OFF_INS".to_string();
+    doc.add_entity(EntityType::Insert(Box::new(ins_off))).unwrap();
+    let mut ins_frz = Insert::new("MIX_BLK", Vector3::new(100.0, 0.0, 0.0));
+    ins_frz.common.layer = "FRZ_INS".to_string();
+    doc.add_entity(EntityType::Insert(Box::new(ins_frz))).unwrap();
+
+    let scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+    let scene_texts: Vec<&str> = scene
+        .entities
+        .iter()
+        .filter_map(|e| e.text.as_deref())
+        .collect();
+    assert_eq!(scene_texts, vec!["EXPLICIT_VIS"]);
+
+    let rich = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+        .expect("rich_ir build");
+    let rich_canon = rich.to_canonical_scene();
+    let rich_texts: Vec<&str> = rich_canon
+        .entities
+        .iter()
+        .filter_map(|e| e.text.as_deref())
+        .collect();
+    assert_eq!(rich_texts, vec!["EXPLICIT_VIS"]);
+}

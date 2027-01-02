@@ -2252,3 +2252,179 @@ fn single_line_positions_and_lazy_reads_are_unchanged() {
         json!({"and": null, "or": true, "pick": 0, "opt": true, "n": 3, "chained": 1})
     );
 }
+
+#[test]
+fn array_flat_ends_cycles_and_deep_nesting_with_catchable_range_errors() {
+    let script = r#"
+const a = [];
+a.push(a);
+let cyclic = "";
+try { a.flat(Infinity); cyclic = "returned"; } catch (e) { cyclic = e.name; }
+const b = [1];
+b.push(b);
+const bounded = b.flat(3).length;
+let deep = [7];
+for (let i = 0; i < 20000; i++) deep = [deep];
+let tooDeep = "";
+try { deep.flat(Infinity); tooDeep = "returned"; } catch (e) { tooDeep = e.name; }
+let moderate = [1];
+for (let i = 0; i < 2000; i++) moderate = [moderate, i];
+const flatModerate = moderate.flat(Infinity);
+const normal = [1, [2, [3, [4, 5]]], [[6]]];
+return {
+    cyclic, bounded, tooDeep,
+    moderateLen: flatModerate.length, moderateHead: flatModerate.slice(0, 3), moderateLast: flatModerate[2000],
+    one: normal.flat(), two: normal.flat(2), all: normal.flat(Infinity), none: normal.flat(0).length,
+    holes: [1, , [2, , 3]].flat(),
+};
+"#;
+    let out = CadVm::default().eval(script, &mut NoopHost).expect("flat script must not abort");
+    assert_eq!(out.value["cyclic"], json!("RangeError"));
+    assert_eq!(out.value["bounded"], json!(5));
+    assert_eq!(out.value["tooDeep"], json!("RangeError"));
+    assert_eq!(out.value["moderateLen"], json!(2001));
+    assert_eq!(out.value["moderateHead"], json!([1, 0, 1]));
+    assert_eq!(out.value["moderateLast"], json!(1999));
+    assert_eq!(out.value["one"], json!([1, 2, [3, [4, 5]], [6]]));
+    assert_eq!(out.value["two"], json!([1, 2, 3, [4, 5], 6]));
+    assert_eq!(out.value["all"], json!([1, 2, 3, 4, 5, 6]));
+    assert_eq!(out.value["none"], json!(3));
+    assert_eq!(out.value["holes"], json!([1, 2, 3]));
+}
+
+#[test]
+fn to_string_ends_cyclic_errors_and_deep_arrays_with_catchable_range_errors() {
+    let script = r#"
+const e = new Error("x");
+e.name = e;
+let selfNamed = "";
+try { selfNamed = "" + e; } catch (err) { selfNamed = err.name; }
+let viaToString = "";
+try { viaToString = e.toString(); } catch (err) { viaToString = err.name; }
+const m = new Error("y");
+m.message = [m, 1];
+let viaMessage = "";
+try { viaMessage = String(m); } catch (err) { viaMessage = err.name; }
+let a = [1];
+for (let i = 0; i < 50000; i++) a = [a];
+let deepJoin = "";
+try { a.join(","); deepJoin = "returned"; } catch (err) { deepJoin = err.name; }
+let deepConcat = "";
+try { const text = "" + a; deepConcat = "returned"; } catch (err) { deepConcat = err.name; }
+const c = [1, 2];
+c.push(c);
+let ok = [1];
+for (let i = 0; i < 100; i++) ok = [ok, i];
+const okJoin = ok.join(",");
+const named = new TypeError("bad");
+named.name = ["Custom", "Name"];
+const twice = new Error("t");
+return {
+    selfNamed, viaToString, viaMessage, deepJoin, deepConcat,
+    cyclicJoin: c.join("-"), cyclicString: String(c),
+    okCount: okJoin.split(",").length, okHead: okJoin.slice(0, 5),
+    named: String(named), plain: "" + new RangeError("r"), twice: [twice, twice].join(" | "),
+};
+"#;
+    let out = CadVm::default().eval(script, &mut NoopHost).expect("toString script must not abort");
+    assert_eq!(out.value["selfNamed"], json!("RangeError"));
+    assert_eq!(out.value["viaToString"], json!("RangeError"));
+    assert_eq!(out.value["viaMessage"], json!("RangeError"));
+    assert_eq!(out.value["deepJoin"], json!("RangeError"));
+    assert_eq!(out.value["deepConcat"], json!("RangeError"));
+    assert_eq!(out.value["cyclicJoin"], json!("1-2-"));
+    assert_eq!(out.value["cyclicString"], json!("1,2,"));
+    assert_eq!(out.value["okCount"], json!(101));
+    assert_eq!(out.value["okHead"], json!("1,0,1"));
+    assert_eq!(out.value["named"], json!("Custom,Name: bad"));
+    assert_eq!(out.value["plain"], json!("RangeError: r"));
+    assert_eq!(out.value["twice"], json!("Error: t | Error: t"));
+}
+
+#[test]
+fn console_dir_of_self_named_error_stays_bounded() {
+    // console.dir previews an Error through its ToString; the preview already
+    // tracks the error for cycles, so the error text gets its own bounded cycle
+    // set instead of recursing through `name` without end.
+    let script = r#"
+const e = new Error("x");
+e.name = e;
+console.dir(e);
+const f = new Error("inner");
+f.message = [[f, 2], 1];
+console.dir(f);
+console.dir(new TypeError("plain"));
+return "done";
+"#;
+    let out = CadVm::default().eval(script, &mut NoopHost).expect("console.dir must not abort");
+    assert_eq!(out.value, json!("done"));
+}
+
+#[test]
+fn deeply_nested_brackets_fail_as_syntax_errors_before_parsing() {
+    let limit = crate::compiler::MAX_SOURCE_NESTING;
+    let sources = [
+        format!("return {}1{};", "(".repeat(2000), ")".repeat(2000)),
+        format!("return {}1{};", "[".repeat(2000), "]".repeat(2000)),
+        format!("{}{}return 1;", "{".repeat(2000), "}".repeat(2000)),
+        format!("return {}0{};", "`${".repeat(1000), "}`".repeat(1000)),
+    ];
+    for source in &sources {
+        let err = CadVm::default().eval(source, &mut NoopHost).expect_err("deep nesting must be refused");
+        assert_eq!(err.code, "SYNTAX_ERROR", "{}", err.message);
+        assert!(err.message.contains(&format!("deeper than {limit} levels")), "{}", err.message);
+        assert_eq!(err.location.as_ref().map(|l| l.line), Some(1));
+        let report = crate::preflight::preflight_source(source, "", &BTreeMap::new(), &[]).expect("preflight");
+        assert_eq!(report.ast_nodes, 0);
+    }
+    // Nesting right at the limit still compiles and runs on a default 2 MiB
+    // test thread, unoptimised compiler included, and one more level is refused.
+    let at_limit = format!("return {}1{};", "(".repeat(limit), ")".repeat(limit));
+    assert_eq!(CadVm::default().eval(&at_limit, &mut NoopHost).expect("parens at the limit").value, json!(1));
+    let arrows = format!("const g = {}1{}; return 1;", "() => (".repeat(limit), ")".repeat(limit));
+    assert_eq!(CadVm::default().eval(&arrows, &mut NoopHost).expect("arrows at the limit").value, json!(1));
+    let functions = format!("{}{}return 1;", "function f() {".repeat(limit), "}".repeat(limit));
+    assert_eq!(CadVm::default().eval(&functions, &mut NoopHost).expect("functions at the limit").value, json!(1));
+    let past_limit = format!("return {}1{};", "(".repeat(limit + 1), ")".repeat(limit + 1));
+    let err = CadVm::default().eval(&past_limit, &mut NoopHost).expect_err("one level past the limit");
+    assert_eq!(err.code, "SYNTAX_ERROR", "{}", err.message);
+    assert_eq!(err.location.as_ref().map(|l| (l.line, l.column)), Some((1, limit + 8)));
+    // Ordinary nesting still compiles and runs.
+    let parens = format!("return {}1{};", "(".repeat(64), ")".repeat(64));
+    assert_eq!(CadVm::default().eval(&parens, &mut NoopHost).expect("64 parens").value, json!(1));
+    let arrays = format!("return {}1{}.flat(Infinity)[0];", "[".repeat(64), "]".repeat(64));
+    assert_eq!(CadVm::default().eval(&arrays, &mut NoopHost).expect("64 arrays").value, json!(1));
+    let blocks = format!("let x = 0;{}x = 2;{}return x;", "{".repeat(64), "}".repeat(64));
+    assert_eq!(CadVm::default().eval(&blocks, &mut NoopHost).expect("64 blocks").value, json!(2));
+    // Brackets inside strings, template text, comments and regex literals do not nest.
+    let decoys = format!(
+        "const s = '{p}'; const d = \"{p}\"; const t = `{p}`; // {p}\n/* {p} */\nconst r = /{e}[(]/;\nreturn s.length + d.length + t.length + r.source.length;",
+        p = "(".repeat(2000),
+        e = "\\(".repeat(2000),
+    );
+    assert_eq!(CadVm::default().eval(&decoys, &mut NoopHost).expect("decoy brackets").value, json!(10003));
+}
+
+#[test]
+fn nesting_scan_counts_code_brackets_only() {
+    use crate::compiler::nesting_overflow;
+    assert_eq!(nesting_overflow("((()))", 3), None);
+    assert_eq!(nesting_overflow("(((())))", 3), Some(3));
+    assert_eq!(nesting_overflow("f(a[{ b: [1] }])", 4), None);
+    assert_eq!(nesting_overflow("f(a[{ b: [1] }])", 3), Some(9));
+    // Template substitutions nest; template text does not.
+    assert_eq!(nesting_overflow("`${`${`${x}`}`}`", 2), Some(6));
+    assert_eq!(nesting_overflow("`((( ${ (x) } )))`", 2), None);
+    assert_eq!(nesting_overflow("`${ {a: 1} }` + `${ {b: 2} }`", 2), None);
+    // Regex literals against division.
+    assert_eq!(nesting_overflow("x = /[(]((/; (y)", 1), None);
+    assert_eq!(nesting_overflow("return /\\((/.test(s)", 1), None);
+    assert_eq!(nesting_overflow("a / ((b)) / c", 1), Some(5));
+    assert_eq!(nesting_overflow("i++ / ((b))", 1), Some(7));
+    // Strings, escapes and comments.
+    assert_eq!(nesting_overflow("'\\'(((' + \"\\\"(((\"", 0), None);
+    assert_eq!(nesting_overflow("// (((\n/* ((( */ ()", 1), None);
+    // Unbalanced closers never go below zero.
+    assert_eq!(nesting_overflow(")))(((", 3), None);
+    assert_eq!(nesting_overflow(")))((((", 3), Some(6));
+}
