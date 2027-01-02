@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import zlib
@@ -102,12 +103,16 @@ def _path_extent(d: str) -> tuple[float, float]:
 
 
 def test_imageclip_boundary_becomes_svg_clip_path(tmp_path: Path):
-    svg, meta = _render_svg(_clipped_image_dxf(tmp_path, clip=True, border=True))
+    dxf = _clipped_image_dxf(tmp_path, clip=True, border=True)
+    svg, meta = _render_svg(dxf)
     tags = _image_tags(svg)
     assert len(tags) == 1, meta
-    m = re.search(r'clip-path="url\(#([^)"]+)\)"', tags[0])
-    assert m, tags[0][:200]
-    clip_def = re.search(rf'<clipPath id="{re.escape(m.group(1))}"[^>]*><path [^>]*d="([^"]+)"', svg)
+    # clip-path must wrap <image> in a <g> so userSpaceOnUse clip coords are not transformed by
+    # the image's own matrix(...) (SVG 2 §15.3).
+    assert "clip-path=" not in tags[0], tags[0][:200]
+    wrapper = re.search(r'<g[^>]*clip-path="url\(#([^)"]+)\)"[^>]*>\s*<image\b[^>]*/>\s*</g>', svg)
+    assert wrapper, svg[:600]
+    clip_def = re.search(rf'<clipPath id="{re.escape(wrapper.group(1))}"[^>]*><path [^>]*d="([^"]+)"', svg)
     assert clip_def, "image clip-path must reference a <clipPath> in <defs>"
     # The clip keeps a 20x20 corner of a 100x100 image: ~4% of the drawn image area.
     clip_w, clip_h = _path_extent(clip_def.group(1))
@@ -117,6 +122,18 @@ def test_imageclip_boundary_becomes_svg_clip_path(tmp_path: Path):
     ratio = (clip_w * clip_h) / (img_w * img_h)
     assert 0.02 < ratio < 0.08, (ratio, clip_def.group(1), tags[0][:160])
     assert meta.get("degraded") is False, meta
+    if shutil.which("inkscape"):
+        pil = pytest.importorskip("PIL.Image")
+        svg_png = tmp_path / "svg_raster.png"
+        subprocess.run(
+            ["inkscape", str(dxf.with_suffix(".svg")), "--export-type=png", f"--export-filename={svg_png}"],
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
+        im = pil.open(svg_png).convert("RGB")
+        red = sum(1 for r, g, b in im.getdata() if r > 200 and g < 60 and b < 60)
+        assert red > 0, "clipped SVG rasterized with Inkscape must still show visible red pixels"
 
 
 def test_unclipped_image_keeps_no_image_clip(tmp_path: Path):

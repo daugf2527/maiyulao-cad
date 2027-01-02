@@ -2081,10 +2081,17 @@ impl<'a> SvgEmitter<'a> {
             image_clip_id = Some(cid);
         }
         let clip_attr = self.clip_attr(clip_id, image_clip_id.as_deref());
-        let elem = format!(
-            "  <image width=\"{}\" height=\"{}\" transform=\"matrix({a:.6} {ky:.6} {kx:.6} {d:.6} {tl_px:.2} {tl_py:.2})\" href=\"data:{mime};base64,{encoded}\"{op_attr}{clip_attr}/>\n",
+        // Apply `clip-path` on a wrapper `<g>` so `userSpaceOnUse` clip paths (in canvas pixels)
+        // are not shifted by the `<image>` element's own `transform="matrix(...)"` (SVG 2 §15.3).
+        let inner = format!(
+            "<image width=\"{}\" height=\"{}\" transform=\"matrix({a:.6} {ky:.6} {kx:.6} {d:.6} {tl_px:.2} {tl_py:.2})\" href=\"data:{mime};base64,{encoded}\"{op_attr}/>",
             decoded.width, decoded.height
         );
+        let elem = if clip_attr.is_empty() {
+            format!("  {inner}\n")
+        } else {
+            format!("  <g{clip_attr}>{inner}</g>\n")
+        };
         self.layer_buf_mut(layer).push_str(&elem);
         self.elements_written += 1;
     }
