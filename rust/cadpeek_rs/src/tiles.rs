@@ -1094,6 +1094,14 @@ pub fn detect_geographic_deg_bbox(bbox: (f64, f64, f64, f64)) -> bool {
         && (xmin.abs() > 2.0 || ymin.abs() > 2.0)
 }
 
+/// RFC 7946 WGS84 output (`crs_mode: "WGS84"`) must stay within `lon ∈ [-180, 180]` and
+/// `lat ∈ [-90, 90]`; anything else is projected metres leaking through as "degrees" (#1773).
+#[inline]
+fn is_valid_lonlat(lon: f64, lat: f64) -> bool {
+    const EPS: f64 = 1e-9;
+    lon.is_finite() && lat.is_finite() && lon.abs() <= 180.0 + EPS && lat.abs() <= 90.0 + EPS
+}
+
 fn wgs84_proj() -> Option<&'static proj4rs::Proj> {
     static WGS84: std::sync::OnceLock<Option<proj4rs::Proj>> = std::sync::OnceLock::new();
     WGS84
@@ -1299,11 +1307,7 @@ impl CrsProjector {
         proj4rs::transform::transform(&self.proj, wgs84, &mut pt).ok()?;
         let lon = pt.0.to_degrees();
         let lat = pt.1.to_degrees();
-        if lon.is_finite() && lat.is_finite() {
-            Some((lon, lat))
-        } else {
-            None
-        }
+        is_valid_lonlat(lon, lat).then_some((lon, lat))
     }
 
     #[inline]
@@ -1675,6 +1679,25 @@ impl CadGeoMapper {
                             )
                         })?;
                     let is_geo_deg = projector.is_latlong;
+                    // The override replaces the CRS of `reference_point` but not its value, so the
+                    // point must already be in the override's family: a geographic --epsg cannot
+                    // reinterpret projected metres as degrees (or vice versa) (#1773).
+                    let [rx, ry, _] = gd.reference_point;
+                    if is_geo_deg && !is_valid_lonlat(rx, ry) {
+                        return Err(format!(
+                            "InvalidArgs: --epsg {ep} is geographic (degrees) but the drawing's \
+                             AcDbGeoData reference point ({rx}, {ry}) is in projected units{}; \
+                             omit --epsg or pass the projected EPSG it was georeferenced in",
+                            gd.epsg.map(|e| format!(" (EPSG:{e})")).unwrap_or_default()
+                        ));
+                    }
+                    if !is_geo_deg && gd.is_geographic_deg {
+                        return Err(format!(
+                            "InvalidArgs: --epsg {ep} is projected but the drawing's AcDbGeoData \
+                             reference point ({rx}, {ry}) is in geographic degrees; omit --epsg or \
+                             pass a geographic EPSG"
+                        ));
+                    }
                     return Ok(Some(Self::build_geodata_crs(
                         gd,
                         projector,
@@ -1684,7 +1707,10 @@ impl CadGeoMapper {
                     )));
                 }
             }
-            let projector = CrsProjector::from_epsg(ep, Some(inp.raw_cad_bbox.0)).ok_or_else(|| {
+            // Zone-prefixed Gauss-Kruger eastings (>= 13,000,000) are detected from the largest
+            // easting: the minimum would let one stray origin line strip the zone prefix from the
+            // whole site (#1773). Non-prefixed eastings stay below 1,000,000 either way.
+            let projector = CrsProjector::from_epsg(ep, Some(inp.raw_cad_bbox.2)).ok_or_else(|| {
                 format!("UnsupportedEPSG: EPSG:{ep} is not supported in pure-Rust projection table")
             })?;
             let degraded_reasons: Vec<String> =
@@ -1760,12 +1786,20 @@ impl CadGeoMapper {
         Ok(None)
     }
 
+    /// CAD `(x, y)` to WGS84 `(lon, lat)`, or `(NaN, NaN)` when the point cannot be projected
+    /// or lands outside the WGS84 domain. Never falls back to the raw CAD/CRS value, which would
+    /// publish metres as degrees (#1773); callers drop non-finite points.
     #[inline]
     fn cad_to_wgs84(&self, wx: f64, wy: f64) -> (f64, f64) {
+        self.try_cad_to_wgs84(wx, wy)
+            .filter(|&(lon, lat)| is_valid_lonlat(lon, lat))
+            .unwrap_or((f64::NAN, f64::NAN))
+    }
+
+    #[inline]
+    fn try_cad_to_wgs84(&self, wx: f64, wy: f64) -> Option<(f64, f64)> {
         match &self.mode {
-            GeoMappingMode::DirectCrs { projector } => {
-                projector.to_wgs84(wx, wy).unwrap_or((wx, wy))
-            }
+            GeoMappingMode::DirectCrs { projector } => projector.to_wgs84(wx, wy),
             GeoMappingMode::GeoDataCrs {
                 projector,
                 design,
@@ -1785,11 +1819,11 @@ impl CadGeoMapper {
                     let lat = lat0 + d_north / 111_319.49;
                     let lon =
                         lon0 + d_east / (111_319.49 * lat0.to_radians().cos().abs().max(0.01));
-                    (lon, lat)
+                    Some((lon, lat))
                 } else {
                     let cx = reference[0] + d_east;
                     let cy = reference[1] + d_north;
-                    projector.to_wgs84(cx, cy).unwrap_or((cx, cy))
+                    projector.to_wgs84(cx, cy)
                 }
             }
             GeoMappingMode::GeoRssEnu {
@@ -1806,14 +1840,48 @@ impl CadGeoMapper {
                 let d_north = (dx * ux + dy * uy) * scale;
                 let lat = lat0 + d_north / 111_319.49;
                 let lon = lon0 + d_east / (111_319.49 * lat0.to_radians().cos().abs().max(0.01));
-                (lon, lat)
+                Some((lon, lat))
             }
             GeoMappingMode::GcpMercator { a, b, tx, ty } => {
                 let mx = a * wx - b * wy + tx;
                 let my = b * wx + a * wy + ty;
-                mercator_to_lonlat(mx, my)
+                Some(mercator_to_lonlat(mx, my))
             }
         }
+    }
+
+    /// Fail closed when any sample of the published CAD extent (corners, edge midpoints, centre)
+    /// cannot be projected to valid WGS84, instead of writing `crs_mode: "WGS84"` bounds and
+    /// features built from raw metres with `degraded: false` (#1773). Returns the error message.
+    fn extent_projection_error(&self, b: (f64, f64, f64, f64)) -> Option<String> {
+        let xm = 0.5 * (b.0 + b.2);
+        let ym = 0.5 * (b.1 + b.3);
+        let samples = [
+            (b.0, b.1),
+            (b.2, b.1),
+            (b.2, b.3),
+            (b.0, b.3),
+            (xm, b.1),
+            (xm, b.3),
+            (b.0, ym),
+            (b.2, ym),
+            (xm, ym),
+        ];
+        for (x, y) in samples {
+            let (lon, lat) = self.cad_to_wgs84(x, y);
+            if !lon.is_finite() || !lat.is_finite() {
+                let crs = self
+                    .epsg
+                    .map(|e| format!("EPSG:{e} ({})", self.epsg_source))
+                    .unwrap_or_else(|| self.epsg_source.to_string());
+                return Some(format!(
+                    "InvalidArgs: drawing extent point ({x}, {y}) cannot be projected from {crs} to \
+                     WGS84 longitude/latitude; the CRS does not match the drawing coordinates \
+                     (check --epsg / AcDbGeoData, or remove stray geometry far from the site)"
+                ));
+            }
+        }
+        None
     }
 
     #[inline]
@@ -1827,7 +1895,7 @@ impl CadGeoMapper {
             }
             GeoMappingMode::DirectCrs { projector } => {
                 let (clon, clat) = mercator_to_lonlat(mx, my);
-                projector.from_wgs84(clon, clat).unwrap_or((clon, clat))
+                projector.from_wgs84(clon, clat).unwrap_or((f64::NAN, f64::NAN))
             }
             GeoMappingMode::GeoDataCrs {
                 projector,
@@ -1847,7 +1915,9 @@ impl CadGeoMapper {
                         (clat - reference[1]) * 111_319.49,
                     )
                 } else {
-                    let (cx, cy) = projector.from_wgs84(clon, clat).unwrap_or((clon, clat));
+                    let Some((cx, cy)) = projector.from_wgs84(clon, clat) else {
+                        return (f64::NAN, f64::NAN);
+                    };
                     (cx - reference[0], cy - reference[1])
                 };
                 (
@@ -3187,6 +3257,9 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     } else {
         raw_cad_bbox
     };
+    if let Some(err) = mapper.as_ref().and_then(|m| m.extent_projection_error(cad_box)) {
+        return Err(err);
+    }
     let cad_span_max = (cad_box.2 - cad_box.0)
         .abs()
         .max((cad_box.3 - cad_box.1).abs())
@@ -4523,5 +4596,98 @@ mod tests {
         assert_eq!(mapper2.epsg_source, "geodata_wkt");
         let (got_lon2, got_lat2) = mapper2.cad_to_wgs84(0.0, 0.0);
         assert!((got_lon2 - (-71.0589)).abs() < 1e-6 && (got_lat2 - 42.3601).abs() < 1e-6);
+    }
+
+    fn override_mapper(
+        epsg: u32,
+        raw_cad_bbox: (f64, f64, f64, f64),
+        geodata: Option<&GeoDataInfo>,
+    ) -> Result<Option<CadGeoMapper>, String> {
+        CadGeoMapper::from_inputs(&GeoMapperInputs {
+            geodata,
+            georss_fallback: None,
+            wkt_definition: None,
+            epsg_override: Some(epsg),
+            raw_cad_bbox,
+            gcps: &[],
+            insunits: 6,
+        })
+    }
+
+    fn geodata_at(epsg: Option<u32>, reference: [f64; 2], is_geographic_deg: bool) -> GeoDataInfo {
+        GeoDataInfo {
+            epsg,
+            crs_name: None,
+            crs_xml_snippet: None,
+            design_point: [0.0, 0.0, 0.0],
+            reference_point: [reference[0], reference[1], 0.0],
+            north_direction: [0.0, 1.0],
+            scale_factor: 1.0,
+            is_geographic_deg,
+            source: "test",
+        }
+    }
+
+    /// #1773 case A: one stray `(0,0)-(10,0)` line must not strip the zone prefix from a
+    /// zone-prefixed CGCS2000 site; the stray extent then fails closed instead of publishing metres.
+    #[test]
+    fn stray_origin_line_keeps_gk_zone_prefix_and_fails_closed() {
+        let bbox = (0.0, 0.0, 38_500_100.0, 2_500_100.0);
+        let m = override_mapper(4526, bbox, None).unwrap().expect("EPSG:4526 mapper");
+        let (lon, lat) = m.cad_to_wgs84(38_500_050.0, 2_500_050.0);
+        assert!((lon - 114.0).abs() < 0.01, "site lon {lon}");
+        assert!((22.0..23.0).contains(&lat), "site lat {lat}");
+        let (lon0, lat0) = m.cad_to_wgs84(0.0, 0.0);
+        assert!(lon0.is_nan() && lat0.is_nan(), "origin leaked as ({lon0}, {lat0})");
+        let err = m.extent_projection_error(bbox).expect("stray extent must fail closed");
+        assert!(err.starts_with("InvalidArgs:") && err.contains("EPSG:4526"), "{err}");
+        // The site alone still projects.
+        let site = (38_500_000.0, 2_500_000.0, 38_500_100.0, 2_500_100.0);
+        assert_eq!(m.extent_projection_error(site), None);
+    }
+
+    /// #1773 case B: out-of-domain metres never come back as `(lon, lat)`.
+    #[test]
+    fn out_of_domain_metres_are_never_published_as_degrees() {
+        let bbox = (50_000_000.0, 50_000_000.0, 50_000_100.0, 50_000_100.0);
+        let m = override_mapper(32650, bbox, None).unwrap().expect("EPSG:32650 mapper");
+        let (lon, lat) = m.cad_to_wgs84(50_000_000.0, 50_000_000.0);
+        assert!(lon.is_nan() && lat.is_nan(), "leaked ({lon}, {lat})");
+        let (mlon, mlat) = m.cad_to_mercator(50_000_000.0, 50_000_000.0);
+        assert!(!mlon.is_finite() || !mlat.is_finite(), "mercator leaked ({mlon}, {mlat})");
+        let err = m.extent_projection_error(bbox).expect("out-of-domain extent must fail closed");
+        assert!(err.starts_with("InvalidArgs:"), "{err}");
+        // A real UTM 50N site is unaffected.
+        let ok = (440_000.0, 4_420_000.0, 440_100.0, 4_420_100.0);
+        let m = override_mapper(32650, ok, None).unwrap().expect("mapper");
+        assert_eq!(m.extent_projection_error(ok), None);
+        let (lon, lat) = m.cad_to_wgs84(440_000.0, 4_420_000.0);
+        assert!(is_valid_lonlat(lon, lat) && (110.0..120.0).contains(&lon), "({lon}, {lat})");
+    }
+
+    /// #1773 case C: a geographic --epsg cannot reinterpret a projected AcDbGeoData reference
+    /// point as degrees, and a projected --epsg cannot take a degree reference point.
+    #[test]
+    fn epsg_override_must_match_geodata_reference_family() {
+        let bbox = (0.0, 0.0, 100.0, 100.0);
+        let projected = geodata_at(Some(4547), [500_000.0, 2_500_000.0], false);
+        let err = override_mapper(4326, bbox, Some(&projected)).unwrap_err();
+        assert!(err.starts_with("InvalidArgs:") && err.contains("--epsg 4326"), "{err}");
+
+        let geographic = geodata_at(Some(4490), [114.0, 22.6], true);
+        let err = override_mapper(4547, bbox, Some(&geographic)).unwrap_err();
+        assert!(err.starts_with("InvalidArgs:") && err.contains("--epsg 4547"), "{err}");
+
+        // Matching families keep working: degree reference under a geographic override…
+        let deg_ref = geodata_at(None, [116.0, 40.0], false);
+        let m = override_mapper(4326, bbox, Some(&deg_ref)).unwrap().expect("mapper");
+        assert_eq!(m.extent_projection_error(bbox), None);
+        let (lon, lat) = m.cad_to_wgs84(0.0, 0.0);
+        assert!((lon - 116.0).abs() < 1e-9 && (lat - 40.0).abs() < 1e-9, "({lon}, {lat})");
+        // …and a projected reference under its projected override.
+        let m = override_mapper(4547, bbox, Some(&projected)).unwrap().expect("mapper");
+        assert_eq!(m.extent_projection_error(bbox), None);
+        let (lon, lat) = m.cad_to_wgs84(0.0, 0.0);
+        assert!((lon - 114.0).abs() < 1e-6 && (22.0..23.0).contains(&lat), "({lon}, {lat})");
     }
 }

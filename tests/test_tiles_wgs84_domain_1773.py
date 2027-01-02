@@ -1,0 +1,100 @@
+"""#1773: `render --tiles` never publishes projected metres as WGS84 degrees.
+
+A projection that fails (or an --epsg whose family contradicts AcDbGeoData) used to fall back to
+the raw CAD/CRS values, writing `crs_mode: "WGS84"` features and bounds of 38,500,000° with exit 0
+and `degraded: false`. It now fails closed with INVALID_ARGS, and a zone-prefixed site is no
+longer stripped of its zone by one stray line at the origin.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
+
+
+def _binary():
+    binary = os.environ.get("MAIYULAO_CAD_BIN")
+    if not binary:
+        binary = Path(__file__).parents[1] / "rust/cadpeek_rs/target/debug/maiyulao-cad"
+        if not binary.is_file():
+            pytest.skip("Build the CLI or set MAIYULAO_CAD_BIN")
+    return str(binary)
+
+
+def _render(tmp_path, drawing, epsg, name):
+    out_dir = tmp_path / name
+    proc = subprocess.run(
+        [_binary(), "render", str(drawing), "--layout", "Model", "--no-rotate", "--tiles",
+         "--epsg", epsg, "--format", "geojson", "-o", str(out_dir), "--json"],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    return proc, json.loads(proc.stdout), out_dir
+
+
+def _site(msp, x0, y0):
+    msp.add_lwpolyline(
+        [(x0, y0), (x0 + 100, y0), (x0 + 100, y0 + 100), (x0, y0 + 100)], close=True
+    )
+
+
+def _assert_invalid_args(proc, result, out_dir):
+    assert proc.returncode == 2, (proc.returncode, proc.stdout, proc.stderr)
+    assert result["ok"] is False, result
+    assert result["error_code"] == "INVALID_ARGS", result
+    assert not (out_dir / "features.geojson").exists()
+
+
+@pytest.fixture
+def workdir(tmp_path):
+    (tmp_path / ".git").mkdir()  # Stop CAD context discovery at this fixture.
+    return tmp_path
+
+
+def test_zone_prefixed_site_survives_but_stray_origin_line_fails_closed(workdir):
+    clean = ezdxf.new("R2010")
+    _site(clean.modelspace(), 38_500_000, 2_500_000)
+    clean.saveas(workdir / "site.dxf")
+    proc, result, out_dir = _render(workdir, workdir / "site.dxf", "4526", "clean")
+    assert proc.returncode == 0, proc.stderr
+    assert result["degraded"] is False
+    lon_min, lat_min, lon_max, lat_max = result["wgs84_bbox"]
+    assert 113.99 < lon_min < lon_max < 114.01, result["wgs84_bbox"]
+    assert 22.0 < lat_min < lat_max < 23.0, result["wgs84_bbox"]
+    features = json.loads((out_dir / "features.geojson").read_text())
+    assert features["crs_mode"] == "WGS84"
+    lon, lat = features["features"][0]["geometry"]["coordinates"][0][0]
+    assert abs(lon - 114.0) < 0.01 and 22.0 < lat < 23.0
+
+    stray = ezdxf.new("R2010")
+    _site(stray.modelspace(), 38_500_000, 2_500_000)
+    stray.modelspace().add_line((0, 0), (10, 0))
+    stray.saveas(workdir / "stray.dxf")
+    proc, result, out_dir = _render(workdir, workdir / "stray.dxf", "4526", "stray")
+    _assert_invalid_args(proc, result, out_dir)
+    assert "EPSG:4526" in result["message"]
+
+
+def test_out_of_domain_metres_fail_closed(workdir):
+    doc = ezdxf.new("R2010")
+    _site(doc.modelspace(), 50_000_000, 50_000_000)
+    doc.saveas(workdir / "utm_ood.dxf")
+    proc, result, out_dir = _render(workdir, workdir / "utm_ood.dxf", "32650", "ood")
+    _assert_invalid_args(proc, result, out_dir)
+
+
+def test_geographic_epsg_cannot_reinterpret_projected_geodata(workdir):
+    doc = ezdxf.new("R2010")
+    _site(doc.modelspace(), 0, 0)
+    gd = doc.modelspace().new_geodata()
+    gd.dxf.design_point = (0, 0, 0)
+    gd.dxf.reference_point = (500000, 2500000, 0)
+    gd.coordinate_system_definition = (
+        'PROJCS["CGCS2000 / 3-degree Gauss-Kruger CM 114E",AUTHORITY["EPSG","4547"]]'
+    )
+    doc.saveas(workdir / "geodata_4547.dxf")
+    proc, result, out_dir = _render(workdir, workdir / "geodata_4547.dxf", "4326", "geo")
+    _assert_invalid_args(proc, result, out_dir)
+    assert "--epsg 4326" in result["message"]
