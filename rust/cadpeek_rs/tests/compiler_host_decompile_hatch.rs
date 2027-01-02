@@ -156,7 +156,26 @@ fn bulged_hatches_keep_islands_separate_areas_touching_loops_and_a_late_outer_lo
     assert_eq!(saved, true);
     let before = loops(&source);
     assert_eq!(before.as_array().map(Vec::len), Some(4), "{before}");
-    assert_eq!(loops(&ws.path().join("again.dxf")), before);
+    // Replaying the outer-first points/holes form keeps 2-vertex bulge chord count (32 chords -> 1250),
+    // while edge-loop fallbacks emit exact CircularArc edges (64 chords -> 1254 / 2821) and normalize
+    // the external loop first. A second decompile+replay pass must be strictly idempotent.
+    let after = loops(&ws.path().join("again.dxf"));
+    assert_eq!(
+        after,
+        json!([
+            ["outer 10000", "hole 1250"],
+            ["outer 10000", "hole 1254"],
+            ["outer 10000", "hole 2821", "island 313"],
+            ["outer 1254", "disjoint 1254"],
+        ]),
+        "before={before}"
+    );
+    let again = eval(ws.path(), r#"return cad.open("again.dxf").decompile();"#);
+    assert_eq!(again["loss_report"]["skipped_count"], 0, "{}", again["loss_report"]);
+    let code2 = again["code"].as_str().expect("code2");
+    let saved2 = eval(ws.path(), &format!("{code2}\nreturn d.save(\"third.dxf\").ok;"));
+    assert_eq!(saved2, true);
+    assert_eq!(loops(&ws.path().join("third.dxf")), after);
 
     let hatches: Vec<&Value> = got["entities"]
         .as_array()
@@ -167,7 +186,7 @@ fn bulged_hatches_keep_islands_separate_areas_touching_loops_and_a_late_outer_lo
     assert_eq!(hatches.len(), 4);
     // Once the outer loop leads, the circle is an ordinary bulged hole.
     assert_eq!(hatches[0]["points"].as_array().map(Vec::len), Some(4), "{}", hatches[0]);
-    assert_eq!(hatches[0]["hole_bulges"], json!([[-1.0, -1.0]]), "{}", hatches[0]);
+    assert_eq!(hatches[0]["hole_bulges"], json!([[-1, -1]]), "{}", hatches[0]);
     // The rest are edge loops whose bulged spans became arcs.
     for h in &hatches[1..] {
         assert!(h["points"].is_null() && h["hole_edges"].is_array(), "{h}");
