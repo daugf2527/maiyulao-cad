@@ -1651,9 +1651,10 @@ pub fn write_measure_stats_xlsx(
         summary_net_area_cell.as_deref(),
     );
 
+    let units = MeasureUnitLabels::of(stats);
     let subtitle = format!(
-        "File: {source_file} | Layout: {} | Units: {} ({}) | Scale source: {}",
-        stats.active_layout, stats.units.name, stats.units_source, stats.scale_source
+        "File: {source_file} | Layout: {} | Units: {} | Scale source: {}",
+        stats.active_layout, units.subtitle, stats.scale_source
     );
     let spec = json!({
         "sheets": [
@@ -1862,6 +1863,72 @@ fn summary_count_cell(total: Option<&LiveTotal>, measured: usize) -> Value {
     }
 }
 
+/// Unit labels of the measure workbook's quantities (#1724).
+///
+/// `measure` multiplies every length by `--scale` and every area by its square, and reports them
+/// in the `--unit` the caller names (`measure_unit` / `measure_scale` in JSON). The workbook's
+/// `Unit / Scope` column and sheet subtitles must name that effective unit, never the header
+/// unit alone, or a `2 m2` area sits next to a `2 Millimeters^2` one. Without either option the
+/// values are raw drawing units and the labels stay the header unit, exactly as before.
+struct MeasureUnitLabels {
+    /// Unit of `total_linear_length` and the Layers `Total Length` column.
+    length: String,
+    /// Unit of the hatch, gross and net areas and the Layers `Closed Area` column.
+    area: String,
+    /// `Units:` part of every sheet subtitle.
+    subtitle: String,
+}
+
+impl MeasureUnitLabels {
+    fn of(stats: &StatsOutput) -> Self {
+        Self::new(
+            &stats.units.name,
+            &stats.units_source,
+            stats.measure_unit.as_deref(),
+            stats.measure_scale,
+        )
+    }
+
+    fn new(
+        header_unit: &str,
+        units_source: &str,
+        measure_unit: Option<&str>,
+        measure_scale: Option<f64>,
+    ) -> Self {
+        let unit = measure_unit.map(str::trim).filter(|u| !u.is_empty());
+        // An identity factor leaves every value in drawing units (`measure` multiplies by 1).
+        let scale = measure_scale.filter(|s| s.is_finite() && *s > 0.0 && *s != 1.0);
+        let header = format!("{header_unit} ({units_source})");
+        match (unit, scale) {
+            (None, None) => Self {
+                length: header_unit.to_owned(),
+                area: format!("{header_unit}^2"),
+                subtitle: header,
+            },
+            (Some(u), None) => Self {
+                length: u.to_owned(),
+                area: format!("{u}^2"),
+                subtitle: format!("{u} (--unit; drawing {header})"),
+            },
+            (Some(u), Some(s)) => Self {
+                length: u.to_owned(),
+                area: format!("{u}^2"),
+                subtitle: format!("{u} (--unit; drawing {header} \u{d7} {s} via --scale)"),
+            },
+            (None, Some(s)) => {
+                // No target unit was named: state the factor so the values are not read as raw
+                // drawing units.
+                let scaled = format!("{header_unit} \u{d7} {s}");
+                Self {
+                    area: format!("({scaled})^2"),
+                    subtitle: format!("{scaled} (drawing {header} scaled by --scale {s})"),
+                    length: scaled,
+                }
+            }
+        }
+    }
+}
+
 fn build_measure_summary_rows(
     stats: &StatsOutput,
     area_certainty: &str,
@@ -1869,6 +1936,7 @@ fn build_measure_summary_rows(
     inserts_total: Option<&LiveTotal>,
     length_total: Option<&LiveTotal>,
 ) -> Vec<Value> {
+    let units = MeasureUnitLabels::of(stats);
     let diag_status = if stats.degraded || stats.loops_incomplete {
         "warning"
     } else {
@@ -1901,28 +1969,28 @@ fn build_measure_summary_rows(
         json!({
             "metric": "Total Linear Length",
             "value": length_cell,
-            "unit": stats.units.name,
+            "unit": units.length,
             "status": diag_status,
             "notes": stats.measure_unit.as_deref().unwrap_or("drawing units"),
         }),
         json!({
             "metric": "Hatch Area",
             "value": stats.hatch_area,
-            "unit": format!("{}^2", stats.units.name),
+            "unit": units.area,
             "status": "ok",
             "notes": "Sum of decoded HATCH areas",
         }),
         json!({
             "metric": "Total Gross Area",
             "value": stats.total_gross_area,
-            "unit": format!("{}^2", stats.units.name),
+            "unit": units.area,
             "status": area_status,
             "notes": format!("Area certainty: {area_certainty}"),
         }),
         json!({
             "metric": SUMMARY_TOTAL_NET_AREA,
             "value": stats.total_net_area,
-            "unit": format!("{}^2", stats.units.name),
+            "unit": units.area,
             "status": area_status,
             "notes": format!("Degraded={}, IncompleteLoops={}", stats.degraded, stats.loops_incomplete),
         }),
@@ -2341,6 +2409,36 @@ mod tests {
         let xml = read_zip_entry(&out, "xl/worksheets/sheet1.xml");
         assert_eq!(xml.matches("<f>").count(), 1, "xml={xml}");
         assert!(xml.contains(&format!("<f>SUM(B2:B{last_data_row})</f>")), "xml={xml}");
+    }
+
+    #[test]
+    fn measure_unit_labels_follow_unit_and_scale_not_the_header_alone() {
+        // #1724: a mm drawing measured with `--unit m --scale 0.001` reports metres and square
+        // metres, so no Summary row may still say `Millimeters` / `Millimeters^2`.
+        let l = MeasureUnitLabels::new("Millimeters", "header", Some(" m "), Some(0.001));
+        assert_eq!(l.length, "m");
+        assert_eq!(l.area, "m^2");
+        assert_eq!(l.subtitle, "m (--unit; drawing Millimeters (header) \u{d7} 0.001 via --scale)");
+        assert!(!l.length.contains("Millimeters") && !l.area.contains("Millimeters"));
+
+        // `--unit` alone names the unit of the reported values.
+        let l = MeasureUnitLabels::new("Millimeters", "header", Some("mm"), None);
+        assert_eq!((l.length.as_str(), l.area.as_str()), ("mm", "mm^2"));
+        assert_eq!(l.subtitle, "mm (--unit; drawing Millimeters (header))");
+
+        // `--scale` alone: the values are scaled drawing units, so the factor is stated.
+        let l = MeasureUnitLabels::new("Millimeters", "header", None, Some(0.001));
+        assert_eq!(l.length, "Millimeters \u{d7} 0.001");
+        assert_eq!(l.area, "(Millimeters \u{d7} 0.001)^2");
+        assert_eq!(l.subtitle, "Millimeters \u{d7} 0.001 (drawing Millimeters (header) scaled by --scale 0.001)");
+
+        // No options, an identity factor or a blank unit: raw drawing units, labels unchanged.
+        for (unit, scale) in [(None, None), (None, Some(1.0)), (Some("  "), None)] {
+            let l = MeasureUnitLabels::new("Millimeters", "header", unit, scale);
+            assert_eq!(l.length, "Millimeters");
+            assert_eq!(l.area, "Millimeters^2");
+            assert_eq!(l.subtitle, "Millimeters (header)");
+        }
     }
 
     fn layer_row(layer: &str, entity_count: usize, total_length: f64, area: Option<f64>) -> crate::LayerStatRow {
