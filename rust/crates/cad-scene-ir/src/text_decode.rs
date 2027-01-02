@@ -498,6 +498,26 @@ pub fn resolve_table_cell_text_with_ctx(
     host: Handle,
     cell: &acadrust::entities::TableCell,
 ) -> String {
+    resolve_table_cell_text_inner(doc, decode_ctx, host, cell, true)
+}
+
+/// Cached-only text of an `ACAD_TABLE` cell (without live FIELD override), used to deduplicate
+/// stale pre-rendered `*T*` block text copies and detect when a `*T*` block is out of date.
+pub fn resolve_table_cell_cached_text_with_ctx(
+    doc: &CadDocument,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    cell: &acadrust::entities::TableCell,
+) -> String {
+    resolve_table_cell_text_inner(doc, decode_ctx, Handle::NULL, cell, false)
+}
+
+fn resolve_table_cell_text_inner(
+    doc: &CadDocument,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    host: Handle,
+    cell: &acadrust::entities::TableCell,
+    live_fields: bool,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut content_has_field = false;
     for content in &cell.contents {
@@ -512,9 +532,13 @@ pub fn resolve_table_cell_text_with_ctx(
             }
         };
         let mut piece = match field_h {
-            Some(fh) => {
+            Some(fh) if live_fields => {
                 content_has_field = true;
                 decode_ctx.resolve_table_field_text(doc, fh, host, cached)
+            }
+            Some(_) => {
+                content_has_field = true;
+                cached()
             }
             None => cached(),
         };
@@ -536,7 +560,7 @@ pub fn resolve_table_cell_text_with_ctx(
         _ => parts.join(" "),
     };
     let text = match cell.value_handle {
-        Some(vh) if !content_has_field && is_field_handle(doc, vh) => {
+        Some(vh) if live_fields && !content_has_field && is_field_handle(doc, vh) => {
             decode_ctx.resolve_table_field_text(doc, vh, host, cached)
         }
         _ => cached(),

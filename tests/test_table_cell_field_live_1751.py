@@ -95,3 +95,103 @@ def test_render_labels_show_live_field_values(drawing, tmp_path):
     for want in ("30", "10.00", "$5.00"):
         assert want in texts, texts
     assert "STALE_999" not in texts and "####" not in texts
+
+
+def test_live_table_field_preserves_windows_paths(tmp_path):
+    path = tmp_path / "win_path_field.dxf"
+    doc = ezdxf.new("R2010")
+    doc.saveas(path)
+    txt = path.read_text(encoding="utf-8")
+    ms_h = doc.modelspace().block_record_handle
+    table = (
+        f"  0\nACAD_TABLE\n  5\nE600\n330\n{ms_h}\n100\nAcDbEntity\n  8\n0\n100\nAcDbBlockReference\n"
+        " 10\n0.0\n 20\n100.0\n 30\n0.0\n100\nAcDbTable\n280\n0\n 11\n1.0\n 21\n0.0\n 31\n0.0\n"
+        " 90\n0\n 91\n1\n 92\n2\n141\n20.0\n142\n120.0\n142\n120.0\n"
+        + _cell(r"C:\\New\\Path\\Plan.dwg", "F600")
+        + _cell("####", "F602")
+    )
+    fields = (
+        _field("F600", "E600", "_text", "%<\\_FldIdx 0>%", r"C:\\New\\Path\\Plan.dwg", children=["F601"])
+        + _field("F601", "F600", "AcDiesel", r"\AcDiesel C:\New\Path\Plan.dwg", r"C:\New\Path\Plan.dwg")
+        + _field("F602", "E600", "_text", "%<\\_FldIdx 0>%", "####", children=["F603"])
+        + _field("F603", "F602", "AcDiesel", r"\AcDiesel DIR:\PC:\New\Path", r"DIR:\PC:\New\Path")
+    )
+    ent_end = txt.index("  0\nENDSEC\n", txt.index("ENTITIES\n"))
+    txt = txt[:ent_end] + table + txt[ent_end:]
+    obj_end = txt.index("  0\nENDSEC\n", txt.index("OBJECTS\n"))
+    path.write_text(txt[:obj_end] + fields + txt[obj_end:], encoding="utf-8")
+
+    ins = json.loads(run("inspect", str(path), "--json"))["inspect"]
+    (tbl,) = ins["native_tables"]
+    assert tbl["grid"] == [[r"C:\New\Path\Plan.dwg", r"DIR:\PC:\New\Path"]], tbl
+    ents = json.loads(run("query", str(path), "--type", "ACAD_TABLE_CELL", "--limit", "0", "--json"))["entities"]
+    assert sorted(e["text"] for e in ents) == sorted([r"C:\New\Path\Plan.dwg", r"DIR:\PC:\New\Path"])
+
+
+@pytest.mark.parametrize("with_block_xdict", [False, True])
+def test_star_t_block_table_preserves_parity_and_live_values(tmp_path, with_block_xdict):
+    path = tmp_path / f"star_t_{int(with_block_xdict)}.dxf"
+    doc = ezdxf.new("R2010")
+    circle = doc.modelspace().add_circle((0, 0), radius=10.0)
+    blk = doc.blocks.new("*T1")
+    blk.add_mtext("ITEM", dxfattribs={"insert": (30, -10), "char_height": 3})
+    blk.add_mtext("VAL", dxfattribs={"insert": (90, -10), "char_height": 3})
+    m_stale = blk.add_mtext("STALE_999", dxfattribs={"insert": (30, -30), "char_height": 3})
+    m_hash = blk.add_mtext("####", dxfattribs={"insert": (90, -30), "char_height": 3})
+    doc.saveas(path)
+    txt = path.read_text(encoding="utf-8")
+    ms_h, c_h = doc.modelspace().block_record_handle, circle.dxf.handle
+    extra_objs = ""
+    if with_block_xdict:
+        # Attach standard AutoCAD xdictionary -> ACAD_FIELD on the *T MTEXT entities.
+        for mh, xdh, fdh, froot, fkid, ev, code, cache, refs, vt in (
+            (m_stale.dxf.handle, "D700", "D701", "F710", "F711", "AcDiesel", "\\AcDiesel $(+,10,20)", "STALE_999", (), 9),
+            (m_hash.dxf.handle, "D702", "D703", "F712", "F713", "AcObjProp",
+             '\\AcObjProp Object(%<\\_ObjIdx 0>%).Radius \\f "%lu2%pr2"', "####", (c_h,), 4),
+        ):
+            marker = f"  5\n{mh}\n"
+            pos = txt.index(marker)
+            ins_at = txt.index("100\nAcDbEntity", pos)
+            txt = (
+                txt[:ins_at]
+                + f"102\n{{ACAD_XDICTIONARY\n360\n{xdh}\n102\n}}\n"
+                + txt[ins_at:]
+            )
+            extra_objs += (
+                f"  0\nDICTIONARY\n  5\n{xdh}\n330\n{mh}\n100\nAcDbDictionary\n281\n1\n  3\nACAD_FIELD\n360\n{fdh}\n"
+                f"  0\nDICTIONARY\n  5\n{fdh}\n330\n{xdh}\n100\nAcDbDictionary\n281\n1\n  3\nTEXT\n360\n{froot}\n"
+                + _field(froot, fdh, "_text", "%<\\_FldIdx 0>%", cache, children=[fkid], value_type=vt)
+                + _field(fkid, froot, ev, code, cache, refs=refs, value_type=vt)
+            )
+    table = (
+        f"  0\nACAD_TABLE\n  5\nE700\n330\n{ms_h}\n100\nAcDbEntity\n  8\n0\n100\nAcDbBlockReference\n"
+        "  2\n*T1\n 10\n0.0\n 20\n100.0\n 30\n0.0\n100\nAcDbTable\n280\n0\n 11\n1.0\n 21\n0.0\n 31\n0.0\n"
+        " 90\n0\n 91\n2\n 92\n2\n141\n20.0\n141\n20.0\n142\n60.0\n142\n60.0\n"
+        + _cell("ITEM") + _cell("VAL")
+        + _cell("STALE_999", "F700") + _cell("####", "F702")
+    )
+    fields = (
+        _field("F700", "E700", "_text", "%<\\_FldIdx 0>%", "STALE_999", children=["F701"])
+        + _field("F701", "F700", "AcDiesel", "\\AcDiesel $(+,10,20)", "STALE_999")
+        + _field("F702", "E700", "_text", "%<\\_FldIdx 0>%", "####", children=["F703"], value_type=4)
+        + _field("F703", "F702", "AcObjProp", '\\AcObjProp Object(%<\\_ObjIdx 0>%).Radius \\f "%lu2%pr2"',
+                 "####", refs=[c_h], value_type=4)
+        + extra_objs
+    )
+    ent_end = txt.index("  0\nENDSEC\n", txt.index("ENTITIES\n"))
+    txt = txt[:ent_end] + table + txt[ent_end:]
+    obj_end = txt.index("  0\nENDSEC\n", txt.index("OBJECTS\n"))
+    path.write_text(txt[:obj_end] + fields + txt[obj_end:], encoding="utf-8")
+
+    ins = json.loads(run("inspect", str(path), "--full", "--json"))["inspect"]
+    (tbl,) = ins["native_tables"]
+    assert tbl["grid"] == [["ITEM", "VAL"], ["30", "10.00"]], tbl
+    assert tbl["cell_count"] == 4, tbl
+    assert not any(bad in json.dumps(tbl) for bad in ("STALE_999", "####", "formula_cells")), tbl
+    q = json.loads(run("query", str(path), "--type", "ANY_TEXT", "--limit", "0", "--json"))["entities"]
+    assert sorted((t["type"], t["text"]) for t in ins["texts"]) == sorted((e["etype"], e["text"]) for e in q)
+    labels = tmp_path / f"labels_{int(with_block_xdict)}.json"
+    run("render", str(path), "-o", str(tmp_path / f"out_{int(with_block_xdict)}.png"), "--labels-json", str(labels), "--json")
+    texts = [lb["text"] for lb in json.loads(labels.read_text(encoding="utf-8"))["labels"]]
+    assert "30" in texts and "10.00" in texts, texts
+    assert "STALE_999" not in texts and "####" not in texts, texts

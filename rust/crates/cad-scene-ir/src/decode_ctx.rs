@@ -433,8 +433,9 @@ impl DocDecodeCtx {
     /// The live evaluation is chosen against `cached` (the cell's own decoded cache) by
     /// the same `select_field_text` rule [`Self::resolve_entity_field_text`] applies to
     /// TEXT/MTEXT/ATTRIB fields: a context field's live value wins, while a table formula
-    /// (`AcExpr`) only repairs an empty or `####` cache. A table cell is MTEXT, so the live
-    /// value is decoded as MTEXT like the cache it replaces.
+    /// (`AcExpr`) only repairs an empty or `####` cache. `acadrust::fields::eval_template`
+    /// returns unescaped text when `host` is `EntityType::Table`, so decode it with
+    /// `decode_text` (not `strip_mtext`) to preserve literal Windows paths like `\N` / `\P`.
     pub fn resolve_table_field_text(
         &self,
         doc: &CadDocument,
@@ -446,7 +447,7 @@ impl DocDecodeCtx {
             field_tree_has_evaluator(doc, field_h, ACEXPR_EVALUATOR),
             || {
                 crate::host_evaluate_field_handle(doc, field_h, host)
-                    .map(|raw| self.strip_mtext(&raw, "").trim().to_string())
+                    .map(|raw| self.decode_text(&raw, "").trim().to_string())
             },
             cached,
         )

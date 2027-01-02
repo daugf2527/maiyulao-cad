@@ -7,7 +7,10 @@ use crate::dimensions_scale::{GridCellItem, NativeTableItem};
 use crate::geometry_core::{entity_bbox_rotated_indexed, is_finite_box, TextItem};
 use crate::hatch_table;
 use crate::scene_ir::SceneMat2D;
-use crate::text_decode::{resolve_field_object_text, resolve_table_cell_text};
+use crate::text_decode::{
+    resolve_field_object_text_with_ctx, resolve_table_cell_cached_text_with_ctx,
+    resolve_table_cell_text_with_ctx,
+};
 
 pub(crate) struct TablePlacement<'a> {
     pub layer: &'a str,
@@ -36,6 +39,40 @@ pub(crate) struct TableOutputSink<'a> {
 /// `inspect --full` and its `query` replay count the same cells. When clips are active and
 /// no layout is available (e.g. tables above `MAX_TABLE_LAYOUT_CELLS`), fail closed so
 /// unverified cells never leak into `grid`/`rows`/`cells` while replay skips them.
+fn decode_table_block_text(
+    doc: &acadrust::CadDocument,
+    ctx: &DocViewContext<'_>,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    be: &EntityType,
+) -> Option<(f64, f64, String)> {
+    let (xdict, raw_value, style, syntax, pt) = match be {
+        EntityType::MText(m) => (
+            m.common.xdictionary_handle,
+            m.value.as_str(),
+            m.style.as_str(),
+            crate::decode_ctx::HostTextSyntax::MText,
+            m.insertion_point,
+        ),
+        EntityType::Text(t) => (
+            t.common.xdictionary_handle,
+            t.value.as_str(),
+            t.style.as_str(),
+            crate::decode_ctx::HostTextSyntax::SingleLine,
+            t.insertion_point,
+        ),
+        _ => return None,
+    };
+    let sfont = ctx.primary_decode_font(style);
+    let raw = decode_ctx
+        .resolve_entity_field_text(doc, xdict, sfont, syntax)
+        .unwrap_or_else(|| match syntax {
+            crate::decode_ctx::HostTextSyntax::MText => decode_ctx.strip_mtext(raw_value, sfont),
+            crate::decode_ctx::HostTextSyntax::SingleLine => decode_ctx.decode_text(raw_value, sfont),
+        });
+    let s = raw.replace('\n', " ").trim().to_string();
+    (!s.is_empty()).then_some((pt.x, pt.y, s))
+}
+
 fn table_cell_in_clip(
     layout: Option<&hatch_table::MergedTableLayout>,
     cell_pos: (usize, usize),
@@ -115,34 +152,12 @@ pub(crate) fn extract_table_entity(
         if let Some(tbr) = doc.block_records.get(&tb.block_name) {
             for &bh in &tbr.entity_handles {
                 if let Some(be) = doc.get_entity(bh) {
-                    match be {
-                        EntityType::MText(m) => {
-                            let sfont = ctx.primary_decode_font(&m.style);
-                            let s = decode_ctx
-                                .strip_mtext(&m.value, sfont)
-                                .replace('\n', " ")
-                                .trim()
-                                .to_string();
-                            if !s.is_empty() {
-                                let (wx, wy) = mat.apply(tb.insertion_point.x + m.insertion_point.x, tb.insertion_point.y + m.insertion_point.y);
-                                if placement.in_clip(wx, wy) {
-                                    let (rx, ry) = rot.rotate_xy(wx, wy);
-                                    blk_texts.push((rx, ry, s));
-                                }
-                            }
+                    if let Some((px, py, s)) = decode_table_block_text(doc, ctx, decode_ctx, be) {
+                        let (wx, wy) = mat.apply(tb.insertion_point.x + px, tb.insertion_point.y + py);
+                        if placement.in_clip(wx, wy) {
+                            let (rx, ry) = rot.rotate_xy(wx, wy);
+                            blk_texts.push((rx, ry, s));
                         }
-                        EntityType::Text(t) => {
-                            let sfont = ctx.primary_decode_font(&t.style);
-                            let s = decode_ctx.decode_text(&t.value, sfont).trim().to_string();
-                            if !s.is_empty() {
-                                let (wx, wy) = mat.apply(tb.insertion_point.x + t.insertion_point.x, tb.insertion_point.y + t.insertion_point.y);
-                                if placement.in_clip(wx, wy) {
-                                    let (rx, ry) = rot.rotate_xy(wx, wy);
-                                    blk_texts.push((rx, ry, s));
-                                }
-                            }
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -164,7 +179,11 @@ pub(crate) fn extract_table_entity(
 
     for (r_idx, row) in tb.rows.iter().enumerate() {
         for (c_idx, cell) in row.cells.iter().enumerate() {
-            let ctxt = resolve_table_cell_text(doc, tb.common.handle, cell);
+            let cached_ctxt = resolve_table_cell_cached_text_with_ctx(doc, decode_ctx, cell);
+            if !cached_ctxt.is_empty() {
+                seen_cell_texts.insert(cached_ctxt);
+            }
+            let ctxt = resolve_table_cell_text_with_ctx(doc, decode_ctx, tb.common.handle, cell);
             if !ctxt.is_empty() {
                 seen_cell_texts.insert(ctxt.clone()); // still dedupes clipped block copies
                 if !table_cell_in_clip(merged_layout.as_ref(), (r_idx, c_idx), placement) {
@@ -300,7 +319,7 @@ pub(crate) fn extract_table_entity(
     for &fh in &tb.field_handles {
         let ftxt = decode_ctx
             .resolve_table_field_text(doc, fh, tb.common.handle, || {
-                resolve_field_object_text(doc, fh, 0)
+                resolve_field_object_text_with_ctx(doc, decode_ctx, fh, 0)
             })
             .replace('\n', " ")
             .trim()
