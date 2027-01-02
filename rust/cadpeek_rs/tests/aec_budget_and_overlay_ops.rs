@@ -100,11 +100,11 @@ fn build_multi_room_doc(cols: usize, rows: usize, dx: f64, dy: f64) -> CadDocume
             );
             // Room label
             doc.add_entity(EntityType::Text(
-                Text::with_value(
+                Box::new(Text::with_value(
                     format!("OFFICE_{r}_{c}"),
                     Vector3::new(ox + 2200.0, oy + 1600.0, 0.0),
                 )
-                .with_height(180.0),
+                .with_height(180.0)),
             ))
             .unwrap();
         }
@@ -292,6 +292,133 @@ fn door_window_sees_wide_opening_beyond_the_old_prefix() {
     assert_eq!(local["door_openings_truncated"], false);
     assert_eq!(local["rooms_meta"]["door_openings_truncated"], false);
     assert_eq!(local["door_openings"], serde_json::json!([openings[256]]));
+}
+
+#[test]
+fn rotated_exterior_columns_preserve_overlay_budget_for_the_straddling_column() {
+    for offset in [0., 1e9] {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        // Rotate 45 degrees and scale by sqrt(2), keeping every coordinate exact.
+        let p = |x: f64, y: f64| (offset + x - y, offset + x + y);
+        for d in [0., 140.] {
+            add_poly(
+                &mut doc,
+                &[p(-d, -d), p(30000. + d, -d), p(30000. + d, 6000. + d), p(-d, 6000. + d)],
+                true,
+                "WALL",
+            );
+        }
+        let column = |doc: &mut CadDocument, x: f64, y: f64| {
+            let mut ring = [
+                p(x - 200., y - 200.), p(x + 200., y - 200.),
+                p(x + 200., y + 200.), p(x - 200., y + 200.),
+            ];
+            if offset != 0. {
+                ring.reverse();
+            }
+            add_poly(doc, &ring, true, "S-COLUMN");
+        };
+        let measure = |doc: &CadDocument| {
+            let budget = AecRoomsBudget { max_overlay_work: 120, ..Default::default() };
+            extract_virtual_rooms_from_doc_with_budget(doc, "oblique.dxf", "Model", false, budget)
+                .unwrap()
+        };
+        // Half this column is inside. Try both an exterior and an interior first corner.
+        column(&mut doc, 25000., 0.);
+        let control = measure(&doc);
+        assert!(!control.degradation.degraded, "{:?}", control.degradation);
+        assert_eq!(control.virtual_rooms.len(), 1);
+        assert_eq!(control.virtual_rooms[0].subtracted_islands, 1);
+        assert_eq!(control.virtual_rooms[0].area_cad, 359840000.);
+        // These columns all clear both wall lines, but their axis-aligned boxes
+        // cross the inner wall. Charging an overlay for each exhausts the budget.
+        for i in 0..32 {
+            column(&mut doc, 1000. + 650. * f64::from(i), -360.);
+        }
+        let crowded = measure(&doc);
+        assert!(!crowded.degradation.degraded, "{:?}", crowded.degradation);
+        assert_eq!(crowded.virtual_rooms.len(), 1);
+        assert_eq!(crowded.virtual_rooms[0].subtracted_islands, 1);
+        assert_eq!(crowded.virtual_rooms[0].area_cad, control.virtual_rooms[0].area_cad);
+    }
+}
+
+/// An L-shaped room rotated 45 degrees and scaled by sqrt(2), so every coordinate stays exact.
+/// Its reflex corner is at local (12000, 6000); the notch beyond it is exterior.
+fn oblique_l_room(offset: f64) -> (CadDocument, impl Fn(f64, f64) -> (f64, f64)) {
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 4;
+    let p = move |x: f64, y: f64| (offset + x - y, offset + x + y);
+    for d in [0., 140.] {
+        add_poly(
+            &mut doc,
+            &[
+                p(-d, -d), p(30000. + d, -d), p(30000. + d, 6000. + d),
+                p(12000. + d, 6000. + d), p(12000. + d, 18000. + d), p(-d, 18000. + d),
+            ],
+            true,
+            "WALL",
+        );
+    }
+    (doc, p)
+}
+
+fn add_local_column(doc: &mut CadDocument, p: &impl Fn(f64, f64) -> (f64, f64), x: f64, y: f64) {
+    let ring = [p(x - 200., y - 200.), p(x + 200., y - 200.), p(x + 200., y + 200.), p(x - 200., y + 200.)];
+    add_poly(doc, &ring, true, "S-COLUMN");
+}
+
+#[test]
+fn concave_room_notch_columns_preserve_overlay_budget() {
+    for offset in [0., 1e9] {
+        let (mut doc, p) = oblique_l_room(offset);
+        let measure = |doc: &CadDocument| {
+            let budget = AecRoomsBudget { max_overlay_work: 120, ..Default::default() };
+            extract_virtual_rooms_from_doc_with_budget(doc, "oblique_l.dxf", "Model", false, budget)
+                .unwrap()
+        };
+        // Half this column is inside the room.
+        add_local_column(&mut doc, &p, 25000., 0.);
+        let control = measure(&doc);
+        assert!(!control.degradation.degraded, "{:?}", control.degradation);
+        assert_eq!(control.virtual_rooms.len(), 1);
+        assert_eq!(control.virtual_rooms[0].subtracted_islands, 1);
+        assert_eq!(control.virtual_rooms[0].area_cad, 647840000.);
+        // Columns in the notch clear both walls. Other vertices of the concave room lie beyond
+        // the notch walls, so only the wall the box crosses can prove that they are outside.
+        for i in 0..26 {
+            add_local_column(&mut doc, &p, 13500. + 650. * f64::from(i), 6360.);
+        }
+        for i in 0..15 {
+            add_local_column(&mut doc, &p, 12360., 7500. + 650. * f64::from(i));
+        }
+        let crowded = measure(&doc);
+        assert!(!crowded.degradation.degraded, "{:?}", crowded.degradation);
+        assert_eq!(crowded.virtual_rooms.len(), 1);
+        assert_eq!(crowded.virtual_rooms[0].subtracted_islands, 1);
+        assert_eq!(crowded.virtual_rooms[0].area_cad, control.virtual_rooms[0].area_cad);
+    }
+}
+
+#[test]
+fn oblique_wall_rejection_keeps_straddling_corner_and_touching_columns_for_clipping() {
+    for offset in [0., 1e9] {
+        let (mut doc, p) = oblique_l_room(offset);
+        // Straddling: half of each column is inside.
+        add_local_column(&mut doc, &p, 25000., 0.);
+        add_local_column(&mut doc, &p, 20000., 6000.);
+        // At the reflex corner the box meets two walls; three quarters are inside.
+        add_local_column(&mut doc, &p, 12000., 6000.);
+        // Flush with the outside of a wall: it touches the room but removes no area.
+        add_local_column(&mut doc, &p, 8000., -200.);
+        let report = extract_virtual_rooms_from_doc(&doc, "oblique_l.dxf", "Model", false, None).unwrap();
+        assert!(!report.degradation.degraded, "{:?}", report.degradation);
+        assert_eq!(report.virtual_rooms.len(), 1);
+        assert_eq!(report.virtual_rooms[0].subtracted_islands, 3);
+        // 648e6 gross - 160000 - 160000 - 240000.
+        assert_eq!(report.virtual_rooms[0].area_cad, 647440000.);
+    }
 }
 
 #[test]

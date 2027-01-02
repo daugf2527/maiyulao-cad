@@ -174,7 +174,7 @@ fn build(
     check(r)?;
     if r.rotation_deg.is_some() || r.dim_line_point.is_some() || r.ext_line_rotation_deg.is_some() {
         return Err(CadError::invalid_args(
-            "rotation_deg, dim_line_point and ext_line_rotation_deg are for linear and aligned dimensions",
+            "rotation_deg and ext_line_rotation_deg are for linear dimensions, dim_line_point for linear, aligned and angular dimensions",
         ));
     }
     // Both classes are new in AutoCAD 2004.
@@ -485,7 +485,7 @@ fn head(tip: Vector3, toward: Vector3, sizes: &Sizes) -> Option<EntityType> {
     }
     let u = u * sizes.arrow;
     let v = Vector3::new(-u.y, u.x, 0.) * (1. / 6.);
-    Some(EntityType::Solid(Solid::triangle(tip, tip + u + v, tip + u - v)))
+    Some(EntityType::Solid(Box::new(Solid::triangle(tip, tip + u + v, tip + u - v))))
 }
 
 fn segments(points: &[Vector3]) -> impl Iterator<Item = EntityType> + '_ {
@@ -767,6 +767,25 @@ mod tests {
             }
             assert!((jog_of(&parts) - 45.).abs() < 1e-9, "{bad}");
         }
+    }
+
+    /// The arrowhead is a boxed SOLID with its tip on the witness point and its
+    /// barbs one arrow size back along the leader, a sixth of it to each side;
+    /// a tick replaces it, and a style with neither draws nothing.
+    #[test]
+    fn an_arrowhead_is_a_filled_triangle_from_the_tip() {
+        let (tip, toward) = (Vector3::new(3., 4., 0.), Vector3::new(3., 14., 0.));
+        let sizes = Sizes { height: 2.5, gap: 0.625, arrow: 6., tick: 0. };
+        let Some(EntityType::Solid(s)) = head(tip, toward, &sizes) else {
+            panic!("a filled arrowhead")
+        };
+        assert_eq!(s.first_corner, tip);
+        assert_eq!((s.second_corner + s.third_corner) * 0.5, Vector3::new(3., 10., 0.));
+        assert_eq!(s.second_corner.distance(&s.third_corner), 2.);
+        let tick = Sizes { tick: 1., ..sizes };
+        assert!(matches!(head(tip, toward, &tick), Some(EntityType::Line(_))));
+        let none = Sizes { arrow: 0., ..sizes };
+        assert!(head(tip, toward, &none).is_none());
     }
 
     #[test]

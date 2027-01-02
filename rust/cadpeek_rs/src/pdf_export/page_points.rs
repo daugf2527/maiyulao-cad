@@ -102,12 +102,13 @@ impl LocalFrame {
 }
 
 impl PdfViewport {
-    pub(super) fn model_mm_per_paper_mm(&self, layout: &str, insunits: i16) -> Option<f64> {
+    /// `mm_per_unit` is the Model unit measure resolves, not the bare header (#1358).
+    pub(super) fn model_mm_per_paper_mm(&self, layout: &str, mm_per_unit: Option<f64>) -> Option<f64> {
         // Paper layouts can contain several viewports with unrelated scales.
         if !layout.eq_ignore_ascii_case("Model") {
             return None;
         }
-        let mm = crate::text_decode::DrawingScaleContext::insunits_scale_to_mm(insunits)?;
+        let mm = mm_per_unit?;
         let ratio = mm / (self.scale * crate::pdf_ingest::PT_TO_MM);
         crate::pdf_ingest::valid_import_scale(ratio).then_some(ratio)
     }
@@ -342,10 +343,12 @@ mod tests {
     #[test]
     fn model_scale_requires_known_units_and_an_importable_ratio() {
         let vp = PdfViewport { scale: 72.0, ..page() };
-        assert_eq!(vp.model_mm_per_paper_mm("Model", 1), Some(1.0));
-        assert_eq!(vp.model_mm_per_paper_mm("Model", 0), None);
-        assert_eq!(vp.model_mm_per_paper_mm("Layout1", 4), None);
-        assert_eq!(vp.model_mm_per_paper_mm("Model", 17), None);
+        // Inches, as `$INSUNITS = 1` converts them.
+        assert_eq!(vp.model_mm_per_paper_mm("Model", Some(0.0254 * 1000.)), Some(1.0));
+        assert_eq!(vp.model_mm_per_paper_mm("Model", None), None);
+        assert_eq!(vp.model_mm_per_paper_mm("Layout1", Some(1.0)), None);
+        // Gigametres (code 17) give no importable ratio.
+        assert_eq!(vp.model_mm_per_paper_mm("Model", Some(1e12)), None);
     }
 
     #[test]

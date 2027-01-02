@@ -14,8 +14,8 @@ fn sheets() -> CadDocument {
     )))
     .unwrap();
     doc.add_entity(EntityType::Text(
-        Text::with_value("MODEL-ONLY".to_string(), Vector3::new(12000., 16500., 0.))
-            .with_height(500.),
+        Box::new(Text::with_value("MODEL-ONLY".to_string(), Vector3::new(12000., 16500., 0.))
+            .with_height(500.)),
     ))
     .unwrap();
     for (id, x, label) in [(2, 0., "SHEET-A"), (3, 1000., "SHEET-B")] {
@@ -35,7 +35,7 @@ fn sheets() -> CadDocument {
         for (y, value) in [(20., "1:100"), (45., label), (70., "PLAN")] {
             let text =
                 Text::with_value(value.to_string(), Vector3::new(x + 620., y, 0.)).with_height(10.);
-            doc.add_entity_to_layout(EntityType::Text(text), "Layout1")
+            doc.add_entity_to_layout(EntityType::Text(Box::new(text)), "Layout1")
                 .unwrap();
         }
     }
@@ -92,7 +92,7 @@ fn add_hidden_inserts(doc: &mut CadDocument) {
             visible.common.owner_handle = owner;
             doc.add_entity(EntityType::Line(visible)).unwrap();
         }
-        let at = |x, y| EntityType::Insert(Insert::new(name, Vector3::new(x, y, 0.)));
+        let at = |x, y| EntityType::Insert(Box::new(Insert::new(name, Vector3::new(x, y, 0.))));
         doc.add_entity_to_layout(at(200., 250.), "Layout1").unwrap();
         doc.add_entity(at(20000., 20000.)).unwrap();
         doc.add_entity(at(20000., 120000.)).unwrap();
@@ -116,8 +116,8 @@ fn split_frames_paper_viewports_keep_model_and_isolate_sheets() {
     let (mut doc, clip, frozen) = clipped_sheets();
     add_hidden_inserts(&mut doc);
     doc.add_entity(EntityType::Text(
-        Text::with_value("OUTSIDE".to_string(), Vector3::new(100000., 100000., 0.))
-            .with_height(500.),
+        Box::new(Text::with_value("OUTSIDE".to_string(), Vector3::new(100000., 100000., 0.))
+            .with_height(500.)),
     ))
     .unwrap();
     DxfWriter::new(&doc).write_to_file(&src).unwrap();

@@ -161,6 +161,9 @@ pub(super) struct ShxPdfCtx<'a> {
     pub stroke_w_pt: f32,
     /// Applies to painted strokes and fallback spans. Keep the search overlay invisible.
     pub opacity: NormalizedF32,
+    /// Text outside its own clip chain is skipped whole, invisible overlay included (#1426).
+    pub text_clip: &'a crate::render::ClipChainCuller<'a, PdfViewport>,
+    pub clip_id: Option<u32>,
 }
 
 fn emit_shx_strokes(
@@ -229,15 +232,16 @@ fn emit_shx_strokes(
 /// 3. Zero-opacity (`ca = 0`) invisible text overlay matching the stroke bounding width so
 ///    viewers and `pdftotext` search/copy cleanly without generating popup comment annotations.
 ///
-/// Returns `true` if handled as SHX (at least one SHX glyph matched).
+/// Returns `None` when this is not SHX text, `Some(false)` when it is SHX text whose
+/// bounds miss the page or its own clip chain (nothing is written), and `Some(true)` once drawn.
 pub(super) fn try_emit_pdfshx2(
     surface: &mut Surface<'_>,
     placement: &TextPlacement<'_>,
     cleaned: &str,
     ctx: &ShxPdfCtx<'_>,
-) -> bool {
+) -> Option<bool> {
     if placement.primary_font.is_empty() && placement.big_font.is_empty() {
-        return false;
+        return None;
     }
     let h_abs = placement.height_world.abs();
     let em_per_cap = ctx.chain.em_per_cap_height();
@@ -253,10 +257,8 @@ pub(super) fn try_emit_pdfshx2(
                 .unwrap_or(if ch.is_ascii() { 0.6 * h * wf } else { h * wf })
         },
     ) else {
-        return false;
+        return None;
     };
-
-    emit_shx_strokes(surface, &hybrid, placement, ctx);
 
     let [wx, wy] = placement.anchor_world;
     let dx = -hybrid.total_width * f64::from(placement.align_x);
@@ -271,6 +273,22 @@ pub(super) fn try_emit_pdfshx2(
     let deg_y_down = -(total_rot.to_degrees() as f32);
     let needs_rot = deg_y_down.abs() > 0.5;
     let wf = text_layout::horizontal_scale(placement.width_factor);
+
+    // Same conservative run bounds as the TTF path; the laid-out width already carries `wf`.
+    let (ax, ay) = ctx.vp.world_to_pt_f64(wx, wy);
+    let run = text_layout::run_bounds(
+        (ax as f32, ay as f32),
+        (hybrid.total_width * ctx.vp.scale) as f32,
+        font_pt,
+        (placement.align_x, placement.align_y),
+        if needs_rot { deg_y_down } else { 0. },
+        font_pt * wf.max(1.),
+    );
+    if !ctx.vp.keeps_text_run(ctx.text_clip, run, ctx.clip_id) {
+        return Some(false);
+    }
+
+    emit_shx_strokes(surface, &hybrid, placement, ctx);
 
     // Draw visible TTF fallback runs for characters missing from SHX fonts.
     if font_pt > 0.0 && font_pt.is_finite() && ctx.chain.pick('A').is_some() {
@@ -344,5 +362,5 @@ pub(super) fn try_emit_pdfshx2(
             }
         }
     }
-    true
+    Some(true)
 }

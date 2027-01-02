@@ -1246,8 +1246,8 @@ mod tests {
         )))
         .unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("淬火HRC45".to_string(), Vector3::new(93.0, 41.5, 0.0))
-                .with_height(3.0),
+            Box::new(Text::with_value("淬火HRC45".to_string(), Vector3::new(93.0, 41.5, 0.0))
+                .with_height(3.0)),
         ))
         .unwrap();
 
@@ -1258,10 +1258,10 @@ mod tests {
             Vector3::new(50.0, 65.0, 0.0),
             Vector3::new(65.0, 65.0, 0.0),
         ];
-        doc.add_entity(EntityType::Leader(ld)).unwrap();
+        doc.add_entity(EntityType::Leader(Box::new(ld))).unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("表面发黑".to_string(), Vector3::new(52.0, 66.0, 0.0))
-                .with_height(3.0),
+            Box::new(Text::with_value("表面发黑".to_string(), Vector3::new(52.0, 66.0, 0.0))
+                .with_height(3.0)),
         ))
         .unwrap();
 
@@ -1272,7 +1272,7 @@ mod tests {
             Vector3::new(-4.0, 24.0, 0.0),
             Vector3::new(-4.0, 24.0, 0.0),
         );
-        doc.add_entity(EntityType::Solid(so)).unwrap();
+        doc.add_entity(EntityType::Solid(Box::new(so))).unwrap();
 
         let attrs = extract_arrow_attributions_from_doc(&doc, "part.dxf", "Model", false).unwrap();
         let hand = attrs
@@ -1310,7 +1310,7 @@ mod tests {
         br.entity_handles.push(bpoly_h);
         doc.block_records.add(br).unwrap();
         let ins = acadrust::entities::Insert::new("A1_BORDER", Vector3::new(0.0, 0.0, 0.0));
-        let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let ins_h = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         let ins_hex = format!("{:X}", ins_h.value());
 
         // PART polyline [100..180] x [100..150]
@@ -1331,8 +1331,8 @@ mod tests {
         let b1_hex = format!("{:X}", b1_h.value());
         let b2_hex = format!("{:X}", b2_h.value());
         doc.add_entity(EntityType::Text(
-            Text::with_value("淬火HRC45".to_string(), Vector3::new(193.0, 141.5, 0.0))
-                .with_height(3.0),
+            Box::new(Text::with_value("淬火HRC45".to_string(), Vector3::new(193.0, 141.5, 0.0))
+                .with_height(3.0)),
         ))
         .unwrap();
 
@@ -1347,8 +1347,8 @@ mod tests {
         doc.add_entity(EntityType::Line(w2)).unwrap();
         doc.add_entity(EntityType::Line(w3)).unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("101".to_string(), Vector3::new(404.0, 301.5, 0.0))
-                .with_height(3.0),
+            Box::new(Text::with_value("101".to_string(), Vector3::new(404.0, 301.5, 0.0))
+                .with_height(3.0)),
         ))
         .unwrap();
 
@@ -1388,7 +1388,7 @@ mod tests {
         ins.column_count = 20;
         ins.row_spacing = 20.0;
         ins.column_spacing = 20.0;
-        let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let ins_h = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         let ins_hex = format!("{:X}", ins_h.value());
 
         // Cell (row=19, col=19) sits at (380, 380) with rim at (382, 380).
@@ -1398,10 +1398,10 @@ mod tests {
             Vector3::new(395.0, 395.0, 0.0),
             Vector3::new(410.0, 395.0, 0.0),
         ];
-        doc.add_entity(EntityType::Leader(ld)).unwrap();
+        doc.add_entity(EntityType::Leader(Box::new(ld))).unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("BOLT_400".to_string(), Vector3::new(396.0, 396.0, 0.0))
-                .with_height(3.0),
+            Box::new(Text::with_value("BOLT_400".to_string(), Vector3::new(396.0, 396.0, 0.0))
+                .with_height(3.0)),
         ))
         .unwrap();
 
@@ -1440,7 +1440,7 @@ mod tests {
         doc.add_entity(EntityType::Circle(c_out)).unwrap();
 
         let ins = acadrust::entities::Insert::new("CLIP_BLK", Vector3::new(0.0, 0.0, 0.0));
-        let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let ins_h = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         let ins_hex = format!("{:X}", ins_h.value());
         crate::scene_ir::add_xclip_to_insert(
             &mut doc,
@@ -1456,10 +1456,10 @@ mod tests {
             Vector3::new(115.0, 20.0, 0.0),
             Vector3::new(130.0, 20.0, 0.0),
         ];
-        doc.add_entity(EntityType::Leader(ld_clipped)).unwrap();
+        doc.add_entity(EntityType::Leader(Box::new(ld_clipped))).unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("CLIPPED_TARGET".to_string(), Vector3::new(116.0, 21.0, 0.0))
-                .with_height(3.0),
+            Box::new(Text::with_value("CLIPPED_TARGET".to_string(), Vector3::new(116.0, 21.0, 0.0))
+                .with_height(3.0)),
         ))
         .unwrap();
 
@@ -1470,10 +1470,10 @@ mod tests {
             Vector3::new(22.0, 22.0, 0.0),
             Vector3::new(35.0, 22.0, 0.0),
         ];
-        doc.add_entity(EntityType::Leader(ld_kept)).unwrap();
+        doc.add_entity(EntityType::Leader(Box::new(ld_kept))).unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("KEPT_TARGET".to_string(), Vector3::new(23.0, 23.0, 0.0))
-                .with_height(3.0),
+            Box::new(Text::with_value("KEPT_TARGET".to_string(), Vector3::new(23.0, 23.0, 0.0))
+                .with_height(3.0)),
         ))
         .unwrap();
 
@@ -1491,10 +1491,10 @@ mod tests {
             Vector3::new(240.0, 22.0, 0.0),
             Vector3::new(252.0, 22.0, 0.0),
         ];
-        doc.add_entity(EntityType::Leader(ld_masked)).unwrap();
+        doc.add_entity(EntityType::Leader(Box::new(ld_masked))).unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("MASKED_NOTE".to_string(), Vector3::new(241.0, 23.0, 0.0))
-                .with_height(3.0),
+            Box::new(Text::with_value("MASKED_NOTE".to_string(), Vector3::new(241.0, 23.0, 0.0))
+                .with_height(3.0)),
         ))
         .unwrap();
 
@@ -1506,7 +1506,7 @@ mod tests {
             Vector2::new(195.0, -5.0),
         ];
         doc.add_entity(EntityType::Wipeout(
-            acadrust::entities::Wipeout::polygonal(&wipe_ring, 0.0),
+            Box::new(acadrust::entities::Wipeout::polygonal(&wipe_ring, 0.0)),
         ))
         .unwrap();
 

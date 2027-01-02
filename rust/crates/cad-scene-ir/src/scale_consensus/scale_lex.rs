@@ -4,6 +4,7 @@
 //! keywords compare case-insensitively with the `ſ` / Kelvin-sign folds the old `(?i)`
 //! patterns applied.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 
 fn is_digit(c: char) -> bool {
@@ -102,41 +103,291 @@ pub(super) fn has_nts_cue(s: &str) -> bool {
     })
 }
 
-/// Denominators captured by `(?:^|[^0-9])1\s*[:：]\s*(\d{1,5})(?:[^0-9]|$)` over the
-/// non-overlapping matches (each match consumes its surrounding boundary characters).
-pub(super) fn printed_ratio_denominators(s: &str) -> Vec<&str> {
-    let ratio_at = |one: usize| -> Option<(usize, usize, usize)> {
-        if char_at(s, one) != Some('1') {
+/// ASCII `scale` label on a printed-scale line. The keyword must start a word and not run
+/// into further letters, so `GRAYSCALE 20:1`, `UPSCALE 2:1` or `SCALED` are not tags while
+/// `SCALE:1:50` and `SCALE1:100` are. The CJK label lives with the caller's lexicon.
+pub(super) fn has_scale_tag(s: &str) -> bool {
+    s.char_indices().any(|(i, _)| {
+        !s[..i].chars().next_back().is_some_and(is_word)
+            && keyword_end(s, i, "scale")
+                .is_some_and(|e| !char_at(s, e).is_some_and(|c| c.is_alphabetic() || c == '_'))
+    })
+}
+
+/// ASCII `scale` label immediately preceding a ratio (ignoring trailing whitespace and
+/// optional `:` / `：` / `-`), e.g. `SCALE 1:100 SCALE 20:10` or `SCALE:20:10`.
+/// Substrings inside words (`GRAYSCALE 20:1`) and non-adjacent labels (`SCALE 1:50 @ A1 12:30`)
+/// return `false`. The CJK label lives with the caller's lexicon.
+pub(super) fn ends_with_scale_tag(before: &str) -> bool {
+    let head = before.trim_end().trim_end_matches([':', '\u{ff1a}', '-']).trim_end();
+    let Some((start, _)) = head.char_indices().rev().nth(4) else {
+        return false;
+    };
+    !head[..start].chars().next_back().is_some_and(is_word)
+        && keyword_end(head, start, "scale") == Some(head.len())
+}
+
+const COLONS: [char; 2] = [':', '\u{ff1a}'];
+const SLASHES: [char; 2] = ['/', '\u{ff0f}'];
+
+/// Parsed `@ A<n>` sheet qualifier immediately following a ratio.
+/// `Absent` lets a ratio vote freely; `Unsupported` (`@ A5`, `@ A10`, `@ A1X`, `@ Letter`)
+/// MUST abstain instead of silently degrading into a free vote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SheetQualifier {
+    Absent,
+    Known(u8),
+    Unsupported,
+}
+
+/// One `a:b` candidate: the integer digit runs on both sides of a colon, with ISO 80000-1
+/// non-breaking/thin space thousands groups joined (`1:1\u{202f}000`, `1:1\u{a0}000`,
+/// `1:1\u{2009}000`). `.` and `,` are never folded as thousands separators because ISO 80000-1
+/// reserves both as decimal markers across locales (`1:2.500` and `1:1,000` are ambiguous).
+/// `fragment` marks a candidate that must not vote on its own: a side longer than five digits,
+/// a decimal or locale-ambiguous separator (`2.5:1`, `1,2:1`, `1:100.5`, `1:2.500`, `1:1,000`,
+/// `1:50.20:10`), a fraction (`1/2:1`, `1:2/3`), a signed number (`-1:50`, but not the
+/// hyphenated label `DETAIL A-1:50`), one component of a chained ratio (`20:1:50`), a side
+/// written in full-width digits (`１:１００`), or a denominator an ordinary space leaves ambiguous
+/// (`1:1 250` reads as `1:1` and as `1:1250`). `sheet` preserves any `@ ...` qualifier.
+/// `comma_listed` is true when a `,` or full-width `，` follows a prior whole ratio token, with or
+/// without whitespace around it (`1:50,20:10`, `1:50 , 20:10`, `1：50，20：10`,
+/// `1:1\u{202f}000 , 20:10`, but not `REV:2 ，12:30`), so a tagged list inherits the line's scale
+/// tag. `before` is the slice preceding the numerator.
+pub(super) struct PrintedRatio<'a> {
+    pub before: &'a str,
+    pub left: &'a str,
+    pub right: Cow<'a, str>,
+    pub fragment: bool,
+    pub sheet: SheetQualifier,
+    pub comma_listed: bool,
+}
+
+pub(super) fn printed_ratios(s: &str) -> impl Iterator<Item = PrintedRatio<'_>> {
+    s.match_indices(COLONS).filter_map(move |(at, colon)| {
+        let left = s[..at].trim_end();
+        let right = s[at + colon.len()..].trim_start();
+        // Full-width digits belong to the run, so `比例 １:１００` is a candidate that cannot
+        // vote rather than no candidate at all.
+        let before = left.trim_end_matches(is_digit);
+        let after = right.trim_start_matches(is_digit);
+        let numerator = &left[before.len()..];
+        let lead = &right[..right.len() - after.len()];
+        if numerator.is_empty() || lead.is_empty() {
             return None;
         }
-        let colon = skip_ws(s, one + 1);
-        let c = char_at(s, colon).filter(|c| matches!(c, ':' | '：'))?;
-        let digits = skip_ws(s, colon + c.len_utf8());
-        digit_ends(s, digits).into_iter().take(5).rev().find_map(|end| match char_at(s, end) {
-            None => Some((digits, end, end)),
-            Some(n) if !n.is_ascii_digit() => Some((digits, end, end + n.len_utf8())),
-            Some(_) => None,
-        })
-    };
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while pos < s.len() {
-        let mut found = None;
-        for (st, c) in s[pos..].char_indices().map(|(o, c)| (pos + o, c)) {
-            let at_start = if st == 0 { ratio_at(0) } else { None };
-            let after_sep = if c.is_ascii_digit() { None } else { ratio_at(st + c.len_utf8()) };
-            if let Some(m) = at_start.or(after_sep) {
-                found = Some(m);
-                break;
-            }
-        }
-        let Some((digits, end, match_end)) = found else {
-            break;
+        let wide = !numerator.is_ascii() || !lead.is_ascii();
+        let joined = if wide { None } else { thousands_groups(lead, after) };
+        let spaced = joined.is_none()
+            && !wide
+            && lead.len() <= 3
+            && !lead.starts_with('0')
+            && spaced_group(after);
+        let (denominator, after) = match joined {
+            Some((joined, rest)) => (Cow::Owned(joined), rest),
+            None => (Cow::Borrowed(lead), after),
         };
-        out.push(&s[digits..end]);
-        pos = match_end;
+        let chained = before
+            .trim_end()
+            .strip_suffix(COLONS)
+            .is_some_and(|prefix| prefix.trim_end().ends_with(is_digit))
+            || after.trim_start().starts_with(COLONS);
+        let comma_listed = after_comma_ratio(before);
+        let fragment = wide
+            || spaced
+            || numerator.len() > 5
+            || denominator.len() > 5
+            || chained
+            || decimal_or_grouped_numerator(before)
+            || signed(before)
+            || fraction_numerator(before)
+            || after.starts_with(SLASHES)
+            || decimal_or_grouped_tail(after)
+            // A joined group runs into a full-width digit (`1:1\u{a0}000０`).
+            || after.starts_with(is_digit);
+        Some(PrintedRatio {
+            before,
+            left: numerator,
+            right: denominator,
+            fragment,
+            sheet: iso_sheet(after),
+            comma_listed,
+        })
+    })
+}
+
+/// ISO 80000-1:2022 §7.2.1 thousands groups using thin / non-breaking spaces only:
+/// `1\u{a0}000`, `1\u{202f}000`, `1\u{2009}000`. `.` and `,` are both decimal signs under
+/// §7.2.2 and must abstain instead of folding. Three digits starting the next ratio (`1:5 100:1`)
+/// are not a group, and ordinary ASCII spaces are handled by [`spaced_group`].
+fn thousands_groups<'a>(lead: &str, after: &'a str) -> Option<(String, &'a str)> {
+    const SEPARATORS: [char; 3] = ['\u{a0}', '\u{2009}', '\u{202f}'];
+    if lead.len() > 3 || lead.starts_with('0') {
+        return None;
     }
-    out
+    let mut joined = lead.to_owned();
+    let mut sep: Option<char> = None;
+    let mut rest = after;
+    while let Some(c) = rest
+        .chars()
+        .next()
+        .filter(|c| SEPARATORS.contains(c) && (sep.is_none() || sep == Some(*c)))
+    {
+        let tail = &rest[c.len_utf8()..];
+        let group = tail.len() - tail.trim_start_matches(|d: char| d.is_ascii_digit()).len();
+        let next = &tail[group..];
+        if group != 3 || next.trim_start().starts_with(COLONS) {
+            break;
+        }
+        joined.push_str(&tail[..group]);
+        sep = Some(c);
+        rest = next;
+    }
+    sep.map(|_| (joined, rest))
+}
+
+/// Reject decimal or locale-grouped denominators (`1:100.5`, `1:2.500`, `1:1,000`, `1:1,5`,
+/// `1:50.20:10`). A `,` followed by the next ratio separates a compact list (`1:50,1:50`,
+/// `1:50,20:10`); full-width `，` is never a decimal mark, so it is always a list separator
+/// (`1：50，20：10`). `.` before digits is never treated as a list separator.
+fn decimal_or_grouped_tail(after: &str) -> bool {
+    if let Some(suffix) = after.strip_prefix('.') {
+        return suffix.starts_with(is_digit);
+    }
+    let Some(suffix) = after.strip_prefix(',') else {
+        return false;
+    };
+    let next_digits = suffix.trim_start_matches(is_digit);
+    next_digits.len() < suffix.len() && !next_digits.trim_start().starts_with(COLONS)
+}
+
+/// Reject decimal or locale-grouped numerators (`1,2:1`, `1.2:1`, `1,000:1`, `.5:1`, `,5:1`,
+/// `1:50.20:10`) without discarding abbreviations/labels (`No.1:50`, `SCALE,1:50`) or the next
+/// item of a ratio list (`1:50,1:50`, `1:50 , 20:10`, `1：50，20：10`): a comma right after a
+/// complete ratio is a list separator, never a decimal or thousands mark, so this function
+/// settles that case itself and callers need no separate exemption.
+fn decimal_or_grouped_numerator(before: &str) -> bool {
+    if after_comma_ratio(before) {
+        return false;
+    }
+    if let Some(head) = before.strip_suffix('.') {
+        let prev_digits = head.trim_end_matches(is_digit);
+        return prev_digits.len() < head.len()
+            || !head.chars().next_back().is_some_and(char::is_alphabetic);
+    }
+    let Some(head) = before.strip_suffix(',') else {
+        return false;
+    };
+    let prev_digits = head.trim_end_matches(is_digit);
+    if prev_digits.len() < head.len() {
+        // Digits that follow a colon (`REV:2,1:50`, `12:30,1:50`) end a label value or a time,
+        // not the integer part of a decimal numerator; only [`after_comma_ratio`] decides
+        // whether they also start a tagged list.
+        return !prev_digits.trim_end().ends_with(COLONS);
+    }
+    !head.chars().next_back().is_some_and(char::is_alphabetic)
+}
+
+/// A comma between ratios carries the scale tag across both compact and spaced lists
+/// (`1:50,20:10`, `1:50 , 20:10`, `1：50，20：10`, `1:1\u{202f}000 , 20:10`). The text before the
+/// comma must end with a whole ratio token ([`ends_with_ratio`]), so a label value
+/// (`REV:2 ，12:30`) does not pull a following time into the list.
+fn after_comma_ratio(before: &str) -> bool {
+    let Some(head) = before.trim_end().strip_suffix([',', '，']) else {
+        return false;
+    };
+    ends_with_ratio(head.trim_end())
+}
+
+/// True when `head` ends with a whole `a:b` token as [`printed_ratios`] lexes it: digit runs on
+/// both sides of the last colon, the denominator's ISO 80000-1 thousands groups joined by
+/// [`thousands_groups`], and nothing after it. `REV:2` has no numerator digits and `1:50.5` or
+/// `1:1 000` leave a tail, so neither is a ratio a list can continue.
+fn ends_with_ratio(head: &str) -> bool {
+    let Some((at, colon)) = head.rmatch_indices(COLONS).next() else {
+        return false;
+    };
+    let left = head[..at].trim_end();
+    let right = head[at + colon.len()..].trim_start();
+    let numerator = &left[left.trim_end_matches(is_digit).len()..];
+    let after = right.trim_start_matches(is_digit);
+    let lead = &right[..right.len() - after.len()];
+    if numerator.is_empty() || lead.is_empty() {
+        return false;
+    }
+    let joined = if numerator.is_ascii() && lead.is_ascii() {
+        thousands_groups(lead, after).map(|(_, rest)| rest)
+    } else {
+        None
+    };
+    joined.unwrap_or(after).is_empty()
+}
+
+/// `1:1 000`, `1:1 250`, `1:50 100`: after a one-to-three-digit denominator, whitespace and then
+/// exactly three digits that end the number (line end or a non-word character) read both as a
+/// space-grouped denominator and as the ratio followed by another number. Digits that open the
+/// next ratio (`1:5 100:1`), run on into a unit or word (`1:100 250mm`, `1:100 2F`), or have
+/// another digit count are not a group.
+fn spaced_group(after: &str) -> bool {
+    let tail = after.trim_start();
+    if tail.len() == after.len() {
+        return false;
+    }
+    let run: usize = tail.chars().take_while(|&c| is_digit(c)).map(char::len_utf8).sum();
+    let next = &tail[run..];
+    tail[..run].chars().count() == 3
+        && !next.chars().next().is_some_and(is_word)
+        && !next.trim_start().starts_with(COLONS)
+}
+
+/// `-1:50` / `+1:50` is a signed number; in `DETAIL A-1:50` or `SCALE-1:50` the hyphen only
+/// joins a label to the ratio.
+fn signed(before: &str) -> bool {
+    before
+        .strip_suffix(['-', '+'])
+        .is_some_and(|head| !head.chars().next_back().is_some_and(char::is_alphabetic))
+}
+
+/// `1/2:1`: a slash right before the numerator. The one exception separates sheet-bound
+/// alternatives, `1:100 @A1/1:200 @A3`, where the slash follows the sheet name `@A1`.
+fn fraction_numerator(before: &str) -> bool {
+    before.strip_suffix(SLASHES).is_some_and(|head| {
+        !head
+            .strip_suffix(|c: char| c.is_ascii_digit())
+            .and_then(|name| name.strip_suffix(['A', 'a']))
+            .is_some_and(|at| at.trim_end().ends_with(['@', '\u{ff20}']))
+    })
+}
+
+/// `@ A1` right after a ratio: preserves whether a qualifier is absent, a known ISO 216 A size
+/// (`A0`..`A4`), or present but unsupported (`@ A5`, `@ A10`, `@ A1X`, `@ Letter`).
+fn iso_sheet(after: &str) -> SheetQualifier {
+    let Some(rest) = after.trim_start().strip_prefix(['@', '\u{ff20}']) else {
+        return SheetQualifier::Absent;
+    };
+    let rest = rest.trim_start();
+    let Some(tail) = rest.strip_prefix(['A', 'a']) else {
+        return SheetQualifier::Unsupported;
+    };
+    let mut chars = tail.chars();
+    let Some(size) = chars.next().and_then(|c| c.to_digit(10)).filter(|&n| n <= 4) else {
+        return SheetQualifier::Unsupported;
+    };
+    // Allowlist exact trailing delimiters after `@ A0..A4` so malformed suffixes
+    // (`@ A1.5`, `@ A1..5`, `@ A1+`, `@ A1-ext`, `@ A1X`) fail closed as `Unsupported`.
+    let valid_tail = match chars.next() {
+        None => true,
+        Some(c) if c.is_whitespace() => true,
+        Some('/' | '\u{ff0f}' | ',' | '\u{ff0c}' | ';' | '\u{ff1b}' | ')' | '\u{ff09}' | ']') => {
+            true
+        }
+        Some('.' | '。') => chars.next().is_none_or(char::is_whitespace),
+        Some(_) => false,
+    };
+    if !valid_tail {
+        return SheetQualifier::Unsupported;
+    }
+    u8::try_from(size).map_or(SheetQualifier::Unsupported, SheetQualifier::Known)
 }
 
 /// Groups of one imperial printed-scale match: `(whole, num, den, feet)`.
@@ -271,4 +522,59 @@ fn imperial_at(s: &str, start: usize) -> Option<(ImperialCaps<'_>, usize)> {
     let span = |(a, b): (usize, usize)| &s[a..b];
     let caps = (whole.get().map(span), span(num.get()), den.get().map(span), span(feet.get()));
     Some((caps, end.get()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimal_or_grouped_numerator_exempts_ratio_list_items_on_its_own() {
+        // The slice before the next list item: a comma (ASCII or full-width, spaced or not)
+        // right after a complete ratio separates the list.
+        let listed = [
+            "1:50,",
+            "1:50 ,",
+            "1:50, ",
+            "SCALE 1:50,",
+            "1\u{ff1a}50\u{ff0c}",
+            "1:50 \u{ff0c} ",
+            "SCALE 1:1\u{202f}000 , ",
+            "SCALE 1:1\u{a0}000\u{a0},\u{a0}",
+        ];
+        for before in listed {
+            assert!(after_comma_ratio(before), "{before:?}");
+            assert!(!decimal_or_grouped_numerator(before), "{before:?}");
+        }
+        // A label value or an unfinished ratio before the comma is no list: `REV:2` has no
+        // numerator, `1:50.5` and `1:1 000` leave a tail, and a bare number has no colon.
+        let unlisted =
+            ["SCALE 1:50 REV:2 \u{ff0c}", "REV:2,", "REV: 2 , ", "1:50.5, ", "1:1 000 , ", "12,", ":50,"];
+        for before in unlisted {
+            assert!(!after_comma_ratio(before), "{before:?}");
+        }
+        // Digits after a colon still end a label value or a time rather than a decimal's integer
+        // part, so the next ratio stays votable (`REV:2,1:50`) though it is not listed.
+        assert!(!decimal_or_grouped_numerator("REV:2,"));
+        // Decimal or locale-grouped numerators still reject (`1,2:1`, `,5:1`, `1.2:1`, `.5:1`,
+        // `1:50.20:10`).
+        for before in ["SCALE 1,", "SCALE ,", "1.", "SCALE .", "1:50."] {
+            assert!(decimal_or_grouped_numerator(before), "{before:?}");
+        }
+        // Labels and abbreviations are not numbers (`No.1:50`, `SCALE,1:50`).
+        for before in ["No.", "SCALE,", "SCALE ", ""] {
+            assert!(!decimal_or_grouped_numerator(before), "{before:?}");
+        }
+    }
+
+    #[test]
+    fn printed_ratios_mark_list_items_listed_and_votable() {
+        let flags = |s: &str| printed_ratios(s).map(|r| (r.fragment, r.comma_listed)).collect::<Vec<_>>();
+        assert_eq!(flags("SCALE 1:50,1:50"), vec![(false, false), (false, true)]);
+        assert_eq!(flags("SCALE 1:50 \u{ff0c} 20:10"), vec![(false, false), (false, true)]);
+        assert_eq!(flags("SCALE 1,2:1"), vec![(true, false)]);
+        assert_eq!(flags("SCALE 1:1\u{202f}000 , 20:10"), vec![(false, false), (false, true)]);
+        assert_eq!(flags("SCALE 1:50 REV:2 \u{ff0c}12:30"), vec![(false, false), (false, false)]);
+        assert_eq!(flags("REV:2,1:50"), vec![(false, false)]);
+    }
 }

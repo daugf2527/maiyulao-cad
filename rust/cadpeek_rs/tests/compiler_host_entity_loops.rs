@@ -917,7 +917,7 @@ fn perimeter_measures_the_stored_curves() {
     curve.degree = 3;
     curve.control_points = controls;
     curve.knots = knots;
-    drawing.push(EntityType::Spline(curve));
+    drawing.push(EntityType::Spline(Box::new(curve)));
 
     let outline = |length: f64| [length, 0.0, length];
     for ext in BOTH {
@@ -1050,7 +1050,7 @@ fn other_entities_have_no_perimeter() {
     let solid = Solid::new(corner(0.0, 0.0), corner(9.0, 0.0), corner(0.0, 9.0), corner(9.0, 9.0));
     let drawing = [
         EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 3.0, 4.0, 0.0)),
-        EntityType::Solid(solid),
+        EntityType::Solid(Box::new(solid)),
     ];
     let public = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/public_dwgs/sample_AC1018.dwg");

@@ -1,6 +1,6 @@
 //! Native CAD Protocol Schema Layer & Mathematical First-Principles Extractors (v3).
 //!
-//! Directly consumes `acadrust-0.6.9` official DWG/DXF protocol structures:
+//! Directly consumes `acadrust-0.7.0` official DWG/DXF protocol structures:
 //! 1. `doc.classes: DxfClassCollection` -> `ProxyBannerRegistry` (exact Zombie proxy banner filter)
 //! 2. `INSERT.attributes` JOIN `BlockRecord.ATTDEF(tag, prompt, default_value, flags.constant)`
 //!    + `ObjectType::Field` (`ACAD_FIELD`) + `doc.summary_info` (`DWGPROPS`)
@@ -960,12 +960,9 @@ pub fn extract_protocol_title_block(
             if val.is_empty() {
                 continue;
             }
-            let (ox, oy) = crate::transform::ocs_to_wcs_2d(
-                att.normal,
-                att.insertion_point.x,
-                att.insertion_point.y,
-                att.insertion_point.z,
-            );
+            // Same DXF 72/74 anchor scene geometry and inspect draw the ATTRIB at: group 11
+            // for Center/Middle/Right and Left with group 74 != Baseline, not stale group 10.
+            let (ox, oy) = crate::geometry_core::attrib_anchor_xy(att);
             let xy = if do_rot { rot_xy(ox, oy, cos_a, sin_a) } else { (ox, oy) };
             let slot = classify_attrib_slot(&tag, &prompt, field_code.as_deref());
             seen_tags_lower.insert(tag.to_ascii_uppercase());
@@ -1007,12 +1004,10 @@ pub fn extract_protocol_title_block(
                 let prompt = decode_ctx.decode_text(&ad.prompt, font)
                     .trim()
                     .to_string();
-                let (wx, wy) = child_mat.apply_ocs_xy(
-                    ad.normal,
-                    ad.insertion_point.x,
-                    ad.insertion_point.y,
-                    ad.insertion_point.z,
-                );
+                // A constant ATTDEF draws at the justified anchor an ATTRIB of its
+                // justification uses, mapped with its elevation through the INSERT cell.
+                let anchor = crate::geometry_core::AttribPlacement::from(ad).anchor_ocs();
+                let (wx, wy) = child_mat.apply_ocs_xy(ad.normal, anchor.x, anchor.y, anchor.z);
                 let xy = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
                 let slot = classify_attrib_slot(&tag, &prompt, None);
                 joined.push(JoinedAttrib {
@@ -3910,7 +3905,7 @@ mod tests {
 
         ins.attributes.push(att_title);
         ins.attributes.push(att_no);
-        let ent = EntityType::Insert(ins);
+        let ent = EntityType::Insert(Box::new(ins));
 
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
         let layer_states = crate::build_layer_states(&doc);
@@ -4023,6 +4018,88 @@ mod tests {
         );
         assert_eq!(tb.drawing_no.as_deref(), Some("A-101"));
         assert_eq!(tb.scale.as_deref(), Some("1:100"));
+    }
+
+    #[test]
+    fn pslg_dangling_insert_is_not_reported_as_budget_cap() {
+        let mut doc = CadDocument::new();
+        let mut owned_ents: Vec<EntityType> = Vec::new();
+        for (x0, y0, x1, y1) in [
+            (0.0, 0.0, 841.0, 0.0),
+            (841.0, 0.0, 841.0, 594.0),
+            (841.0, 594.0, 0.0, 594.0),
+            (0.0, 594.0, 0.0, 0.0),
+            (641.0, 0.0, 841.0, 0.0),
+            (641.0, 30.0, 841.0, 30.0),
+            (641.0, 60.0, 841.0, 60.0),
+            (641.0, 0.0, 641.0, 60.0),
+            (711.0, 0.0, 711.0, 60.0),
+            (841.0, 0.0, 841.0, 60.0),
+        ] {
+            let mut ln = acadrust::entities::Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            ln.common.handle = doc.allocate_handle();
+            owned_ents.push(EntityType::Line(ln));
+        }
+        let mk_txt = |x: f64, y: f64, s: &str| TextItem {
+            x,
+            y,
+            cx: x,
+            cy: y,
+            text: s.to_string(),
+            etype: "TEXT".to_string(),
+            layer: "0".to_string(),
+            aci: 7,
+            rgb: None,
+            height: 3.5,
+            handle: None,
+            visual_bbox: None,
+        };
+        let texts = vec![
+            mk_txt(660.0, 45.0, "DWG NO"),
+            mk_txt(760.0, 45.0, "A-101"),
+            mk_txt(660.0, 15.0, "SCALE"),
+            mk_txt(760.0, 15.0, "1:100"),
+        ];
+        let bb = BBoxDict {
+            xmin: 0.0,
+            ymin: 0.0,
+            xmax: 841.0,
+            ymax: 594.0,
+            width: 841.0,
+            height: 594.0,
+        };
+        let layer_states = crate::build_layer_states(&doc);
+        // Without and with dangling title-block INSERTs placed on the frame corners:
+        // a missing definition is a source-data gap reported elsewhere, never a PSLG budget cap.
+        for dangling in [0usize, 4] {
+            for i in 0..dangling {
+                let mut ins = acadrust::entities::Insert::new(
+                    "MISSING_TB_BLOCK",
+                    acadrust::types::Vector3::new(if i % 2 == 0 { 0.0 } else { 841.0 }, 0.0, 0.0),
+                );
+                ins.common.handle = doc.allocate_handle();
+                owned_ents.push(EntityType::Insert(Box::new(ins)));
+            }
+            let ent_refs: Vec<&EntityType> = owned_ents.iter().collect();
+            let mut capped = false;
+            let tb = extract_pslg_title_block_with_aliases(
+                &PslgTitleBlockInput {
+                    doc: &doc,
+                    ents: &ent_refs,
+                    layer_states: &layer_states,
+                    texts: &texts,
+                    do_rot: false,
+                    cos_a: 1.0,
+                    sin_a: 0.0,
+                    sheet_bbox: Some(&bb),
+                },
+                None,
+                &mut capped,
+            )
+            .unwrap_or_else(|| panic!("title block must survive {dangling} dangling INSERTs"));
+            assert!(!capped, "{dangling} dangling INSERTs must not raise titleblock_pslg_budget_capped");
+            assert_eq!(tb.drawing_no.as_deref(), Some("A-101"));
+        }
     }
 
     #[test]

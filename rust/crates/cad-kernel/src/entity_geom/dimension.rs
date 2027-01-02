@@ -634,7 +634,7 @@ mod tests {
         );
         solid.common.owner_handle = owner;
         solid.normal = Vector3::UNIT_Y;
-        doc.add_entity(EntityType::Solid(solid)).unwrap();
+        doc.add_entity(EntityType::Solid(Box::new(solid))).unwrap();
 
         let mut dim = DimensionLinear::horizontal(Vector3::ZERO, Vector3::UNIT_X);
         dim.base.block_name = "*D1".into();
@@ -673,7 +673,7 @@ mod tests {
         );
         s.common.owner_handle = blk_handle;
         doc.add_entity(EntityType::Line(l)).expect("add line");
-        doc.add_entity(EntityType::Solid(s)).expect("add solid");
+        doc.add_entity(EntityType::Solid(Box::new(s))).expect("add solid");
 
         let mut dl = DimensionLinear::new(
             Vector3::new(0.0, 0.0, 0.0),

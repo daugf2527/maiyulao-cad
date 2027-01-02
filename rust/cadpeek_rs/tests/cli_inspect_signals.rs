@@ -323,14 +323,14 @@ fn drawing_with_symbol_style(case: &str) -> CadDocument {
         "text" => {
             let mut text = Text::with_value("A", Vector3::ZERO).with_height(5.0);
             text.style = "SYMBOLS".into();
-            doc.add_entity(EntityType::Text(text)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
         }
         "shape" => {
             let mut shape = Shape::new();
             shape.shape_number = 65;
             shape.style_name = "SYMBOLS".into();
             shape.style_handle = Some(style.handle);
-            doc.add_entity(EntityType::Shape(shape)).unwrap();
+            doc.add_entity(EntityType::Shape(Box::new(shape))).unwrap();
         }
         "linetype_on_line" | "linetype_on_hatch" => {
             let mut letter = LineTypeElement::dash(5.0);
