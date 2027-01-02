@@ -308,7 +308,20 @@ class TestReforgedFourDimGate(unittest.TestCase):
             lineage_as: tuple[str, str, str] = ("XRECORD", "C", "MAIYULAO_LINEAGE_V1"),
             hole: int | None = None,
             drop_spare: bool = False,
+            hard: bool = False,
+            root_owner: bool = True,
+            extra_root: str = "",
+            record_xdict: str = "",
+            extra_360: int | str | None = None,
         ) -> Path:
+            # `hard` writes what an ODA export of an AC1032 drawing holds: the named objects dictionary
+            # owns its entries hard and lists them with 360, and the record carries its reactors.
+            # `root_owner=False` writes that dictionary without an owner; `extra_root` writes another
+            # dictionary nothing owns ("other"), which also lists ACAD_GROUP when "ambiguous".
+            # `record_xdict` hangs a dictionary of round-trip data under the record, as its extension
+            # dictionary ("linked") or only owned by it ("loose"); `extra_360` has the untouched
+            # dictionary 60 list one more object with 360.
+
             # `hole` leaves a handle among the export's own objects for the extra record: A, extra, B.
             made = [f"{first + i + (hole is not None and i >= hole):X}" for i in range(5)]
             if hole is not None:
@@ -316,6 +329,27 @@ class TestReforgedFourDimGate(unittest.TestCase):
             notes, record, spare, other, circle_notes = made
             kind, owner, key = lineage_as
             target = points_at if isinstance(points_at, str) else made[points_at]
+            code = 360 if hard else 350
+            nod = pairs(0, "DICTIONARY", 5, "C") + (pairs(330, "0") if root_owner else "") + pairs(100, "AcDbDictionary")
+            nod += (pairs(280, 1, 281, 1) if hard else "") + (pairs(3, "ACAD_GROUP", code, "D") if extra_root else "")
+            nod += pairs(3, "OWN", code, "60") + (pairs(3, key, code, lineage) if lineage and key else "")
+            if extra_root:
+                nod += pairs(0, "DICTIONARY", 5, "D", 330, "C", 100, "AcDbDictionary")
+                nod += pairs(0, "DICTIONARY", 5, "E", 330, "0", 100, "AcDbDictionary")
+                nod += pairs(3, "ACAD_GROUP", 350, "D") if extra_root == "ambiguous" else ""
+            link = "" if extra_360 is None else extra_360 if isinstance(extra_360, str) else made[extra_360]
+            journal = ""
+            if lineage:
+                xd, data = f"{first + 20:X}", f"{first + 21:X}"
+                journal = pairs(0, kind, 5, lineage)
+                journal += pairs(102, "{ACAD_REACTORS", 330, owner, 102, "}") if hard else ""
+                journal += pairs(102, "{ACAD_XDICTIONARY", 360, xd, 102, "}") if record_xdict == "linked" else ""
+                journal += pairs(330, owner, 100, "AcDbXrecord") + (pairs(280, 1) if hard else "") + pairs(1, "journal")
+                if record_xdict:
+                    journal += pairs(0, "DICTIONARY", 5, xd, 330, lineage, 100, "AcDbDictionary")
+                    journal += pairs(3, "ACAD_XREC_ROUNDTRIP", 360, data)
+                    journal += pairs(0, "XRECORD", 5, data, 330, xd, 100, "AcDbXrecord", 1, "round trip")
+
             entities = pairs(0, "LINE", 5, "50", 102, "{ACAD_XDICTIONARY", 360, target, 102, "}")
             entities += pairs(330, "1F", 100, "AcDbEntity", 8, layer)
             if added:
@@ -329,10 +363,11 @@ class TestReforgedFourDimGate(unittest.TestCase):
                 + pairs(0, "SECTION", 2, "ENTITIES")
                 + entities
                 + pairs(0, "ENDSEC", 0, "SECTION", 2, "OBJECTS")
-                + pairs(0, "DICTIONARY", 5, "C", 330, "0", 100, "AcDbDictionary", 3, "OWN", 350, "60")
-                + (pairs(3, key, 350, lineage) if lineage and key else "")
+                + nod
                 + pairs(0, "DICTIONARY", 5, "60", 330, "C", 100, "AcDbDictionary", 3, "OWN", 360, "61")
-                + (pairs(0, kind, 5, lineage, 330, owner, 100, "AcDbXrecord", 1, "journal") if lineage else "")
+                + (pairs(3, "LINK", 360, link) if link else "")
+                + journal
+
                 + pairs(0, "XRECORD", 5, "61", 330, "60", 100, "AcDbXrecord", 1, "own")
                 + pairs(0, "DICTIONARY", 5, notes, 330, "50", 100, "AcDbDictionary", 3, "NOTES", 360, record)
                 + pairs(0, "XRECORD", 5, record, 330, notes, 100, "AcDbXrecord", 1, "notes")
@@ -461,7 +496,74 @@ class TestReforgedFourDimGate(unittest.TestCase):
                     self.assertFalse(other["strict_clean"], other)
                     self.assertEqual((other["export_objects_left_in_place"], other["unexplained_new_objects"]), (0, 1), other)
 
+            # What an ODA export of an AC1032 strict_edit sample holds (#1306): the named objects
+            # dictionary lists the record with 360, which is no 360 drift of it, and may have no owner
+            # written, stand beside another root dictionary, or the record may carry an extension
+            # dictionary of round-trip data. The record is still the one the edit wrote, at the handle
+            # after the added entities or between two moved objects of the export.
+            for shape in (
+                {},
+                {"hole": 2},
+                {"root_owner": False},
+                {"extra_root": "other"},
+                {"record_xdict": "linked"},
+                {"hole": 2, "root_owner": False, "record_xdict": "linked"},
+                {"extra_360": "102"},
+                {"extra_360": "100"},
+            ):
+                with self.subTest(oda=shape):
+                    roots = {k: v for k, v in shape.items() if k in {"root_owner", "extra_root"}}
+                    base = export(root / "oda_before.dxf", 0x100, hard=True, **roots)
+                    # Without a hole the record takes the handle after the added entities.
+                    first, at = (0x102, {}) if "hole" in shape else (0x103, {"lineage": "102"})
+                    wrote = export(root / "oda_after.dxf", first, added=True, hard=True, **at, **shape)
+                    ok = oda_strict_compare_pair(base, wrote, {"100", "101"})
+                    self.assertTrue(ok["strict_clean"], ok)
+                    self.assertEqual(
+                        (ok["code_360_dict_drift"], ok["export_objects_left_in_place"], ok["unexplained_new_objects"]),
+                        (0, 0, 0),
+                        ok,
+                    )
+
+            # The same export still shows a source object kept in place, an object of the export gone
+            # missing, an untouched entity repointed, and an untouched dictionary newly listing with 360
+            # an object the edit did not write.
+            hard_before = export(root / "hard_before.dxf", 0x100, hard=True)
+            hard_stray = export(root / "hard_stray.dxf", 0x100, hard=True, stray=True)
+            for change, field in (
+                ({"stray": True}, "export_objects_left_in_place"),
+                ({"drop_spare": True}, "export_objects_left_in_place"),
+                ({"points_at": 3}, "code_360_dict_drift"),
+                ({"points_at": 2}, "code_360_dict_drift"),
+                ({"extra_360": 3}, "code_360_dict_drift"),
+                ({"extra_360": "50"}, "code_360_dict_drift"),
+            ):
+                with self.subTest(oda_negative=change):
+                    base = hard_stray if change.get("stray") else hard_before
+                    moved = export(root / "hard_moved.dxf", 0x103, added=True, hard=True, lineage="102", **change)
+                    other = oda_strict_compare_pair(base, moved, {"100", "101"})
+                    self.assertEqual((other["strict_clean"], other[field]), (False, 1), other)
+            # Nor does the wider shape take what the edit never writes: a record another dictionary owns,
+            # one under a key the drawing does not write or the before export had, one owning an object
+            # that is not its extension dictionary, or a root that two dictionaries could be.
+            hard_had = export(root / "hard_had.dxf", 0x100, hard=True, lineage="40")
+            ambiguous_before = export(root / "ambiguous_before.dxf", 0x100, hard=True, extra_root="ambiguous")
+            for base, extra in (
+                (hard_before, {"lineage_as": ("XRECORD", "60", "MAIYULAO_LINEAGE_V1")}),
+                (hard_before, {"lineage_as": ("XRECORD", "C", "SOMEONE_ELSE_V1")}),
+                (hard_had, {}),
+                (hard_before, {"record_xdict": "loose"}),
+                (ambiguous_before, {"extra_root": "ambiguous"}),
+            ):
+                with self.subTest(oda_unknown=extra, had=base is hard_had):
+                    unknown = export(root / "hard_unknown.dxf", 0x102, added=True, hard=True, hole=2, **extra)
+                    other = oda_strict_compare_pair(base, unknown, {"100", "101"})
+                    self.assertFalse(other["strict_clean"], other)
+                    self.assertGreaterEqual(other["unexplained_new_objects"], 1, other)
+                    self.assertEqual(other["export_objects_left_in_place"], 0, other)
+
     def test_sampler_excludes_libredwg_tokens_and_assigns_tiers(self) -> None:
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "clean").mkdir()

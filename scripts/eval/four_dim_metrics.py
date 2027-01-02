@@ -474,7 +474,9 @@ def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> d
     contents: dict[str, str] = {}
     types: dict[str, str] = {}
     entries: dict[str, list[tuple[str, str]]] = {}
+    xdicts: dict[str, str] = {}
     last = None
+
     with dxf_path.open(encoding="utf-8", errors="surrogateescape") as stream:
         for grp in group_tags(ascii_tags_loader(stream)):
             last = grp[0].value
@@ -487,12 +489,19 @@ def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> d
                 lw_370 = tuple(t.value for t in grp if t.code == 370)
                 dict_360 = tuple(str(t.value).upper() for t in grp if t.code == 360)
                 xdata_apps = tuple(str(t.value).upper() for t in grp if t.code == 1001)
-                # The owner is the last 330 before the first subclass; reactors come before it.
+                # The owner is the last 330 before the first subclass; reactors come before it. The
+                # extension dictionary is the 360 of the {ACAD_XDICTIONARY group there.
+                in_xdict = False
                 for t in grp:
                     if t.code == 100:
                         break
-                    if t.code == 330:
+                    if t.code == 102:
+                        in_xdict = str(t.value).upper() == "{ACAD_XDICTIONARY"
+                    elif t.code == 360 and in_xdict:
+                        xdicts[handle] = str(t.value).upper()
+                    elif t.code == 330 and not in_xdict:
                         owners[handle] = str(t.value).upper()
+
                 keys = sorted(str(t.value) for t in grp if t.code == 3)
                 contents[handle] = _content_signature(grp)
                 types[handle] = str(last)
@@ -541,6 +550,8 @@ def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> d
         if made_by_export(at):
             del per_handle[handle]
         else:
+            # Keep the handles as exported too: a reference to an object the edit wrote is told by them.
+            row["dict_360_raw"] = row["dict_360"]
             row["dict_360"] = tuple(reference(h) for h in row["dict_360"])
     return {
         "layers": layers,
@@ -550,7 +561,9 @@ def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> d
         "contents": contents,
         "types": types,
         "entries": entries,
+        "xdicts": xdicts,
     }
+
 
 
 # The named XRECORDs the drawing writes into the named objects dictionary besides the entities an
@@ -559,8 +572,22 @@ def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> d
 EDIT_RECORD_KEYS = frozenset({"MAIYULAO_LINEAGE_V1", "MAIYULAO_NET_AREAS_V1", "MAIYULAO_PDF_PARENTS_V1"})
 
 
+# Entries every named objects dictionary of an AC1015+ drawing lists, which tell it from another
+# dictionary at the root of the ownership tree.
+_NAMED_OBJECTS_KEYS = frozenset({"ACAD_GROUP", "ACAD_LAYOUT"})
+
+
 def _named_objects_root(snapshot: dict[str, Any]) -> str | None:
-    roots = [h for h, t in snapshot["types"].items() if t == "DICTIONARY" and snapshot["owners"].get(h) == "0"]
+    """The named objects dictionary: the DICTIONARY nothing owns (owner 0, or none written).
+
+    When the export holds more than one such dictionary, it is the one that lists the entries every
+    named objects dictionary does; a root that cannot be told apart is none.
+    """
+    roots = [
+        h for h, t in snapshot["types"].items() if t == "DICTIONARY" and snapshot["owners"].get(h, "0") in {"0", ""}
+    ]
+    if len(roots) > 1:
+        roots = [h for h in roots if {n.upper() for n, _ in snapshot["entries"].get(h, [])} & _NAMED_OBJECTS_KEYS]
     return roots[0] if len(roots) == 1 else None
 
 
@@ -568,8 +595,10 @@ def _records_the_edit_wrote(s0: dict[str, Any], s1: dict[str, Any]) -> set[str]:
     """The handles of the named XRECORDs an edit first wrote, as the after export shows them.
 
     Each is held the way `storage::write_named` writes one: an XRECORD the named objects dictionary
-    owns and lists once, under one of `EDIT_RECORD_KEYS` listed once, owning nothing. A key the before
-    export's dictionary already lists is rewritten in place, so it is no new record.
+    owns and lists once, soft (350) or hard (360), under one of `EDIT_RECORD_KEYS` listed once. The
+    record itself owns nothing; the one object the export may hang under it is its extension
+    dictionary, with the export's own data for it. A key the before export's dictionary already lists
+    is rewritten in place, so it is no new record.
     """
     root = _named_objects_root(s1)
     if root is None:
@@ -579,7 +608,9 @@ def _records_the_edit_wrote(s0: dict[str, Any], s1: dict[str, Any]) -> set[str]:
     had = {name.upper() for name, _ in s0["entries"].get(before_root, [])} if before_root else set()
     names = Counter(name.upper() for name, _ in listed)
     targets = Counter(h for _, h in listed)
-    owning = set(s1["owners"].values())
+    children: dict[str, set[str]] = {}
+    for child, owner in s1["owners"].items():
+        children.setdefault(owner, set()).add(child)
     return {
         h
         for name, h in listed
@@ -589,13 +620,30 @@ def _records_the_edit_wrote(s0: dict[str, Any], s1: dict[str, Any]) -> set[str]:
         and targets[h] == 1
         and s1["types"].get(h) == "XRECORD"
         and s1["owners"].get(h) == root
-        and h not in owning
+        and children.get(h, set()) <= ({s1["xdicts"][h]} if h in s1["xdicts"] else set())
     }
 
 
+def _objects_the_edit_wrote(s0: dict[str, Any], s1: dict[str, Any], added: set[str]) -> set[str]:
+    """Every object of the after export the edit accounts for: the entities it added, the records
+    `_records_the_edit_wrote` accepts, and whatever the export holds under either of them."""
+    heads = set(added) | _records_the_edit_wrote(s0, s1)
+
+    def under_head(handle: str) -> bool:
+        at, seen = handle, set()
+        while at not in heads and at in s1["owners"] and at not in seen:
+            seen.add(at)
+            at = s1["owners"][at]
+        return at in heads
+
+    return heads | {h for h in s1["types"] if under_head(h)}
+
+
+
 def _export_objects_left_in_place(
-    s0: dict[str, Any], s1: dict[str, Any], first_new: int, added: set[str]
+    s0: dict[str, Any], s1: dict[str, Any], first_new: int, edit_objects: set[str]
 ) -> tuple[int, int]:
+
     """How many objects past `first_new` do not behave as objects the export made, and how many
     objects past it in the after export are neither one of those nor anything the edit wrote.
 
@@ -609,24 +657,18 @@ def _export_objects_left_in_place(
     export's data for an added entity, and records the edit writes besides the entities its receipt
     lists, such as the `MAIYULAO_LINEAGE_V1` XRECORD a first edit of an AC1021+ DWG adds to the named
     objects dictionary (#1306). They take handles among the moved objects, so the before objects are
-    matched in order as a subsequence of the after ones rather than pair by pair. Every after object
-    the match leaves over must then be one of those: owned by an added entity, or a record
-    `_records_the_edit_wrote` accepts. Anything else, such as an unknown record between two moved
-    objects, is counted as unexplained.
+    matched in order as a subsequence of the after ones rather than pair by pair. Those objects,
+    `edit_objects` (`_objects_the_edit_wrote`), are left out of the after ones before the match, and
+    every after object the match leaves over is counted as unexplained, such as an unknown record
+    between two moved objects.
     """
 
     def past(snapshot: dict[str, Any]) -> list[tuple[int, str]]:
         rows = ((_handle_value(h), h) for h in snapshot["contents"])
         return sorted((v, h) for v, h in rows if v is not None and v >= first_new)
 
-    def owned_by_added(handle: str) -> bool:
-        at, seen = handle, set()
-        while at not in added and at in s1["owners"] and at not in seen:
-            seen.add(at)
-            at = s1["owners"][at]
-        return at in added
+    after = [(v, h, s1["contents"][h]) for v, h in past(s1) if h not in edit_objects]
 
-    after = [(v, h, s1["contents"][h]) for v, h in past(s1) if not owned_by_added(h)]
     misplaced = 0
     matched: set[int] = set()
     at = 0
@@ -638,9 +680,9 @@ def _export_objects_left_in_place(
         else:
             matched.add(j)
             at = j + 1
-    wrote = _records_the_edit_wrote(s0, s1)
-    unexplained = sum(1 for j, (_, h, _) in enumerate(after) if j not in matched and h not in wrote)
+    unexplained = sum(1 for j in range(len(after)) if j not in matched)
     return misplaced, unexplained
+
 
 
 def oda_batch_convert_to_dxf(oda_bin: str, dwg_map: dict[str, Path], timeout: int = 90) -> dict[str, Path]:
@@ -673,6 +715,10 @@ def oda_strict_compare_pair(
     counts the objects past it that kept their handle or changed, which that bound cannot explain,
     and `unexplained_new_objects` the after objects past it that are neither those moved objects,
     nor owned by an added entity, nor a record the edit writes (`EDIT_RECORD_KEYS`).
+
+    An untouched object may list an object the edit wrote among its 360 references, as the named
+    objects dictionary does when it owns its entries hard. Such references are left out of the after
+    export's list before the lists are compared; every other 360 reference must stay as it was.
     """
     excl = {h.upper() for h in added_handles}
     values = [v for v in map(_handle_value, excl) if v is not None]
@@ -680,6 +726,8 @@ def oda_strict_compare_pair(
     s0 = _snapshot_dxf_tags(before_dxf, first_new)
     s1 = _snapshot_dxf_tags(after_dxf, first_new)
     shared = (set(s0["handles"]) & set(s1["handles"])) - excl
+    edit_objects = _objects_the_edit_wrote(s0, s1, excl)
+
 
     lw_370_drift = 0
     dict_360_drift = 0
@@ -692,8 +740,10 @@ def oda_strict_compare_pair(
             retyped_or_layer += 1
         if a["lw_370"] != b["lw_370"]:
             lw_370_drift += 1
-        if a["dict_360"] != b["dict_360"]:
+        kept_360 = tuple(ref for raw, ref in zip(b["dict_360_raw"], b["dict_360"]) if raw not in edit_objects)
+        if a["dict_360"] != kept_360:
             dict_360_drift += 1
+
         if a["xdata_1001"] != b["xdata_1001"]:
             xdata_drift += 1
         if a["has_dstyle"] and not b["has_dstyle"]:
@@ -704,7 +754,8 @@ def oda_strict_compare_pair(
     layers_preserved = s1["layers"][:n0] == s0["layers"]
     lost_seqends = sum((s0["seqends"] - s1["seqends"]).values())
     left_in_place, unexplained = (
-        _export_objects_left_in_place(s0, s1, first_new, excl) if first_new is not None else (0, 0)
+        _export_objects_left_in_place(s0, s1, first_new, edit_objects) if first_new is not None else (0, 0)
+
     )
     clean = (
         layers_preserved
