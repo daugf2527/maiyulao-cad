@@ -1244,142 +1244,259 @@ fn decode_binary_tarch_fields_with_stream(
     })
 }
 
-/// Scan a `CadDocument` for TianZheng (`TCH_*` / `TDb*`) custom entities and decode
-/// their core geometric & semantic records (especially when `PROXYGRAPHICS=0`).
+/// Scan the drawable ModelSpace scene of a `CadDocument` for TianZheng (`TCH_*` / `TDb*`)
+/// custom entities and decode their core geometric & semantic records (especially when
+/// `PROXYGRAPHICS=0`).
+///
+/// The scan goes through [`cad_kernel::expander::SceneWalker`] rather than the whole-database
+/// `doc.entities()` list (#1747): entities on frozen or turned-off layers, entities flagged
+/// invisible, PaperSpace entities and block definitions that are never inserted stay out,
+/// while entities inside inserted blocks are decoded once per visible `INSERT` / `MINSERT`
+/// cell and placed in world coordinates by that insert's transform.
 pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
     let unit_scale = mm_to_doc_scale(doc);
     let dim_scale = doc.header.dim_scale;
-    let mut entities: Vec<TarchDecodedEntity> = Vec::new();
-    let mut total_tarch_entities = 0usize;
-    let mut proxy_graphics_missing = 0usize;
-    let (mut walls, mut openings, mut columns, mut axes, mut elevations, mut others) =
-        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut report = TarchDecodeReport {
+        total_tarch_entities: 0,
+        proxy_graphics_missing: 0,
+        decoded_count: 0,
+        walls: 0,
+        openings: 0,
+        columns: 0,
+        axes: 0,
+        elevations: 0,
+        others: 0,
+        entities: Vec::new(),
+        unit_scale,
+    };
+    for hit in collect_drawable_tarch_entities(doc) {
+        if let Some(mut dec) = decode_tarch_entity(hit.entity, unit_scale, dim_scale, &mut report) {
+            dec.layer = hit.layer;
+            place_tarch_entity(&mut dec, &hit.world_mat);
+            report.entities.push(dec);
+        }
+    }
+    report.decoded_count = report.entities.len();
+    report
+}
 
-    for ent in doc.entities() {
-        match ent {
-            EntityType::Unknown(u) => {
-                let Some(kind) = classify_tarch_class(&u.dxf_name) else {
-                    continue;
-                };
-                total_tarch_entities += 1;
-                proxy_graphics_missing += 1;
-                match kind {
-                    TarchEntityKind::Wall => walls += 1,
-                    TarchEntityKind::Opening => openings += 1,
-                    TarchEntityKind::Column => columns += 1,
-                    TarchEntityKind::Axis => axes += 1,
-                    TarchEntityKind::Elevation => elevations += 1,
-                    _ => others += 1,
-                }
-                if let Some(ref codes) = u.raw_dxf_codes {
-                    if let Some(dec) = decode_from_dxf_codes(
-                        format!("{:X}", ent.common().handle.value()),
+/// One TianZheng custom entity reached by the drawable ModelSpace walk.
+struct DrawableTarchHit<'a> {
+    entity: &'a EntityType,
+    world_mat: cad_kernel::transform::Mat4,
+    /// Effective layer after Layer `"0"` inheritance from the enclosing `INSERT`.
+    layer: String,
+}
+
+/// TianZheng class of a raw custom entity, or `None` for every other entity.
+fn tarch_kind_of(ent: &EntityType) -> Option<TarchEntityKind> {
+    match ent {
+        EntityType::Unknown(u) => classify_tarch_class(&u.dxf_name),
+        EntityType::Extended(ext) => match &ext.data {
+            ExtendedEntityData::Proxy(p) => classify_tarch_class(p.dxf_subclass.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+struct TarchSceneSink<'a> {
+    hits: Vec<DrawableTarchHit<'a>>,
+}
+
+impl<'a> cad_kernel::expander::SceneSink<'a> for TarchSceneSink<'a> {
+    fn on_entity(
+        &mut self,
+        visit: &cad_kernel::expander::EntityVisit<'a, '_>,
+    ) -> cad_kernel::WalkControl {
+        if tarch_kind_of(visit.entity).is_some() {
+            self.hits.push(DrawableTarchHit {
+                entity: visit.entity,
+                world_mat: visit.world_mat,
+                layer: visit.effective_layer.to_string(),
+            });
+        }
+        cad_kernel::WalkControl::Continue
+    }
+}
+
+/// Walk `*Model_Space` with AutoCAD visibility rules and `INSERT` expansion, keeping only
+/// TianZheng custom entities together with their world matrix.
+fn collect_drawable_tarch_entities(doc: &CadDocument) -> Vec<DrawableTarchHit<'_>> {
+    let layer_states = cad_kernel::expander::build_layer_states(doc);
+    let cap = crate::doc_loader::walk_entity_cap();
+    let mut walker = cad_kernel::expander::SceneWalker::new(cad_kernel::expander::WalkOptions {
+        max_entities: cap,
+        track_paths: false,
+        emit_attribs_on_skip_children: false,
+        ..cad_kernel::expander::WalkOptions::default()
+    })
+    .with_block_visit_budget(cap);
+    let mut sink = TarchSceneSink { hits: Vec::new() };
+    walker.walk_block(
+        doc,
+        "*Model_Space",
+        &layer_states,
+        None,
+        cad_kernel::transform::Mat4::IDENTITY,
+        "",
+        (7, None),
+        0,
+        "Model",
+        &mut cad_kernel::expander::DefaultWalkHooks,
+        &mut sink,
+    );
+    sink.hits
+}
+
+/// Count one TianZheng entity by kind in `report`.
+fn tally_tarch_kind(report: &mut TarchDecodeReport, kind: TarchEntityKind) {
+    report.total_tarch_entities += 1;
+    match kind {
+        TarchEntityKind::Wall => report.walls += 1,
+        TarchEntityKind::Opening => report.openings += 1,
+        TarchEntityKind::Column => report.columns += 1,
+        TarchEntityKind::Axis => report.axes += 1,
+        TarchEntityKind::Elevation => report.elevations += 1,
+        _ => report.others += 1,
+    }
+}
+
+/// Decode one TianZheng custom entity in its own (block-local) coordinates, tallying it.
+fn decode_tarch_entity(
+    ent: &EntityType,
+    unit_scale: f64,
+    dim_scale: f64,
+    report: &mut TarchDecodeReport,
+) -> Option<TarchDecodedEntity> {
+    let kind = tarch_kind_of(ent)?;
+    let handle = format!("{:X}", ent.common().handle.value());
+    let layer = ent.common().layer.clone();
+    tally_tarch_kind(report, kind);
+    match ent {
+        EntityType::Unknown(u) => {
+            report.proxy_graphics_missing += 1;
+            u.raw_dxf_codes
+                .as_ref()
+                .and_then(|codes| {
+                    decode_from_dxf_codes(
+                        handle,
                         u.dxf_name.clone(),
                         kind,
-                        ent.common().layer.clone(),
+                        layer,
                         false,
                         codes,
                         unit_scale,
-                    ) {
-                        entities.push(dec);
-                        continue;
-                    }
-                }
-                if let Some(dec) = decode_binary_tarch_entity_scaled(ent, dim_scale) {
-                    entities.push(dec);
-                }
-            }
-            EntityType::Extended(ext) => {
-                let ExtendedEntityData::Proxy(p) = &ext.data else {
-                    continue;
-                };
-                let class_name = p.dxf_subclass.as_str();
-                let Some(kind) = classify_tarch_class(class_name) else {
-                    continue;
-                };
-                let handle = format!("{:X}", ent.common().handle.value());
-                let layer = ent.common().layer.clone();
-                total_tarch_entities += 1;
-                let has_gfx = !p.graphics.records.is_empty() && p.graphics.bit_count > 0;
-                if !has_gfx {
-                    proxy_graphics_missing += 1;
-                }
-                match kind {
-                    TarchEntityKind::Wall => walls += 1,
-                    TarchEntityKind::Opening => openings += 1,
-                    TarchEntityKind::Column => columns += 1,
-                    TarchEntityKind::Axis => axes += 1,
-                    TarchEntityKind::Elevation => elevations += 1,
-                    _ => others += 1,
-                }
-                if !p.dxf_data.is_empty() {
-                    if let Some(dec) = decode_from_dxf_codes(
-                        handle.clone(),
-                        class_name.to_string(),
-                        kind,
-                        layer.clone(),
-                        has_gfx,
-                        &p.dxf_data,
-                        unit_scale,
-                    ) {
-                        entities.push(dec);
-                        continue;
-                    }
-                }
-                // Extract deterministic readable text payloads embedded in binary DWG proxy streams
-                // (without blind unaligned float scanning) so TianZheng axis bubbles, door/window
-                // tags, and elevation labels are preserved for downstream AEC semantics.
-                let mut text_bytes: Vec<u8> = Vec::new();
-                for rec in &p.text_payload.records {
-                    text_bytes.extend_from_slice(&rec.data);
-                }
-                let clean_label: Option<String> = if text_bytes.is_empty() {
-                    None
-                } else {
-                    let decoded = match std::str::from_utf8(&text_bytes) {
-                        Ok(s) => s.to_string(),
-                        Err(_) => encoding_rs::GB18030.decode(&text_bytes).0.into_owned(),
-                    };
-                    decoded
-                        .split(|c: char| c == '\0' || c == '\r' || c == '\n')
-                        .map(str::trim)
-                        .find(|s| {
-                            s.len() >= 2
-                                && s.len() <= 64
-                                && !s.chars().any(|c| c.is_control() || c == '\u{FFFD}')
-                                && s.chars().any(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(&c))
-                        })
-                        .map(str::to_string)
-                };
-                if clean_label.is_some() {
-                    entities.push(TarchDecodedEntity {
-                        handle,
-                        layer,
-                        has_proxy_graphics: has_gfx,
-                        label: clean_label,
-                        ..empty_tarch_entity(class_name, kind, "dwg_proxy_text_payload")
-                    });
-                }
-                let _ = &p.payload;
-            }
-            _ => {}
+                    )
+                })
+                .or_else(|| decode_binary_tarch_entity_scaled(ent, dim_scale))
         }
+        EntityType::Extended(ext) => {
+            let ExtendedEntityData::Proxy(p) = &ext.data else {
+                return None;
+            };
+            let class_name = p.dxf_subclass.as_str();
+            let has_gfx = !p.graphics.records.is_empty() && p.graphics.bit_count > 0;
+            if !has_gfx {
+                report.proxy_graphics_missing += 1;
+            }
+            if !p.dxf_data.is_empty() {
+                if let Some(dec) = decode_from_dxf_codes(
+                    handle.clone(),
+                    class_name.to_string(),
+                    kind,
+                    layer.clone(),
+                    has_gfx,
+                    &p.dxf_data,
+                    unit_scale,
+                ) {
+                    return Some(dec);
+                }
+            }
+            // Extract deterministic readable text payloads embedded in binary DWG proxy streams
+            // (without blind unaligned float scanning) so TianZheng axis bubbles, door/window
+            // tags, and elevation labels are preserved for downstream AEC semantics.
+            let label = proxy_payload_readable_label(p)?;
+            Some(TarchDecodedEntity {
+                handle,
+                layer,
+                has_proxy_graphics: has_gfx,
+                label: Some(label),
+                ..empty_tarch_entity(class_name, kind, "dwg_proxy_text_payload")
+            })
+        }
+        _ => None,
     }
+}
 
-    let decoded_count = entities.len();
-    TarchDecodeReport {
-        total_tarch_entities,
-        proxy_graphics_missing,
-        decoded_count,
-        walls,
-        openings,
-        columns,
-        axes,
-        elevations,
-        others,
-        entities,
-        unit_scale,
+/// First readable label in a proxy entity's embedded text payload records.
+fn proxy_payload_readable_label(p: &acadrust::entities::ProxyEntityData) -> Option<String> {
+    let mut text_bytes: Vec<u8> = Vec::new();
+    for rec in &p.text_payload.records {
+        text_bytes.extend_from_slice(&rec.data);
     }
+    if text_bytes.is_empty() {
+        return None;
+    }
+    let decoded = match std::str::from_utf8(&text_bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => encoding_rs::GB18030.decode(&text_bytes).0.into_owned(),
+    };
+    decoded
+        .split(|c: char| c == '\0' || c == '\r' || c == '\n')
+        .map(str::trim)
+        .find(|s| {
+            s.len() >= 2
+                && s.len() <= 64
+                && !s.chars().any(|c| c.is_control() || c == '\u{FFFD}')
+                && s.chars().any(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(&c))
+        })
+        .map(str::to_string)
+}
+
+/// Map a direction angle (radians) through the linear part of `m`.
+fn transform_angle_rad(m: &cad_kernel::transform::Mat4, rad: f64) -> f64 {
+    let v = m.transform_vector(acadrust::types::Vector3::new(rad.cos(), rad.sin(), 0.0));
+    if v.x.hypot(v.y) > 1e-12 {
+        v.y.atan2(v.x)
+    } else {
+        rad
+    }
+}
+
+/// Place a decoded block-local TianZheng entity into world coordinates with the enclosing
+/// `INSERT` matrix (#1747). Identity matrices (top-level ModelSpace entities) are untouched.
+fn place_tarch_entity(e: &mut TarchDecodedEntity, m: &cad_kernel::transform::Mat4) {
+    if *m == cad_kernel::transform::Mat4::IDENTITY {
+        return;
+    }
+    let pt = |p: [f64; 2]| {
+        let (x, y) = m.apply_xy(p[0], p[1]);
+        [x, y]
+    };
+    let s = m.linear_scale_est();
+    let len = |v: f64| v * s;
+    e.start = e.start.map(pt);
+    e.end = e.end.map(pt);
+    e.center = e.center.map(pt);
+    e.points.iter_mut().for_each(|p| *p = pt(*p));
+    for poly in &mut e.detail_polylines {
+        poly.points.iter_mut().for_each(|p| *p = pt(*p));
+    }
+    for span in &mut e.extra_texts {
+        span.anchor = pt(span.anchor);
+        span.height *= s;
+        span.rotation_rad = transform_angle_rad(m, span.rotation_rad);
+    }
+    e.width = e.width.map(len);
+    e.height = e.height.map(len);
+    e.thickness = e.thickness.map(len);
+    e.dimline_offset = e.dimline_offset.map(len);
+    e.measurements.iter_mut().for_each(|v| *v *= s);
+    e.rotation_deg = e
+        .rotation_deg
+        .map(|d| transform_angle_rad(m, d.to_radians()).to_degrees());
+    e.direction_rad = e.direction_rad.map(|r| transform_angle_rad(m, r));
 }
 
 #[inline]
@@ -2576,6 +2693,122 @@ mod tests {
         assert_eq!(prims.len(), 4);
         let elevation = report.entities.iter().find(|e| e.kind == TarchEntityKind::Elevation).unwrap();
         assert!(elevation.bbox_2d().is_none());
+    }
+
+    fn tch_wall(layer: &str, from: [f64; 2], to: [f64; 2]) -> UnknownEntity {
+        let mut wall = UnknownEntity::new("TCH_WALL");
+        wall.common.layer = layer.to_string();
+        wall.raw_dxf_codes = Some(vec![
+            (10, from[0].to_string()),
+            (20, from[1].to_string()),
+            (11, to[0].to_string()),
+            (21, to[1].to_string()),
+            (43, "240.0".to_string()),
+        ]);
+        wall
+    }
+
+    fn add_block(doc: &mut CadDocument, name: &str) -> acadrust::Handle {
+        let mut br = acadrust::tables::BlockRecord::new(name);
+        let h = doc.allocate_handle();
+        br.handle = h;
+        doc.block_records.add(br).unwrap();
+        h
+    }
+
+    /// #1747: only the drawable ModelSpace set reaches TianZheng decoding.
+    #[test]
+    fn test_decode_tarch_skips_hidden_paper_and_uninserted_block_entities() {
+        use acadrust::tables::Layer;
+        let mut doc = CadDocument::new();
+        let mut frozen = Layer::new("FROZEN_WALL");
+        frozen.flags.frozen = true;
+        let mut off = Layer::new("OFF_WALL");
+        off.flags.off = true;
+        let mut off_axis = Layer::new("OFF_AXIS");
+        off_axis.flags.off = true;
+        doc.layers.add(frozen).unwrap();
+        doc.layers.add(off).unwrap();
+        doc.layers.add(off_axis).unwrap();
+
+        doc.add_entity(EntityType::Unknown(Box::new(tch_wall("FROZEN_WALL", [0.0, 0.0], [6000.0, 0.0]))))
+            .unwrap();
+        doc.add_entity(EntityType::Unknown(Box::new(tch_wall("OFF_WALL", [0.0, 0.0], [6000.0, 0.0]))))
+            .unwrap();
+        let mut hidden = tch_wall("WALL", [0.0, 0.0], [6000.0, 0.0]);
+        hidden.common.invisible = true;
+        doc.add_entity(EntityType::Unknown(Box::new(hidden))).unwrap();
+        let mut axis = UnknownEntity::new("TCH_AXIS");
+        axis.common.layer = "OFF_AXIS".to_string();
+        axis.raw_dxf_codes = Some(vec![
+            (10, "0.0".to_string()),
+            (20, "0.0".to_string()),
+            (11, "0.0".to_string()),
+            (21, "8000.0".to_string()),
+        ]);
+        doc.add_entity(EntityType::Unknown(Box::new(axis))).unwrap();
+
+        let ps_h = doc.block_records.get("*Paper_Space").unwrap().handle;
+        let mut paper = tch_wall("WALL", [0.0, 0.0], [6000.0, 0.0]);
+        paper.common.owner_handle = ps_h;
+        doc.add_entity(EntityType::Unknown(Box::new(paper))).unwrap();
+
+        let blk_h = add_block(&mut doc, "UNUSED_BLK");
+        let mut unused = tch_wall("WALL", [0.0, 0.0], [6000.0, 0.0]);
+        unused.common.owner_handle = blk_h;
+        doc.add_entity(EntityType::Unknown(Box::new(unused))).unwrap();
+
+        let report = decode_tarch_entities(&doc);
+        assert_eq!(report.total_tarch_entities, 0, "{:?}", report.entities);
+        assert_eq!((report.walls, report.axes, report.decoded_count), (0, 0, 0));
+
+        // The one visible ModelSpace wall is still decoded.
+        doc.add_entity(EntityType::Unknown(Box::new(tch_wall("WALL", [0.0, 0.0], [6000.0, 0.0]))))
+            .unwrap();
+        let report = decode_tarch_entities(&doc);
+        assert_eq!((report.total_tarch_entities, report.walls, report.decoded_count), (1, 1, 1));
+        assert_eq!(report.entities[0].start, Some([0.0, 0.0]));
+        assert_eq!(report.entities[0].end, Some([6000.0, 0.0]));
+    }
+
+    /// #1747: walls inside an inserted block are placed by the INSERT transform, once per
+    /// INSERT, and inherit the INSERT layer from Layer "0".
+    #[test]
+    fn test_decode_tarch_applies_insert_transform_and_layer_zero_inheritance() {
+        let mut doc = CadDocument::new();
+        let blk_h = add_block(&mut doc, "MOVED_BLK");
+        let mut wall = tch_wall("0", [0.0, 0.0], [6000.0, 0.0]);
+        wall.common.owner_handle = blk_h;
+        doc.add_entity(EntityType::Unknown(Box::new(wall))).unwrap();
+
+        let mut ins = acadrust::entities::Insert::new(
+            "MOVED_BLK",
+            acadrust::types::Vector3::new(20000.0, 30000.0, 0.0),
+        );
+        ins.rotation = std::f64::consts::FRAC_PI_2;
+        ins.common.layer = "A-WALL".to_string();
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
+        let scaled = acadrust::entities::Insert::new(
+            "MOVED_BLK",
+            acadrust::types::Vector3::new(-5000.0, 0.0, 0.0),
+        )
+        .with_scale(2.0, 2.0, 1.0);
+        doc.add_entity(EntityType::Insert(Box::new(scaled))).unwrap();
+
+        let report = decode_tarch_entities(&doc);
+        assert_eq!((report.total_tarch_entities, report.walls, report.decoded_count), (2, 2, 2));
+        let close = |a: Option<[f64; 2]>, b: [f64; 2]| {
+            let a = a.expect("point");
+            (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6
+        };
+        let rotated = report.entities.iter().find(|e| e.layer == "A-WALL").expect("rotated wall");
+        assert!(close(rotated.start, [20000.0, 30000.0]), "{:?}", rotated.start);
+        assert!(close(rotated.end, [20000.0, 36000.0]), "{:?}", rotated.end);
+        assert!((rotated.thickness.unwrap() - 240.0).abs() < 1e-6);
+        let doubled = report.entities.iter().find(|e| e.layer != "A-WALL").expect("scaled wall");
+        assert!(close(doubled.start, [-5000.0, 0.0]), "{:?}", doubled.start);
+        assert!(close(doubled.end, [7000.0, 0.0]), "{:?}", doubled.end);
+        assert!((doubled.thickness.unwrap() - 480.0).abs() < 1e-6);
     }
 
     #[test]
