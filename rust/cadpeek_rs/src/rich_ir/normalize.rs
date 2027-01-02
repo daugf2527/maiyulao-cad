@@ -3722,7 +3722,7 @@ impl<'a> RichBuildCtx<'a> {
             return self.skip_entity(e, "entity_hidden");
         }
         let inherited_parent =
-            (c.layer.is_empty() || c.layer == "0") && depth > 0 && !parent_layer.is_empty();
+            cad_kernel::inherits_parent_layer(&c.layer, parent_layer, depth);
         let eff_layer = cad_kernel::effective_child_layer(&c.layer, parent_layer, depth);
         let eff_layer_lower = eff_layer.to_ascii_lowercase();
         if !(self.in_xref && inherited_parent) {
@@ -5994,7 +5994,7 @@ impl<'a> RichBuildCtx<'a> {
                         continue;
                     }
                     if let Some(label) = self.attribute_label(att) {
-                        let att_inherited = att.common.layer.is_empty() || att.common.layer == "0";
+                        let att_inherited = cad_kernel::is_zero_or_empty_layer(&att.common.layer);
                         let a_layer = cad_kernel::effective_child_layer(&att.common.layer, eff_layer, depth + 1);
                         let a_layer_lower = a_layer.to_ascii_lowercase();
                         if !(self.in_xref && att_inherited && !eff_layer.is_empty()) {
@@ -6887,7 +6887,7 @@ fn compile_block_proto(
             _ => return None,
         };
         let layer_lower = c.layer.to_ascii_lowercase();
-        let layer_is_zero = c.layer.is_empty() || c.layer == "0";
+        let layer_is_zero = cad_kernel::is_zero_or_empty_layer(&c.layer);
         let linetype_raw_lower = if !c.linetype.is_empty() {
             c.linetype.to_ascii_lowercase()
         } else if let Some(lth) = c.linetype_handle {

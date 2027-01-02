@@ -149,6 +149,119 @@ pub(super) fn page_cursor(
     ))
 }
 
+/// A script option whose JSON value does not match the expected type (`boolean`, `string`,
+/// `finite number`, or `options object`). Serializes to the same `COACH_INVALID_OPTIONS`
+/// `CoachError` shape as [`InvalidCount`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct InvalidOption {
+    pub(super) option: &'static str,
+    pub(super) expected: &'static str,
+    pub(super) actual: String,
+}
+
+impl InvalidOption {
+    fn new(option: &'static str, expected: &'static str, value: &Value) -> Self {
+        let actual = match value {
+            Value::Number(n) => n
+                .as_f64()
+                .map_or_else(|| n.to_string(), cad_vm::js_number_to_string),
+            Value::String(_) => "string".to_owned(),
+            Value::Bool(_) => "boolean".to_owned(),
+            Value::Null | Value::Array(_) | Value::Object(_) => "object".to_owned(),
+        };
+        Self {
+            option,
+            expected,
+            actual,
+        }
+    }
+
+    pub(super) fn message(&self) -> String {
+        format!("InvalidArgs: {} must be {}", self.option, self.expected)
+    }
+
+    pub(super) fn how_to_fix(&self) -> String {
+        format!(
+            "Pass {} for {}, or null or nothing for the default.",
+            self.expected, self.option
+        )
+    }
+}
+
+impl From<InvalidOption> for String {
+    fn from(err: InvalidOption) -> Self {
+        json!({
+            "code": "COACH_INVALID_OPTIONS",
+            "name": "CoachError",
+            "message": err.message(),
+            "detail": {
+                "option": err.option,
+                "actual": err.actual,
+                "how_to_fix": err.how_to_fix(),
+            },
+        })
+        .to_string()
+    }
+}
+
+impl From<InvalidOption> for crate::CadError {
+    fn from(err: InvalidOption) -> Self {
+        crate::CadError::invalid_args(String::from(err))
+    }
+}
+
+/// Optional options object argument: absent or `null` gives `None`; non-objects fail.
+pub(super) fn options_object<'a>(
+    raw: Option<&'a Value>,
+    option: &'static str,
+) -> Result<Option<&'a Map<String, Value>>, InvalidOption> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) => Ok(Some(map)),
+        Some(other) => Err(InvalidOption::new(option, "an options object", other)),
+    }
+}
+
+/// Optional boolean flag: absent or `null` gives `false`; non-booleans fail.
+pub(super) fn bool_option(
+    opts: Option<&Map<String, Value>>,
+    key: &'static str,
+) -> Result<bool, InvalidOption> {
+    match opts.and_then(|o| o.get(key)) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(other) => Err(InvalidOption::new(key, "a boolean", other)),
+    }
+}
+
+/// Optional string option: absent or `null` gives `None`; non-strings fail.
+pub(super) fn str_option<'a>(
+    opts: Option<&'a Map<String, Value>>,
+    key: &'static str,
+) -> Result<Option<&'a str>, InvalidOption> {
+    match opts.and_then(|o| o.get(key)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(other) => Err(InvalidOption::new(key, "a string", other)),
+    }
+}
+
+/// Optional finite number option: absent or `null` gives `None`; non-numbers or non-finite fail.
+pub(super) fn finite_f64_option(
+    opts: Option<&Map<String, Value>>,
+    key: &'static str,
+) -> Result<Option<f64>, InvalidOption> {
+    match opts.and_then(|o| o.get(key)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .map(Some)
+            .ok_or_else(|| InvalidOption::new(key, "a finite number", &Value::Number(n.clone()))),
+        Some(other) => Err(InvalidOption::new(key, "a finite number", other)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::doc_handle::DEFAULT_DOC_LIMIT;
@@ -384,6 +497,124 @@ mod tests {
             let body: Value = serde_json::from_str(&String::from(err)).unwrap();
             assert_eq!(body["detail"]["actual"], actual, "limit={value}");
             assert_eq!(body["detail"]["option"], "limit");
+        }
+    }
+
+    fn assert_invalid_option(err: String, call: &str, key: &str, expected: &str) {
+        let body: Value = serde_json::from_str(&err)
+            .unwrap_or_else(|_| panic!("{call} gave non-CoachError for {key}: {err}"));
+        assert_eq!(body["code"], "COACH_INVALID_OPTIONS", "{call}/{key}: {body}");
+        assert_eq!(
+            body["message"],
+            format!("InvalidArgs: {key} must be {expected}"),
+            "{call}/{key}: {body}"
+        );
+    }
+
+    #[test]
+    fn strict_option_types_reject_bad_values_before_reading_disk() {
+        for bad in [json!("Model"), json!(123), json!(true), json!([])] {
+            let err = options_object(Some(&bad), "opts").unwrap_err();
+            assert_invalid_option(err.into(), "options_object", "opts", "an options object");
+        }
+        assert!(options_object(None, "opts").unwrap().is_none());
+        assert!(options_object(Some(&Value::Null), "opts").unwrap().is_none());
+
+        let absent = "/__cadpeek_nonexistent__/drawing.dxf";
+        let out = "/__cadpeek_nonexistent__/out.png";
+        for bad in [json!("true"), json!(1), json!([])] {
+            let opts = json!({ "no_rotate": bad });
+            assert_invalid_option(
+                call_inspect_in_process(absent, opts.as_object()).unwrap_err(),
+                "inspect",
+                "no_rotate",
+                "a boolean",
+            );
+            assert_invalid_option(
+                call_query_in_process(absent, opts.as_object()).unwrap_err(),
+                "query",
+                "no_rotate",
+                "a boolean",
+            );
+            assert_invalid_option(
+                call_measure_in_process(absent, opts.as_object(), None).unwrap_err(),
+                "measure",
+                "no_rotate",
+                "a boolean",
+            );
+            assert_invalid_option(
+                super::super::render_call::call_render_in_process(absent, out, opts.as_object())
+                    .unwrap_err(),
+                "render",
+                "no_rotate",
+                "a boolean",
+            );
+        }
+        for bad in [json!(123), json!(false), json!({})] {
+            let opts = json!({ "layout": bad });
+            assert_invalid_option(
+                call_inspect_in_process(absent, opts.as_object()).unwrap_err(),
+                "inspect",
+                "layout",
+                "a string",
+            );
+            assert_invalid_option(
+                call_query_in_process(absent, opts.as_object()).unwrap_err(),
+                "query",
+                "layout",
+                "a string",
+            );
+            assert_invalid_option(
+                call_measure_in_process(absent, opts.as_object(), None).unwrap_err(),
+                "measure",
+                "layout",
+                "a string",
+            );
+            assert_invalid_option(
+                super::super::render_call::call_render_in_process(absent, out, opts.as_object())
+                    .unwrap_err(),
+                "render",
+                "layout",
+                "a string",
+            );
+        }
+        for bad in [json!("0.1"), json!(true), json!([])] {
+            let opts = json!({ "gap_tol": bad });
+            assert_invalid_option(
+                call_measure_in_process(absent, opts.as_object(), None).unwrap_err(),
+                "measure",
+                "gap_tol",
+                "a finite number",
+            );
+            let opts = json!({ "scale": bad });
+            assert_invalid_option(
+                call_measure_in_process(absent, opts.as_object(), None).unwrap_err(),
+                "measure",
+                "scale",
+                "a finite number",
+            );
+        }
+        let ws = tempfile::tempdir().unwrap();
+        let eval_opts = super::super::CompilerEvalOpts {
+            workspace: Some(ws.path().to_path_buf()),
+            ..super::super::CompilerEvalOpts::default()
+        };
+        for call in [
+            r#"cad.importPdf("in.pdf", "out.dxf", "bad")"#,
+            r#"cad.inspect("in.dxf", "bad")"#,
+            r#"cad.query("in.dxf", 123)"#,
+            r#"cad.measure("in.dxf", true)"#,
+            r#"cad.render("in.dxf", "out.png", [])"#,
+        ] {
+            let err = super::super::eval_cad_script(call, &eval_opts).unwrap_err();
+            assert_eq!(err["error_code"], "COACH_INVALID_OPTIONS", "{call}: {err}");
+            assert!(
+                err["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("opts must be an options object"),
+                "{call}: {err}"
+            );
         }
     }
 }

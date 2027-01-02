@@ -46,7 +46,6 @@ pub(super) fn call_render_in_process(
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
     let get = |name: &str| opts.and_then(|o| o.get(name)).filter(|v| !v.is_null());
-    let flag = |name: &str| get(name).and_then(Value::as_bool).unwrap_or(false);
     let region =
         |name: &str| parse_region_opt(opts, name).map(|r| r.map(|[a, b, c, d]| (a, b, c, d)));
     if let Some(name) = COMMAND_ONLY
@@ -62,14 +61,14 @@ pub(super) fn call_render_in_process(
         };
         return Err(format!("InvalidArgs: render in a script does not support '{name}'; {how}"));
     }
-    let layout = get("layout").and_then(Value::as_str).unwrap_or("auto");
-    let auto_rotate = !flag("no_rotate");
-    let theme = get("theme").and_then(Value::as_str).unwrap_or("color");
+    let layout = super::count_options::str_option(opts, "layout")?.unwrap_or("auto");
+    let auto_rotate = !super::count_options::bool_option(opts, "no_rotate")?;
+    let theme = super::count_options::str_option(opts, "theme")?.unwrap_or("color");
     let bbox = region("bbox")?;
     let norm = region("norm")?;
     let layers = parse_string_list(get("layer").or_else(|| get("layers")));
     let layers = (!layers.is_empty()).then_some(layers.as_slice());
-    let grid = flag("grid");
+    let grid = super::count_options::bool_option(opts, "grid")?;
     let max_px = super::count_options::pixel_option(opts, "max_px")?;
     let max_kb = super::count_options::count_option(opts, "max_kb")?;
     let ext = Path::new(out_path)

@@ -2226,7 +2226,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
         } else {
             visit.effective_layer.to_string()
         };
-        let att_inherited = att.common.layer.is_empty() || att.common.layer == "0";
+        let att_inherited = cad_kernel::expander::is_zero_or_empty_layer(&att.common.layer);
         let prev_np = self.ctx.parent_nonplot;
         if !att_inherited {
             self.ctx.parent_nonplot = !self.ctx.layers.is_plottable(&a_layer);

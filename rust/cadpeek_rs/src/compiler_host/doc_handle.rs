@@ -821,7 +821,12 @@ impl OpenDocHandle {
         workspace: Option<&Path>,
     ) -> Result<Value, String> {
         let resolve_path = |raw: &str| resolve_relative(workspace, raw);
-        let opts = args.first().and_then(Value::as_object);
+        let opts = match method {
+            "inspect" | "query" | "measure" | "audit" => {
+                super::count_options::options_object(args.first(), "opts")?
+            }
+            _ => args.first().and_then(Value::as_object),
+        };
         let include_hidden = opts
             .and_then(|o| o.get("include_hidden").or_else(|| o.get("include_hidden_layers")))
             .and_then(Value::as_bool)
@@ -870,7 +875,8 @@ impl OpenDocHandle {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "InvalidArgs: render(out, opts?) requires output path".to_owned())?;
                 let out_path = resolve_path(out_raw)?;
-                self.dispatch_in_view(args.get(1).and_then(Value::as_object), |o| {
+                let r_opts = super::count_options::options_object(args.get(1), "opts")?;
+                self.dispatch_in_view(r_opts, |o| {
                     super::render_call::call_render_in_process(&self.path_str, &out_path.to_string_lossy(), Some(o))
                 })
             }
@@ -880,7 +886,7 @@ impl OpenDocHandle {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "InvalidArgs: saveAs(outPath, opts?) requires output path".to_owned())?;
                 let out_path = resolve_path(out_raw)?;
-                let s_opts = args.get(1).and_then(Value::as_object);
+                let s_opts = super::count_options::options_object(args.get(1), "opts")?;
                 super::pdf_import::save_doc_as_in_process(self, &out_path, s_opts)
             }
             "annotate" => {
@@ -892,7 +898,8 @@ impl OpenDocHandle {
                     .get(1)
                     .ok_or_else(|| "InvalidArgs: annotate(out, notes, opts?) requires notes array".to_owned())?;
                 let out_path = resolve_path(out_raw)?;
-                self.dispatch_in_view(args.get(2).and_then(Value::as_object), |o| {
+                let a_opts = super::count_options::options_object(args.get(2), "opts")?;
+                self.dispatch_in_view(a_opts, |o| {
                     super::call_note_in_process(&self.path_str, &out_path.to_string_lossy(), notes_val, Some(o))
                 })
             }
