@@ -12,6 +12,9 @@ venv 与 pip 串成一条 ``run`` 命令，``apt`` 使用 ``-qq``、可选包错
 * 无输出时按固定间隔打印心跳，停顿多久、停在哪个阶段一目了然；
 * 有独立超时，超时先抓取该阶段的完整进程树快照（包括 ``sudo`` 下的子进程），
   再按进程组终止，首次失败的证据写入日志、JSON 报告与 Step Summary；
+* 大体积下载阶段（``apt-download``）区分"停顿"与"慢但在推进"：以输出或下载字节
+  增长作为活动信号，只在超过停顿窗口毫无进展时终止；硬上限更宽，且重试会续传
+  ``/var/cache/apt/archives/partial`` 中已下载的部分，而不是从零再来；
 * 网络类阶段有限次重试，且所有尝试共享一个整步预算，保证脚本总会先于
   工作流 ``timeout-minutes`` 结束并留下证据；
 * 必需阶段失败立即以 ``::error`` 明确报错并以非零退出；可选阶段失败只降级，
@@ -60,6 +63,10 @@ KILL_GRACE_S = 10.0
 MIN_ATTEMPT_S = 5.0
 # 重试前的退避（第 n 次重试等待 n * RETRY_BACKOFF_S，受剩余预算约束）。
 RETRY_BACKOFF_S = 10.0
+# 停顿判定阶段探测进度（如下载字节数）的最长间隔；实际取 min(本值, 停顿窗口/4)。
+PROGRESS_PROBE_S = 15.0
+# apt 下载缓存目录（Dir::Cache::archives 的默认值），含未下载完的 partial/。
+APT_ARCHIVES_DIR = Path("/var/cache/apt/archives")
 # 失败或超时时随报告保留的末尾输出行数。
 TAIL_LINES = 40
 # 进程快照、sudo kill 等辅助命令自身的超时。
@@ -124,6 +131,13 @@ class Phase:
     verify: Optional[Callable[[], List[str]]] = None
     # 可选阶段失败时会降级的检查，用于明确告知影响面。
     degrades: Tuple[str, ...] = ()
+    # 停顿窗口：设置后，超过该时长既无输出、``progress`` 探测值也无变化才判定停顿并
+    # 终止；``timeout_s`` 仍是单次尝试的硬上限。用于"慢但持续推进"的大下载，避免把
+    # 正在推进的下载按固定墙钟超时杀掉（#4109：61 MB 的 fonts-noto-cjk 在慢镜像上
+    # 两次撞 240s 固定超时）。
+    stall_timeout_s: Optional[float] = None
+    # 进度探测：返回单调增长的计数（如已下载字节数），不可用时返回 None。
+    progress: Optional[Callable[[], Optional[int]]] = None
 
     def __post_init__(self) -> None:
         if not self.name or any(c.isspace() for c in self.name):
@@ -136,6 +150,12 @@ class Phase:
             raise ValueError(f"阶段 {self.name} 的重试次数不能为负：{self.retries!r}")
         if self.degrades and self.required:
             raise ValueError(f"必需阶段 {self.name} 失败即终止，不应声明降级项")
+        if self.stall_timeout_s is not None and not (0 < self.stall_timeout_s <= self.timeout_s):
+            raise ValueError(
+                f"阶段 {self.name} 的停顿窗口必须为正数且不超过超时 {self.timeout_s!r}：{self.stall_timeout_s!r}"
+            )
+        if self.progress is not None and self.stall_timeout_s is None:
+            raise ValueError(f"阶段 {self.name} 声明了进度探测却没有停顿窗口，探测结果不会被使用")
 
 
 @dataclass
@@ -151,6 +171,8 @@ class Attempt:
     missing: List[str] = field(default_factory=list)
     process_snapshot: Optional[str] = None
     message: str = ""
+    # 停顿判定阶段最后一次探测到的进度值（如已下载字节数）。
+    progress: Optional[int] = None
 
 
 @dataclass
@@ -428,15 +450,35 @@ def run_attempt(
     deadline = started + timeout_s
     next_heartbeat = started + heartbeat_s
     timed_out = False
+    stalled = False
     snapshot: Optional[str] = None
+    stall_s = phase.stall_timeout_s
+    probe_every = min(PROGRESS_PROBE_S, stall_s / 4.0) if stall_s is not None else None
+    progress_value = _probe(phase)
+    progress_start = progress_value
+    last_progress = started
+    next_probe = started + probe_every if probe_every is not None else float("inf")
     while True:
         now = time.monotonic()
         if proc.poll() is not None:
             break
-        if now >= deadline:
+        if now >= next_probe:
+            value = _probe(phase)
+            if value is not None and value != progress_value:
+                last_progress = now
+            if value is not None:
+                progress_value = value
+            next_probe = now + (probe_every or 0.0)
+        idle = now - max(last_output[0], last_progress)
+        if stall_s is not None and idle >= stall_s:
+            stalled = True
+        if now >= deadline or stalled:
             timed_out = True
             snapshot, pids = process_snapshot(proc.pid)
-            log.info(f"阶段 {phase.name} 超过 {timeout_s:.0f}s 未完成，进程树快照：")
+            if stalled:
+                log.info(f"阶段 {phase.name} 已 {idle:.0f}s 既无输出也无进度（停顿窗口 {stall_s:.0f}s），进程树快照：")
+            else:
+                log.info(f"阶段 {phase.name} 超过 {timeout_s:.0f}s 未完成，进程树快照：")
             log.raw(snapshot)
             terminate_tree(proc, pids, log, grace_s)
             break
@@ -444,10 +486,11 @@ def run_attempt(
             log.info(
                 f"阶段 {phase.name} 仍在运行：已 {now - started:.0f}s，"
                 f"距上次输出 {now - last_output[0]:.0f}s，超时上限 {timeout_s:.0f}s"
+                + _progress_note(progress_value, progress_start, now - last_progress, stall_s)
             )
             next_heartbeat = now + heartbeat_s
         try:
-            proc.wait(timeout=max(0.05, min(0.5, deadline - now, next_heartbeat - now)))
+            proc.wait(timeout=max(0.05, min(0.5, deadline - now, next_heartbeat - now, next_probe - now)))
         except subprocess.TimeoutExpired:
             pass
 
@@ -457,7 +500,10 @@ def run_attempt(
         proc.stdout.close()
     duration = round(time.monotonic() - started, 3)
     exit_code = proc.returncode
-    if timed_out:
+    if timed_out and stalled:
+        status = STATUS_TIMEOUT
+        message = f"超过 {stall_s:.0f}s 既无输出也无进度，判定停顿，已终止（退出码 {exit_code}）"
+    elif timed_out:
         status = STATUS_TIMEOUT
         message = f"超过 {timeout_s:.0f}s 超时，已终止（退出码 {exit_code}）"
     elif exit_code == 0:
@@ -488,6 +534,30 @@ def run_attempt(
         missing=missing,
         process_snapshot=snapshot,
         message=message,
+        progress=progress_value,
+    )
+
+
+def _probe(phase: Phase) -> Optional[int]:
+    """调用阶段的进度探测；探测自身出错按"不可用"处理，绝不让安装因此失败。"""
+    if phase.progress is None:
+        return None
+    try:
+        value = phase.progress()
+    except Exception:  # noqa: BLE001 - 探测只是辅助信号
+        return None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _progress_note(value: Optional[int], start: Optional[int], since_s: float, stall_s: Optional[float]) -> str:
+    if stall_s is None:
+        return ""
+    if value is None:
+        return f"，进度不可探测（停顿窗口 {stall_s:.0f}s 仅看输出）"
+    gained = value - start if start is not None else value
+    return (
+        f"，进度 {value / 1e6:.1f} MB（本次尝试 +{gained / 1e6:.1f} MB，"
+        f"距上次增长 {since_s:.0f}s，停顿窗口 {stall_s:.0f}s）"
     )
 
 
@@ -764,6 +834,38 @@ def dpkg_missing(packages: Sequence[str]) -> List[str]:
     return missing
 
 
+def _dir_bytes(root: Path) -> Optional[int]:
+    total = 0
+    found = False
+    for dirpath, _dirs, files in os.walk(root, onerror=lambda _e: None):
+        found = True
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(dirpath, name)).st_size
+            except OSError:
+                continue
+    return total if found else None
+
+
+def apt_archive_bytes(root: Path = APT_ARCHIVES_DIR) -> Optional[int]:
+    """apt 下载缓存（含 ``partial/`` 中未完成的文件）的总字节数，作为下载进度信号。
+
+    ``partial/`` 通常属 ``_apt`` 且权限 0700，普通用户读不到正在下载的文件，因此先用
+    非交互 sudo 的 ``du`` 统计；不可用时退回只统计可读部分（已完成的 .deb）。
+    """
+    try:
+        res = subprocess.run(
+            list(_privileged(("du", "-s", "-b", "--", str(root)))),
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, env=_aux_env(),
+            timeout=AUX_CMD_TIMEOUT_S, check=False,
+        )
+        if res.returncode == 0 and res.stdout.split():
+            return int(res.stdout.split()[0])
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return _dir_bytes(root)
+
+
 def commands_missing(commands: Sequence[str]) -> List[str]:
     return [c for c in commands if shutil.which(c) is None]
 
@@ -787,6 +889,18 @@ def build_phases(profile: Profile, venv: Path, python: str = sys.executable) -> 
         ))
     if profile.apt_required:
         pkgs = profile.apt_required
+        # 先只下载、后安装：必需包里 fonts-noto-cjk 单包约 61 MB，慢镜像上下载可能远超
+        # 正常耗时。下载阶段按"停顿窗口"而非固定墙钟判失败，重试时 apt 会续传
+        # partial/ 中已下载的部分；随后的 apt-required 只从本地缓存安装，耗时稳定。
+        phases.append(Phase(
+            name="apt-download",
+            description="下载必需系统包（仅下载，可续传）：" + " ".join(pkgs),
+            argv=_privileged(("apt-get", *APT_OPTIONS, "-q", "-y", "--download-only", "install", *pkgs)),
+            timeout_s=600.0,
+            stall_timeout_s=120.0,
+            progress=apt_archive_bytes,
+            retries=2,
+        ))
         phases.append(Phase(
             name="apt-required",
             description="安装必需系统包：" + " ".join(pkgs),

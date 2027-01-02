@@ -445,6 +445,136 @@ class ProcessSnapshotWidthTests(unittest.TestCase):
         self.assertIn("ps 不可用", snapshot)
 
 
+def _grow_file_code(path: Path, seconds: float, step_s: float = 0.15) -> str:
+    # 不产生任何输出、只让文件持续变大：模拟 apt 在 -q 下静默下载大包。
+    return (
+        "import time\n"
+        f"end = time.monotonic() + {seconds}\n"
+        f"with open({str(path)!r}, 'ab', buffering=0) as fh:\n"
+        "    while time.monotonic() < end:\n"
+        "        fh.write(b'x' * 4096)\n"
+        f"        time.sleep({step_s})\n"
+    )
+
+
+def _file_size(path: Path):
+    return lambda: path.stat().st_size if path.exists() else None
+
+
+@unittest.skipUnless(POSIX, "阶段运行器依赖 POSIX 进程组，仅在 Linux runner 上使用")
+class StallWindowTests(unittest.TestCase):
+    """#4109：区分"慢但在推进"与"真正停顿"。"""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="deps-stall-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_silent_but_progressing_download_outlives_stall_window(self) -> None:
+        log, buf = _log()
+        target = self.tmp / "archive.partial"
+        phase = deps.Phase(
+            name="download", argv=_py(_grow_file_code(target, 2.5)),
+            timeout_s=30, stall_timeout_s=0.8, progress=_file_size(target),
+        )
+        report = deps.run_plan("unit", [phase], log, budget_s=60,
+                               heartbeat_s=0.5, grace_s=2.0, backoff_s=0.0, min_attempt_s=0.2)
+        self.assertTrue(report.ok, buf.getvalue())
+        attempt = report.phases[0].attempts[0]
+        self.assertEqual(attempt.status, deps.STATUS_OK)
+        self.assertGreater(attempt.duration_s, 0.8 * 2, "静默时长必须远超停顿窗口才构成回归")
+        self.assertEqual(attempt.progress, target.stat().st_size)
+        beats = [ln for ln in buf.getvalue().splitlines() if "阶段 download 仍在运行" in ln]
+        self.assertTrue(beats, buf.getvalue())
+        self.assertIn("MB", beats[-1])
+        self.assertIn("停顿窗口", beats[-1])
+
+    def test_control_same_silent_download_dies_under_fixed_timeout(self) -> None:
+        # 对照：旧行为（只有固定墙钟超时）会把同一个正在推进的下载杀掉。
+        log, _ = _log()
+        target = self.tmp / "archive.partial"
+        phase = deps.Phase(name="download", argv=_py(_grow_file_code(target, 5.0)), timeout_s=0.8)
+        report = deps.run_plan("unit", [phase], log, budget_s=60, **FAST)
+        self.assertEqual(report.phases[0].status, deps.STATUS_TIMEOUT)
+
+    def test_no_output_and_no_progress_is_killed_at_stall_window_not_hard_timeout(self) -> None:
+        log, buf = _log()
+        target = self.tmp / "archive.partial"
+        target.write_bytes(b"x" * 10)
+        phase = deps.Phase(
+            name="hung", argv=_py("import time; print('Get:1 big.deb', flush=True); time.sleep(120)"),
+            timeout_s=60, stall_timeout_s=0.8, progress=_file_size(target),
+        )
+        t0 = time.monotonic()
+        report = deps.run_plan("unit", [phase], log, budget_s=120, **FAST)
+        self.assertLess(time.monotonic() - t0, 15.0, "真正停顿必须在停顿窗口后终止，而不是等硬上限")
+        attempt = report.phases[0].attempts[0]
+        self.assertEqual(attempt.status, deps.STATUS_TIMEOUT)
+        self.assertIn("判定停顿", attempt.message)
+        self.assertIn("time.sleep(120)", attempt.process_snapshot or "")
+        self.assertIn("Get:1 big.deb", attempt.output_tail)
+        self.assertEqual(attempt.progress, 10)
+        self.assertIn("既无输出也无进度", buf.getvalue())
+
+    def test_progress_growth_resets_window_but_hard_timeout_still_caps(self) -> None:
+        log, _ = _log()
+        target = self.tmp / "archive.partial"
+        phase = deps.Phase(
+            name="endless", argv=_py(_grow_file_code(target, 120.0)),
+            timeout_s=2.0, stall_timeout_s=0.8, progress=_file_size(target),
+        )
+        t0 = time.monotonic()
+        report = deps.run_plan("unit", [phase], log, budget_s=60, **FAST)
+        self.assertLess(time.monotonic() - t0, 15.0)
+        attempt = report.phases[0].attempts[0]
+        self.assertEqual(attempt.status, deps.STATUS_TIMEOUT)
+        self.assertNotIn("判定停顿", attempt.message)
+        self.assertIn("超过 2s 超时", attempt.message)
+
+    def test_broken_progress_probe_falls_back_to_output_only(self) -> None:
+        def boom() -> int:
+            raise RuntimeError("probe exploded")
+
+        log, buf = _log()
+        chatty = _py("import time\nfor i in range(12):\n    print('tick', i, flush=True); time.sleep(0.15)")
+        ok = deps.run_plan("unit", [deps.Phase(name="chatty", argv=chatty, timeout_s=30,
+                                               stall_timeout_s=0.8, progress=boom)],
+                           log, budget_s=60, heartbeat_s=0.5, grace_s=2.0, backoff_s=0.0, min_attempt_s=0.2)
+        self.assertTrue(ok.ok, buf.getvalue())
+        self.assertIsNone(ok.phases[0].attempts[0].progress)
+        silent = deps.run_plan("unit", [deps.Phase(name="silent", argv=_py("import time; time.sleep(120)"),
+                                                   timeout_s=60, stall_timeout_s=0.8, progress=boom)],
+                               log, budget_s=120, **FAST)
+        self.assertEqual(silent.phases[0].attempts[0].status, deps.STATUS_TIMEOUT)
+        self.assertIn("判定停顿", silent.phases[0].attempts[0].message)
+
+
+class AptArchiveBytesTests(unittest.TestCase):
+    def test_prefers_privileged_du_then_falls_back_to_readable_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "partial").mkdir()
+            (root / "a.deb").write_bytes(b"x" * 100)
+            (root / "partial" / "b.deb").write_bytes(b"y" * 23)
+            ok = subprocess.CompletedProcess(args=[], returncode=0, stdout=f"4242\t{root}\n", stderr="")
+            with mock.patch.object(deps.subprocess, "run", return_value=ok) as run:
+                self.assertEqual(deps.apt_archive_bytes(root), 4242)
+            argv = run.call_args.args[0]
+            self.assertIn("du", argv)
+            self.assertEqual(argv[-1], str(root))
+            if argv[0] == "sudo":
+                self.assertEqual(argv[1], "-n", "进度探测的 sudo 必须非交互")
+            self.assertIs(run.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
+            denied = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="sudo: a password is required")
+            with mock.patch.object(deps.subprocess, "run", return_value=denied):
+                self.assertEqual(deps.apt_archive_bytes(root), 123)
+            with mock.patch.object(deps.subprocess, "run", side_effect=OSError("no sudo")):
+                self.assertEqual(deps.apt_archive_bytes(root), 123)
+
+    def test_missing_directory_is_unavailable_not_zero(self) -> None:
+        with mock.patch.object(deps.subprocess, "run", side_effect=OSError("no du")):
+            self.assertIsNone(deps.apt_archive_bytes(Path(tempfile.gettempdir()) / "definitely-missing-4109"))
+
+
 class ValidationTests(unittest.TestCase):
     def test_phase_rejects_degenerate_parameters(self) -> None:
         bad = [
@@ -456,6 +586,11 @@ class ValidationTests(unittest.TestCase):
             dict(name="x", argv=("true",), timeout_s=math.nan),
             dict(name="x", argv=("true",), retries=-1),
             dict(name="x", argv=("true",), required=True, degrades=("y",)),
+            dict(name="x", argv=("true",), timeout_s=10, stall_timeout_s=0),
+            dict(name="x", argv=("true",), timeout_s=10, stall_timeout_s=-1),
+            dict(name="x", argv=("true",), timeout_s=10, stall_timeout_s=math.nan),
+            dict(name="x", argv=("true",), timeout_s=10, stall_timeout_s=11),
+            dict(name="x", argv=("true",), timeout_s=10, progress=lambda: 0),
         ]
         for kwargs in bad:
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
@@ -480,7 +615,7 @@ class ProfileTests(unittest.TestCase):
                 phases = deps.build_phases(profile, Path(".venv"), python="python3")
                 names = [p.name for p in phases]
                 self.assertEqual(len(names), len(set(names)))
-                self.assertEqual(names[:2], ["apt-update", "apt-required"])
+                self.assertEqual(names[:3], ["apt-update", "apt-download", "apt-required"])
                 self.assertEqual(names[-4:], ["venv", "pip-upgrade", "pip-install", "import-check"])
                 for p in phases:
                     self.assertLessEqual(p.timeout_s, deps.TOTAL_BUDGET_S)
@@ -498,6 +633,27 @@ class ProfileTests(unittest.TestCase):
                     else:
                         self.assertTrue(p.required, p.name)
                 self.assertIn("--progress-bar", next(p for p in phases if p.name == "pip-install").argv)
+
+    def test_required_packages_download_first_with_stall_window_not_fixed_timeout(self) -> None:
+        # #4109 回归：61 MB 的 fonts-noto-cjk 在慢镜像上持续下载，却两次撞上 apt-required
+        # 的 240s 固定超时。下载必须独立成阶段，按"停顿窗口 + 下载进度"判失败，硬上限
+        # 足以覆盖 ~150 kB/s 下载 65 MB，且重试次数允许续传。
+        for name, profile in deps.PROFILES.items():
+            with self.subTest(profile=name):
+                phases = {p.name: p for p in deps.build_phases(profile, Path(".venv"), python="python3")}
+                dl, inst = phases["apt-download"], phases["apt-required"]
+                self.assertIn("--download-only", dl.argv)
+                self.assertNotIn("--download-only", inst.argv)
+                self.assertEqual(dl.argv[dl.argv.index("install") + 1:], profile.apt_required)
+                self.assertTrue(dl.required)
+                self.assertIs(dl.progress, deps.apt_archive_bytes)
+                self.assertIsNotNone(dl.stall_timeout_s)
+                self.assertLess(dl.stall_timeout_s, dl.timeout_s)
+                self.assertGreaterEqual(dl.timeout_s, 65e6 / 150e3)
+                self.assertLessEqual(dl.timeout_s, deps.TOTAL_BUDGET_S)
+                self.assertGreaterEqual(dl.retries, 1)
+                # 停顿窗口必须明显大于 apt 单连接超时，真正的网络停顿先由 apt 自己重试。
+                self.assertGreater(dl.stall_timeout_s, 30 * 3)
 
     def test_profiles_preserve_original_dependency_sets(self) -> None:
         def pip(name: str) -> set[str]:
