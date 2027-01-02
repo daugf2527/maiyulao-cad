@@ -1001,7 +1001,7 @@ mod block_name_filter_tests {
         tag.add_value(XDataValue::Handle(parent));
         doc.set_object_xdata_record(copy, tag);
         for (name, x) in [("*U1", 0.0), ("Bench", 10.0)] {
-            doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(x, 0.0, 0.0))))
+            doc.add_entity(EntityType::Insert(Box::new(Insert::new(name, Vector3::new(x, 0.0, 0.0)))))
                 .expect("insert");
         }
         doc

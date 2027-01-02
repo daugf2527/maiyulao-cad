@@ -2336,10 +2336,10 @@ mod tests {
                 .map(|[x, y]| acadrust::types::Vector2::new(x, y));
             let mut mask = acadrust::entities::Wipeout::polygonal(&cover, 0.);
             mask.common.layer = "GHOST".into();
-            doc.add_entity(EntityType::Wipeout(mask)).unwrap();
+            doc.add_entity(EntityType::Wipeout(Box::new(mask))).unwrap();
             if second_mask {
                 let visible = acadrust::entities::Wipeout::polygonal(&cover, 0.);
-                doc.add_entity(EntityType::Wipeout(visible)).unwrap();
+                doc.add_entity(EntityType::Wipeout(Box::new(visible))).unwrap();
             }
             let paper = build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap();
             let (bd, _) = paperspace_measure_with_opts(&doc, "Layout1", &paper, &Default::default()).unwrap();
@@ -2357,7 +2357,7 @@ mod tests {
         std::fs::write(&host, []).unwrap();
         doc.block_records.get_mut("XR").unwrap().xref_path = "host.dxf".into();
         let visible = acadrust::entities::Insert::new("XR", acadrust::Vector3::ZERO);
-        doc.add_entity(EntityType::Insert(visible)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(visible))).unwrap();
         let mut paper = build_normalized_scene_tracked(
             &doc,
             &host,

@@ -4360,7 +4360,7 @@ fn shared_viewport_snapshots_count_reference_diagnostics_once_per_viewport() {
 #[test]
 fn placement_expansion_reasons_report_unresolved_blocks_without_truncation() {
     let mut doc = CadDocument::new();
-    doc.add_entity(EntityType::Insert(Insert::new("MISSING", Vector3::new(2., 2., 0.))))
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("MISSING", Vector3::new(2., 2., 0.)))))
         .unwrap();
     doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.)))
         .unwrap();
@@ -4583,9 +4583,9 @@ fn entity_block_filter_matches_dynamic_names_without_silent_substring_widening()
     }
     let mut nested = Insert::new("CHAIR", Vector3::new(5.0, 0.0, 0.0));
     nested.common.owner_handle = owners[0];
-    doc.add_entity(EntityType::Insert(nested)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(nested))).unwrap();
     for x in [0.0, 100.0] {
-        doc.add_entity(EntityType::Insert(Insert::new("*U7", Vector3::new(x, 0.0, 0.0))))
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new("*U7", Vector3::new(x, 0.0, 0.0)))))
             .unwrap();
     }
     for (name, x) in [
@@ -4596,7 +4596,7 @@ fn entity_block_filter_matches_dynamic_names_without_silent_substring_widening()
         ("MY_U7", 500.0),
     ] {
         let y = if name == "CHAIR" { 50.0 } else { 0.0 };
-        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(x, y, 0.0))))
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new(name, Vector3::new(x, y, 0.0)))))
             .unwrap();
     }
     doc.add_entity(EntityType::Line(line(600.0))).unwrap();
@@ -4707,7 +4707,7 @@ fn entity_block_filter_keeps_absent_anonymous_refs_literal() {
         ln.end = Vector3::new(1.0, 1.0, 0.0);
         ln.common.owner_handle = h;
         doc.add_entity(EntityType::Line(ln)).unwrap();
-        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(x, 0.0, 0.0))))
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new(name, Vector3::new(x, 0.0, 0.0)))))
             .unwrap();
     }
     let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
@@ -4753,7 +4753,7 @@ fn entity_block_filter_anonymous_boundaries_match_review() {
         ln.end = Vector3::new(1.0, 1.0, 0.0);
         ln.common.owner_handle = h;
         doc.add_entity(EntityType::Line(ln)).unwrap();
-        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(x, 0.0, 0.0))))
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new(name, Vector3::new(x, 0.0, 0.0)))))
             .unwrap();
     }
     let mut loose = Line::default();
@@ -4810,7 +4810,7 @@ fn entity_block_filter_orphaned_by_xclip_falls_back_to_raw_block_path_only() {
     ln.common.owner_handle = h;
     doc.add_entity(EntityType::Line(ln)).unwrap();
     for x in [0.0, 100.0] {
-        doc.add_entity(EntityType::Insert(Insert::new("*U5", Vector3::new(x, 0.0, 0.0))))
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new("*U5", Vector3::new(x, 0.0, 0.0)))))
             .unwrap();
     }
     let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();

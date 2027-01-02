@@ -4342,7 +4342,7 @@ mod leaf_bbox_tests {
         let mut constraint = Insert::new("MARK", Vector3::new(0.0, 90_000.0, 0.0));
         constraint.common.layer = "*ADSK_CONSTRAINTS_1".to_owned();
         for ins in [shown, constraint] {
-            parent.entity_handles.push(doc.add_entity(EntityType::Insert(ins)).expect("add insert"));
+            parent.entity_handles.push(doc.add_entity(EntityType::Insert(Box::new(ins))).expect("add insert"));
         }
         doc.block_records.add(parent).expect("add PARENT");
         let layer_states = build_layer_states(&doc);
@@ -4414,7 +4414,7 @@ mod leaf_bbox_tests {
         assert_eq!(frame.of_insert(&on("HIDDEN"), id), Some((10.0, 20.0, 40.0, 60.0)));
         assert_eq!(frame.of_insert(&on("*ADSK_CONSTRAINTS"), id), None);
         assert_eq!(frame.of_insert(&on("*LayerNameForDynamicConstraint"), id), None);
-        assert_eq!(frame.of_entity(&EntityType::Insert(on("*ADSK_CONSTRAINTS")), ""), None);
+        assert_eq!(frame.of_entity(&EntityType::Insert(Box::new(on("*ADSK_CONSTRAINTS"))), ""), None);
     }
 
     /// A host override of an xref layer (`XR|*ADSK_CONSTRAINTS`, `XR|Defpoints`) keeps its
