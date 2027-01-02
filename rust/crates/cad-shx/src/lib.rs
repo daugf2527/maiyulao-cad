@@ -138,7 +138,14 @@ impl ShxTextFonts<'_> {
                 return None;
             }
             if ch == ' ' {
-                pen_x += self.space_advance(height, wf);
+                let space_adv = self.space_advance(height, wf);
+                if !space_adv.is_finite() {
+                    return None;
+                }
+                pen_x += space_adv;
+                if !pen_x.is_finite() {
+                    return None;
+                }
                 continue;
             }
             let glyph = self.glyph(ch, height, wf)?;
