@@ -128,6 +128,11 @@ pub fn dimension_text_middle_wcs(d: &Dimension) -> Option<(f64, f64)> {
 /// standard style, carrying the header `$DIMLFAC` fallback) with any `ACAD`/`DSTYLE`
 /// extended-data overrides (`DIMLFAC` 144, `DIMLUNIT` 277, `DIMSCALE` 40, `DIMDEC` 271,
 /// `DIMPOST` code 3, ...) applied via `acadrust::tables::DimStyle::with_overrides()`.
+///
+/// A negative `DIMLFAC` is AutoCAD's paper-space convention (dimensioning a model-space
+/// viewport from the sheet): it is read as its magnitude on a paper-space layout and
+/// ignored (`1.0`) everywhere else, so the resolved style never carries a negative factor
+/// (see [`dimlfac_for_space`], #1754).
 pub fn resolve_dim_style(doc: &CadDocument, d: &Dimension) -> DimStyle {
     let base = d.base();
     let base_style = doc.dim_styles.get(&base.style_name).cloned().unwrap_or_else(|| {
@@ -137,9 +142,39 @@ pub fn resolve_dim_style(doc: &CadDocument, d: &Dimension) -> DimStyle {
         }
         s
     });
-    base_style
+    let mut style = base_style
         .with_overrides(&base.common.extended_data)
-        .unwrap_or(base_style)
+        .unwrap_or(base_style);
+    if style.dimlfac.is_finite() && style.dimlfac < 0.0 {
+        style.dimlfac = dimlfac_for_space(style.dimlfac, dimension_in_paper_space(doc, d));
+    }
+    style
+}
+
+/// The linear factor AutoCAD applies for a raw `DIMLFAC`: a negative value applies as its
+/// magnitude when the dimension is drawn in paper space and is ignored (`1.0`) in model
+/// space. Other values are returned unchanged.
+pub fn dimlfac_for_space(raw: f64, in_paper_space: bool) -> f64 {
+    if raw.is_finite() && raw < 0.0 {
+        if in_paper_space { -raw } else { 1.0 }
+    } else {
+        raw
+    }
+}
+
+/// Whether a `DIMENSION` sits directly on a paper-space layout: its owner, or the block
+/// record listing it, is a `*Paper_Space` block. Dimensions on Model or inside other
+/// blocks are not.
+pub fn dimension_in_paper_space(doc: &CadDocument, d: &Dimension) -> bool {
+    let common = &d.base().common;
+    if common.entity_mode == Some(1) {
+        return true;
+    }
+    let (owner, handle) = (common.owner_handle, common.handle);
+    doc.block_records.iter().filter(|b| b.is_paper_space()).any(|b| {
+        (!owner.is_null() && b.handle == owner)
+            || (!handle.is_null() && b.entity_handles.contains(&handle))
+    })
 }
 
 /// Resolve effective `(DIMLFAC, DIMPOST, DIMLUNIT, dimpost_from_header)` for a `DIMENSION`
@@ -600,6 +635,48 @@ mod tests {
         dl.base.common.extended_data.add_record(rec);
         let dim_ov = Dimension::Linear(dl);
         assert_eq!(resolve_dimlfac(&doc, &dim_ov), Some(5.0));
+    }
+
+    /// #1754: a negative DIMLFAC is the paper-space viewport convention. It applies as its
+    /// magnitude on a sheet and is ignored (1.0) on Model, whether it comes from the style or
+    /// from a `DSTYLE` override, and the resolved style never carries the sign.
+    #[test]
+    fn negative_dimlfac_is_read_for_the_dimension_space_1754() {
+        let mut doc = CadDocument::new();
+        let mut st = DimStyle::new("PS_NEG");
+        st.dimlfac = -100.0;
+        doc.dim_styles.add(st).expect("add style");
+        let make = |ovr: Option<f64>| {
+            let mut dl = DimensionLinear::new(Vector3::ZERO, Vector3::new(50.0, 0.0, 0.0));
+            dl.base.style_name = "PS_NEG".to_string();
+            if let Some(v) = ovr {
+                let mut rec = ExtendedDataRecord::new("ACAD");
+                rec.add_value(XDataValue::String("DSTYLE".to_string()));
+                rec.add_value(XDataValue::ControlString("{".to_string()));
+                rec.add_value(XDataValue::Integer16(144));
+                rec.add_value(XDataValue::Real(v));
+                rec.add_value(XDataValue::ControlString("}".to_string()));
+                dl.base.common.extended_data.add_record(rec);
+            }
+            EntityType::Dimension(Box::new(Dimension::Linear(dl)))
+        };
+        let on_model = doc.add_entity(make(None)).unwrap();
+        let on_sheet = doc.add_paper_space_entity(make(None)).unwrap();
+        let ovr_model = doc.add_entity(make(Some(-20.0))).unwrap();
+        let ovr_sheet = doc.add_paper_space_entity(make(Some(-20.0))).unwrap();
+        let dim = |h| match doc.get_entity(h) {
+            Some(EntityType::Dimension(d)) => (**d).clone(),
+            _ => panic!("not a dimension"),
+        };
+        assert!(!dimension_in_paper_space(&doc, &dim(on_model)));
+        assert!(dimension_in_paper_space(&doc, &dim(on_sheet)));
+        for (h, want) in [(on_model, 1.0), (on_sheet, 100.0), (ovr_model, 1.0), (ovr_sheet, 20.0)] {
+            assert_eq!(resolve_dimlfac(&doc, &dim(h)), Some(want), "{h:?}");
+            assert_eq!(resolve_dim_style(&doc, &dim(h)).dimlfac, want, "{h:?}");
+        }
+        assert_eq!(dimlfac_for_space(-100.0, true), 100.0);
+        assert_eq!(dimlfac_for_space(-100.0, false), 1.0);
+        assert_eq!(dimlfac_for_space(2.5, false), 2.5);
     }
 
     #[test]

@@ -68,12 +68,20 @@ pub fn explode_blockless_dimension(doc: &CadDocument, dim_ent: &EntityType) -> V
     }
     match catch_unwind(AssertUnwindSafe(|| {
         let mut mini = CadDocument::new();
+        let mut signed = None;
         if let EntityType::Dimension(d) = dim_ent {
+            use cad_kernel::entity_geom::dimension::{dimension_in_paper_space, dimlfac_for_space};
+            let in_paper = || dimension_in_paper_space(doc, d);
             if let Some(ds) = doc.dim_styles.get(&d.base().style_name) {
-                let _ = mini.dim_styles.add(ds.clone());
+                let mut ds = ds.clone();
+                if ds.dimlfac.is_finite() && ds.dimlfac < 0.0 {
+                    ds.dimlfac = dimlfac_for_space(ds.dimlfac, in_paper());
+                }
+                let _ = mini.dim_styles.add(ds);
             }
+            signed = unsigned_dstyle_dimlfac(d, in_paper);
         }
-        mini.explode_entity(dim_ent)
+        mini.explode_entity(signed.as_ref().unwrap_or(dim_ent))
     })) {
         Ok(mut parts) => {
             parts.truncate(MAX_DIM_EXPLODE_ENTITIES);
@@ -81,6 +89,51 @@ pub fn explode_blockless_dimension(doc: &CadDocument, dim_ent: &EntityType) -> V
         }
         Err(_) => Vec::new(),
     }
+}
+
+/// A copy of `d` whose `DSTYLE` `DIMLFAC` (144) override is read for its space the way
+/// [`cad_kernel::entity_geom::dimension::resolve_dim_style`] reads it, or `None` when it has
+/// no negative one. The exploder multiplies by the raw factor, which would print a negative
+/// length (#1754).
+fn unsigned_dstyle_dimlfac(
+    d: &acadrust::entities::Dimension,
+    in_paper: impl Fn() -> bool,
+) -> Option<EntityType> {
+    use acadrust::xdata::XDataValue;
+    use cad_kernel::entity_geom::dimension::dimlfac_for_space;
+    let record = d.base().common.extended_data.get_record("ACAD")?;
+    let start = record
+        .values
+        .iter()
+        .position(|v| matches!(v, XDataValue::String(s) if s.eq_ignore_ascii_case("DSTYLE")))?;
+    let mut values = record.values.clone();
+    let mut changed = false;
+    let mut i = start + 2;
+    while i + 1 < values.len() {
+        if matches!(&values[i], XDataValue::ControlString(s) if s == "}") {
+            break;
+        }
+        if matches!(values[i], XDataValue::Integer16(144)) {
+            match &mut values[i + 1] {
+                XDataValue::Real(v) | XDataValue::Distance(v) | XDataValue::ScaleFactor(v)
+                    if v.is_finite() && *v < 0.0 =>
+                {
+                    *v = dimlfac_for_space(*v, in_paper());
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        i += 2;
+    }
+    if !changed {
+        return None;
+    }
+    let mut record = record.clone();
+    record.values = values;
+    let mut dim = d.clone();
+    dim.base_mut().common.extended_data.upsert_record(record);
+    Some(EntityType::Dimension(Box::new(dim)))
 }
 
 fn wire_point_transformed(wire: &Wire, p: Vector3) -> Vector3 {
@@ -929,6 +982,63 @@ mod tests {
             text.contains("25000"),
             "acadrust #1177 DSTYLE DIMLFAC=1000 & DIMDEC=0 must render 25000, got '{text}'"
         );
+    }
+
+    /// #1754: a block-less dimension with a negative DIMLFAC (style or `DSTYLE` override)
+    /// draws its magnitude on a sheet and the plain measurement on Model, never a negative
+    /// length, and matches what `query` resolves for it.
+    #[test]
+    fn blockless_negative_dimlfac_follows_the_dimension_space_1754() {
+        use acadrust::tables::DimStyle;
+        use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+
+        let mut doc = CadDocument::new();
+        let mut style = DimStyle::new("PS_NEG");
+        style.dimlfac = -100.0;
+        style.dimdec = 0;
+        doc.dim_styles.add(style).unwrap();
+        let make = |ovr: Option<f64>| {
+            let mut dim = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(50.0, 0.0, 0.0));
+            dim.definition_point = Vector3::new(50.0, 10.0, 0.0);
+            dim.base.style_name = "PS_NEG".to_string();
+            dim.base.block_name = "*D_MISSING".to_string();
+            if let Some(v) = ovr {
+                let mut rec = ExtendedDataRecord::new("ACAD");
+                rec.values = vec![
+                    XDataValue::String("DSTYLE".to_string()),
+                    XDataValue::ControlString("{".to_string()),
+                    XDataValue::Integer16(144),
+                    XDataValue::Real(v),
+                    XDataValue::ControlString("}".to_string()),
+                ];
+                dim.base.common.extended_data.add_record(rec);
+            }
+            EntityType::Dimension(Box::new(Dimension::Linear(dim)))
+        };
+        let cases = [
+            (doc.add_entity(make(None)).unwrap(), "50"),
+            (doc.add_paper_space_entity(make(None)).unwrap(), "5000"),
+            (doc.add_entity(make(Some(-20.0))).unwrap(), "50"),
+            (doc.add_paper_space_entity(make(Some(-20.0))).unwrap(), "1000"),
+        ];
+        for (h, expected) in cases {
+            let ent = doc.get_entity(h).unwrap().clone();
+            let rendered = explode_blockless_dimension(&doc, &ent)
+                .iter()
+                .find_map(|p| match p {
+                    EntityType::MText(m) => Some(m.value.clone()),
+                    EntityType::Text(t) => Some(t.value.clone()),
+                    _ => None,
+                })
+                .expect("exploded dimension must contain text");
+            let rendered = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None)
+                .strip_mtext(&rendered, "")
+                .trim()
+                .to_string();
+            assert_eq!(rendered, expected, "{h:?}: render");
+            let EntityType::Dimension(d) = &ent else { unreachable!() };
+            assert_eq!(crate::resolve_dimension_text(&doc, d, 1.0), expected, "{h:?}: query");
+        }
     }
 
     /// #1146: a block-less decimal dimension (`DIMLUNIT` 2 or 6) must show the same text through
