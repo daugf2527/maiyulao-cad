@@ -314,7 +314,8 @@ impl<'a> FastSummaryWalk<'a> {
     }
 
     fn layer_hidden(&self, raw: &str) -> bool {
-        self.layer_state(raw).is_some_and(|s| !s.visible)
+        self.layer_state(raw)
+            .is_some_and(cad_kernel::expander::layer_hides_leaf)
     }
 
     fn visit_top_level(&mut self, e: &acadrust::EntityType) {
@@ -364,11 +365,9 @@ impl<'a> FastSummaryWalk<'a> {
         if c.invisible {
             return out;
         }
-        let eff_layer = if c.layer.is_empty() || c.layer == "0" {
-            parent_layer
-        } else {
-            c.layer.as_str()
-        };
+        let eff_layer =
+            cad_kernel::expander::effective_child_layer(&c.layer, parent_layer, depth);
+        let eff_layer = if eff_layer.is_empty() { "0" } else { eff_layer };
         let hidden = in_frozen_insert || self.layer_hidden(eff_layer);
         if let Some(ins) = cad_kernel::as_insert(e) {
             if depth >= SUMMARY_MAX_DEPTH || ins.block_name.is_empty() {
