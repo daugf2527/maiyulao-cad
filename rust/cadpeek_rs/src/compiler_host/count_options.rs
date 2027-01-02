@@ -204,12 +204,6 @@ impl From<InvalidOption> for String {
     }
 }
 
-impl From<InvalidOption> for crate::CadError {
-    fn from(err: InvalidOption) -> Self {
-        crate::CadError::invalid_args(String::from(err))
-    }
-}
-
 /// Optional options object argument: absent or `null` gives `None`; non-objects fail.
 pub(super) fn options_object<'a>(
     raw: Option<&'a Value>,
@@ -222,16 +216,24 @@ pub(super) fn options_object<'a>(
     }
 }
 
+/// Optional boolean flag keeping explicit `false` distinct from absent/`null` (for alias precedence).
+pub(super) fn opt_bool_option(
+    opts: Option<&Map<String, Value>>,
+    key: &'static str,
+) -> Result<Option<bool>, InvalidOption> {
+    match opts.and_then(|o| o.get(key)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(other) => Err(InvalidOption::new(key, "a boolean", other)),
+    }
+}
+
 /// Optional boolean flag: absent or `null` gives `false`; non-booleans fail.
 pub(super) fn bool_option(
     opts: Option<&Map<String, Value>>,
     key: &'static str,
 ) -> Result<bool, InvalidOption> {
-    match opts.and_then(|o| o.get(key)) {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Bool(b)) => Ok(*b),
-        Some(other) => Err(InvalidOption::new(key, "a boolean", other)),
-    }
+    Ok(opt_bool_option(opts, key)?.unwrap_or(false))
 }
 
 /// Optional string option: absent or `null` gives `None`; non-strings fail.
@@ -605,6 +607,12 @@ mod tests {
             r#"cad.query("in.dxf", 123)"#,
             r#"cad.measure("in.dxf", true)"#,
             r#"cad.render("in.dxf", "out.png", [])"#,
+            r#"cad.inspect("in.dxf", false)"#,
+            r#"cad.query("in.dxf", 0)"#,
+            r#"cad.measure("in.dxf", "")"#,
+            r#"cad.render("in.dxf", "out.png", false)"#,
+            r#"cad.importPdf("in.pdf", "out.dxf", 0)"#,
+            r#"cad.render("in.dxf", "out.png", NaN)"#,
         ] {
             let err = super::super::eval_cad_script(call, &eval_opts).unwrap_err();
             assert_eq!(err["error_code"], "COACH_INVALID_OPTIONS", "{call}: {err}");
@@ -616,5 +624,42 @@ mod tests {
                 "{call}: {err}"
             );
         }
+        // `source` mode in `measure` must still validate sibling options with CoachError JSON.
+        let src_err = call_measure_in_process(
+            absent,
+            json!({ "source": "1", "layout": 123 }).as_object(),
+            None,
+        )
+        .unwrap_err();
+        assert_invalid_option(src_err, "measure.source", "layout", "a string");
+        // Verify `include_hidden: false` overrides `include_hidden_layers: true` in `query`.
+        let hidden_dxf = ws.path().join("hidden.dxf");
+        let mut doc = acadrust::CadDocument::new();
+        let mut off_layer = acadrust::tables::Layer::new("HIDDEN_L");
+        off_layer.flags.off = true;
+        doc.layers.add(off_layer).unwrap();
+        let mut line = acadrust::entities::Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+        line.common.layer = "HIDDEN_L".to_string();
+        doc.add_entity(acadrust::EntityType::Line(line)).unwrap();
+        acadrust::DxfWriter::new(&doc).write_to_file(&hidden_dxf).unwrap();
+        let q_hidden = call_query_in_process(
+            hidden_dxf.to_str().unwrap(),
+            json!({ "count_only": true, "include_hidden": false, "include_hidden_layers": true }).as_object(),
+        )
+        .unwrap();
+        assert_eq!(q_hidden["total"], 0, "{q_hidden}");
+        let q_shown = call_query_in_process(
+            hidden_dxf.to_str().unwrap(),
+            json!({ "count_only": true, "include_hidden_layers": true }).as_object(),
+        )
+        .unwrap();
+        assert_eq!(q_shown["total"], 1, "{q_shown}");
+        // Verify `doc.render` also rejects falsy non-object `opts`.
+        let doc_err = super::super::eval_cad_script(
+            r#"const d = cad.open("hidden.dxf"); d.render("out.png", false);"#,
+            &eval_opts,
+        )
+        .unwrap_err();
+        assert_eq!(doc_err["error_code"], "COACH_INVALID_OPTIONS", "{doc_err}");
     }
 }

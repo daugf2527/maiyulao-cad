@@ -2710,8 +2710,19 @@ class EditTransaction {
 // count_options.rs holds the native side to the same rule and throws this same error, for
 // calls that reach a native entry without this wrapper; NaN and the infinities can only be
 // caught here, since the JSON host bridge refuses to carry them.
+function __optsObject(opts) {
+  if (opts === undefined || opts === null) return {};
+  if (typeof opts !== "object" || Array.isArray(opts)) {
+    throw new CoachError("COACH_INVALID_OPTIONS", "InvalidArgs: opts must be an options object", {
+      option: "opts", actual: typeof opts === "number" ? String(opts) : typeof opts,
+      how_to_fix: "Pass an options object for opts, or null or nothing for the default."
+    });
+  }
+  return opts;
+}
+
 function __countOptions(opts, keys) {
-  if (!opts) return {};
+  opts = __optsObject(opts);
   for (const key of keys) {
     const value = opts[key];
     if (value !== undefined && value !== null && (!Number.isSafeInteger(value) || value < 0)) {
@@ -2770,9 +2781,9 @@ class DrawingDoc {
   query(opts) { return this._h.query(__countOptions(opts, ["offset", "limit"])); }
   measure(opts) { return this._h.measure(__countOptions(opts, ["offset", "limit"])); }
   audit(opts) { return this._h.audit(__countOptions(opts, ["max_files"])); }
-  render(out, opts) { return this._h.render(out, opts || {}); }
-  saveAs(out, opts) { return this._h.saveAs(out, opts || {}); }
-  annotate(out, notes, opts) { return this._h.annotate(out, notes, opts || {}); }
+  render(out, opts) { return this._h.render(out, __optsObject(opts)); }
+  saveAs(out, opts) { return this._h.saveAs(out, __optsObject(opts)); }
+  annotate(out, notes, opts) { return this._h.annotate(out, notes, __optsObject(opts)); }
   close() { return this._h.close(); }
   dispose() { return this._h.close(); }
 }
@@ -3546,7 +3557,7 @@ return {
   snap: snap,
   open: function (path, opts) {
     __checkKeys("open", opts, ["layout", "auto_rotate", "include_hidden", "include_hidden_layers", "max_file_bytes"]);
-    return new DrawingDoc(__native.open(path, opts || {}));
+    return new DrawingDoc(__native.open(path, __optsObject(opts)));
   },
   createHistory: createHistory,
   openHistory: openHistory,
@@ -3554,12 +3565,12 @@ return {
   query: function (path, opts) { return __native.query(path, __countOptions(opts, ["offset", "limit"])); },
   measure: function (path, opts) { return __native.measure(path, __countOptions(opts, ["offset", "limit"])); },
   audit: function (path, opts) { return __native.audit(path, __countOptions(opts, ["max_files"])); },
-  diff: function (a, b, opts) { return __native.diff(a, b, opts || {}); },
-  render: function (path, out, opts) { return __native.render(path, out, opts || {}); },
+  diff: function (a, b, opts) { return __native.diff(a, b, __optsObject(opts)); },
+  render: function (path, out, opts) { return __native.render(path, out, __optsObject(opts)); },
   create: function (spec, out, opts) { return __native.compileDrawing(spec, out, opts || {}); },
-  importPdf: function (pdfPath, outPath, opts) { return __native.importPdf(pdfPath, outPath, opts || {}); },
+  importPdf: function (pdfPath, outPath, opts) { return __native.importPdf(pdfPath, outPath, __optsObject(opts)); },
   edit: function (path, tx, out, opts) { return __native.commitEdit(path, tx, out, opts || null); },
-  annotate: function (path, out, notes, opts) { return __native.annotate(path, out, notes, opts || {}); },
+  annotate: function (path, out, notes, opts) { return __native.annotate(path, out, notes, __optsObject(opts)); },
   assert: coachAssert,
   checkAll: checkAll,
   assertProtected: function (beforePath, afterPath, opts) {

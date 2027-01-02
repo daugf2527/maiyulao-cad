@@ -675,6 +675,7 @@ fn test_cross_pipeline_rotated_text_and_attmode_parity() {
         blk.handle = br_h;
         doc.block_records.add(blk).unwrap();
         let mut ins = Insert::new("ATT_BLK", Vector3::new(10.0, 100.0, 0.0));
+        ins.common.layer = "TITLE_INS".to_string();
         for (tag, val, y, invisible) in [
             ("NORM", "ATT_NORM", 100.0, false),
             ("INV", "ATT_INV", 115.0, true),
@@ -703,6 +704,16 @@ fn test_cross_pipeline_rotated_text_and_attmode_parity() {
             .collect();
         scene_texts.sort();
         assert_eq!(scene_texts, expected, "scene_ir attmode={attmode}");
+        if attmode > 0 {
+            assert!(
+                scene
+                    .entities
+                    .iter()
+                    .filter(|e| e.text.as_deref().is_some_and(|t| t.starts_with("ATT_")))
+                    .all(|e| e.layer == "TITLE_INS"),
+                "Layer-0 ATTRIB must inherit non-0 parent INSERT layer TITLE_INS"
+            );
+        }
 
         let rich = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
             .expect("rich_ir build");
@@ -723,20 +734,31 @@ fn test_cross_pipeline_rotated_text_and_attmode_parity() {
                 .find(|e| e.text.as_deref() == Some(text))
                 .unwrap()
                 .bbox;
-            let rich_bb = rich_canon
-                .entities
+            let prim = rich
+                .primitives
                 .iter()
-                .find(|e| e.text.as_deref() == Some(text))
-                .unwrap()
-                .bbox;
-            assert!(
-                (norm_bb[3] - norm_bb[1]) > 5.5,
-                "scene_ir rotated {text} height should exceed unrotated 5.0: {norm_bb:?}"
-            );
-            assert!(
-                (rich_bb[3] - rich_bb[1]) > 5.5,
-                "rich_ir rotated {text} height should exceed unrotated 5.0: {rich_bb:?}"
-            );
+                .find_map(|p| match p {
+                    crate::rich_ir::RichPrimitive::PositionedText(d) if d.text == text => Some(d),
+                    _ => None,
+                })
+                .unwrap();
+            if text == "ROT_TEXT_45" {
+                assert!((norm_bb[1] - 20.0).abs() < 1e-5, "ROT_TEXT_45 min_y: {norm_bb:?}");
+                assert!((norm_bb[2] - norm_bb[0]) > 20.0, "ROT_TEXT_45 width: {norm_bb:?}");
+                assert!((norm_bb[3] - norm_bb[1]) > 20.0, "ROT_TEXT_45 height: {norm_bb:?}");
+                assert!((prim.anchor_world[0] - 10.0).abs() < 1e-5, "ROT_TEXT_45 anchor: {:?}", prim.anchor_world);
+                assert!((prim.anchor_world[1] - 20.0).abs() < 1e-5, "ROT_TEXT_45 anchor: {:?}", prim.anchor_world);
+                assert!((prim.rotation_rad.to_degrees() - 45.0).abs() < 1e-4, "ROT_TEXT_45 angle: {}", prim.rotation_rad);
+            } else {
+                let want_ax = 80.0 + 5.0 * 30.0_f64.to_radians().sin();
+                let want_ay = 30.0 - 5.0 * 30.0_f64.to_radians().cos();
+                assert!((norm_bb[0] - 80.0).abs() < 1e-5, "ROT_MTEXT_30 min_x: {norm_bb:?}");
+                assert!((norm_bb[1] - want_ay).abs() < 1e-5, "ROT_MTEXT_30 min_y: {norm_bb:?}");
+                assert!((norm_bb[3] - norm_bb[1]) > 20.0, "ROT_MTEXT_30 height: {norm_bb:?}");
+                assert!((prim.anchor_world[0] - want_ax).abs() < 1e-5, "ROT_MTEXT_30 anchor: {:?}", prim.anchor_world);
+                assert!((prim.anchor_world[1] - want_ay).abs() < 1e-5, "ROT_MTEXT_30 anchor: {:?}", prim.anchor_world);
+                assert!((prim.rotation_rad.to_degrees() - 30.0).abs() < 1e-4, "ROT_MTEXT_30 angle: {}", prim.rotation_rad);
+            }
         }
 
         let dxf = dir.join(format!("attmode_{attmode}.dxf"));
@@ -858,6 +880,7 @@ fn test_cross_pipeline_nonuniform_scaled_xclip_parity() {
     let rich_canon = rich.to_canonical_scene();
     // RichSceneIR carries unclipped primitives tagged with `clip_id` (1-based into `clip_regions`);
     // downstream consumers (`svg_labels`, `render`) clip against the exact world-space region above.
+    assert_eq!(rich_canon.entities.len(), 5, "all 3 texts + 2 lines must be emitted");
     assert!(
         rich_canon.entities.iter().all(|e| e.clip_id == 1),
         "all children must reference clip_regions[0] (clip_id=1)"
