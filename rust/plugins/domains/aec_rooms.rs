@@ -5573,9 +5573,9 @@ mod tests {
             line.common.layer = "0".to_string();
             doc.add_entity(EntityType::Line(line)).unwrap();
         }
-        doc.add_entity(EntityType::Text(
+        doc.add_entity(EntityType::Text(Box::new(
             Text::with_value("大厅".to_string(), Vector3::new(4600., 3900., 0.)).with_height(300.),
-        ))
+        )))
         .unwrap();
         extract_virtual_rooms_from_doc(&doc, "hall.dxf", "Model", false, None).unwrap()
     }
@@ -5620,9 +5620,9 @@ mod tests {
                 doc.header.insertion_units = 4;
                 add_poly(&mut doc, outline, false, "0");
                 if named {
-                    doc.add_entity(EntityType::Text(
+                    doc.add_entity(EntityType::Text(Box::new(
                         Text::with_value("大厅".to_string(), Vector3::new(4600., 3900., 0.)).with_height(300.),
-                    ))
+                    )))
                     .unwrap();
                 }
                 let rep = extract_virtual_rooms_from_doc(&doc, "open.dxf", "Model", false, None).unwrap();
