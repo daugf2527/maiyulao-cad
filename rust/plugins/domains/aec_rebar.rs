@@ -385,21 +385,27 @@ fn parse_bar_token(tok: &[char], reasons: &mut Vec<&'static str>) -> Option<Vec<
     if role.is_some() {
         c.i += 1;
     }
-    let count = c.uint().filter(|&n| n > 0);
-    let bar = parse_bar(&mut c)?;
     let mut items = Vec::new();
-    if c.eat('@') {
-        if role.is_some() {
-            return None;
-        }
-        items.push(BarItem::Stirrup(parse_stirrup_tail(&mut c, bar, count, reasons)?));
+    // A lone erection group such as `(2Φ12)` before `;` is a complete top-bar entry (22G101-1).
+    let first = if role.is_none() && c.peek() == Some('(') {
+        parse_group_term(&mut c)?
     } else {
-        items.push(BarItem::Group(RebarBarGroup { bar, count: count?, position: None, role, rows: None }));
-        while c.eat('+') {
-            let mut g = parse_group_term(&mut c)?;
-            g.role = g.role.or(role);
-            items.push(BarItem::Group(g));
+        let count = c.uint().filter(|&n| n > 0);
+        let bar = parse_bar(&mut c)?;
+        if c.eat('@') {
+            if role.is_some() {
+                return None;
+            }
+            items.push(BarItem::Stirrup(parse_stirrup_tail(&mut c, bar, count, reasons)?));
+            return c.done().then_some(items);
         }
+        RebarBarGroup { bar, count: count?, position: None, role, rows: None }
+    };
+    items.push(BarItem::Group(first));
+    while c.eat('+') {
+        let mut g = parse_group_term(&mut c)?;
+        g.role = g.role.or(role);
+        items.push(BarItem::Group(g));
     }
     c.done().then_some(items)
 }
@@ -583,18 +589,17 @@ fn member_headers(parsed: &[(&SceneEntity, ParsedMark)]) -> Vec<Option<usize>> {
 
 fn build_mark(e: &SceneEntity, p: &ParsedMark, family: Option<&'static str>, member_handle: Option<String>) -> RebarMark {
     let mut reasons = p.reasons.clone();
-    let plain_segments: Vec<usize> =
-        p.groups.iter().filter(|(_, g)| g.role.is_none()).map(|(s, _)| *s).collect();
-    let first_segment = plain_segments.iter().copied().min().unwrap_or(0);
-    let plain_count = plain_segments.len();
+    let plain_count = p.groups.iter().filter(|(_, g)| g.role.is_none()).count();
     let longitudinal = p
         .groups
         .iter()
         .map(|(segment, g)| {
             let mut g = g.clone();
             if g.role.is_none() {
+                // 22G101-1: `;` splits top bars (segment 0) from bottom bars (segment 1), even
+                // when segment 0 holds only erection/side bars or nothing at all (`;3Φ18`).
                 g.position = match family {
-                    Some("beam") => match segment - first_segment {
+                    Some("beam") => match *segment {
                         0 => Some("top"),
                         1 => Some("bottom"),
                         _ => {
@@ -876,6 +881,33 @@ mod tests {
         assert_eq!(m.degraded_reasons, vec!["nonstandard_diameter"]);
         let p = parse_mark_text("2Φ25;4Φ22;2Φ20").unwrap();
         assert!(build_mark(&e, &p, Some("beam"), None).degraded_reasons.contains(&"unpaired_segment"));
+    }
+
+    #[test]
+    fn semicolon_fixes_top_and_bottom_without_plain_top_bars() {
+        // #1770: a lone erection group, a leading `;` or side bars before `;` must not pull
+        // the bottom bars after `;` up to `top`.
+        let e = text("1", "", [0.0, 0.0], 1.0);
+        let cases: [(&str, Vec<(u32, u32, Option<&str>, Option<&str>)>); 4] = [
+            ("KL1(2) 250x500 Φ8@100/200(2) (2Φ12);4Φ22", vec![(2, 12, None, Some("erection")), (4, 22, Some("bottom"), None)]),
+            ("L2(1) 200x400 Φ8@200(2) ;3Φ18", vec![(3, 18, Some("bottom"), None)]),
+            ("KL5(2) 250x500 G4Φ12;4Φ22", vec![(4, 12, None, Some("side_construction")), (4, 22, Some("bottom"), None)]),
+            ("KL9(2) 250x500 2Φ20+(2Φ12);4Φ22", vec![(2, 20, Some("top"), None), (2, 12, None, Some("erection")), (4, 22, Some("bottom"), None)]),
+        ];
+        for (s, want) in cases {
+            let p = parse_mark_text(s).unwrap();
+            let m = build_mark(&e, &p, Some("beam"), None);
+            assert!(!m.degraded, "{s:?}: {:?} {:?}", m.degraded_reasons, m.unparsed_tokens);
+            let got: Vec<_> = m.longitudinal.iter().map(|g| (g.count, g.bar.diameter_mm, g.position, g.role)).collect();
+            assert_eq!(got, want, "{s:?}");
+        }
+        let p = parse_mark_text("(2Φ12)+2Φ20;4Φ22").unwrap();
+        let roles: Vec<_> = p.groups.iter().map(|(seg, g)| (*seg, g.role)).collect();
+        assert_eq!(roles, vec![(0, Some("erection")), (0, None), (1, None)]);
+        // Malformed parentheses stay unparsed rather than turning into bars.
+        for s in ["KL1(2) 250x500 (2Φ12", "KL1(2) 250x500 (Φ12)", "KL1(2) 250x500 (2Φ12)@100"] {
+            assert_eq!(parse_mark_text(s).unwrap().unparsed.len(), 1, "{s:?}");
+        }
     }
 
     #[test]
