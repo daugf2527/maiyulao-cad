@@ -263,7 +263,11 @@ fn resolve(
             },
             false,
         )),
-        Err(_) if path.is_polyline() => {
+        Err(_)
+            if path.is_polyline()
+                || (edges.len() > path.boundary_handles.len()
+                    && path.edges.iter().all(|e| matches!(e, BoundaryEdge::Line(_)))) =>
+        {
             Ok((super::clipped::resolve(doc, path, edges, stationary)?, true))
         }
         Err(e) => Err(e),
@@ -777,7 +781,9 @@ pub(in crate::drawing) fn reconnect(
         validate_path(path)?;
         super::identity::unique(path)?;
         let edges = segments(path)?;
-        if !path.is_polyline() && edges.len() != path.boundary_handles.len() {
+        // DXF Boundary Path Data allows edge count (93) to exceed source object count (97)
+        // when one finite LINE or LWPOLYLINE supports multiple straight edges.
+        if edges.len() < path.boundary_handles.len() {
             return Err(invalid(
                 "inconsistent support count across one or multiple HATCH paths",
             ));

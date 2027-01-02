@@ -76,9 +76,9 @@ fn add_texts(doc: &mut CadDocument, layout: Option<&str>, prefix: &str, count: u
         let mut t = Text::with_value(&format!("{prefix}_{i:03}"), Vector3::new(20.0, i as f64 * 5.0, 0.0));
         t.height = 0.75;
         if let Some(name) = layout {
-            doc.add_entity_to_layout(EntityType::Text(t), name).unwrap();
+            doc.add_entity_to_layout(EntityType::Text(Box::new(t)), name).unwrap();
         } else {
-            doc.add_entity(EntityType::Text(t)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
         }
     }
 }
@@ -167,7 +167,7 @@ fn recovery_hints_preserve_include_occluded_flag() {
     for i in 0..30 {
         let mut t = Text::with_value(&format!("T{i:02}"), Vector3::new(10.0, i as f64 * 10.0, 0.0));
         t.height = 2.0;
-        doc.add_entity(EntityType::Text(t)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
     }
     let mask = Wipeout::polygonal(
         &[
@@ -178,7 +178,7 @@ fn recovery_hints_preserve_include_occluded_flag() {
         ],
         0.0,
     );
-    doc.add_entity(EntityType::Wipeout(mask)).unwrap();
+    doc.add_entity(EntityType::Wipeout(Box::new(mask))).unwrap();
     DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
 
     for extra_fields in [None, Some("texts")] {
@@ -222,7 +222,7 @@ fn dash_prefixed_layout_hint_uses_equals_syntax() {
     for i in 0..30 {
         let mut t = Text::with_value(&format!("P{i:02}"), Vector3::new(10.0, i as f64 * 10.0, 0.0));
         t.height = 2.0;
-        doc.add_entity_to_layout(EntityType::Text(t), "-A").unwrap();
+        doc.add_entity_to_layout(EntityType::Text(Box::new(t)), "-A").unwrap();
     }
     DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
 
@@ -246,5 +246,111 @@ fn dash_prefixed_layout_hint_uses_equals_syntax() {
         let texts = extracted_texts(&recovered);
         assert_eq!(texts.len(), 30, "{filled}");
         assert!(texts.iter().all(|t| t.starts_with('P')), "{texts:?}");
+    }
+}
+
+#[test]
+fn other_layout_hints_reopen_the_exact_tab_despite_display_aliases() {
+    let tmp = hermetic_tempdir();
+    let mut doc = CadDocument::new();
+    add_texts(&mut doc, None, "MODEL", 1);
+    for (name, label) in [
+        ("TabA", "FIRST"),
+        ("Tab%%065", "SECOND"),
+        ("Mod%%101l", "PAPER"),
+        ("%%097uto", "ALIAS"),
+        ("-A", "DASH"),
+        ("Sheet 1", "PLAIN"),
+    ] {
+        doc.add_layout(name).unwrap();
+        add_texts(&mut doc, Some(name), label, 1);
+    }
+    DxfWriter::new(&doc).write_to_file(tmp.path().join("tabs.dxf")).unwrap();
+
+    let inspect = |layout: &str| {
+        let mut args = split_hint_argv("inspect tabs.dxf --json");
+        args.extend(split_hint_argv(layout));
+        run_in_dir(tmp.path(), &args)
+    };
+    let result = inspect("--layout Model");
+    let tabs = result["inspect"]["other_layouts"].as_array().unwrap();
+    assert_eq!(tabs.iter().filter(|tab| tab["name"] == "TabA").count(), 2);
+    let mut labels = Vec::new();
+    for tab in tabs {
+        let hint = tab["hint"].as_str().unwrap();
+        let args = hint.strip_prefix("Re-run with ").unwrap();
+        labels.extend(extracted_texts(&inspect(args)));
+    }
+    labels.sort();
+    assert_eq!(
+        labels,
+        ["ALIAS_000", "DASH_000", "FIRST_000", "PAPER_000", "PLAIN_000", "SECOND_000"]
+    );
+}
+
+#[test]
+fn other_layout_hints_route_selector_and_shell_sensitive_names() {
+    const MANUAL: &str = "Re-run with --layout \"REPLACE WITH EXACT LAYOUT NAME\"";
+    let tmp = hermetic_tempdir();
+    let mut doc = CadDocument::new();
+    add_texts(&mut doc, None, "MODEL", 1);
+    let tabs = [
+        ("auto", "AUTO"),
+        ("ALL", "ALLTAB"),
+        ("Cost$1", "DOLLAR"),
+        ("Tab`x`", "TICK"),
+        ("Hi!", "BANG"),
+        ("Say \"A\"", "QUOTE"),
+        ("A\\B", "SLASH"),
+        ("A%PATH%B", "PERCENT"),
+        ("R&D #2", "AMP"),
+    ];
+    for (name, label) in tabs {
+        doc.add_layout(name).unwrap();
+        add_texts(&mut doc, Some(name), label, 1);
+    }
+    DxfWriter::new(&doc).write_to_file(tmp.path().join("tabs.dxf")).unwrap();
+    let inspect = |extra: &[String]| {
+        let mut args = split_hint_argv("inspect tabs.dxf --json");
+        args.extend_from_slice(extra);
+        run_in_dir(tmp.path(), &args)
+    };
+
+    let result = inspect(&split_hint_argv("--layout Model"));
+    let listed = result["inspect"]["other_layouts"].as_array().unwrap();
+    assert_eq!(listed.len(), tabs.len(), "{listed:?}");
+    for entry in listed {
+        let (raw, label) = *tabs
+            .iter()
+            .find(|(raw, _)| entry["name"] == *raw)
+            .unwrap_or_else(|| panic!("unexpected tab {entry}"));
+        let hint = entry["hint"].as_str().unwrap();
+        // No sheet has a title block, so nothing may borrow one from a same-named sheet.
+        assert!(entry["drawing_title"].is_null(), "{raw:?}: {entry}");
+        let want = format!("{label}_000");
+        match raw {
+            "auto" | "ALL" => {
+                assert_eq!(hint, "Re-run with --layout all", "{raw:?}");
+                assert_eq!(entry["raw_name"], raw, "{raw:?}: {entry}");
+                let all = inspect(&split_hint_argv(hint.strip_prefix("Re-run with ").unwrap()));
+                assert!(all.to_string().contains(&want), "{raw:?}: {all}");
+            }
+            "R&D #2" => {
+                // Inert inside double quotes in every shell, so it is printed as is.
+                assert_eq!(hint, "Re-run with --layout \"R&D #2\"", "{raw:?}");
+                let args = split_hint_argv(hint.strip_prefix("Re-run with ").unwrap());
+                assert_eq!(args, ["--layout", raw]);
+                assert!(entry.get("raw_name").is_none(), "{raw:?}: {entry}");
+                assert_eq!(extracted_texts(&inspect(&args)), [want], "{raw:?}");
+            }
+            _ => {
+                assert_eq!(hint, MANUAL, "{raw:?}");
+                // The placeholder stands for `raw_name`, which reopens exactly this tab.
+                let exact = entry["raw_name"].as_str().unwrap_or_else(|| panic!("{entry}"));
+                assert_eq!(exact, raw);
+                let reopened = inspect(&["--layout".to_owned(), exact.to_owned()]);
+                assert_eq!(extracted_texts(&reopened), [want], "{raw:?}");
+            }
+        }
     }
 }

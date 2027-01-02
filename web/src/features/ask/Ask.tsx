@@ -1,11 +1,12 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useEffectEvent, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from 'react'
 import { createPortal } from 'react-dom'
 import { SparklesIcon, XIcon } from 'lucide-react'
 import { ANTHROPIC, type Shown } from '../../../shared/chat'
 import { useI18n } from '../../i18n/useI18n'
 import { ApiError } from '../../lib/api'
+import type { DraftNews } from '../../lib/types'
 import { IconButton } from '../../ui/Buttons'
-import { fluidHeight } from '../../ui/fluidHeight'
+import { fluidHeight } from '../../ui/fluidSize'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { Problem } from '../../ui/Status'
 import { BarMotion } from './BarMotion'
@@ -49,12 +50,26 @@ type Props = {
   /** The person wants to see it again. */
   onShow: (shown: Shown) => void
   onProblem: (error: unknown) => void
+  onDraft: (news: DraftNews) => void
+  /** What the AI drew waits for the person. The next question comes after that. */
+  undecided?: { onKeep: () => void }
+  /** A new question or a new chat throws away what the AI drew or draws. Says why not, and returns false, when that is not decided. */
+  maySend: () => boolean
+  /** What the AI does now, in a few words. */
+  onDoing: (doing: string | null) => void
+  /** Escape for what the AI draws. False when there is nothing of it. */
+  onEscape: () => boolean
+  /** The bar of the draft says what the AI does, and has Stop. */
+  isDrawing: boolean
+  ref?: Ref<AskHandle>
 }
+/** For the rest of the page. */
+export type AskHandle = { stop: () => void }
 
 const isOutdated = (problem: unknown) => problem instanceof ApiError && ['AI_SIGNED_OUT', 'AI_OTHER_SERVICE'].includes(problem.code)
 
 /** The chat with an AI about the open drawing. It starts in the bar on the drawing, and goes on in the panel. Loaded with the first click on the bar. */
-export default function Ask({ about, changing, inPanel, panel, wide, first, signIn, onWide, onOpen, onClose, onFollow, onStart, onShow, onProblem }: Props) {
+export default function Ask({ about, changing, inPanel, panel, wide, first, signIn, onWide, onOpen, onClose, onFollow, onStart, onShow, onProblem, onDraft, onDoing, onEscape, isDrawing, undecided, maySend, ref }: Props) {
   const { t } = useI18n()
   const { ask } = t
   const status = useStatus()
@@ -72,7 +87,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, sign
   const canSend = isReady && !status.isPlaceholderData && !status.isError
   const chat = useChat({
     service: canSend ? service : undefined,
-    about, changing, shown: inPanel || wide, model: choice.model?.id, effort: choice.effort, search: choice.search, onFollow, onStart,
+    about, changing, shown: inPanel || wide, model: choice.model?.id, effort: choice.effort, search: choice.search, onFollow, onStart, onDraft,
     onUndone: (message) => {
       const { isEdited, problem } = message
       if (isOutdated(problem)) void status.refetch()
@@ -81,6 +96,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, sign
     },
   })
   const { messages, running, request } = chat
+  useImperativeHandle(ref, () => ({ stop: chat.stop }))
   const bar = useRef<HTMLDivElement>(null)
   const question = useRef<HTMLParagraphElement>(null)
   const dock = useRef<HTMLDivElement>(null)
@@ -128,6 +144,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, sign
   }, [isDockOpen, inPanel, signIn.way])
 
   const send = () => {
+    if (!maySend()) return
     chat.send({ question: withMentions(draft.trim(), mentions, ask), text: draft.trim(), mentions, files: files.all })
     files.set([])
     setDraft('')
@@ -148,6 +165,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, sign
   }
   const sendEdit = () => {
     if (!edit.open) return
+    if (!maySend()) return
     const { id, mentions: kept } = edit.open
     const text = edit.open.text.trim()
     chat.edit(id, { question: withMentions(text, kept, ask), text, mentions: kept, files: edit.files.all })
@@ -176,7 +194,10 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, sign
       selected={about.selected.length}
       onSend={send}
       onStop={chat.stop}
+      undecided={undecided}
+      onEscape={onEscape}
       onNew={messages.length > 0 ? () => {
+        if (!maySend()) return
         edit.close()
         chat.startNew()
       } : undefined}
@@ -185,8 +206,11 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, sign
   )
   const step = last?.parts.at(-1)
   const doing = running ? (step?.type === 'step' && step.state === 'running' ? (step.step.title ?? ask.steps[step.step.tool]) : ask.thinking) : null
+  const tellDoing = useEffectEvent(onDoing)
+  useEffect(() => tellDoing(doing), [doing])
+  useEffect(() => () => tellDoing(null), [])
 
-  const waiting = request && (request.kind === 'search' ? ask.maySearch : request.questions[progress?.id === request.id ? progress.index : 0]?.question)
+  const waiting = request && (request.kind === 'search' ? ask.maySearch : request.kind === 'more' ? ask.mayDraw : request.questions[progress?.id === request.id ? progress.index : 0]?.question)
   const toAnswer = () => {
     onWide(false)
     onOpen()
@@ -216,7 +240,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, sign
           ref={bar}
           selected={about.selected.length}
           draft={draft || (files.all.length > 0 ? ask.aboutFiles : '')}
-          doing={doing}
+          doing={isDrawing ? null : doing}
           unseen={unseen ? (chat.outcome === 'failed' ? 'failed' : 'ready') : undefined}
           onOpen={() => onWide(true)}
           onStop={chat.stop}
@@ -244,6 +268,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, sign
               onEdit={sendEdit}
               onShow={onShow}
               onAgain={(id) => {
+                if (!maySend()) return
                 chat.again(id)
                 toQuestion()
               }}

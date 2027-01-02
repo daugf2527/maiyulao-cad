@@ -293,8 +293,14 @@ fn check_page_operators(data: &[u8], rel: &str, page: u32) {
                 assert!(marks.is_empty(), "{rel}: page {page}: unclosed marked content");
                 assert!(origins > 0 && origins <= layers, "{rel}: page {page}: invalid origin count");
                 assert!(layers > 0, "{rel}: page {page}: no OCG runs");
-                if matches!(rel, "canteen.dwg" | "architectural_example-imperial.dwg" | "mechanical_example-imperial.dwg") {
-                    assert!(dimensions > 0, "missing native dimension paint");
+                match rel {
+                    "canteen.dwg" => assert!(dimensions > 0, "missing native dimension paint"),
+                    // Every DIMENSION in these two samples is a dynamic constraint, which
+                    // AutoCAD never plots (#1329).
+                    "architectural_example-imperial.dwg" | "mechanical_example-imperial.dwg" => {
+                        assert_eq!(dimensions, 0, "{rel}: dynamic constraints must not plot (#1329)")
+                    }
+                    _ => {}
                 }
                 return;
             }

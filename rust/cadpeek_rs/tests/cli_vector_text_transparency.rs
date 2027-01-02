@@ -100,7 +100,7 @@ fn text_inherits_layer_opacity_and_explicit_opacity_wins_in_both_formats() {
         text.style = "PLAIN".into();
         text.common.layer = "FADED".into();
         text.common.transparency = tr;
-        doc.add_entity(EntityType::Text(text)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
     }
     let mut m = MText::with_value("TINT", Vector3::new(2., 30., 0.)).with_height(8.);
     m.style = "PLAIN".into();
@@ -138,7 +138,7 @@ fn shx_strokes_take_the_text_opacity_and_the_search_overlay_stays_invisible() {
     let mut text = Text::with_value("ABC", Vector3::new(2., 10., 0.)).with_height(8.);
     text.style = "STROKE".into();
     text.common.transparency = Transparency::from_percent_points(20.);
-    doc.add_entity(EntityType::Text(text)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
     let pdf = pdf_paints(&render(tmp.path(), &doc, "pdf"));
     assert_eq!(pdf.strokes, [204], "{pdf:?}");
     assert!(pdf.hidden_text && pdf.text.is_empty(), "{pdf:?}");
@@ -173,7 +173,7 @@ fn shx_only_in_font_dir(dir: &Path) -> (std::path::PathBuf, tempfile::TempDir) {
     let mut text = Text::with_value("ABC", Vector3::new(100., 300., 0.)).with_height(24.);
     text.style = "EXTERNAL".into();
     text.common.transparency = Transparency::from_percent_points(20.);
-    doc.add_entity(EntityType::Text(text)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
     let source = dir.join("sheet.dxf");
     DxfWriter::new(&doc).write_to_file(&source).unwrap();
     (source, fonts)

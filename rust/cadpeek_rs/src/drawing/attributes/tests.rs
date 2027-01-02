@@ -18,7 +18,7 @@ fn placed_value(sx: f64, sy: f64, degrees: f64, mirror: bool, values: Values) ->
     def.common.owner_handle = block.handle;
     def.width_factor = 0.75;
     doc.block_records.add(block).unwrap();
-    doc.add_entity(EntityType::AttributeDefinition(def))
+    doc.add_entity(EntityType::AttributeDefinition(Box::new(def)))
         .unwrap();
     let mut ins = Insert::new("PART", Vector3::new(20., 30., 0.))
         .with_scale(sx, sy, 1.)
@@ -512,7 +512,7 @@ fn attach_reflects_a_styled_value_by_its_styled_advance() {
         def.common.owner_handle = block.handle;
         def.text_style = "REBAR".into();
         doc.block_records.add(block).unwrap();
-        doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+        doc.add_entity(EntityType::AttributeDefinition(Box::new(def))).unwrap();
         let mut ins = Insert::new("BAR", Vector3::new(20., 30., 0.)).with_scale(sx, 1., 1.);
         let values = Values::from([("NO".to_owned(), "%%13012@150".to_owned())]);
         attach(&mut doc, &mut ins, values).unwrap();
@@ -528,4 +528,97 @@ fn attach_reflects_a_styled_value_by_its_styled_advance() {
     assert!(plain[2] - plain[0] > narrow[2] - narrow[0] + 0.1, "{plain:?} vs {narrow:?}");
     // The INSERT at x = 20 reflects across its local Y axis, the line x = 20.
     same_extent(flipped, [40. - plain[2], plain[1], 40. - plain[0], plain[3]], "rebar label");
+}
+
+#[test]
+fn middle_attribute_shifts_by_half_the_advance_and_ignores_group_73_field_length() {
+    let mut doc = CadDocument::new();
+    let mut attr = AttributeEntity::simple("MID", "AA");
+    attr.height = 10.;
+    attr.width_factor = 1.;
+    attr.field_length = 99;
+    attr.set_alignment(HorizontalAlignment::Center, VerticalAlignment::Middle);
+    attr.alignment_point = Vector3::new(100., 30., 0.);
+    attr.insertion_point = Vector3::new(100., 30., 0.);
+    let decode = DocDecodeCtx::from_doc(&doc, None);
+    let text = TextSource { doc: &doc, decode: &decode };
+    let start_ww = anchored_start(&doc, &attr, "AA", "WW", text);
+    assert!((start_ww.x - 100.).abs() > 1., "start_ww={start_ww:?}");
+    assert!((start_ww.y - 25.).abs() < 1e-6, "group 74 Middle must lift by h/2: {start_ww:?}");
+    // Group 73 field_length has zero effect on the alignment shift.
+    attr.field_length = 0;
+    let start_no_73 = anchored_start(&doc, &attr, "AA", "WW", text);
+    assert!((start_ww.x - start_no_73.x).abs() < 1e-12 && (start_ww.y - start_no_73.y).abs() < 1e-12);
+    // An explicit origin group 11 is a real anchor (#1233).
+    attr.alignment_point = Vector3::ZERO;
+    attr.insertion_point = Vector3::ZERO;
+    let start_org = anchored_start(&doc, &attr, "AA", "WW", text);
+    assert!(start_org.x < -1. && (start_org.y + 5.).abs() < 1e-6, "start_org={start_org:?}");
+    let _ = &mut doc;
+}
+
+#[test]
+fn justified_attribute_matches_bricscad_v27_real_font_metrics_when_installed() {
+    use acadrust::tables::TextStyle;
+    // 1. Proportional TTF: LiberationSans-Regular.ttf (exact IEEE-754 ttf-parser bounds:
+    //    WW min_x=9, max_x=1933+1926=3859, sCapHeight=1409 -> sum=27.45209368).
+    //    (BricsCAD V27 substituted FreeSerif.ttf when queried by bare filename; our code
+    //    never substitutes a fallback font when computing real STYLE widths.)
+    if crate::render::load_exact_style_font("LiberationSans-Regular.ttf").is_some() {
+        let mut doc = CadDocument::new();
+        let mut style = TextStyle::new("PROP");
+        style.font_file = "LiberationSans-Regular.ttf".into();
+        doc.text_styles.add(style).unwrap();
+        let decode = DocDecodeCtx::from_doc(&doc, None);
+        let text = TextSource { doc: &doc, decode: &decode };
+        for (h, g11, old_g10, want_x) in [
+            (HorizontalAlignment::Center, Vector3::new(100., 90., 0.), Vector3::new(100., 90., 0.), 86.2740),
+            (HorizontalAlignment::Right, Vector3::new(100., 120., 0.), Vector3::new(150., 120., 0.), 72.5479),
+        ] {
+            let mut attr = AttributeEntity::simple("T", "AA");
+            attr.text_style = "PROP".into();
+            attr.height = 10.;
+            attr.width_factor = 1.;
+            attr.set_alignment(h, VerticalAlignment::Baseline);
+            attr.alignment_point = g11;
+            attr.insertion_point = old_g10;
+            let got = anchored_start(&doc, &attr, "AA", "WW", text);
+            assert!((got.x - want_x).abs() < 1e-3, "{h:?}: got={got:?}, want_x={want_x}");
+        }
+    }
+    // Negative check (runs regardless of installed system fonts): unknown font filename must
+    // NOT substitute a system fallback font.
+    assert!(crate::render::load_exact_style_font("__nonexistent_style_font__.ttf").is_none());
+    // 2. SHX: txt.shx (matches BricsCAD V27 when caller supplies a font directory via env)
+    if let Some(shx_dir) = std::env::var_os("CAD_PARITY_SHX_DIR").map(std::path::PathBuf::from) {
+        if shx_dir.join("txt.shx").is_file() {
+            let mut doc = CadDocument::new();
+            let mut style = TextStyle::new("Standard");
+            style.font_file = "txt.shx".into();
+            let _ = doc.text_styles.remove("Standard");
+            doc.text_styles.add(style).unwrap();
+            let decode = DocDecodeCtx::from_doc_with_shx_dir(&doc, None, Some(&shx_dir));
+            let text = TextSource { doc: &doc, decode: &decode };
+            for (h, v, g11, old_g10, want) in [
+                (HorizontalAlignment::Center, VerticalAlignment::Baseline, Vector3::new(100., 0., 0.), Vector3::new(100., 0., 0.), (88.3333, 0.0)),
+                (HorizontalAlignment::Center, VerticalAlignment::Middle, Vector3::new(100., 30., 0.), Vector3::new(100., 30., 0.), (88.3333, 25.0)),
+                (HorizontalAlignment::Right, VerticalAlignment::Baseline, Vector3::new(100., 60., 0.), Vector3::new(150., 60., 0.), (76.6667, 60.0)),
+                (HorizontalAlignment::Center, VerticalAlignment::Middle, Vector3::ZERO, Vector3::ZERO, (-11.6667, -5.0)),
+            ] {
+                let mut attr = AttributeEntity::simple("T", "AA");
+                attr.text_style = "Standard".into();
+                attr.height = 10.;
+                attr.width_factor = 1.;
+                attr.field_length = 99;
+                attr.set_alignment(h, v);
+                attr.alignment_point = g11;
+                attr.insertion_point = old_g10;
+                let got = anchored_start(&doc, &attr, "AA", "WW", text);
+                assert!(
+                    (got.x - want.0).abs() < 0.05 && (got.y - want.1).abs() < 0.05,
+                    "{h:?}/{v:?}: got={got:?}, want={want:?}"
+                );
+            }
+        }
+    }
 }

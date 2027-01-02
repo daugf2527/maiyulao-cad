@@ -1039,6 +1039,8 @@ pub struct ClosedLoopsResult {
     pub total_net_area_lower_bound: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_gross_area_lower_bound: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_area_scope: Option<String>,
     #[serde(default)]
     pub hatch_area: f64,
     #[allow(dead_code)]
@@ -1239,7 +1241,7 @@ pub(super) struct ViewportRows {
     pub(super) scale: f64,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub(super) struct XrefIssue {
     pub(super) source_document_id: usize,
     pub(super) block_name: String,
@@ -1390,6 +1392,8 @@ pub struct NormalizedScene {
     pub invalid_coords_skipped: usize,
     pub missing_xrefs_count: usize,
     pub missing_xref_blocks: Vec<String>,
+    pub unresolved_blocks: cad_kernel::expander::UnresolvedBlocks,
+    pub(super) view_inputs: model_vp_cache::ViewInputGates,
     pub(super) xref_issues: Vec<XrefIssue>,
     pub occluded_entities_count: usize,
     pub include_hidden_layers: bool,
@@ -1471,6 +1475,9 @@ impl NormalizedScene {
         if let Some(r) = leaf_visit::unknown_extents_reason(self.unknown_underlay_extents) {
             push_unique(r);
         }
+        if let Some(r) = self.unresolved_block_refs_reason() {
+            push_unique(r);
+        }
         if self.missing_xrefs_count > 0 {
             push_unique(
                 crate::DegradedReasonKind::MissingXrefs.format_with_count(self.missing_xrefs_count),
@@ -1482,17 +1489,8 @@ impl NormalizedScene {
                 crate::DegradedReasonKind::XrefCycleTruncated.format_with_count(xref_cycle_count),
             );
         }
-        if self.depth_truncated_count > 0 {
-            push_unique(
-                crate::DegradedReasonKind::SceneTruncated
-                    .format_with_count(self.depth_truncated_count),
-            );
-        }
-        if self.cycle_refs_count > 0 {
-            push_unique(format!("block_cycle_refs({})", self.cycle_refs_count));
-        }
-        if self.truncated && self.cycle_refs_count == 0 && self.depth_truncated_count == 0 {
-            push_unique("scene_entity_limit_truncated".to_string());
+        for r in self.traversal_limit_reasons() {
+            push_unique(r);
         }
         if let Some(ref r) = self.units.units_unavailable_reason {
             if r.starts_with("invalid_plot_paper_units") {
@@ -1501,6 +1499,47 @@ impl NormalizedScene {
         }
         for r in &self.doc_reasons {
             push_unique(r.clone());
+        }
+        reasons
+    }
+
+    /// Why some host INSERT placements of this scene were never expanded, so any count of
+    /// `block_instances` is a lower bound: unresolved block references, block depth and cycle
+    /// limits, and the MINSERT cap or entity budget (`scene_entity_limit_truncated`). Unlike
+    /// the crate-private `placement_reasons` it leaves out geometry, XREF, plot-unit and document probe
+    /// reasons, which never drop a host placement.
+    pub fn placement_expansion_reasons(&self) -> Vec<String> {
+        self.unresolved_block_refs_reason()
+            .into_iter()
+            .chain(self.traversal_limit_reasons())
+            .collect()
+    }
+
+    /// `unresolved_block_refs(n)` when some INSERT names a block the document does not define.
+    /// Shared by [`Self::placement_reasons`] and [`Self::placement_expansion_reasons`].
+    fn unresolved_block_refs_reason(&self) -> Option<String> {
+        (self.unresolved_blocks.count > 0).then(|| {
+            crate::DegradedReasonKind::UnresolvedBlockRefs
+                .format_with_count(self.unresolved_blocks.count)
+        })
+    }
+
+    /// Block traversal limits, in report order: depth truncation, block cycles, and the MINSERT
+    /// cap or entity budget when neither of those caused the truncation. Shared by
+    /// [`Self::placement_reasons`] and [`Self::placement_expansion_reasons`].
+    fn traversal_limit_reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if self.depth_truncated_count > 0 {
+            reasons.push(
+                crate::DegradedReasonKind::SceneTruncated
+                    .format_with_count(self.depth_truncated_count),
+            );
+        }
+        if self.cycle_refs_count > 0 {
+            reasons.push(format!("block_cycle_refs({})", self.cycle_refs_count));
+        }
+        if self.truncated && self.cycle_refs_count == 0 && self.depth_truncated_count == 0 {
+            reasons.push("scene_entity_limit_truncated".to_string());
         }
         reasons
     }

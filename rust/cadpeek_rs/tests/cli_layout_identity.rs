@@ -21,10 +21,10 @@ fn add_marker_text(doc: &mut CadDocument, layout_name: Option<&str>, label: &str
     text.height = 5.0;
     let line = Line::from_coords(x, 10.0, 0.0, x + 20.0, 10.0, 0.0);
     if let Some(name) = layout_name {
-        doc.add_entity_to_layout(EntityType::Text(text), name).unwrap();
+        doc.add_entity_to_layout(EntityType::Text(Box::new(text)), name).unwrap();
         doc.add_entity_to_layout(EntityType::Line(line), name).unwrap();
     } else {
-        doc.add_entity(EntityType::Text(text)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
         doc.add_entity(EntityType::Line(line)).unwrap();
     }
 }

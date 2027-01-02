@@ -427,7 +427,7 @@ pub(crate) fn attach_in_memory(
         let known = decoded.contains_key(&key);
         let frame = compute_wcs_image_frame(&ri, 1.0).filter(|_| charged || known || ri.rgba.len() <= *room);
         let placed = frame.and_then(|frame| {
-            doc.add_entity(EntityType::RasterImage(placed_image(&ri, &name, frame))).ok()
+            doc.add_entity(EntityType::RasterImage(Box::new(placed_image(&ri, &name, frame)))).ok()
         });
         let Some(handle) = placed else {
             complete = false;
@@ -517,7 +517,7 @@ pub(crate) fn write_sidecar_images_and_attach(
 
         let mut img_ent = placed_image(ri, &rel_path, (origin, u_vec, v_vec));
         img_ent.definition_handle = Some(def_handle);
-        if let Ok(img_handle) = doc.add_entity(EntityType::RasterImage(img_ent)) {
+        if let Ok(img_handle) = doc.add_entity(EntityType::RasterImage(Box::new(img_ent))) {
             let reactor_handle = doc.allocate_handle();
             let mut reactor = ImageDefinitionReactor::new(img_handle);
             reactor.handle = reactor_handle;

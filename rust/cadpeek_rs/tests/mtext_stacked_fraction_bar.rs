@@ -225,7 +225,7 @@ fn svg_transforms_fraction_bars_with_rotation_mirror_scale_and_wrap() {
         m.common.owner_handle = blk_h;
         doc.add_entity(EntityType::MText(Box::new(m))).unwrap();
         let ins = Insert::new("FRAC_BLK", Vector3::new(10.0, 10.0, 0.0)).with_scale(sx, sy, 1.0);
-        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         let p = dir.path().join(fname);
         DxfWriter::new(&doc).write_to_file(&p).unwrap();
         export_svg_str(&p, crop)

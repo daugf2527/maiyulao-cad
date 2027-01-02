@@ -12,7 +12,7 @@ use bounded_cli::{hermetic_tempdir, path_str, run_json};
 fn splines(path: &Path) -> Vec<Spline> {
     let doc = DwgReader::from_file(path).expect("open DWG").read().expect("read DWG");
     let spline = |e: &EntityType| match e {
-        EntityType::Spline(s) => Some(s.clone()),
+        EntityType::Spline(s) => Some((**s).clone()),
         _ => None,
     };
     doc.entities().filter_map(spline).collect()
@@ -37,7 +37,7 @@ fn decompiled_fit_splines_keep_their_end_tangents_and_knots() {
                 if ends[1] {
                     sp.end_tangent = Vector3::new(-0.5, 29.25, 0.0);
                 }
-                doc.add_entity(EntityType::Spline(sp)).expect("add spline");
+                doc.add_entity(EntityType::Spline(Box::new(sp))).expect("add spline");
             }
         }
     }

@@ -103,9 +103,11 @@ export function useCommand(options: Options) {
   const drawOptions: Option[] = canContinue ? ['lastPoint'] : draft ? optionsOf(draft) : []
   const drawOffer = draft && offerFor(draft, { ...sizes, height: textHeight })
 
+  /** The drawing can get locked while a command runs, such as when the AI starts to draw. What is half done then waits. */
+  const mustWait = (finished: Draft) => shapesOf(finished).length > 0 && !canEdit()
   const keep = (finished: Draft) => {
     const shapes = shapesOf(finished)
-    if (shapes.length === 0) return
+    if (shapes.length === 0 || !canEdit()) return
     onDraw(shapes)
     const [shape] = shapes
     if (shape?.type === 'circle') setSizes({ radius: shape.radius })
@@ -126,13 +128,14 @@ export function useCommand(options: Options) {
   /** Goes on with the drawing. Returns false when the answer did not fit. */
   const advance = (next: Draft | null): boolean => {
     if (!next) return false
+    if (isDone(next) && mustWait(next)) return true
     if (next.height !== null) setSettings((all) => ({ ...all, textHeight: next.height }))
     if (isDone(next)) keep(next)
     setState(isDone(next) ? IDLE : { ...IDLE, tool, draft: next })
     return true
   }
-  /** Goes on with a change. The command decides from all its answers what comes next. */
-  const proceed = (next: ScriptTool, given: Answer[]) => {
+  /** Goes on with a change. The command decides from all its answers what comes next. Returns false when it has to wait. */
+  const proceed = (next: ScriptTool, given: Answer[]): boolean => {
     const { ending, question: following, settings: used, kept } = run(SCRIPTS[next], given, context, settings)
     // A command that has just started has no answers yet.
     const made = given.length > 0 ? state.made : 0
@@ -140,7 +143,7 @@ export function useCommand(options: Options) {
       const references = following.click === 'select'
       if (references) onDrop()
       setState({ ...IDLE, tool: next, chosen: true, own: references || state.own, answers: given, made, subjects: references ? selection : undefined })
-      return
+      return true
     }
     if (ending && 'problem' in ending) {
       onProblem(ending.problem)
@@ -149,11 +152,12 @@ export function useCommand(options: Options) {
         if (state.own) onDrop()
         setState(IDLE)
       }
-      return
+      return true
     }
-    if (next === 'drawOrder' && !canEdit()) {
-      stop()
-      return
+    if (ending && !canEdit()) {
+      // Only the order has nothing left to answer.
+      if (next === 'drawOrder') stop()
+      return false
     }
     if (ending && 'edit' in ending) onEdit(ending.edit)
     else if (ending) onDraw(ending.draw)
@@ -162,6 +166,7 @@ export function useCommand(options: Options) {
     setSettings(used)
     if (ending?.again) setState({ ...IDLE, tool: next, chosen: true, own: state.own, answers: given.slice(0, kept), made: made + 1 })
     else setState(IDLE)
+    return true
   }
   /** Returns false when the question wants something else. */
   const answer = (given: Answer): boolean => {
@@ -188,6 +193,7 @@ export function useCommand(options: Options) {
       return true
     }
     if (!running || state.made === 0) return false
+    if (!canEdit()) return true
     // What was half done is dropped, and the command asks for the next object again.
     if (onUndo()) setState((now) => ({ ...now, made: now.made - 1, answers: question?.round ? answers : answers.slice(0, running.kept) }))
     return true
@@ -199,7 +205,7 @@ export function useCommand(options: Options) {
     }
     if (draft) {
       const next = canContinue ? addPoint(draft, lastEnd) : drawOffer === null ? null : addNumber(draft, drawOffer)
-      if (!advance(next)) stop()
+      if (!advance(next) && !mustWait(draft)) stop()
     } else if (tool === 'zoom') zoomTo('all')
     else if (question?.offer) answer(question.offer)
     else if (state.subjects && selection.length > 0) {
@@ -264,7 +270,7 @@ export function useCommand(options: Options) {
           preview: cutBy,
           onCross: (crossed: Crossed[], shift: boolean) => {
             const edit = cutBy(crossed, shift)
-            if (!edit) return
+            if (!edit || !canEdit()) return
             onEdit(edit)
             setState((now) => ({ ...now, made: now.made + 1 }))
           },
@@ -292,8 +298,11 @@ export function useCommand(options: Options) {
           earlier: draft.lines.length > 0,
           onLine: (text: string) => void advance({ ...draft, lines: [...draft.lines, text] }),
           onFinish: (text: string) => {
-            keep({ ...draft, lines: [...draft.lines, text] })
+            const finished = { ...draft, lines: [...draft.lines, text] }
+            if (mustWait(finished)) return false
+            keep(finished)
             setState(IDLE)
+            return true
           },
         }
       : null,

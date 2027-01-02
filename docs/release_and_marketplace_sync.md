@@ -99,3 +99,14 @@ DeepSeek Harness（DSH）生态包含两条完全不同的路径：
      2. 公开仓库需添加 GitHub Topic `dsh-plugin`，README 需写明 `dsh plugin --profile web add <package>` 安装命令。
      3. 建议发布到公共 **npm** 源（主推分发方式），然后在 `dsh plugin --profile demo add` 实机验证状态为 `ACTIVE` 后提交到 `dsh-plugin.org`。
    - **推荐做法**：待 npm 账号注册打通后，可新建一个轻量包装包（如 `dsh-maiyulao-cad`），通过 `apply(ctx)` 自动拉起并注册 `maiyulao-cad mcp`，即可正式进入 DSH 原生插件目录。
+
+## Homebrew tap 同步（`sync-homebrew-tap`，默认关闭）
+
+发版工作流里的 `sync-homebrew-tap` job 把 `Formula/maiyulao-cad.rb` 推到 `daugf2527/homebrew-tap`。开启方式：在
+Settings → Secrets and variables → Actions 设仓库变量 `ENABLE_HOMEBREW_TAP_SYNC=true`，并配密钥 `HOMEBREW_TAP_TOKEN`
+（只授权 `daugf2527/homebrew-tap`、仅 Contents 读写的 fine-grained PAT）。
+
+- Formula 由发版提交 + 本 tag 已发布的 `SHA256SUMS.txt` 经 `sync_versions.py --sync-release-sha256` 渲染，不读会漂移的 `main`；即使发版提交里的 Formula 停在某个 rc（如 `sync-back` 曾同步过 `v14.1.0-rc.1`），也会被完整重写为本 tag 的 URL 与 sha256。
+- 只跟正式版：预发布 tag（如 `v14.1.0-rc.1`）以 notice 跳过；`skip_macos` 发版没有 darwin 资产，也不同步。
+- tap 上已是更新版本时不回退。
+- 任何失败（缺密钥、渲染或校验不符、检出 tap 失败、推送被拒、rebase 冲突）都只报 warning，不会让发版变红，需人工补同步。
