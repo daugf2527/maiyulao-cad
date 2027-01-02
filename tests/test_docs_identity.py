@@ -343,21 +343,42 @@ class RepositoryTests(unittest.TestCase):
             self.assertIn("无法解析", str(cm.exception.code))
 
     @unittest.skipUnless(shutil.which("git"), "需要 git")
-    def test_base_ref_without_baseline_file_skips_comparison(self):
-        # 门禁首次上线的 PR：base 上还没有基线文件，只提示不比较。
+    def test_base_ref_without_baseline_file_compares_with_base_docs(self):
+        # 门禁首次上线的 PR：base 上还没有基线文件，基线只能登记 base 上已跟踪的存量 .md；
+        # 首发 PR 顺手新建缺证文档并写进基线，同样要被拦下（Codex HOLD 的首发变体）。
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             subprocess.run(["git", "init", "-q", str(root)], check=True)
-            (root / "seed.txt").write_text("x\n", encoding="utf-8")
+            (root / "docs").mkdir()
+            (root / "docs" / "old.md").write_text("# Old\n", encoding="utf-8")
+            (root / "docs" / "notes.txt").write_text("x\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
             _commit(root, "base")
             subprocess.run(["git", "-C", str(root), "tag", "base"], check=True)
             _git_repo(root, {"docs/old.md": "# Old\n"}, baseline="docs/old.md\n")
+            args = ["--repo", str(root), "--today", "2026-12-30", "--base-ref", "base"]
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rc = gate.main(["--repo", str(root), "--today", "2026-12-30", "--base-ref", "base"])
+                rc = gate.main(args)
             self.assertEqual(rc, 0, buf.getvalue())
             self.assertIn("::notice::", buf.getvalue())
+
+            (root / "docs" / "zz_new.md").write_text("# New\n", encoding="utf-8")
+            (root / gate.BASELINE_REL).write_text("docs/old.md\ndocs/zz_new.md\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(gate.main(args), 1)
+            out = buf.getvalue()
+            self.assertIn("[DOC-ID-BASELINE] docs/zz_new.md 是相对基准分支新增的基线登记", out)
+            self.assertNotIn("docs/old.md 是相对", out)
+
+            # 正确做法：新文档带证、不进基线
+            (root / gate.BASELINE_REL).write_text("docs/old.md\n", encoding="utf-8")
+            (root / "docs" / "zz_new.md").write_text(_doc(GOOD), encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(gate.main(args), 0)
 
     def test_static_gates_job_runs_gate_and_its_tests(self):
         # 防止合并 ci.yml 冲突时丢掉本门禁或相邻门禁（如 API 稳定性门禁）。

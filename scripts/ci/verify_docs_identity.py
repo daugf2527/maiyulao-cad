@@ -26,7 +26,8 @@
    被删除、或落入豁免范围时，必须同步从基线删掉；基线不得重复登记。新文档不能进基线：
    传 ``--base-ref REF``（CI 在 ``pull_request`` 上传 ``origin/$BASE_REF``）时，与 ``REF`` 上的
    基线做集合比较，出现 ``REF`` 上没有的条目即报 ``[DOC-ID-BASELINE]``；``REF`` 解析不到时
-   失败关闭，``REF`` 上还没有基线文件（门禁首次上线）时只提示、不比较。
+   失败关闭；``REF`` 上还没有基线文件（门禁首次上线）时，改用 ``REF`` 上已跟踪的 ``.md`` 集合
+   比较——基线只能登记基准分支上已存在的存量文档，本 PR 新建的文档同样不能借首发进基线。
 3. ``archived`` 只能出现在 ``archive/`` 目录下；``archive/`` 下的文档靠目录即可表明已归档，
    不强制带证，但若带证则状态必须是 ``archived``。
 4. ``Last verified`` 超过 ``--max-age-days``（默认 180 天）只报告、不拦截——按 #1209 的落地
@@ -283,18 +284,25 @@ def _tracked_markdown(repo: Path) -> list[str]:
     return [p for p in out.split("\0") if p]
 
 
-def _base_baseline(repo: Path, ref: str) -> list[str] | None:
-    """读取 ``ref`` 上的基线；ref 解析不到时失败关闭，ref 上没有基线文件时返回 None。"""
+def _base_baseline(repo: Path, ref: str) -> list[str]:
+    """返回 ``ref`` 上允许出现在基线里的条目；ref 解析不到时失败关闭。
+
+    ``ref`` 上有基线文件时就是那份基线；还没有（门禁首次上线）时退化为 ``ref`` 上已跟踪的
+    ``.md`` 文件——存量只可能来自基准分支，首发 PR 也不能把自己新建的缺证文档塞进基线。
+    """
     def git(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False)
 
     if git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode != 0:
         raise SystemExit(f"::error::[DOC-ID-BASELINE] --base-ref {ref!r} 无法解析为提交，请先 git fetch 基准分支")
     shown = git("show", f"{ref}:{BASELINE_REL}")
-    if shown.returncode != 0:
-        print(f"::notice::{ref} 上还没有 {BASELINE_REL}（门禁首次上线），跳过基线新增条目比较")
-        return None
-    return parse_baseline(shown.stdout)
+    if shown.returncode == 0:
+        return parse_baseline(shown.stdout)
+    listed = git("ls-tree", "-r", "-z", "--name-only", ref)
+    if listed.returncode != 0:
+        raise SystemExit(f"::error::[DOC-ID-BASELINE] 无法列出 {ref!r} 的文件：{listed.stderr.strip()}")
+    print(f"::notice::{ref} 上还没有 {BASELINE_REL}（门禁首次上线），基线只允许登记 {ref} 上已有的 .md 文件")
+    return [p for p in listed.stdout.split("\0") if p.endswith(".md")]
 
 
 def _current_version(repo: Path) -> tuple[int, int, int]:
