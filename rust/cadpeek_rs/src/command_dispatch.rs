@@ -2806,11 +2806,9 @@ impl<'a> TileRenderRequest<'a> {
                 self.format
             )));
         }
+        // #1777: --gcp fits into EPSG:3857 on its own; refuse a co-passed --epsg before reading the file.
         if let (Some(ep), false) = (self.epsg, self.gcps.is_empty()) {
-            return Err(CadError::invalid_args(format!(
-                "--gcp and --epsg are mutually exclusive (--gcp always fits into EPSG:3857); \
-                 drop --epsg {ep} or the --gcp control points"
-            )));
+            return Err(CadError::invalid_args(crate::tiles::gcp_epsg_conflict_message(ep)));
         }
         validate_output_dir_path(crate::batch_frames::TILES_OUT_LABEL, self.out)?;
         Ok(())

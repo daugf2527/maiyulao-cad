@@ -1392,6 +1392,16 @@ pub fn parse_gcp_arg(raw: &str) -> Result<GcpPoint, String> {
     })
 }
 
+/// `--gcp` always fits into EPSG:3857, so an `--epsg` passed alongside it (valid or not) would be
+/// silently ignored. `TileRenderRequest::validate` and `CadGeoMapper::from_inputs` both refuse the
+/// combination with this text, so the CLI pre-check and the library fallback cannot drift apart.
+pub(crate) fn gcp_epsg_conflict_message(epsg: u32) -> String {
+    format!(
+        "--gcp and --epsg are mutually exclusive (--gcp always fits into EPSG:3857); \
+         drop --epsg {epsg} or the --gcp control points"
+    )
+}
+
 /// Largest accepted ratio of the similarity fit's residual RMS to the control points' own RMS
 /// spread (both in Web Mercator). Above it the points contradict each other so badly that the fit
 /// collapses or distorts the drawing instead of georeferencing it.
@@ -1612,10 +1622,7 @@ impl CadGeoMapper {
             // GCP georeferencing always fits into EPSG:3857; an --epsg given alongside would be
             // silently ignored (even an unsupported one), so refuse the contradictory request.
             if let Some(ep) = inp.epsg_override {
-                return Err(format!(
-                    "InvalidArgs: --gcp and --epsg are mutually exclusive (--gcp always fits into EPSG:3857); \
-                     drop --epsg {ep} or the --gcp control points"
-                ));
+                return Err(format!("InvalidArgs: {}", gcp_epsg_conflict_message(ep)));
             }
             let (mode, fit) = fit_gcp_mercator(inp.gcps)?;
             return Ok(Some(Self {
