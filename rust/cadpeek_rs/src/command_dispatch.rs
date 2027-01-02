@@ -2282,6 +2282,33 @@ impl<'a> RenderRequest<'a> {
         ext_is_pdf || self.format.is_some_and(|f| f.eq_ignore_ascii_case("pdf"))
     }
 
+    /// `source`, `preview`, `tiles`, `split_frames` and `export_cad_dir` each select their own
+    /// output plan and the router serves exactly one of them, so a second mode is refused instead
+    /// of exiting 0 with its artifacts never written (#1738, completing #1341). `export_cad_dir`
+    /// next to `split_frames` is not a conflict: it is an extra artifact of that plan (#918).
+    fn refuse_conflicting_output_modes(&self) -> Result<(), CadError> {
+        let modes: Vec<&str> = [
+            (self.source.is_some(), "source"),
+            (self.preview, "preview"),
+            (self.tiles, "tiles"),
+            (self.split_frames, "split_frames"),
+            (
+                self.export_cad_dir.is_some_and(|s| !s.trim().is_empty()),
+                "export_cad_dir",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect();
+        if modes.len() < 2 || modes == ["split_frames", "export_cad_dir"] {
+            return Ok(());
+        }
+        Err(CadError::invalid_args(format!(
+            "render modes {} cannot be combined; each writes its own output, so choose one (export_cad_dir may only accompany split_frames)",
+            modes.join(" + ")
+        )))
+    }
+
     fn resolve_route(&self) -> Result<RenderRoute, CadError> {
         if self.file.trim().is_empty() {
             return Err(CadError::invalid_args(
@@ -2325,6 +2352,10 @@ impl<'a> RenderRequest<'a> {
                  (defaults: --mode recover, useSourceIdentity=true). Use `render` for .jpg/.png/.pdf/.svg output.",
             ));
         }
+        // Mode conflicts and the theme are checked before any route returns early, so `--source`
+        // and `--preview` cannot skip them (#1738).
+        self.refuse_conflicting_output_modes()?;
+        error_classify::validate_theme_typed(self.theme)?;
         if self.source.is_some() {
             return Ok(RenderRoute::Source);
         }
@@ -2333,7 +2364,6 @@ impl<'a> RenderRequest<'a> {
             refuse_region(has_region, "preview")?;
             return Ok(RenderRoute::Preview);
         }
-        error_classify::validate_theme_typed(self.theme)?;
         if self.tiles {
             refuse_region(has_region, "tiles")?;
             if let Some(fmt) = self.format {
@@ -4083,6 +4113,102 @@ mod tests {
             bad_norm.validate_and_route().unwrap_err().code(),
             CadErrorCode::InvalidBBox
         );
+    }
+
+    /// #1738: each of source / preview / tiles / split_frames / export_cad_dir owns its output, so
+    /// asking for two of them is refused at route time (exit 2) instead of exiting 0 with the
+    /// second artifact missing; `--preview` and `--source` no longer skip that check or `--theme`.
+    #[test]
+    fn render_refuses_conflicting_output_modes_and_checks_theme_before_early_routes() {
+        let mut tiles_split = sample_render_req();
+        tiles_split.out = "./tiles_split";
+        tiles_split.tiles = true;
+        tiles_split.split_frames = true;
+        let mut tiles_cad = sample_render_req();
+        tiles_cad.out = "./tiles_cad";
+        tiles_cad.tiles = true;
+        tiles_cad.export_cad_dir = Some("./exported_cad");
+        let mut preview_all = sample_render_req();
+        preview_all.out = "prev.jpg";
+        preview_all.preview = true;
+        preview_all.tiles = true;
+        preview_all.split_frames = true;
+        preview_all.theme = "invalid_theme";
+        let mut preview_split = sample_render_req();
+        preview_split.preview = true;
+        preview_split.split_frames = true;
+        let mut preview_cad = sample_render_req();
+        preview_cad.preview = true;
+        preview_cad.export_cad_dir = Some("./exported_cad");
+        let mut split_cad_tiles = sample_render_req();
+        split_cad_tiles.out = "./frames";
+        split_cad_tiles.split_frames = true;
+        split_cad_tiles.export_cad_dir = Some("./exported_cad");
+        split_cad_tiles.tiles = true;
+        let mut source_preview = sample_render_req();
+        source_preview.source = Some("1A.deadbeef");
+        source_preview.preview = true;
+        let mut source_tiles = sample_render_req();
+        source_tiles.source = Some("1A.deadbeef");
+        source_tiles.tiles = true;
+
+        for (req, expect) in [
+            (tiles_split, "tiles + split_frames"),
+            (tiles_cad, "tiles + export_cad_dir"),
+            (preview_all, "preview + tiles + split_frames"),
+            (preview_split, "preview + split_frames"),
+            (preview_cad, "preview + export_cad_dir"),
+            (split_cad_tiles, "tiles + split_frames + export_cad_dir"),
+            (source_preview, "source + preview"),
+            (source_tiles, "source + tiles"),
+        ] {
+            let err = req.validate_and_route().unwrap_err();
+            assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{expect}: {err}");
+            assert_eq!(err.classify().exit_code, 2, "{expect}");
+            let msg = err.to_string();
+            assert!(msg.contains(expect) && msg.contains("cannot be combined"), "{msg}");
+        }
+
+        // `--preview` and `--source` now validate the theme like every other route.
+        for (preview, source) in [(true, None), (false, Some("1A.deadbeef"))] {
+            let mut req = sample_render_req();
+            req.preview = preview;
+            req.source = source;
+            req.theme = "invalid_theme";
+            let err = req.validate_and_route().unwrap_err();
+            assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{err}");
+            assert_eq!(err.classify().exit_code, 2);
+            assert!(err.to_string().contains("theme"), "{err}");
+        }
+
+        // Positive: single modes keep routing, split_frames keeps export_cad_dir as its extra
+        // artifact (#918), and a blank export_cad_dir stays "not requested".
+        let mut preview = sample_render_req();
+        preview.preview = true;
+        preview.theme = "dark";
+        assert_eq!(preview.validate_and_route().unwrap(), RenderRoute::Preview);
+        let mut source = sample_render_req();
+        source.source = Some("1A.deadbeef");
+        assert_eq!(source.validate_and_route().unwrap(), RenderRoute::Source);
+        let mut tiles = sample_render_req();
+        tiles.out = "./tiles_only";
+        tiles.tiles = true;
+        assert_eq!(tiles.validate_and_route().unwrap(), RenderRoute::Tiles);
+        tiles.export_cad_dir = Some("  ");
+        assert_eq!(tiles.validate_and_route().unwrap(), RenderRoute::Tiles);
+        let mut split_cad = sample_render_req();
+        split_cad.out = "./frames_with_cad";
+        split_cad.split_frames = true;
+        split_cad.export_cad_dir = Some("./exported_cad_ok");
+        assert_eq!(
+            split_cad.validate_and_route().unwrap(),
+            RenderRoute::SplitFrames {
+                format: SplitFramesFormat::Jpg
+            }
+        );
+        let mut cad = sample_render_req();
+        cad.export_cad_dir = Some("./exported_cad_ok");
+        assert_eq!(cad.validate_and_route().unwrap(), RenderRoute::ExportCad);
     }
 
     /// #1341: `labels_json` is written only by the single-image raster route, and `grid` is never
