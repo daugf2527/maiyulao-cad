@@ -145,7 +145,8 @@ pub struct SceneScaleEvidence {
     pub override_dim_consensus: Option<OverrideDimConsensus>,
     pub printed_scale_ratios: Vec<f64>,
     /// `(claimed_area_m2, enclosing_closed_entity_area_cad)`. The area is in squared drawing
-    /// units: geometry projected through a viewport is divided by the square of its scale.
+    /// units: viewport finalize (`finalize_viewport_suffix`) already restores `SceneEntity::area`
+    /// of projected geometry, so it is read as is and never divided again.
     pub area_label_witnesses: Vec<(f64, f64)>,
     /// Radii of circular quarter-turn door swings in drawing units. Geometry projected through
     /// a viewport is divided by its scale, like every other length in this struct.
@@ -155,7 +156,8 @@ pub struct SceneScaleEvidence {
     pub has_metric_range_dims: bool,
     /// Positive finite heights of native/decoded text entities in drawing units.
     pub text_heights_cad: Vec<f64>,
-    /// Positive finite lengths of decoded proxy dimension chains in drawing units.
+    /// Positive finite lengths of decoded proxy dimension chains in drawing units. Viewport
+    /// finalize already restores the length of every row that is not a native DIMENSION.
     pub decoded_dim_lengths_cad: Vec<f64>,
     /// Optional physical door-leaf width range `(min_m, max_m)` injected from `RulePack`
     /// (`takeoff.room_closure.{door_min_mm, door_max_mm}`) so industrial wide doors (`2.5..6 m`)
@@ -763,6 +765,14 @@ fn projected_door_radius(e: &SceneEntity) -> Option<f64> {
     })
 }
 
+/// `SceneEntity::length` of a row in drawing units. `finalize_viewport_suffix` divides the
+/// length of every viewport row by the viewport scale except a native DIMENSION, whose
+/// measurement comes from `effective_dim(raw × insert_scale)` with the viewport matrix in the
+/// insert scale and so stays in scene (paper) units. Mirror that rule instead of dividing twice.
+fn row_length_in_drawing_units(e: &SceneEntity, unit: f64) -> f64 {
+    if e.etype == "DIMENSION" { e.length / unit } else { e.length }
+}
+
 impl SceneScaleEvidence {
     pub fn extract(
         entities: &[SceneEntity],
@@ -803,8 +813,10 @@ impl SceneScaleEvidence {
             }
             let cx = 0.5 * (e.bbox[0] + e.bbox[2]);
             let cy = 0.5 * (e.bbox[1] + e.bbox[3]);
-            // Scene coordinates of viewport geometry are drawing units times the viewport
-            // scale. Report every length and area in drawing units so witnesses can vote together.
+            // Scene coordinates of viewport geometry (bbox, text height, projected arc axes and
+            // DIMENSION measurements) are drawing units times the viewport scale, while viewport
+            // finalize has already restored `area` and non-DIMENSION `length`. Report every
+            // witness in drawing units so they vote together.
             let unit = match last_space.filter(|&(space, _)| space == e.space) {
                 Some((_, unit)) => unit,
                 None => {
@@ -816,7 +828,7 @@ impl SceneScaleEvidence {
 
             // 1. Collect closed entity areas for area-label cross-check witness.
             if e.closed && e.area.is_finite() && e.area > 1e-6 {
-                closed_polys.push((e.bbox, e.area / (unit * unit)));
+                closed_polys.push((e.bbox, e.area));
             }
 
             // 2. Collect text heights, decoded lengths and door-swing radii.
@@ -833,7 +845,7 @@ impl SceneScaleEvidence {
                 && e.length.is_finite()
                 && e.length > 0.0
             {
-                ev.decoded_dim_lengths_cad.push(e.length / unit);
+                ev.decoded_dim_lengths_cad.push(row_length_in_drawing_units(e, unit));
             }
             if let Some(radius) = projected_door_radius(e) {
                 // Axes are in scene coordinates. Undo the viewport scale directly:
@@ -859,7 +871,9 @@ impl SceneScaleEvidence {
                         if !ov_t.is_empty() && !ov_t.contains("<>") && meas.is_finite() && meas > 1e-6
                         {
                             if let Some(val) = parse_pure_positive_number(ov_t) {
-                                override_pairs.push((val, meas.abs()));
+                                // `measured_cad` includes the viewport scale (finalize skips
+                                // DIMENSION), so bring it to drawing units like the other witnesses.
+                                override_pairs.push((val, meas.abs() / unit));
                             }
                         }
                     }
@@ -1834,6 +1848,9 @@ mod tests {
     #[test]
     fn viewport_witnesses_are_reported_in_drawing_units() {
         use crate::scene_ir::spatial::Representation;
+        // Rows as `finalize_viewport_suffix` leaves them for a 20:1 viewport: bbox, text height
+        // and DIMENSION measurements are in paper units, while `area` and non-DIMENSION `length`
+        // are already restored to drawing units.
         let space = "Sheet:VP2";
         let label = SceneEntity {
             etype: "TEXT".into(),
@@ -1843,30 +1860,107 @@ mod tests {
             bbox: [40., 40., 60., 50.],
             ..Default::default()
         };
+        // A 100 x 100 paper square is 5 x 5 drawing units.
         let room = SceneEntity {
             etype: "LWPOLYLINE".into(),
             space: space.into(),
             closed: true,
-            area: 1_200.,
+            area: 25.,
             bbox: [0., 0., 100., 100.],
             ..Default::default()
         };
+        // A 100-unit paper chain, already 5 drawing units after finalize.
         let chain = SceneEntity {
             etype: "LINE".into(),
             space: space.into(),
             representation: Representation::DecodedProxy,
             height: 2.5,
-            length: 100.,
+            length: 5.,
             ..Default::default()
         };
+        let mut rows = vec![label, room, chain.clone(), chain];
+        // Overridden dimensions measure 100/150/200 on paper, so 5/7.5/10 drawing units.
+        for (shown, paper) in [("200", 100.), ("300", 150.), ("400", 200.)] {
+            let mut dim = scale_dim("linear", shown, shown, paper);
+            dim.space = space.into();
+            dim.length = paper;
+            rows.push(dim);
+        }
         let evidence = SceneScaleEvidence::extract_with_space_scale(
-            &[label, room, chain], None, false, true,
+            &rows, None, false, true,
             |s| if s == space { 20. } else { 1. },
         );
         // Door radii are divided by the same viewport scale; see the test above.
         assert_eq!(evidence.text_heights_cad, vec![0.5]);
-        assert_eq!(evidence.decoded_dim_lengths_cad, vec![5.]);
-        assert_eq!(evidence.area_label_witnesses, vec![(12., 3.)]);
+        assert_eq!(evidence.decoded_dim_lengths_cad, vec![5., 5.]);
+        assert_eq!(evidence.area_label_witnesses, vec![(12., 25.)]);
+        let ov = evidence.override_dim_consensus.expect("overrides vote in drawing units");
+        assert_eq!(ov.support, 3);
+        assert!((ov.ratio - 40.).abs() < 1e-9, "{}", ov.ratio);
+    }
+
+    /// The same model seen in model space and through a 1:100 viewport must give the same
+    /// witnesses. This walks the real viewport pipeline, so it pins what finalize has already
+    /// rescaled (area) and what it leaves in paper units (text height, DIMENSION measurement).
+    #[test]
+    fn viewport_and_model_space_report_the_same_witnesses() {
+        use acadrust::entities::{Dimension, DimensionLinear, LwPolyline, LwVertex, Text, Viewport};
+        use acadrust::types::{Vector2, Vector3};
+        use acadrust::{CadDocument, EntityType};
+
+        let mut doc = CadDocument::new();
+        // A 4 m x 3 m room drawn in millimetres, labelled with its area.
+        let mut room = LwPolyline::new();
+        room.is_closed = true;
+        room.vertices = [[0., 0.], [4_000., 0.], [4_000., 3_000.], [0., 3_000.]]
+            .map(|[x, y]| LwVertex::new(Vector2::new(x, y)))
+            .to_vec();
+        doc.add_entity(EntityType::LwPolyline(room)).unwrap();
+        let label = Text::with_value("12 m²", Vector3::new(1_800., 1_400., 0.)).with_height(250.);
+        doc.add_entity(EntityType::Text(Box::new(label))).unwrap();
+        // Bare-number overrides that read twice the measured length.
+        for (i, len) in [1_000., 1_500., 2_000.].into_iter().enumerate() {
+            let y = 500. + 400. * i as f64;
+            let mut dim = DimensionLinear::new(Vector3::new(500., y, 0.), Vector3::new(500. + len, y, 0.));
+            dim.base.definition_point = Vector3::new(500. + len, y + 200., 0.);
+            dim.base.text_middle_point = Vector3::new(500. + len / 2., y + 200., 0.);
+            dim.base.text = format!("{}", 2. * len);
+            doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim)))).unwrap();
+        }
+        // 60 x 40 paper units showing 6000 x 4000 model units: scale 0.01.
+        let mut vp = Viewport::new();
+        (vp.id, vp.width, vp.height, vp.view_height) = (2, 60., 40., 4_000.);
+        vp.center = Vector3::new(50., 50., 0.);
+        vp.view_center = Vector3::new(2_000., 1_500., 0.);
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1").unwrap();
+
+        let model = crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+            .unwrap()
+            .host_scale_evidence(None, false);
+        let paper = crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[])
+            .unwrap();
+        assert!(paper.space_scales.values().any(|&s| (s - 0.01).abs() < 1e-12), "{:?}", paper.space_scales);
+        let paper = paper.host_scale_evidence(None, false);
+
+        let rounded = |v: &[(f64, f64)]| -> Vec<(f64, f64)> {
+            v.iter().map(|&(a, b)| (round_sig12(a), round_sig12(b))).collect()
+        };
+        assert_eq!(rounded(&model.area_label_witnesses[..]), vec![(12., 12e6)]);
+        assert_eq!(rounded(&paper.area_label_witnesses[..]), rounded(&model.area_label_witnesses[..]));
+        // Dimension text may add heights of its own; the label's must be there in both spaces.
+        let heights = |v: &[f64]| {
+            let mut h = v.iter().copied().map(round_sig12).collect::<Vec<_>>();
+            h.sort_by(f64::total_cmp);
+            h
+        };
+        assert!(heights(&model.text_heights_cad[..]).contains(&250.), "{:?}", model.text_heights_cad);
+        assert_eq!(heights(&paper.text_heights_cad[..]), heights(&model.text_heights_cad[..]));
+        let ratio = |ev: &SceneScaleEvidence| {
+            let ov = ev.override_dim_consensus.as_ref().expect("override consensus");
+            (ov.support, round_sig12(ov.ratio))
+        };
+        assert_eq!(ratio(&model), (3, 2.));
+        assert_eq!(ratio(&paper), ratio(&model));
     }
 
     #[test]
