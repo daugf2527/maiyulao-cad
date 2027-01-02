@@ -1,4 +1,5 @@
 $: object
+active_layout_per_tilemode: string
 added: number
 changes: array
 changes[].bbox: array
@@ -15,6 +16,7 @@ doc_id: string
 file_a: string
 file_b: string
 layout: string
+layout_selection_reason: string
 lineage.common_revisions: number
 lineage.total_transitions: number
 lineage.transitions: array

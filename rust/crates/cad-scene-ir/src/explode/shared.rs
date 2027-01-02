@@ -128,7 +128,7 @@ mod tests {
     fn doc_with_box(size: f64) -> CadDocument {
         let mut doc = CadDocument::new();
         let sat = build_box([0.0, 0.0, 0.0], size, size, size);
-        doc.add_entity(EntityType::Solid3D(Solid3D::from_sat(&sat.to_sat_string())))
+        doc.add_entity(EntityType::Solid3D(Box::new(Solid3D::from_sat(&sat.to_sat_string()))))
             .unwrap();
         doc
     }

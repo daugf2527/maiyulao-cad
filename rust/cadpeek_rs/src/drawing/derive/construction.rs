@@ -1,9 +1,11 @@
 //! Group placements and two-line corners, working only on native XY sources.
 use super::super::geometry::{crossing, translated};
-use super::{coords, insert, line, point, replace, segment, target, Batch, Op, Point};
-use crate::{decode_ctx::DocDecodeCtx, expander::as_insert_mut, geometry_core::TextSource};
+use super::{below, coords, corner_target, insert, line, point, replace, segment, Batch, Op, Point};
+use crate::{
+    decode_ctx::DocDecodeCtx, expander::as_insert_mut, geometry_core::TextSource, CadError,
+};
 use acadrust::{
-    entities::{Arc, MirrorOptions, TextHorizontalAlignment, TextVerticalAlignment},
+    entities::{Arc, EntityCommon, MirrorOptions, TextHorizontalAlignment, TextVerticalAlignment},
     types::Transform,
     CadDocument, EntityType, Handle,
 };
@@ -170,7 +172,7 @@ pub(super) fn mirror(
 }
 
 // Direct the ray away from the corner, toward the part the user wants to keep.
-fn ray(l: Line, vertex: P, pick: Option<Point>) -> Result<(Vec2, bool), String> {
+pub(super) fn ray(l: Line, vertex: P, pick: Option<Point>) -> Result<(Vec2, bool), String> {
     let u = (l.p1 - l.p0).normalize();
     let along = |p: P| (p - vertex).dot(u);
     let tol = 64. * f64::EPSILON * l.length();
@@ -193,6 +195,40 @@ pub(super) struct CornerOpts<'a> {
     pub(super) layer: Option<&'a str>,
 }
 
+/// The properties of the connector between two sources that stay separate objects. They come from
+/// the first one.
+pub(super) fn connector_common(
+    doc: &CadDocument,
+    sources: [&EntityType; 2],
+    layer: Option<&str>,
+) -> Result<EntityCommon, CadError> {
+    let two_lines = sources.iter().all(|e| matches!(e, EntityType::Line(_)));
+    // The connector between two LINEs has always gone on any existing layer, also a locked one,
+    // and requests written for that keep working. A connector with an ARC is new in this series
+    // and refuses a locked layer, as a LINE merged into a polyline does.
+    let resolve = if two_lines { super::existing_layer } else { super::writable_layer };
+    let target_layer = layer.map(|name| resolve(doc, name)).transpose()?;
+    if (target_layer.is_none() && sources[0].common().layer != sources[1].common().layer)
+        || sources
+            .iter()
+            .any(|e| crate::geometry_core::extrusion_thickness(e) != 0.)
+    {
+        return Err(CadError::invalid_args(if two_lines {
+            "connector requires two unextruded lines on the same layer"
+        } else {
+            "connector requires unextruded arcs or lines on the same layer"
+        }));
+    }
+    let mut common = sources[0].common().clone();
+    if let Some((name, handle)) = target_layer {
+        common.layer = name;
+        common.layer_handle = Some(handle);
+    }
+    // A connector is not a copy of either source, so it does not take the data of one of them.
+    common.extended_data = Default::default();
+    Ok(common)
+}
+
 pub(super) fn corner(
     doc: &mut CadDocument,
     batch: &mut Batch,
@@ -200,8 +236,11 @@ pub(super) fn corner(
     opts: CornerOpts<'_>,
 ) -> Result<Option<Handle>, String> {
     let CornerOpts { picks, radius, bevel, layer } = opts;
-    let sources = [target(doc, ids[0])?, target(doc, ids[1])?];
-    let lines = [line(sources[0])?, line(sources[1])?];
+    let source = |h: Handle| corner_target(doc, h).map_err(|e| e.message().to_owned());
+    let sources = [source(ids[0])?, source(ids[1])?];
+    // A LINE is stored in drawing coordinates, also with the extrusion (0,0,-1).
+    let line_of = |e: &EntityType| line(below::from_above(e).as_ref().unwrap_or(e));
+    let lines = [line_of(sources[0])?, line_of(sources[1])?];
     let vertex = crossing(lines[0], lines[1]).ok_or("no unique corner")?;
     let (u, first) = ray(lines[0], vertex, picks.map(|p| p[0]))?;
     let (v, second) = ray(lines[1], vertex, picks.map(|p| p[1]))?;
@@ -215,22 +254,7 @@ pub(super) fn corner(
     let mut connector = None;
     let mut ends = [vertex; 2];
     if radius > 0. {
-        let target_layer = if let Some(name) = layer {
-            let l = doc
-                .layers
-                .get(name)
-                .ok_or_else(|| format!("unknown layer {name}"))?;
-            Some(l.name.clone())
-        } else {
-            None
-        };
-        if (target_layer.is_none() && sources[0].common().layer != sources[1].common().layer)
-            || sources
-                .iter()
-                .any(|e| crate::geometry_core::extrusion_thickness(e) != 0.)
-        {
-            return Err("connector requires two unextruded lines on the same layer".into());
-        }
+        let common = connector_common(doc, sources, layer).map_err(|e| e.message().to_owned())?;
         batch.reserve(1, 1)?;
         let mut shape = if let Some(distance2) = bevel {
             ends = [vertex + u * radius, vertex + v * distance2];
@@ -255,13 +279,7 @@ pub(super) fn corner(
                 angles[1],
             ))
         };
-        *shape.common_mut() = sources[0].common().clone();
-        if let Some(name) = target_layer {
-            shape.common_mut().layer = name;
-            shape.common_mut().layer_handle = None;
-        }
-        // A connector is not a copy of either line, so it does not take the data of one of them.
-        shape.common_mut().extended_data = Default::default();
+        *shape.common_mut() = common;
         connector = Some(shape);
     }
     let mut parts = Vec::new();

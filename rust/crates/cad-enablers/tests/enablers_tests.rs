@@ -23,7 +23,8 @@ use cad_enablers::{
     evaluate_annotative_visibility_and_transform, evaluate_diesel_expression,
     evaluate_document_fields, extract_dynamic_block_instance,
     extract_dynamic_blocks_from_entities, extract_underlays_and_gis, group_dynamic_bom_variants,
-    group_dynamic_bom_variants_from_entities, inspect_vertical_classes,
+    group_dynamic_bom_variants_from_entities, group_dynamic_bom_variants_from_instances,
+    group_dynamic_bom_variants_from_placements, inspect_vertical_classes,
     merge_legacy_multiline_attribs, run_db_integrity_audit, run_smart_block_count,
     DynamicParamValue, EnablerFieldContext,
 };
@@ -65,6 +66,17 @@ fn build_dynamic_door_doc() -> (CadDocument, Handle, Handle, Handle) {
     let vis_h = doc.allocate_handle();
     let lkp_param_h = doc.allocate_handle();
     let lkp_action_h = doc.allocate_handle();
+    let grip_h = doc.allocate_handle();
+    let size_h = doc.allocate_handle();
+
+    let mut grip = acadrust::objects::BlockPointParameter::default();
+    grip.parameter.parameter.element.eval.node_id = 15;
+    grip.position_name = "Grip".into();
+    let mut size = acadrust::objects::BlockXYParameter::default();
+    size.parameter.parameter.element.eval.node_id = 16;
+    size.parameter.definition_end_point = Vector3::new(40.0, 70.0, 0.0);
+    size.x_label = "Size X".into();
+    size.y_label = "Size Y".into();
 
     let mut lin = BlockLinearParameter::default();
     lin.parameter.parameter.element.eval.node_id = 10;
@@ -164,6 +176,16 @@ fn build_dynamic_door_doc() -> (CadDocument, Handle, Handle, Handle) {
                 expression: lkp_action_h,
                 ..Default::default()
             },
+            BlockEvaluationNode {
+                id: 15,
+                expression: grip_h,
+                ..Default::default()
+            },
+            BlockEvaluationNode {
+                id: 16,
+                expression: size_h,
+                ..Default::default()
+            },
         ],
         edges: Vec::new(),
     };
@@ -189,6 +211,8 @@ fn build_dynamic_door_doc() -> (CadDocument, Handle, Handle, Handle) {
     doc.block_visibility_params.insert(vis_h, vis);
     insert_dyn(&mut doc, lkp_param_h, graph_h, "BLOCKLOOKUPPARAMETER", DynamicBlockData::LookupParameter(Box::new(lkp_param)));
     insert_dyn(&mut doc, lkp_action_h, graph_h, "BLOCKLOOKUPACTION", DynamicBlockData::LookupAction(Box::new(lkp_action)));
+    insert_dyn(&mut doc, grip_h, graph_h, "BLOCKPOINTPARAMETER", DynamicBlockData::PointParameter(Box::new(grip)));
+    insert_dyn(&mut doc, size_h, graph_h, "BLOCKXYPARAMETER", DynamicBlockData::XYParameter(Box::new(size)));
     insert_dyn(&mut doc, graph_h, def_xdict_h, "ACAD_EVALUATION_GRAPH", DynamicBlockData::EvaluationGraph(graph));
 
     let mut def_xdict = Dictionary::new();
@@ -201,7 +225,7 @@ fn build_dynamic_door_doc() -> (CadDocument, Handle, Handle, Handle) {
     // Helper to attach AcDbBlockRepresentation + cached parameter XRecords (WITHOUT caching lookup node 13!)
     let attach_instance_cache = |doc: &mut CadDocument,
                                  ins_h: Handle,
-                                 width: f64,
+                                 (width, grip_x): (f64, f64),
                                  flipped: bool,
                                  vis_state: &str| {
         let xdict_h = doc.allocate_handle();
@@ -243,6 +267,13 @@ fn build_dynamic_door_doc() -> (CadDocument, Handle, Handle, Handle) {
         vis_xr.entries = vec![XRecordEntry::string(1, vis_state)];
         doc.objects.insert(vis_xr_h, ObjectType::XRecord(vis_xr));
 
+        let grip_xr_h = doc.allocate_handle();
+        let mut grip_xr = XRecord::named("15");
+        grip_xr.handle = grip_xr_h;
+        grip_xr.owner = enhanced_data_h;
+        grip_xr.entries = vec![XRecordEntry::point3d(10, grip_x, -grip_x, 0.0)];
+        doc.objects.insert(grip_xr_h, ObjectType::XRecord(grip_xr));
+
         // Intentionally NO cached XRecord for node 13 (lookup) -> tests acadrust #1134 resolution!
 
         let mut enhanced_dict = Dictionary::new();
@@ -251,6 +282,7 @@ fn build_dynamic_door_doc() -> (CadDocument, Handle, Handle, Handle) {
         enhanced_dict.add_entry("10", lin_xr_h);
         enhanced_dict.add_entry("11", flip_xr_h);
         enhanced_dict.add_entry("12", vis_xr_h);
+        enhanced_dict.add_entry("15", grip_xr_h);
         doc.objects
             .insert(enhanced_data_h, ObjectType::Dictionary(enhanced_dict));
 
@@ -298,29 +330,122 @@ fn build_dynamic_door_doc() -> (CadDocument, Handle, Handle, Handle) {
 
     // Place 2x 900mm doors and 1x 1500mm door
     let h_door_1 = doc
-        .add_entity(EntityType::Insert(Insert::new(
+        .add_entity(EntityType::Insert(Box::new(Insert::new(
             "*U1",
             Vector3::new(0.0, 0.0, 0.0),
-        )))
+        ))))
         .unwrap();
     let h_door_2 = doc
-        .add_entity(EntityType::Insert(Insert::new(
+        .add_entity(EntityType::Insert(Box::new(Insert::new(
             "*U1",
             Vector3::new(3000.0, 0.0, 0.0),
-        )))
+        ))))
         .unwrap();
     let h_door_3 = doc
-        .add_entity(EntityType::Insert(Insert::new(
+        .add_entity(EntityType::Insert(Box::new(Insert::new(
             "*U2",
             Vector3::new(6000.0, 0.0, 0.0),
-        )))
+        ))))
         .unwrap();
 
-    attach_instance_cache(&mut doc, h_door_1, 900.0, false, "Single");
-    attach_instance_cache(&mut doc, h_door_2, 900.0, false, "Single");
-    attach_instance_cache(&mut doc, h_door_3, 1500.0, true, "Double");
+    attach_instance_cache(&mut doc, h_door_1, (900.0, 10.0), false, "Single");
+    attach_instance_cache(&mut doc, h_door_2, (900.0, 20.0), false, "Single");
+    attach_instance_cache(&mut doc, h_door_3, (1500.0, 10.0), true, "Double");
 
     (doc, h_door_1, h_door_2, h_door_3)
+}
+
+#[test]
+fn bom_ignores_point_grips_but_retains_xy_dimensions() {
+    let (doc, first, second, _) = build_dynamic_door_doc();
+    for (handle, x) in [(first, 10.0), (second, 20.0)] {
+        let EntityType::Insert(insert) = doc.get_entity(handle).unwrap() else {
+            panic!("expected insert");
+        };
+        let info = extract_dynamic_block_instance(&doc, insert);
+        assert_eq!(info.parameters["Grip X"], DynamicParamValue::Real(x));
+        assert_eq!(info.parameters["Grip Y"], DynamicParamValue::Real(-x));
+        // The instance itself records which keys are grips; Size X/Y are XY dimensions.
+        let grips: Vec<&str> = info.point_grip_parameters.iter().map(String::as_str).collect();
+        assert_eq!(grips, ["Grip X", "Grip Y"]);
+    }
+
+    let variants = group_dynamic_bom_variants(&doc);
+    assert_eq!(variants.len(), 2);
+    let pair = variants.iter().find(|v| v.count == 2).unwrap();
+    let keys = &pair.key_dimensional_params;
+    assert_eq!(keys["DoorWidth"], DynamicParamValue::Real(900.0));
+    assert_eq!(keys["Size X"], DynamicParamValue::Real(40.0));
+    assert_eq!(keys["Size Y"], DynamicParamValue::Real(70.0));
+    assert!(!keys.contains_key("Grip X") && !keys.contains_key("Grip Y"));
+    assert!(!pair.variant_signature.contains("Grip"));
+
+    // `inspect` groups the instances it already extracted, without the document:
+    // that path must split exactly as the document path does.
+    let instances = cad_enablers::extract_all_dynamic_blocks(&doc);
+    assert_eq!(group_dynamic_bom_variants_from_instances(&instances), variants);
+
+    // Instances that went through JSON keep their grip names and group the same way.
+    let json = serde_json::to_value(&instances).unwrap();
+    assert_eq!(json[0]["point_grip_parameters"], serde_json::json!(["Grip X", "Grip Y"]));
+    let decoded: Vec<cad_enablers::DynamicBlockInstanceInfo> =
+        serde_json::from_value(json).unwrap();
+    assert_eq!(group_dynamic_bom_variants_from_instances(&decoded), variants);
+}
+
+#[test]
+fn bom_from_instances_reads_grip_names_from_the_instances() {
+    let (doc, first, second, third) = build_dynamic_door_doc();
+    let mut instances = cad_enablers::extract_all_dynamic_blocks(&doc);
+    assert_eq!(instances.len(), 3);
+
+    // Without the grip record the grip coordinates are ordinary keys again, so the
+    // two 900 doors whose grips sit at X=10 and X=20 fall into separate variants.
+    for info in &mut instances {
+        info.point_grip_parameters.clear();
+    }
+    let variants = group_dynamic_bom_variants_from_instances(&instances);
+    assert_eq!(variants.len(), 3);
+    assert!(variants.iter().all(|v| v.count == 1));
+    let handle_of = |h: Handle| format!("{:X}", h.value());
+    for (handle, x) in [(first, 10.0), (second, 20.0), (third, 10.0)] {
+        let variant = variants.iter().find(|v| v.insert_handles == [handle_of(handle)]).unwrap();
+        assert_eq!(variant.key_dimensional_params["Grip X"], DynamicParamValue::Real(x));
+    }
+
+    // An empty grip record is left out of the JSON, so drawings without point
+    // parameters keep their previous `dynamic_blocks` output.
+    let json = serde_json::to_value(&instances[0]).unwrap();
+    assert!(json.get("point_grip_parameters").is_none());
+    let decoded: cad_enablers::DynamicBlockInstanceInfo = serde_json::from_value(json).unwrap();
+    assert!(decoded.point_grip_parameters.is_empty());
+    assert!(group_dynamic_bom_variants_from_instances(&[]).is_empty());
+}
+
+#[test]
+fn bom_keeps_a_dimension_that_overwrites_a_same_named_grip() {
+    let (mut doc, _, _, _) = build_dynamic_door_doc();
+    for object in doc.objects.values_mut() {
+        if let ObjectType::DynamicBlock(DynamicBlockObject {
+            data: DynamicBlockData::XYParameter(size),
+            ..
+        }) = object
+        {
+            size.x_label = "Grip X".into();
+        }
+    }
+    let instances = cad_enablers::extract_all_dynamic_blocks(&doc);
+    for info in &instances {
+        let grips: Vec<&str> = info.point_grip_parameters.iter().map(String::as_str).collect();
+        assert_eq!(grips, ["Grip Y"]);
+    }
+    let variants = group_dynamic_bom_variants(&doc);
+    assert_eq!(group_dynamic_bom_variants_from_instances(&instances), variants);
+    assert_eq!(variants.len(), 2);
+    for variant in variants {
+        assert_eq!(variant.key_dimensional_params["Grip X"], DynamicParamValue::Real(40.0));
+        assert!(!variant.key_dimensional_params.contains_key("Grip Y"));
+    }
 }
 
 #[test]
@@ -376,6 +501,53 @@ fn dynamic_block_lookup_evaluates_uncached_rows_and_bom_variants_split_by_dimens
     let counts: Vec<usize> = variants.iter().map(|v| v.count).collect();
     assert!(counts.contains(&2));
     assert!(counts.contains(&1));
+    // Source-level grouping counts INSERT entities, not expanded placements: it has no
+    // placement path to report, and its wire shape stays exactly as before.
+    for variant in &variants {
+        assert!(variant.insert_handle_paths.is_empty());
+        assert!(variant.insert_spaces.is_empty());
+        let wire = serde_json::to_value(variant).unwrap();
+        assert!(wire.get("insert_handle_paths").is_none(), "{wire}");
+        assert!(wire.get("insert_spaces").is_none(), "{wire}");
+        assert_eq!(wire["insert_handles"].as_array().unwrap().len(), variant.count);
+    }
+}
+
+/// `measure` counts placements, and a nested or MINSERT placement repeats one INSERT (#1423).
+#[test]
+fn bom_variants_count_placement_multiplicity_and_skip_empty_or_static_rows() {
+    let (doc, h_door_1, h_door_2, h_door_3) = build_dynamic_door_doc();
+    let info = |h: Handle| {
+        let EntityType::Insert(ins) = doc.get_entity(h).unwrap() else {
+            panic!("expected insert");
+        };
+        extract_dynamic_block_instance(&doc, ins)
+    };
+
+    // 900 mm door placed 3 + 2 times; the 1500 mm door was not counted at all.
+    let variants = group_dynamic_bom_variants_from_placements([
+        (info(h_door_1), 3),
+        (info(h_door_2), 2),
+        (info(h_door_3), 0),
+    ]);
+    assert_eq!(variants.len(), 1);
+    assert_eq!(variants[0].count, 5);
+    assert_eq!(variants[0].insert_handles.len(), 2);
+
+    // A static row never becomes a variant, whatever its multiplicity.
+    let mut static_row = info(h_door_3);
+    static_row.is_dynamic = false;
+    assert!(group_dynamic_bom_variants_from_placements([(static_row, 4)]).is_empty());
+
+    // One placement per INSERT reproduces the entity-based grouping exactly.
+    let key = |v: &cad_enablers::DynamicBomVariant| (v.variant_signature.clone(), v.count);
+    let from_placements = group_dynamic_bom_variants_from_placements(
+        [h_door_1, h_door_2, h_door_3].map(|h| (info(h), 1)),
+    );
+    assert_eq!(
+        group_dynamic_bom_variants(&doc).iter().map(key).collect::<Vec<_>>(),
+        from_placements.iter().map(key).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -525,7 +697,7 @@ fn dynamic_block_properties_table_matches_row_values() {
         .insert(def_xdict_h, ObjectType::Dictionary(def_xdict));
 
     let ins_h = doc
-        .add_entity(EntityType::Insert(Insert::new("HEX_BOLT", Vector3::ZERO)))
+        .add_entity(EntityType::Insert(Box::new(Insert::new("HEX_BOLT", Vector3::ZERO))))
         .unwrap();
     let EntityType::Insert(ins) = doc.get_entity(ins_h).unwrap() else {
         panic!("expected insert");
@@ -802,20 +974,20 @@ fn smart_block_count_detects_overlapping_duplicate_placements() {
     doc.block_records.add(br).unwrap();
 
     // Two identical fire hydrants stacked at exact same (100, 200, 0) + one valid at (500, 200, 0)
-    doc.add_entity(EntityType::Insert(Insert::new(
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new(
         "FIRE_HYDRANT",
         Vector3::new(100.0, 200.0, 0.0),
-    )))
+    ))))
     .unwrap();
-    doc.add_entity(EntityType::Insert(Insert::new(
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new(
         "FIRE_HYDRANT",
         Vector3::new(100.0, 200.0, 0.0),
-    )))
+    ))))
     .unwrap();
-    doc.add_entity(EntityType::Insert(Insert::new(
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new(
         "FIRE_HYDRANT",
         Vector3::new(500.0, 200.0, 0.0),
-    )))
+    ))))
     .unwrap();
 
     let report = run_smart_block_count(&doc);
@@ -875,7 +1047,7 @@ fn underlays_geodata_and_map3d_object_data_extraction() {
         Vector2::new(100.0, 80.0),
         Vector2::new(0.0, 80.0),
     ];
-    doc.add_entity(EntityType::Underlay(underlay)).unwrap();
+    doc.add_entity(EntityType::Underlay(Box::new(underlay))).unwrap();
 
     // 2. Add GeoData with EPSG:3857 definition
     let geo_h = doc.allocate_handle();
@@ -1292,12 +1464,12 @@ fn dynamic_block_lookup_comma_choice_lists_and_paperspace_entity_iterators() {
         .expect("Paper_Space block record exists");
     let mut ps_ins = Insert::new("VALVE_DYN", Vector3::new(50.0, 50.0, 0.0));
     ps_ins.common.owner_handle = ps_handle;
-    let ps_ins_h = doc.add_entity(EntityType::Insert(ps_ins)).unwrap();
+    let ps_ins_h = doc.add_entity(EntityType::Insert(Box::new(ps_ins))).unwrap();
 
     // Also add a second instance with Width=950 in PaperSpace to test non-interval comma semantics
     let mut ps_ins_mid = Insert::new("VALVE_DYN", Vector3::new(150.0, 50.0, 0.0));
     ps_ins_mid.common.owner_handle = ps_handle;
-    let ps_ins_mid_h = doc.add_entity(EntityType::Insert(ps_ins_mid)).unwrap();
+    let ps_ins_mid_h = doc.add_entity(EntityType::Insert(Box::new(ps_ins_mid))).unwrap();
 
     // Attach Width=950 override to ps_ins_mid_h
     let xdict_h = doc.allocate_handle();

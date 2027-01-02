@@ -496,7 +496,7 @@ mod tests {
             s.degree = 1;
             s.control_points = vec![Vector3::new(-2., y, 0.), Vector3::new(2., y, 0.)];
             s.knots = vec![0., 0., 1., 1.];
-            doc.add_entity(EntityType::Spline(s)).unwrap();
+            doc.add_entity(EntityType::Spline(Box::new(s))).unwrap();
         }
         if adjacent {
             doc.add_entity(EntityType::Line(Line::from_coords(-1., 0., 0., 1., 0., 0.)))

@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type SetStateAction } from 'react'
-import type { Box, Drawing } from '../../../../shared/types.ts'
 import { blankBox } from '../../../../shared/blankSheet.ts'
 import { createRafThrottle } from '../../../lib/rafThrottle.ts'
+import type { Box, Drawing } from '../../../../shared/types.ts'
 import type { Units } from '../../../lib/types.ts'
 import { glideTo, type Glide } from './glide.ts'
-import { boxToSheet, carryView, fitRect, zoomAt, type Sheet, type Size, type View } from './view.ts'
+import { boxToSheet, carryView, fitRect, toScreen, zoomAt, type Sheet, type Size, type View } from './view.ts'
 
 const padding = (screen: Size) => (screen.width < 640 ? 20 : 56)
 const WHEEL_SPEED = 0.0022
@@ -12,6 +12,9 @@ const PINCH_SPEED = 0.01
 /** Zooming and moving in one go counts as one view. */
 const REST_MS = 500
 const MAX_VIEWS = 10
+/** Closer to the edge than this, a place is not well in view. The bars are at the bottom. */
+const EDGE = 16
+const BARS = 96
 /** Points something out, with room around it. */
 function viewAround(drawing: Drawing, box: Box, screen: Size, fit: View): View {
   return viewOf(drawing, box, screen, Math.min(screen.width, screen.height) * 0.3, fit.k * 12)
@@ -194,9 +197,19 @@ export function useViewport(drawing: Drawing, units?: Units) {
     if (fitView) glideThere(viewAround(drawing, box, screen, fitView))
     else first.current = box
   }
+  /** How much of the screen a place takes, or null when it is not all in view. On the way to another place, that one counts. */
+  const shareOf = (box: Box) => {
+    const now = heading()
+    if (!now || screen.width === 0) return null
+    const rect = boxToSheet(drawing, box)
+    const { x, y } = toScreen(now, rect)
+    const [width, height] = [rect.width * now.k, rect.height * now.k]
+    const isInside = x >= EDGE && y >= EDGE && x + width <= screen.width - EDGE && y + height <= screen.height - BARS
+    return isInside ? Math.max(width / screen.width, height / screen.height) : null
+  }
   /** Fills the screen with this part, as ZOOM does. */
   const zoomInto = (box: Box) => glideByHand(viewOf(drawing, box, screen, 0, limits[1]))
   const percent = view && fitView ? Math.round((view.k / fitView.k) * 100) : 100
 
-  return { rootRef, screen, view, way, setView, limits, percent, fit, zoomBy, zoomTo, focus, follow, zoomInto, previous, moves: () => moves.current }
+  return { rootRef, screen, view, way, setView, limits, percent, fit, zoomBy, zoomTo, focus, follow, shareOf, zoomInto, previous, moves: () => moves.current }
 }

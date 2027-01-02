@@ -118,13 +118,56 @@ pub fn build_normalized_scene_with_hidden_layers(
     build_scene_with_diagnostics(
         doc,
         parent_path,
-        layout_arg,
+        crate::LayoutSelector::Selector(layout_arg),
         auto_rotate,
         shx_dirs,
         &xrefs,
         None,
         None,
         include_hidden_layers,
+    )
+    .map_err(crate::CadError::from)
+}
+
+/// Options for building an exact-raw-layout [`NormalizedScene`] with tracked XREF dependencies.
+pub struct TrackedSceneOpts<'a> {
+    pub host: &'a Path,
+    pub raw_layout: &'a str,
+    pub auto_rotate: bool,
+    pub shx_dirs: &'a [PathBuf],
+    pub policy: &'a crate::fidelity_ext::XrefSandboxPolicy,
+}
+
+/// Like [`build_normalized_scene_tracked`], but always resolves `opts.raw_layout` verbatim
+/// without treating `""` or `"auto"` as auto-selection syntax.
+pub fn build_normalized_scene_exact_tracked(
+    doc: &CadDocument,
+    opts: TrackedSceneOpts<'_>,
+    deps: &mut crate::fidelity_ext::XrefDependencies,
+) -> Result<NormalizedScene, crate::CadError> {
+    let mut failures = crate::fidelity_ext::XrefFailures::default();
+    let xrefs = if opts.host.as_os_str().is_empty() {
+        Vec::new()
+    } else {
+        crate::fidelity_ext::resolve_xrefs_tracked(
+            doc,
+            opts.host,
+            crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH,
+            opts.policy,
+            Some(deps),
+            Some(&mut failures),
+        )
+    };
+    build_scene_with_diagnostics(
+        doc,
+        Some(opts.host),
+        crate::LayoutSelector::ExactRaw(opts.raw_layout),
+        opts.auto_rotate,
+        opts.shx_dirs,
+        &xrefs,
+        Some(&failures),
+        None,
+        false,
     )
     .map_err(crate::CadError::from)
 }

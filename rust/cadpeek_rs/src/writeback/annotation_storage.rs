@@ -154,6 +154,9 @@ fn restore_layers(
         table.add(layer.clone()).map_err(loss)?;
     }
     doc.layers = table;
+    for &layer in layers {
+        restore_side_data(doc, stored, layer, true);
+    }
     for e in stored.entities() {
         let EntityType::Viewport(vp) = e else {
             continue;
@@ -237,8 +240,33 @@ fn restore_objects(
             return Err(loss(format!("unexpected object change at {h}")));
         }
         doc.objects.insert(h, obj.clone());
+        restore_side_data(doc, stored, h, false);
     }
     Ok(leaves)
+}
+
+/// Recomposition forgets what the document keeps beside a record it drops
+/// (extension dictionary, reactors, XDATA). Carry that back with each record
+/// taken from the stored form: a scale layer without its
+/// `AcadAnnotativeDecomposition` XDATA no longer reads back as a scale layer.
+/// An object keeps its extension dictionary in its own fields.
+fn restore_side_data(doc: &mut CadDocument, stored: &CadDocument, h: Handle, record: bool) {
+    if record {
+        if let Some(dictionary) = stored.extension_dictionary_handle(h) {
+            doc.set_extension_dictionary(h, dictionary);
+        }
+    }
+    for &reactor in stored.object_reactors(h) {
+        doc.add_object_reactor(h, reactor);
+    }
+    match stored.object_xdata(h) {
+        Some(xdata) => {
+            doc.object_xdata.insert(h, xdata.clone());
+        }
+        None => {
+            doc.object_xdata.remove(&h);
+        }
+    }
 }
 
 impl Storage {

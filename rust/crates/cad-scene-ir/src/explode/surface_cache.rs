@@ -29,7 +29,7 @@ impl LocalGeometry {
             Self::Wires(_) => &[],
         };
         parts.iter().enumerate().filter_map(|(i, e)| match e {
-            EntityType::Ellipse(el) => Some((i, el)),
+            EntityType::Ellipse(el) => Some((i, el.as_ref())),
             _ => None,
         })
     }
@@ -171,7 +171,7 @@ mod tests {
     #[test]
     fn a_region_is_expanded_once_while_the_budget_lasts() {
         let sat = body(&[vec![rect(0.0, 0.0, 4.0, 3.0)]]).to_sat_string();
-        let region = EntityType::Region(Region::from_sat(&sat));
+        let region = EntityType::Region(Box::new(Region::from_sat(&sat)));
         for (remaining, kept) in [(4096, true), (1, false)] {
             let mut cache = SurfaceCache { wires: HashMap::new(), regions: HashMap::new(), remaining };
             let [a, b] = [(); 2].map(|()| match cache.expand(&region).0 {
@@ -187,7 +187,7 @@ mod tests {
         let mut line =
             Polyline3D::from_points(vec![Vector3::UNIT_X, Vector3::UNIT_Y, Vector3::UNIT_Z]);
         line.flags.closed = true;
-        let parts = vec![EntityType::Polyline3D(line)];
+        let parts = vec![EntityType::Polyline3D(Box::new(line))];
         let mut cache = SurfaceCache {
             wires: HashMap::new(),
             regions: HashMap::new(),

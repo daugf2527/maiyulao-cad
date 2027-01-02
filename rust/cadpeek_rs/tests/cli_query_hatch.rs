@@ -364,7 +364,7 @@ fn query_hatch_prefers_stored_origin_before_projecting() {
     let insert = Insert::new("PlacedHatch", Vector3::new(100., 200., 0.))
         .with_scale(2., 3., 1.)
         .with_rotation(std::f64::consts::FRAC_PI_2);
-    doc.add_entity(EntityType::Insert(insert)).expect("place block");
+    doc.add_entity(EntityType::Insert(Box::new(insert))).expect("place block");
     DxfWriter::new(&doc).write_to_file(&path).expect("write fixture");
 
     let report = run_cli(&[
