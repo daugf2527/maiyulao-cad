@@ -1583,7 +1583,7 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/bin/cadpeek_rs.rs": 13,
     "rust/cadpeek_rs/src/bin/cadpeek_rs/measure_cache.rs": 1,
     "rust/cadpeek_rs/src/compiler_host/construction_ir.rs": 58,
-    "rust/cadpeek_rs/src/compiler_host/doc_handle.rs": 16,
+    "rust/cadpeek_rs/src/compiler_host/doc_handle.rs": 14,
     "rust/cadpeek_rs/src/compiler_host/drawing_session.rs": 3,
     "rust/cadpeek_rs/src/compiler_host/geometry_audit.rs": 1,
     "rust/cadpeek_rs/src/compiler_host/mod.rs": 24,

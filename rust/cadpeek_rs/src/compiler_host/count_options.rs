@@ -193,7 +193,7 @@ mod tests {
                     assert_coach_error(err.into(), "page_cursor", key, &bad, actual);
                 }
                 rejects(call_query_in_process(drawing, opts), "query", key, &bad, actual);
-                rejects(call_measure_in_process(drawing, opts), "measure", key, &bad, actual);
+                rejects(call_measure_in_process(drawing, opts, None), "measure", key, &bad, actual);
                 for (mode, flag) in [
                     ("query.all", json!({"layout": "all"})),
                     ("loops", json!({"loops": true})),
@@ -205,7 +205,7 @@ mod tests {
                     let call = if mode == "query.all" {
                         call_query_in_process(drawing, Some(&with_mode))
                     } else {
-                        call_measure_in_process(drawing, Some(&with_mode))
+                        call_measure_in_process(drawing, Some(&with_mode), None)
                     };
                     rejects(call, mode, key, &bad, actual);
                 }

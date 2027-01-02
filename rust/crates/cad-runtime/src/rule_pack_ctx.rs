@@ -7,7 +7,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cad_plugin_api::{discover_context_for_drawing, save_or_merge_context_toml, ProjectContext, RulePack};
+use cad_plugin_api::{
+    discover_context_for_drawing, discover_context_for_drawing_bounded, save_or_merge_context_toml,
+    ProjectContext, RulePack,
+};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
@@ -176,7 +179,27 @@ pub fn resolve_rule_pack_readonly(
     target_path: &Path,
     context_arg: Option<&str>,
 ) -> Result<(Option<PathBuf>, RulePack), CadError> {
-    let (mut source_file, mut pack) = match discover_context_for_drawing(target_path)? {
+    resolve_rule_pack_readonly_bounded(target_path, context_arg, None)
+}
+
+/// [`resolve_rule_pack_readonly`] confined to `workspace_root` when one is given: the drawing
+/// and a `context` file path (relative ones against the root) must resolve inside it, symbolic
+/// links included, and the upward `.maiyulao-context.toml` discovery stops at the root instead
+/// of the nearest `.git`. Inline JSON (`{...}`) is never read from disk and passes unchanged.
+pub fn resolve_rule_pack_readonly_bounded(
+    target_path: &Path,
+    context_arg: Option<&str>,
+    workspace_root: Option<&Path>,
+) -> Result<(Option<PathBuf>, RulePack), CadError> {
+    let discovered = match workspace_root {
+        None => discover_context_for_drawing(target_path)?,
+        Some(ws) => {
+            // A drawing outside the root would walk past it to the filesystem root.
+            let target = crate::path_policy::resolve_within_root(ws, target_path)?;
+            discover_context_for_drawing_bounded(&target, Some(ws))?
+        }
+    };
+    let (mut source_file, mut pack) = match discovered {
         Some((p, discovered)) => (Some(p), discovered),
         None => (None, RulePack::default()),
     };
@@ -185,17 +208,23 @@ pub fn resolve_rule_pack_readonly(
         let overlay = if raw.starts_with('{') {
             RulePack::from_json_str(raw)?
         } else {
-            let p = Path::new(raw);
+            let p = match workspace_root {
+                Some(ws) => crate::path_policy::resolve_within_root(ws, Path::new(raw)).map_err(|e| {
+                    CadError::invalid_args(format!("context file '{raw}' refused: {}", e.message()))
+                })?,
+                None => PathBuf::from(raw),
+            };
             if !p.exists() {
                 return Err(CadError::invalid_args(format!(
                     "context file '{}' does not exist (pass inline JSON '{{...}}' or an existing .toml/.json path)",
                     p.display()
                 )));
             }
+            let overlay = RulePack::from_file(&p)?;
             if source_file.is_none() {
-                source_file = Some(p.to_path_buf());
+                source_file = Some(p);
             }
-            RulePack::from_file(p)?
+            overlay
         };
         merge_rule_pack(&mut pack, &overlay);
     }
@@ -610,6 +639,101 @@ mod tests {
             // The caller's own unit goes first; the saved one is then never read.
             let given = MeasureUnits::with_context(Some("mm"), None, &with_unit(raw)).unwrap();
             assert_eq!((given.to_m, given.context_to_m), (Some(0.001), None), "{raw:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    mod bounded {
+        use super::super::*;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        fn unit_toml(unit: &str) -> String {
+            RulePack::from_json_str(&format!(r#"{{"base_unit":"{unit}"}}"#))
+                .and_then(|p| p.to_toml_string())
+                .expect("context toml")
+        }
+
+        /// `<tmp>/.maiyulao-context.toml` (outside), `<tmp>/ws/sub/plan.dxf` (inside).
+        fn layout() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let top = fs::canonicalize(dir.path()).expect("canonical tempdir");
+            let ws = top.join("ws");
+            fs::create_dir_all(ws.join("sub")).unwrap();
+            let drawing = ws.join("sub/plan.dxf");
+            fs::write(&drawing, b"0\nEOF\n").unwrap();
+            fs::write(top.join(".maiyulao-context.toml"), unit_toml("m")).unwrap();
+            (dir, top, ws, drawing)
+        }
+
+        #[test]
+        fn discovery_stops_at_the_workspace_root() {
+            let (_dir, top, ws, drawing) = layout();
+            // Unbounded discovery still climbs to the parent file (no `.git` in between).
+            let (src, pack) = resolve_rule_pack_readonly(&drawing, None).unwrap();
+            assert_eq!(src.as_deref(), Some(top.join(".maiyulao-context.toml").as_path()));
+            assert_eq!(pack.context.base_unit.as_deref(), Some("m"));
+            // Bounded, the file above the workspace is never read.
+            let (src, pack) = resolve_rule_pack_readonly_bounded(&drawing, None, Some(ws.as_path())).unwrap();
+            assert_eq!(src, None);
+            assert_eq!(pack.context.base_unit, None);
+            // A file at the workspace root itself is still discovered.
+            fs::write(ws.join(".maiyulao-context.toml"), unit_toml("mm")).unwrap();
+            let (src, pack) = resolve_rule_pack_readonly_bounded(&drawing, None, Some(ws.as_path())).unwrap();
+            assert_eq!(src.as_deref(), Some(ws.join(".maiyulao-context.toml").as_path()));
+            assert_eq!(pack.context.base_unit.as_deref(), Some("mm"));
+        }
+
+        #[test]
+        fn a_drawing_outside_the_workspace_is_refused() {
+            let (_dir, top, ws, _drawing) = layout();
+            let outside = top.join("other.dxf");
+            fs::write(&outside, b"0\nEOF\n").unwrap();
+            let err = resolve_rule_pack_readonly_bounded(&outside, None, Some(ws.as_path())).unwrap_err();
+            assert!(err.to_string().contains("escapes workspace boundary"), "{err}");
+        }
+
+        #[test]
+        fn context_file_paths_must_stay_inside_the_workspace() {
+            let (_dir, top, ws, drawing) = layout();
+            let outside = top.join("outside.toml");
+            fs::write(&outside, unit_toml("m")).unwrap();
+            symlink(&outside, ws.join("link.toml")).unwrap();
+            symlink(top.join("not_yet.toml"), ws.join("dangling.toml")).unwrap();
+            for raw in [
+                outside.to_string_lossy().into_owned(),
+                "../outside.toml".to_owned(),
+                "link.toml".to_owned(),
+                "dangling.toml".to_owned(),
+            ] {
+                let err = resolve_rule_pack_readonly_bounded(&drawing, Some(raw.as_str()), Some(ws.as_path()))
+                    .expect_err(&raw);
+                assert_eq!(err.code(), crate::error_classify::CadErrorCode::InvalidArgs, "{raw}");
+                let text = err.to_string();
+                assert!(text.contains("escapes workspace boundary"), "{raw}: {text}");
+            }
+            // Unbounded callers (the CLI) keep reading any path they are given.
+            let outside_raw = outside.to_string_lossy().into_owned();
+            let (_, pack) = resolve_rule_pack_readonly(&drawing, Some(outside_raw.as_str())).unwrap();
+            assert_eq!(pack.context.base_unit.as_deref(), Some("m"));
+        }
+
+        #[test]
+        fn context_inside_the_workspace_and_inline_json_are_accepted() {
+            let (_dir, _top, ws, drawing) = layout();
+            fs::write(ws.join("sub/ctx.toml"), unit_toml("mm")).unwrap();
+            for raw in ["sub/ctx.toml".to_owned(), ws.join("sub/ctx.toml").to_string_lossy().into_owned()] {
+                let (src, pack) =
+                    resolve_rule_pack_readonly_bounded(&drawing, Some(raw.as_str()), Some(ws.as_path()))
+                        .unwrap();
+                assert_eq!(src.as_deref(), Some(ws.join("sub/ctx.toml").as_path()), "{raw}");
+                assert_eq!(pack.context.base_unit.as_deref(), Some("mm"), "{raw}");
+            }
+            let (src, pack) =
+                resolve_rule_pack_readonly_bounded(&drawing, Some(r#"{"base_unit":"cm"}"#), Some(ws.as_path()))
+                    .unwrap();
+            assert_eq!(src, None);
+            assert_eq!(pack.context.base_unit.as_deref(), Some("cm"));
         }
     }
 }
