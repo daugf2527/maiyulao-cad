@@ -4,6 +4,10 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+### 修复
+
+- **`import-pdf --mode recover` 的描边文字识别不再扫描块定义内部 (`#1755`)**: `StrokedTextPlan` 此前遍历全部块记录，把已移入 `PDF_PLACED_*` 块定义的笔画也聚类，导致 `ai_handoff` 的 `ocr_stroked_text` 任务给出非 `Model` 顶层的句柄，`tx.replaceStrokesWithText` 提交时报 `InvalidArgs`。现在只聚类 `*Model_Space` 的松散笔画。
+
 ## [14.1.0] - 2027-01-02
 
 本版汇总 `v14.0.0` 之后的 **204 项**合入更新（截至 `6857a241`），重点加固安全边界、跨管线一致性、底层 `acadrust` 升级与脚本沙箱稳定性；未破坏 `v14.0.0` 公开 API。

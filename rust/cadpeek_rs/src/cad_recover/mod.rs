@@ -897,7 +897,7 @@ fn glyph_stroke_len_range(s: f64) -> (f64, f64) {
 fn cluster_glyph_strokes(doc: &CadDocument, s: f64) -> GlyphClusters {
     let (min_len, max_len) = glyph_stroke_len_range(s);
     let strokes: Vec<GlyphStroke> = doc
-        .entities()
+        .model_space_entities()
         .filter_map(|e| entity_glyph_stroke(e, min_len, max_len))
         .collect();
     if strokes.len() < MIN_ROI_STROKES {
@@ -1051,7 +1051,7 @@ impl StrokedTextPlan {
     pub(crate) fn rois(&self, doc: &CadDocument) -> Vec<StrokedTextRoi> {
         let (min_len, max_len) = glyph_stroke_len_range(self.scale);
         let live: HashMap<Handle, GlyphStroke> = doc
-            .entities()
+            .model_space_entities()
             .filter_map(|e| entity_glyph_stroke(e, min_len, max_len))
             .map(|st| (st.handle, st))
             .collect();
@@ -1679,6 +1679,37 @@ mod tests {
         // Same stroke count, so the rows are ordered top to bottom by their lower edge.
         let lows: Vec<f64> = after.iter().map(|r| r.bbox[1]).collect();
         assert_eq!(lows, [-12.0, -6.0, 0.0]);
+    }
+
+    #[test]
+    fn stroked_text_plan_ignores_strokes_inside_block_definitions() {
+        let mut doc = CadDocument::new();
+        let bars: Vec<Handle> = (0..20)
+            .map(|i| {
+                let x = 100.0 + (i as f64) * 1.5;
+                add_line_h(&mut doc, [x, 100.0], [x, 104.0])
+            })
+            .collect();
+        let mut rec = acadrust::tables::BlockRecord::new("PDF_PLACED_1");
+        rec.handle = doc.allocate_handle();
+        doc.block_records.add(rec).expect("add block");
+        let inner: Vec<Handle> = (0..20)
+            .map(|i| {
+                let x = 300.0 + (i as f64) * 1.5;
+                add_line_h(&mut doc, [x, 100.0], [x, 104.0])
+            })
+            .collect();
+        if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
+            ms.entity_handles.retain(|h| !inner.contains(h));
+        }
+        doc.block_records
+            .get_mut("PDF_PLACED_1")
+            .expect("block")
+            .entity_handles
+            .extend(inner);
+
+        let plan = StrokedTextPlan::new(&doc, 1.0);
+        assert_eq!(roi_handle_sets(&plan.rois(&doc)), vec![hex_set(&bars)]);
     }
 
     #[test]
