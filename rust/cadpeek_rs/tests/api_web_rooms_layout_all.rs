@@ -13,6 +13,9 @@ use tempfile::TempDir;
 /// A 10000 x 8000 room drawn in millimetres with one label inside.
 fn plan() -> (TempDir, PathBuf) {
     let mut doc = CadDocument::new();
+    // `$INSUNITS` = millimetres: a unitless drawing reports `rooms_total_area_m2: null`, which
+    // `CRMS` encodes as a NaN total area, and that would hide the #1726 NaN this test guards.
+    doc.header.insertion_units = 4;
     let corners = [[0.0, 0.0], [10_000.0, 0.0], [10_000.0, 8_000.0], [0.0, 8_000.0]];
     for i in 0..4 {
         let [x0, y0] = corners[i];
@@ -45,10 +48,13 @@ fn web_rooms_refuse_all_layouts_like_cli() {
     // A single layout still answers rooms, in JSON and in binary.
     let one = backend.rooms(&file, "Model").expect("rooms on Model");
     assert!(one["rooms"].as_array().is_some_and(|r| !r.is_empty()), "{one}");
+    let area = one["rooms_total_area_m2"].as_f64().expect("rooms total area in square metres");
+    assert!((area - 80.0).abs() < 0.01, "{one}");
     let bin = backend.rooms_binary(&file, "Model").expect("rooms.bin on Model").expect("bytes");
     assert_eq!(&bin[0..4], b"CRMS");
     assert!(u32::from_le_bytes(bin[8..12].try_into().unwrap()) >= 1, "room count");
-    assert!(f64::from_le_bytes(bin[24..32].try_into().unwrap()).is_finite(), "total area");
+    let bin_area = f64::from_le_bytes(bin[24..32].try_into().unwrap());
+    assert!((bin_area - area).abs() < 1e-9, "total area {bin_area} vs {area}");
 
     for layout in ["all", "ALL"] {
         let err = backend.rooms(&file, layout).expect_err("rooms must refuse layout=all");
