@@ -462,6 +462,8 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
         // MTEXT group 11 is a WCS vector. The reader also resolves group 50 to WCS.
+        // The extrusion is not folded into the frame sign yet: layout and bbox also assume
+        // a +Z up vector, so all of them change together (#1865).
         let rot_rad = effective_text_rotation_wcs_rad(
             &leaf.mat,
             acadrust::Vector3::UNIT_Z,
@@ -1211,6 +1213,10 @@ impl<'a> BuildCtx<'a> {
         let p_text_etype = crate::proxy_text_etype(&pf.class_name);
         // Render and inspect admit proxy texts by this same rule.
         let annotations = pf.annotations(&leaf.mat, &self.decode_ctx, &self.proxy_banners);
+        // Proxy texts have no angle or extrusion of their own: the baseline is local +X and up
+        // is local +Y, so only the placement can reflect the frame.
+        let proxy_frame_mirrored =
+            oriented_text_height_wcs(&leaf.mat, acadrust::Vector3::UNIT_Z, 0.0, 1.0) < 0.0;
         for ann in annotations.texts {
             let (tb, _) = custom_span_bbox_and_anchors(
                 &ann.text,
@@ -1241,6 +1247,7 @@ impl<'a> BuildCtx<'a> {
                     closed: false,
                     height: ann.height_world,
                     rotation_deg: ann.rotation_rad.to_degrees(),
+                    text_frame_mirrored: proxy_frame_mirrored,
                     ..Default::default()
                 },
                 leaf.clips,
@@ -1957,6 +1964,42 @@ mod tests {
                 .expect("text row");
             assert_eq!(row.text_frame_mirrored, mirrored, "{mat:?} rot={rot}");
             assert!(row.rotation_deg.abs() < 1e-9, "{}", row.rotation_deg);
+        }
+    }
+
+    /// Proxy texts follow the placement frame: a reflecting parent mirrors them, a half-turn
+    /// does not, so rebar stacks read from proxy graphics agree with native text.
+    #[test]
+    fn proxy_texts_record_a_reflected_placement_frame() {
+        let pf = crate::fidelity_ext::ProxyFallback {
+            class_name: "CUSTOM_NOTE".into(),
+            polylines: Vec::new(),
+            texts: vec![(0., 15., 10., "KL4(3) 250×400".into()), (0., 0., 10., "4Φ22".into())],
+            bounds: Some(((0., 0.), (80., 25.))),
+            is_placeholder: false,
+            placeholder_label: None,
+        };
+        for (mat, mirrored) in [
+            (SceneMat2D::identity(), false),
+            (SceneMat2D::from_array([-1.0, 0.0, 0.0, 1.0, 0.0, 0.0]), true),
+            (SceneMat2D::from_array([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]), true),
+            (SceneMat2D::from_array([-1.0, 0.0, 0.0, -1.0, 0.0, 0.0]), false),
+            (SceneMat2D::from_array([0.0, 2.0, 2.0, 0.0, 5.0, 5.0]), true),
+        ] {
+            let rows = with_ctx("Model", true, |ctx| {
+                let block_path: Arc<[String]> = Arc::default();
+                let leaf = LeafVisitCtx { mat, ..make_leaf(&block_path) };
+                let res = ctx.visit_proxy_real_graphics(&pf, &leaf);
+                assert!(res.emitted_texts);
+                std::mem::take(&mut ctx.entities)
+            });
+            let texts: Vec<_> =
+                rows.iter().filter(|e| e.representation == Representation::ProxyText).collect();
+            assert_eq!(texts.len(), 2, "{mat:?}");
+            for row in texts {
+                assert_eq!(row.text_frame_mirrored, mirrored, "{mat:?}");
+                assert!(row.height > 0.0, "{}", row.height);
+            }
         }
     }
 
