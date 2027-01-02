@@ -185,8 +185,8 @@ fn has_si_area_unit_symbol(cell: &str) -> bool {
     lo.contains("m²") || lo.contains("m2") || lo.contains("sq.m") || cell.contains('㎡')
 }
 
-/// Parse an area value in m² supporting standard decimal dot (`48.0`, `12.5m2`, `9.84 m²`)
-/// and European decimal comma (`5,5m²`, `396,0m²`, `17,50`).
+/// Parse the first area in a schedule cell using the same grouping and decimal
+/// rules as area labels, regardless of the unit suffix (`1,200 m²`, `1.200,50`).
 pub fn parse_area_m2_cell(raw: &str) -> Option<f64> {
     let s = raw.trim();
     if s.is_empty() {
@@ -219,24 +219,7 @@ pub fn parse_area_m2_cell(raw: &str) -> Option<f64> {
     }
     let st = start?;
     let tok = &s[st..end];
-    let normalized = if tok.contains(',') && !tok.contains('.') {
-        // Check if trailing comma group has 1..=3 digits (European decimal comma like `5,5` or `17,50`)
-        // vs thousands grouping (`1,200` when single comma + 3 digits and area could be 1.2 or 1200;
-        // in room schedules `m²` suffix or 1-2 decimal digits overwhelmingly indicates decimal comma).
-        let parts: Vec<&str> = tok.split(',').collect();
-        if parts.len() == 2 && parts[1].len() <= 2 {
-            format!("{}.{}", parts[0], parts[1])
-        } else if parts.len() == 2 && parts[1].len() == 3 && (s.contains('m') || s.contains('M') || s.contains('㎡')) {
-            format!("{}.{}", parts[0], parts[1])
-        } else {
-            tok.replace(',', "")
-        }
-    } else if tok.contains(',') && tok.contains('.') {
-        tok.replace(',', "")
-    } else {
-        tok.to_string()
-    };
-    let val: f64 = normalized.parse().ok()?;
+    let val = cad_kernel::format_units::parse_grouped_decimal(tok)?;
     if val.is_finite() && val > 0.05 && val < 1.0e7 {
         Some(val)
     } else {
@@ -1525,6 +1508,28 @@ mod tests {
             space: None,
             angle_deg: None,
             table_style: None,
+        }
+    }
+
+    #[test]
+    fn schedule_area_uses_claimed_area_grouping_with_or_without_units() {
+        for (number, area) in [
+            ("1,200", 1200.0),
+            ("12,345", 12345.0),
+            ("1.200,00", 1200.0),
+            ("1,200.50", 1200.5),
+            ("1.200,50", 1200.5),
+            ("17,50", 17.5),
+            ("0,125", 0.125),
+            ("1.200", 1.2),
+        ] {
+            for unit in ["", " m²", "m2", "㎡"] {
+                let cell = format!("{number}{unit}");
+                assert_eq!(parse_area_m2_cell(&cell), Some(area), "{cell}");
+            }
+        }
+        for cell in ["12,34.50 m²", "1,23,456 m²", "0,05 m²", "10,000,000 m²"] {
+            assert_eq!(parse_area_m2_cell(cell), None, "{cell}");
         }
     }
 
