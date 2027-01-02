@@ -311,6 +311,20 @@ pub(crate) fn same_owned(a: &EntityCommon, b: &EntityCommon, owner: Handle) -> b
 /// read it back as `false`. Every version carries the standard
 /// `AcadAnnotative` XDATA record
 /// `[String("AnnotativeData"), ControlString("{"), Integer16(1), Integer16(flag), ControlString("}")]`.
+///
+/// The record must match that layout exactly. This is stricter than
+/// acadrust's own decoders (`read_annotative_xdata` on DXF styles,
+/// `annotative_eed::decode_flag` on DWG EED), which take the last
+/// `Integer16` of any record. The trade-off is deliberate and fails closed:
+/// an R2018+ source whose inline bit is set but whose record has extra or
+/// reordered items reads back from DXF / older DWG as not annotative, so
+/// the split is refused rather than accepted on a guess about which integer
+/// is the flag. Nothing is lost, only refused.
+///
+/// Known gap, not closed here: when the inline bit is set it wins on its
+/// own, so an R2018+ -> R2018+ write that keeps the bit but drops the XDATA
+/// still compares equal (`same_common` does not compare `extended_data`
+/// either).
 fn mtext_is_annotative(m: &MText) -> bool {
     use acadrust::xdata::XDataValue;
     m.is_annotative
@@ -919,9 +933,10 @@ mod tests {
         // A non-annotative MTEXT must not gain annotation either way.
         assert!(!same_payload(&marked(false, None), &marked(false, Some(1))));
         assert!(!same_payload(&marked(false, None), &marked(true, None)));
-        let with_xdata = |values: Vec<XDataValue>| {
+        let with_xdata = |bit: bool, values: Vec<XDataValue>| {
             let mut t = MText::new();
             t.value = "NOTE".into();
+            t.is_annotative = bit;
             let mut record = ExtendedDataRecord::new("AcadAnnotative");
             for value in values {
                 record.add_value(value);
@@ -968,12 +983,20 @@ mod tests {
         ];
         for values in malformed {
             assert!(
-                same_payload(&marked(false, None), &with_xdata(values.clone())),
+                same_payload(&marked(false, None), &with_xdata(false, values.clone())),
                 "malformed AcadAnnotative must not set annotative flag: {values:?}"
             );
             assert!(
-                !same_payload(&marked(true, Some(1)), &with_xdata(values)),
+                !same_payload(&marked(true, Some(1)), &with_xdata(false, values.clone())),
                 "malformed AcadAnnotative must not match valid annotative MTEXT"
+            );
+            // Fail-closed trade-off: an R2018+ source (bit set) whose record is
+            // not the exact layout is refused against its DXF / older DWG
+            // reread (bit gone, same record), even where acadrust's
+            // last-`Integer16` reading would call both annotative.
+            assert!(
+                !same_payload(&with_xdata(true, values.clone()), &with_xdata(false, values)),
+                "non-standard AcadAnnotative must not vouch for a lost inline bit"
             );
         }
     }
