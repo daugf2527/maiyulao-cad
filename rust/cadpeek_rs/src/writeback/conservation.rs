@@ -305,30 +305,51 @@ pub(crate) fn same_owned(a: &EntityCommon, b: &EntityCommon, owner: Handle) -> b
         && a.reactors == b.reactors
 }
 
-/// Whether an MTEXT is annotative in the file, not just in one encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnnotativeState {
+    Off,
+    On,
+    /// Multiple case-insensitive `AcadAnnotative` records exist on one MTEXT;
+    /// readers disagree on first vs last record, so conservation must refuse.
+    Ambiguous,
+}
+
+impl AnnotativeState {
+    fn from_flag(on: bool) -> Self {
+        if on { Self::On } else { Self::Off }
+    }
+}
+
+/// Annotative state of an MTEXT across encodings, rejecting duplicate
+/// `AcadAnnotative` records that create first-vs-last reader ambiguity.
 /// `MText::is_annotative` is the inline bit of an R2018+ DWG record (and is
-/// set by annotative recomposition); DXF and older DWG have no such bit and
-/// read it back as `false`. Every version carries the standard
-/// `AcadAnnotative` XDATA record
+/// set by annotative recomposition); DXF and older DWG carry only the standard
 /// `[String("AnnotativeData"), ControlString("{"), Integer16(1), Integer16(flag), ControlString("}")]`.
-fn mtext_is_annotative(m: &MText) -> bool {
+fn mtext_annotative_state(m: &MText) -> AnnotativeState {
     use acadrust::xdata::XDataValue;
-    m.is_annotative
-        || m.common
-            .extended_data
-            .get_record("AcadAnnotative")
-            .is_some_and(|record| {
-                matches!(
-                    record.values.as_slice(),
-                    [
-                        XDataValue::String(marker),
-                        XDataValue::ControlString(open),
-                        XDataValue::Integer16(1),
-                        XDataValue::Integer16(flag),
-                        XDataValue::ControlString(close),
-                    ] if marker == "AnnotativeData" && open == "{" && close == "}" && *flag != 0
-                )
-            })
+    let mut matched = m
+        .common
+        .extended_data
+        .records()
+        .iter()
+        .filter(|r| r.application_name.eq_ignore_ascii_case("AcadAnnotative"));
+    let Some(record) = matched.next() else {
+        return AnnotativeState::from_flag(m.is_annotative);
+    };
+    if matched.next().is_some() {
+        return AnnotativeState::Ambiguous;
+    }
+    let xdata_on = matches!(
+        record.values.as_slice(),
+        [
+            XDataValue::String(marker),
+            XDataValue::ControlString(open),
+            XDataValue::Integer16(1),
+            XDataValue::Integer16(flag),
+            XDataValue::ControlString(close),
+        ] if marker == "AnnotativeData" && open == "{" && close == "}" && *flag != 0
+    );
+    AnnotativeState::from_flag(m.is_annotative || xdata_on)
 }
 
 fn same_mtext(a: &MText, b: &MText) -> bool {
@@ -336,7 +357,10 @@ fn same_mtext(a: &MText, b: &MText) -> bool {
     const COLOR_FILL: i32 = 1;
     const WINDOW_FILL: i32 = 2;
     let flags = a.background_fill_flags;
-    mtext_is_annotative(a) == mtext_is_annotative(b)
+    matches!(
+        (mtext_annotative_state(a), mtext_annotative_state(b)),
+        (AnnotativeState::On, AnnotativeState::On) | (AnnotativeState::Off, AnnotativeState::Off)
+    )
         && a.column_data == b.column_data
         && a.background_fill_flags == b.background_fill_flags
         && (flags & (COLOR_FILL | WINDOW_FILL) == 0
@@ -975,6 +999,40 @@ mod tests {
                 !same_payload(&marked(true, Some(1)), &with_xdata(values)),
                 "malformed AcadAnnotative must not match valid annotative MTEXT"
             );
+        }
+        // Duplicate AcadAnnotative records (including case variants and identical flags) are
+        // ambiguous across readers (first vs last) and must always be rejected (#1299).
+        let with_records = |entries: &[(&str, i16)]| {
+            let mut t = MText::new();
+            t.value = "NOTE".into();
+            for &(app, flag) in entries {
+                let mut record = ExtendedDataRecord::new(app);
+                for value in [
+                    XDataValue::String("AnnotativeData".into()),
+                    XDataValue::ControlString("{".into()),
+                    XDataValue::Integer16(1),
+                    XDataValue::Integer16(flag),
+                    XDataValue::ControlString("}".into()),
+                ] {
+                    record.add_value(value);
+                }
+                t.common.extended_data.add_record(record);
+            }
+            EntityType::MText(Box::new(t))
+        };
+        let dup_cases = [
+            vec![("AcadAnnotative", 1), ("AcadAnnotative", 0)],
+            vec![("AcadAnnotative", 0), ("AcadAnnotative", 1)],
+            vec![("AcadAnnotative", 1), ("AcadAnnotative", 1)],
+            vec![("AcadAnnotative", 0), ("AcadAnnotative", 0)],
+            vec![("AcadAnnotative", 1), ("acadannotative", 0)],
+            vec![("ACADANNOTATIVE", 1), ("AcadAnnotative", 1)],
+        ];
+        for entries in dup_cases {
+            let dup = with_records(&entries);
+            assert!(!same_payload(&marked(true, Some(1)), &dup), "must refuse dup {entries:?}");
+            assert!(!same_payload(&marked(false, None), &dup), "must refuse dup {entries:?}");
+            assert!(!same_payload(&dup, &dup), "ambiguous dup must not match itself {entries:?}");
         }
     }
 
