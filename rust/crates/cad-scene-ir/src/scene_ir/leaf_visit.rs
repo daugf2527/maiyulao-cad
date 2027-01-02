@@ -591,6 +591,9 @@ impl<'a> BuildCtx<'a> {
         );
         let (ox, oy) = crate::geometry_core::attrib_anchor_xy(&placed);
         let (wx, wy) = leaf.mat.apply(ox, oy);
+        if !wx.is_finite() || !wy.is_finite() {
+            return None;
+        }
         let corners = crate::attrib_visual_corners_2d_with_font(&placed, &self.decode_ctx, font)
             .and_then(|corners| {
                 let wpts: Vec<[f64; 2]> = corners
@@ -1645,7 +1648,7 @@ mod tests {
         doc.add_entity(entity).expect("shape");
         let mut budget = 1;
         let exact = crate::geometry_core::exact_insert_bbox_mat4_with_clips(
-            &doc, &ins, &Mat4::IDENTITY, None, None, &[], &mut Vec::new(), &mut budget, 0, false,
+            &doc, &ins, &Mat4::IDENTITY, None, None, &[], &mut Vec::new(), &mut budget, 0, false, None,
         );
         assert!(matches!(exact, crate::geometry_core::ExactInsertBbox::Computed(Some(b)) if b == bounds));
         assert_eq!(budget, 0);

@@ -129,6 +129,14 @@ fn map_err(e: String) -> PyErr {
     map_cad_err(CadError::from_message(&e))
 }
 
+/// Raise what every binding raises for the kernel error `message`, so the facade's `cad.*`
+/// script routes (`measure(rooms=True)`, `import_pdf`) fail with the same exception type as
+/// its direct routes (#1303).
+#[pyfunction]
+fn raise_cad_error(message: String) -> PyResult<()> {
+    Err(map_err(message))
+}
+
 // ---------------------------------------------------------------------------
 // PyO3 Module Exports (enabled only with `--features python`)
 // ---------------------------------------------------------------------------
@@ -229,7 +237,7 @@ fn clear_cache(py: Python<'_>) -> PyResult<()> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, out_path, layout="auto", auto_rotate=true, theme="color", bbox=None, max_px=980, max_kb=98, font_path=None, ctb_path=None, coord_grid=false))]
+#[pyo3(signature = (path, out_path, layout="auto", auto_rotate=true, theme="color", bbox=None, max_px=980, max_kb=None, font_path=None, ctb_path=None, coord_grid=false))]
 fn render_file(
     py: Python<'_>,
     path: String,
@@ -239,11 +247,18 @@ fn render_file(
     theme: &str,
     bbox: Option<(f64, f64, f64, f64)>,
     max_px: u32,
-    max_kb: usize,
+    max_kb: Option<usize>,
     font_path: Option<String>,
     ctb_path: Option<String>,
     coord_grid: bool,
 ) -> PyResult<String> {
+    // Same rule and message as the CLI and `cad.render`: a PNG is written lossless (#1643).
+    command_dispatch::refuse_unused_max_kb(
+        max_kb.is_some(),
+        command_dispatch::raster_out_is_png(&out_path, None).then_some(".png output"),
+    )
+    .map_err(map_cad_err)?;
+    let max_kb = max_kb.unwrap_or(command_dispatch::DEFAULT_INSPECT_PREVIEW_MAX_KB);
     let layout_owned = layout.to_string();
     let theme_owned = theme.to_string();
     let out = compute(py, "render", || {
@@ -335,7 +350,7 @@ fn export_pdf_file(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", auto_rotate=true, export_dir=None, export_pdf=None, theme="color", max_px=980, max_kb=98))]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true, export_dir=None, export_pdf=None, theme="color", max_px=980, max_kb=None))]
 fn frames_file(
     py: Python<'_>,
     path: String,
@@ -345,8 +360,15 @@ fn frames_file(
     export_pdf: Option<String>,
     theme: &str,
     max_px: u32,
-    max_kb: usize,
+    max_kb: Option<usize>,
 ) -> PyResult<String> {
+    // Only `export_dir` writes per-frame JPEGs; `export_pdf` alone writes vector PDF only.
+    command_dispatch::refuse_unused_max_kb(
+        max_kb.is_some(),
+        export_dir.is_none().then_some("frames_file without export_dir"),
+    )
+    .map_err(map_cad_err)?;
+    let max_kb = max_kb.unwrap_or(command_dispatch::DEFAULT_INSPECT_PREVIEW_MAX_KB);
     let layout_owned = layout.to_string();
     let theme_owned = theme.to_string();
     let out = compute(py, "frames", || {
@@ -762,6 +784,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(build_src_hash, m)?)?;
     m.add_function(wrap_pyfunction!(compiler_dts, m)?)?;
     m.add_function(wrap_pyfunction!(eval_cad_json, m)?)?;
+    m.add_function(wrap_pyfunction!(raise_cad_error, m)?)?;
     m.add_function(wrap_pyfunction!(clear_cache, m)?)?;
     m.add_function(wrap_pyfunction!(probe_file, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_file, m)?)?;

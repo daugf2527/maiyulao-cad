@@ -48,7 +48,7 @@ pub(super) fn compatible(first: &EntityCommon, e: &EntityType) -> bool {
 }
 
 /// Properties that a join into a polyline has always ignored.
-fn same_details(a: &EntityCommon, b: &EntityCommon) -> bool {
+pub(super) fn same_details(a: &EntityCommon, b: &EntityCommon) -> bool {
     a.color_name == b.color_name
         && a.color_book_handle == b.color_book_handle
         && a.material_flags == b.material_flags

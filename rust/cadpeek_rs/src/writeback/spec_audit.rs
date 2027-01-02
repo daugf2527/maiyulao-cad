@@ -219,10 +219,11 @@ fn check_symbol_tables(doc: &CadDocument, report: &mut SpecAuditReport) {
         }
     }
     for l in doc.layers.iter() {
-        if l.name.eq_ignore_ascii_case("*LayerNameForDynamicConstraint") {
-            continue;
+        // AutoCAD's own dimensional-constraint system layers carry a reserved `*` name; the rest
+        // of the record (lineweight) is still audited like any layer.
+        if !cad_kernel::is_dynamic_constraint_layer(&l.name) {
+            check_symbol_name("LAYER", &l.name, l.handle, NameRule { legacy, allow_pipe: l.flags.xref_dependent }, report);
         }
-        check_symbol_name("LAYER", &l.name, l.handle, NameRule { legacy, allow_pipe: l.flags.xref_dependent }, report);
         if !is_valid_lineweight(l.line_weight) {
             report.push(SpecFinding {
                 code: "layer_invalid_lineweight",
@@ -718,9 +719,11 @@ mod tests {
         xref_layer.handle = doc.allocate_handle();
         xref_layer.flags.xref_dependent = true;
         doc.layers.add(xref_layer).expect("add REF|WALL");
-        let mut sys_layer = Layer::new("*LayerNameForDynamicConstraint");
-        sys_layer.handle = doc.allocate_handle();
-        doc.layers.add(sys_layer).expect("add AutoCAD system layer");
+        for name in ["*LayerNameForDynamicConstraint", "*ADSK_CONSTRAINTS", "*ADSK_CONSTRAINTS_1"] {
+            let mut sys_layer = Layer::new(name);
+            sys_layer.handle = doc.allocate_handle();
+            doc.layers.add(sys_layer).expect("add AutoCAD system layer");
+        }
         let report = audit_dxf_spec(&doc);
         assert!(report.is_clean(), "{report:?}");
 
@@ -728,6 +731,22 @@ mod tests {
         let ac2007 = CadDocument::with_version(DxfVersion::AC1021);
         let ac2007_report = audit_dxf_spec(&ac2007);
         assert!(ac2007_report.is_clean(), "{ac2007_report:?}");
+    }
+
+    #[test]
+    fn only_exact_constraint_system_layer_names_skip_the_symbol_name_rule_1329() {
+        let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+        let mut lookalike = Layer::new("*ADSK_CONSTRAINTS_OLD");
+        lookalike.handle = doc.allocate_handle();
+        doc.layers.add(lookalike).expect("add look-alike layer");
+        let report = audit_dxf_spec(&doc);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.code == "symbol_name_illegal_char" && f.message.contains("*ADSK_CONSTRAINTS_OLD")),
+            "{report:?}"
+        );
     }
 
     #[test]

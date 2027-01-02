@@ -140,16 +140,22 @@ fn dispatch_chat_subpath(method: &str, rest: &str) -> Result<HttpResponse, WebEr
     }
     match rest.split_once('/') {
         None if method == "DELETE" => Err(api::assistant_unavailable()),
-        Some((chat, tail)) if !chat.is_empty() && method == "POST" => {
-            if tail == "rest" {
-                return Err(api::assistant_unavailable());
+        Some((chat, tail)) if !chat.is_empty() => {
+            // Same routes as `web/server/routes/assistant.ts`: one id after the prefix, nothing more.
+            let one = |prefix: &str| {
+                tail.strip_prefix(prefix)
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+            };
+            let known = match method {
+                "POST" => tail == "rest" || one("requests/") || one("drafts/"),
+                "DELETE" => one("drafts/"),
+                _ => false,
+            };
+            if known {
+                Err(api::assistant_unavailable())
+            } else {
+                Err(WebError::not_found("Route not found."))
             }
-            if let Some(req_id) = tail.strip_prefix("requests/") {
-                if !req_id.is_empty() && !req_id.contains('/') {
-                    return Err(api::assistant_unavailable());
-                }
-            }
-            Err(WebError::not_found("Route not found."))
         }
         _ => Err(WebError::not_found("Route not found.")),
     }

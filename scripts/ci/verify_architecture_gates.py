@@ -1475,7 +1475,7 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/compiler_host/doc_handle.rs": 16,
     "rust/cadpeek_rs/src/compiler_host/drawing_session.rs": 3,
     "rust/cadpeek_rs/src/compiler_host/geometry_audit.rs": 1,
-    "rust/cadpeek_rs/src/compiler_host/mod.rs": 25,
+    "rust/cadpeek_rs/src/compiler_host/mod.rs": 24,
     "rust/cadpeek_rs/src/compiler_host/pdf_import.rs": 6,
     "rust/cadpeek_rs/src/compiler_host/render_call.rs": 2,
     "rust/cadpeek_rs/src/compiler_host/sketch_solver.rs": 31,
@@ -1692,7 +1692,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/inspect_engine/table_extract.rs", "extract_table_entity"): 310,
     ("rust/cadpeek_rs/src/inspect_engine/walk_bridge.rs", "on_entity"): 176,
     ("rust/cadpeek_rs/src/mcp_stdio.rs", "read_next_mcp_message_ex"): 221,
-    ("rust/cadpeek_rs/src/measure_search.rs", "collect_quantities"): 162,
     ("rust/cadpeek_rs/src/measure_search.rs", "search_inspect_output_with_opts"): 341,
     ("rust/cadpeek_rs/src/measure_search.rs", "stats_impl_with_opts"): 429,
     ("rust/cadpeek_rs/src/pdf_export.rs", "emit_all"): 412,
@@ -1707,10 +1706,8 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_ole2frame_fallback"): 309,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_tolerance_entity"): 332,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "normalize_layout"): 465,
-    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "prepare_for_block"): 180,
     ("rust/cadpeek_rs/src/svg_labels.rs", "emit_all"): 237,
     ("rust/cadpeek_rs/src/svg_labels.rs", "export_labels_from_scene_opts"): 249,
-    ("rust/cadpeek_rs/src/svg_labels.rs", "measure_line_screen_bbox"): 177,
     ("rust/cadpeek_rs/src/symbol_takeoff.rs", "extract_exploded_symbols_from_scene"): 298,
     ("rust/cadpeek_rs/src/tiles.rs", "build_leaflet_html"): 218,
     ("rust/cadpeek_rs/src/tiles.rs", "export_ir_to_geojson"): 337,
@@ -1728,7 +1725,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/topology.rs", "hash_entity_local_content"): 232,
     ("rust/cadpeek_rs/src/writeback/conservation.rs", "same_payload"): 264,
     ("rust/cadpeek_rs/src/writeback/fidelity.rs", "writeback_fidelity_report"): 307,
-    ("rust/crates/cad-enablers/src/dynamic_blocks.rs", "extract_dynamic_block_instance"): 229,
     ("rust/crates/cad-enablers/src/enablers_impl.rs", "decode_document_custom_entities_with_registry"): 405,
     ("rust/crates/cad-enablers/src/enablers_impl.rs", "extract_proxy_primitives_from_acgi"): 186,
     ("rust/crates/cad-enablers/src/native_engines.rs", "extract_underlays_and_gis"): 180,
@@ -2430,6 +2426,10 @@ _HYGIENE_HOME_RE = re.compile(
     r"(?:/home/([A-Za-z0-9._-]+)/|/Users/([A-Za-z0-9._-]+)/|[A-Za-z]:\\\\Users\\\\([A-Za-z0-9._-]+)\\\\|[A-Za-z]:\\Users\\([A-Za-z0-9._-]+)\\)"
 )
 _HYGIENE_GPL_RE = re.compile(r"GNU General Public License", re.I)
+# A tool-output spill marker pasted back into a tracked file means the file was
+# rewritten from a truncated read: everything between the kept head and tail is
+# silently gone (PR #1263 lost ~4.8k lines of aec_rooms.rs this way).
+_HYGIENE_TRUNCATION_RE = re.compile(r"\[truncated; full output saved as output_id=")
 _HYGIENE_PLACEHOLDER_USERS = {"u", "user", "runner", "yourname", "username", "example"}
 _HYGIENE_TEXT_EXTS = {
     ".rs", ".py", ".toml", ".md", ".yml", ".yaml", ".json",
@@ -2469,6 +2469,7 @@ def check_public_repo_hygiene(repo_root: Path = REPO) -> list[str]:
                     and "/Users/" not in txt
                     and "Users\\" not in txt
                     and "general public license" not in txt.lower()
+                    and "full output saved as output_id=" not in txt
                 ):
                     continue
                 for ln, line in enumerate(txt.splitlines(), 1):
@@ -2482,6 +2483,11 @@ def check_public_repo_hygiene(repo_root: Path = REPO) -> list[str]:
                     if _HYGIENE_GPL_RE.search(line):
                         errors.append(
                             f"[P2-PUBLIC-REPO-HYGIENE] {rel}:{ln} contains GPL license header reference"
+                        )
+                    if _HYGIENE_TRUNCATION_RE.search(line):
+                        errors.append(
+                            f"[P2-PUBLIC-REPO-HYGIENE] {rel}:{ln} contains a truncated tool-output marker; "
+                            "the file was rewritten from a partial read, restore it from git"
                         )
     return errors
 

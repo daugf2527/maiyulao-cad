@@ -8,6 +8,8 @@ import { useCommandLine } from './useCommandLine.ts'
 /** What the page was told to do, such as `run erase` or `other DL`. */
 let told: string[] = []
 let root: Root
+/** Something waits for the person's Enter, such as a draft of the AI. */
+let waits = false
 let page: JSDOM
 
 function Page() {
@@ -16,6 +18,10 @@ function Page() {
     silent: false,
     onRun: (id) => told.push(`run ${id}`),
     onAnswer: () => false,
+    onDecide: (isClear) => {
+      if (waits) told.push(isClear ? 'decide' : 'not yet')
+      return waits
+    },
     onEnter: () => told.push('enter'),
     onCancel: () => told.push('cancel'),
     onUnknown: (text, why) => told.push(`${why} ${text}`),
@@ -31,6 +37,7 @@ beforeEach(() => {
   page = new JSDOM('<div id="root"></div>')
   Object.assign(globalThis, { window: page.window, document: page.window.document, Element: page.window.Element, IS_REACT_ACT_ENVIRONMENT: true })
   told = []
+  waits = false
   root = createRoot(page.window.document.querySelector('#root')!)
   act(() => root.render(createElement(Page)))
 })
@@ -52,6 +59,22 @@ test('an open menu and a box with its own keys keep the keyboard', () => {
   const button = document.querySelector('[data-keeps-keys] button')!
   for (const key of ['l', 'Enter']) act(() => void button.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })))
   assert.deepEqual(told, [])
+})
+
+test('Enter first decides what waits, and then starts the last command again', () => {
+  press('l', 'Enter')
+  waits = true
+  // Space repeats commands all the time, so it is no yes.
+  press(' ', 'Enter')
+  waits = false
+  press('Enter')
+  assert.deepEqual(told, ['run line', 'not yet', 'decide', 'run line'])
+})
+
+test('an Escape that is held down counts once', () => {
+  press('Escape')
+  act(() => void page.window.document.body.dispatchEvent(new page.window.KeyboardEvent('keydown', { key: 'Escape', repeat: true, bubbles: true, cancelable: true })))
+  assert.deepEqual(told, ['cancel'])
 })
 
 /** Presses one key after the other, as a person does over the drawing. */

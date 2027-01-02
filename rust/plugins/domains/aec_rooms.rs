@@ -21,8 +21,9 @@ use crate::domains::aec_rooms_bridges::{
     door_piers, has_opening_hint_near, quant_dir, single_line_door_bridges, OpeningHint, RawSeg, WallStrip,
 };
 use crate::domains::takeoff_defaults::{
-    classify_entity_role, effective_room_closure_rules, is_opening_name_lexicon,
-    is_segment_in_excluded_box, is_segment_on_axis_grid, EntityRole,
+    classify_entity_role, effective_room_closure_rules, is_segment_in_excluded_box,
+    is_segment_on_axis_grid, opening_name_kind, read_insert_opening, read_opening_name,
+    EntityRole, OpeningNameKind,
 };
 use crate::domains::tarch::{decode_tarch_entities, TarchDecodedEntity, TarchEntityKind};
 use crate::doc_loader::load_cached_doc;
@@ -683,6 +684,35 @@ fn island_outside_net_room(
     })
 }
 
+/// A sloping wall can cut the island's axis-aligned box without touching the island.
+/// When exactly one ring edge meets the box, that edge is a chord of the box and no other
+/// part of the ring enters it, so each side of the chord within the box lies wholly inside
+/// or wholly outside the ring. The ring's winding names the outer side, so an island strictly
+/// beyond the chord is outside even in a concave room, and the test costs one edge scan
+/// instead of one orientation per ring vertex. A corner or jog (two edges) keeps clipping.
+fn separated_by_room_edge(face: &[[f64; 2]], face_ccw: bool, island: &PrecompIsland<'_>) -> bool {
+    use cad_kernel::orient2d;
+    use geo::Intersects;
+
+    let [x0, y0, x1, y1] = island.bb;
+    let rect = geo::Rect::new([x0, y0], [x1, y1]);
+    let mut chord = None;
+    for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
+        if rect.intersects(&geo::Line::new(a, b)) && chord.replace((a, b)).is_some() {
+            return false;
+        }
+    }
+    let Some((a, b)) = chord else { return false };
+    // The room lies left of every edge of a counter-clockwise ring. Strict separation keeps
+    // even a single touching corner, and a degenerate edge separates nothing.
+    let outward = if face_ccw { -1.0 } else { 1.0 };
+    !island.poly.is_empty()
+        && island.poly.iter().all(|&q| {
+            let d = orient2d(a, b, q) * outward;
+            d.is_finite() && d > 0.0
+        })
+}
+
 /// Only a child that already removes the *whole* island can own it. A column may
 /// cross the child's wall even when its interior point is well inside that child.
 fn covered_by_child(
@@ -983,16 +1013,19 @@ fn estimate_geometric_unit_to_mm(scene: &NormalizedScene, note_to_m: Option<f64>
 }
 
 /// Resolve authoritative room-takeoff scale via the single L2 scale consensus resolver
-/// (`crate::scale_consensus::resolve_m_per_cad_with_scene_evidence`), returning `(unit_to_mm, unit_inferred)`.
-/// A unit in `units` goes before the one in the drawing context; its scale is part of `unit_to_mm`.
+/// (`crate::scale_consensus::resolve_m_per_cad_with_scene_evidence`), returning `(unit_to_mm, unit_inferred, scale_source, context_conflict)`.
+/// A unit in `units` goes before the one saved in the drawing context (`units.context_to_m`,
+/// parsed like `--unit` when `units` was built); its scale is part of `unit_to_mm`.
+///
+/// The saved-unit check compares against the same whole-scene resolution this function
+/// applies: room extraction calibrates on the whole scene and windows rooms afterwards, so a
+/// region never changes which calibration the saved unit is measured against here.
 fn resolve_scene_unit_to_mm(
     scene: &NormalizedScene,
     pack: Option<&cad_plugin_api::RulePack>,
     units: MeasureUnits,
-) -> (f64, bool, String) {
-    let context_to_m = pack
-        .and_then(|p| crate::rule_pack_ctx::context_unit_to_mm(&p.context))
-        .map(|mm| mm / 1000.0);
+) -> (f64, bool, String, bool) {
+    let context_to_m = units.context_to_m;
     let raw_unit_mismatch = crate::detect_unit_mismatch_from_texts(
         scene.units.insunits_code,
         scene.unit_note_texts(false),
@@ -1005,10 +1038,15 @@ fn resolve_scene_unit_to_mm(
     let scene_evidence =
         scene.host_scale_evidence(None, false)
             .with_rule_pack(pack);
-    let (resolved_to_m, _cal, source, reason, emit_conflict) =
-        crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
-            units.to_m.or(context_to_m),
-            units.scale,
+    let (resolved, applied_scale, context_conflict) = crate::scene_ir::resolve_with_unit_context(
+        units.to_m,
+        context_to_m,
+        units.scale,
+        units.scale_from_context,
+        scene.is_model_space,
+        |unit, scale| crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
+            unit,
+            scale,
             scene.units.insunits_code,
             scene.units.to_meters,
             raw_unit_mismatch.as_ref(),
@@ -1016,9 +1054,11 @@ fn resolve_scene_unit_to_mm(
             &local_dim_samples,
             scene.pdf_scale_provenance.as_ref(),
             &scene_evidence,
-        );
+        ),
+    );
+    let (resolved_to_m, _, source, reason, emit_conflict) = resolved;
     if let Some(m) = resolved_to_m.filter(|v| v.is_finite() && *v > 0.0) {
-        return (m * 1000.0 * units.scale.unwrap_or(1.0), false, source);
+        return (m * 1000.0 * applied_scale.unwrap_or(1.0), false, source, context_conflict);
     }
     // Synthetic / dimension-free drawings with an explicit non-zero `$INSUNITS` header and
     // zero unit-note conflicts remain calibrated via `$INSUNITS` (while drawings with conflicting
@@ -1033,11 +1073,11 @@ fn resolve_scene_unit_to_mm(
         if let Some(hm) = scene.units.to_meters.filter(|v| v.is_finite() && *v > 0.0) {
             let note_conflicts = note_to_m.is_some_and(|nm| (nm - hm).abs() / hm > 0.02);
             if !note_conflicts {
-                return (hm * 1000.0, false, "insunits".to_string());
+                return (hm * 1000.0, false, "insunits".to_string(), context_conflict);
             }
         }
     }
-    (estimate_geometric_unit_to_mm(scene, note_to_m), true, "inferred".to_string())
+    (estimate_geometric_unit_to_mm(scene, note_to_m), true, "inferred".to_string(), context_conflict)
 }
 
 type RoomSegment<'a> = ([f64; 2], [f64; 2], bool, Option<usize>, Option<&'a RawSeg>);
@@ -1272,7 +1312,7 @@ pub fn extract_virtual_rooms_from_doc_with_pack(
             selected: &empty,
             predecoded_tarch: None,
             pack,
-            units: MeasureUnits::default(),
+            units: MeasureUnits::from_saved(pack)?,
         },
     )
 }
@@ -1398,6 +1438,27 @@ struct TarchIngestSink<'a> {
     opening_hints: &'a mut Vec<OpeningHint>,
     tarch_spaces: &'a mut Vec<DecodedTarchSpace>,
     sheet_table_bboxes: &'a mut Vec<[f64; 4]>,
+    /// Extents of TArch window openings, for door-opening pruning (#1342, #1359 review).
+    window_spans: &'a mut Vec<[f64; 4]>,
+    /// Layers (lowercase) that carry a TArch door.
+    door_layers: &'a mut HashSet<String>,
+}
+
+/// A TArch opening is a window (door) when its class says so (`TCH_WINDOW`, corner windows), or
+/// when the class is generic (`TCH_OPENING`) and its schedule code says so (`C1515`, `M1021`).
+/// The layer is never read: TArch puts doors on `WINDOW` layers too. The code is re-read without
+/// a telemetry hit, since it makes no opening decision here.
+fn tarch_opening_kind(te: &TarchDecodedEntity) -> OpeningNameKind {
+    let class = te.dxf_class.to_ascii_uppercase();
+    match (class.contains("WINDOW"), class.contains("DOOR")) {
+        (true, false) => OpeningNameKind::Window,
+        (false, true) => OpeningNameKind::Door,
+        _ => te
+            .label
+            .as_deref()
+            .and_then(read_opening_name)
+            .map_or(OpeningNameKind::Generic, |(k, _)| k),
+    }
 }
 
 struct TarchReconcileCtx<'a> {
@@ -1601,6 +1662,13 @@ fn collect_tarch_entities(
                         (p, [p[0] - hw, p[1] - hw, p[0] + hw, p[1] + hw], None)
                     }
                 };
+                match tarch_opening_kind(te) {
+                    OpeningNameKind::Window => sink.window_spans.push(bbox),
+                    OpeningNameKind::Door => {
+                        sink.door_layers.insert(te.layer.to_ascii_lowercase());
+                    }
+                    OpeningNameKind::Generic => {}
+                }
                 sink.opening_hints.push(OpeningHint {
                     bbox,
                     center,
@@ -1935,11 +2003,149 @@ fn compute_rooms_total_m2(
     (total_m2, reason)
 }
 
+/// Angle within which two wall face lines count as parallel tracks of one wall.
+const TRACK_PARALLEL_TOL_DEG: f64 = 2.5;
+
 struct DoorOpeningCollectCtx {
     unit_to_mm: f64,
     mm_to_unit: f64,
     door_min_mm: f64,
     door_max_mm: f64,
+    /// Thickest wall, in drawing units: the farthest apart two face lines of one wall can be.
+    wall_max: f64,
+    /// Extents of window inserts and loose window-layer frames (#1342).
+    window_spans: Vec<[f64; 4]>,
+}
+
+/// Unit direction and length of a bridge, or `None` when it has no length.
+fn bridge_axis(a: [f64; 2], b: [f64; 2]) -> Option<([f64; 2], f64)> {
+    let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+    (len.is_finite() && len > 0.0).then(|| ([(b[0] - a[0]) / len, (b[1] - a[1]) / len], len))
+}
+
+/// Interval covered by `pts` in the bridge frame: along the bridge from `a`, and across it.
+fn bridge_frame_extent(a: [f64; 2], u: [f64; 2], pts: &[[f64; 2]]) -> ([f64; 2], [f64; 2]) {
+    let (mut t, mut n) = ([f64::INFINITY, f64::NEG_INFINITY], [f64::INFINITY, f64::NEG_INFINITY]);
+    for p in pts {
+        let d = [p[0] - a[0], p[1] - a[1]];
+        let (tp, np) = (d[0] * u[0] + d[1] * u[1], d[1] * u[0] - d[0] * u[1]);
+        t = [t[0].min(tp), t[1].max(tp)];
+        n = [n[0].min(np), n[1].max(np)];
+    }
+    (t, n)
+}
+
+/// `pts` covers at least half of the bridge `(a, b)` along it and lies within `reach` across it.
+fn spans_bridge(a: [f64; 2], b: [f64; 2], pts: &[[f64; 2]], reach: f64) -> bool {
+    let Some((u, len)) = bridge_axis(a, b) else { return false };
+    let (t, n) = bridge_frame_extent(a, u, pts);
+    let along = t[1].min(len) - t[0].max(0.0);
+    let across = n[0].max(0.0) - n[1].min(0.0); // 0 when the span straddles the bridge line
+    along >= 0.5 * len && across <= reach
+}
+
+/// One opening cuts every face line of a double- or triple-line wall, and each cut gets its
+/// own virtual bridge. Group the parallel bridges of one opening (#1342) without transitive
+/// chaining: every grouped bridge must directly overlap its canonical representative in both
+/// directions so adjacent distinct openings (A-B, B-C matching while A-C do not) stay apart.
+fn cluster_opening_bridges(bridges: &[([f64; 2], [f64; 2])], wall_max: f64) -> Vec<Vec<usize>> {
+    let par_cos = TRACK_PARALLEL_TOL_DEG.to_radians().cos();
+    let tree = RTree::bulk_load(
+        bridges
+            .iter()
+            .enumerate()
+            .map(|(i, &(a, b))| {
+                GeomWithData::new(
+                    Rectangle::from_corners(
+                        [a[0].min(b[0]), a[1].min(b[1])],
+                        [a[0].max(b[0]), a[1].max(b[1])],
+                    ),
+                    i,
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let mut order: Vec<usize> = (0..bridges.len()).collect();
+    order.sort_by(|&i, &j| {
+        let key = |&(a, b): &([f64; 2], [f64; 2])| {
+            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let (p0, p1) = if (a[0], a[1]) <= (b[0], b[1]) { (a, b) } else { (b, a) };
+            (len, p0, p1)
+        };
+        let (li, pi0, pi1) = key(&bridges[i]);
+        let (lj, pj0, pj1) = key(&bridges[j]);
+        li.total_cmp(&lj)
+            .then_with(|| pi0[0].total_cmp(&pj0[0]))
+            .then_with(|| pi0[1].total_cmp(&pj0[1]))
+            .then_with(|| pi1[0].total_cmp(&pj1[0]))
+            .then_with(|| pi1[1].total_cmp(&pj1[1]))
+    });
+    let mut rank = vec![0usize; bridges.len()];
+    for (r, &i) in order.iter().enumerate() {
+        rank[i] = r;
+    }
+    let mut rep_group: Vec<Option<usize>> = vec![None; bridges.len()];
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for i in order {
+        let (a, b) = bridges[i];
+        let Some((u, _)) = bridge_axis(a, b) else {
+            let gi = groups.len();
+            rep_group[i] = Some(gi);
+            groups.push(vec![i]);
+            continue;
+        };
+        let env = AABB::from_corners(
+            [a[0].min(b[0]) - wall_max, a[1].min(b[1]) - wall_max],
+            [a[0].max(b[0]) + wall_max, a[1].max(b[1]) + wall_max],
+        );
+        let mut best: Option<(usize, usize)> = None;
+        for nb in tree.locate_in_envelope_intersecting(env) {
+            let j = nb.data;
+            let Some(gi) = rep_group[j] else { continue };
+            let (c, d) = bridges[j];
+            let Some((v, _)) = bridge_axis(c, d) else { continue };
+            if (u[0] * v[0] + u[1] * v[1]).abs() < par_cos {
+                continue;
+            }
+            if spans_bridge(a, b, &[c, d], wall_max) && spans_bridge(c, d, &[a, b], wall_max) {
+                let cand = (rank[j], gi);
+                if best.is_none_or(|b| cand.0 < b.0) {
+                    best = Some(cand);
+                }
+            }
+        }
+        if let Some((_, gi)) = best {
+            groups[gi].push(i);
+        } else {
+            let gi = groups.len();
+            rep_group[i] = Some(gi);
+            groups.push(vec![i]);
+        }
+    }
+    groups
+}
+
+/// Window spans indexed for [`spans_bridge`] lookups. `spans_bridge` reads a span through its
+/// extent in the bridge's own frame, which for a slanted bridge reaches past the span itself: a
+/// span that passes lies within its own diagonal of the bridge's reach box. Each span is stored
+/// grown by its diagonal, so an envelope query on the bridge's reach box misses none of them.
+fn window_span_tree(spans: &[[f64; 4]]) -> RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> {
+    RTree::bulk_load(
+        spans
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.iter().all(|v| v.is_finite()))
+            .map(|(i, s)| {
+                let lo = [s[0].min(s[2]), s[1].min(s[3])];
+                let hi = [s[0].max(s[2]), s[1].max(s[3])];
+                let d = (hi[0] - lo[0]).hypot(hi[1] - lo[1]);
+                GeomWithData::new(
+                    Rectangle::from_corners([lo[0] - d, lo[1] - d], [hi[0] + d, hi[1] + d]),
+                    i,
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn collect_door_openings(
@@ -1968,30 +2174,71 @@ fn collect_door_openings(
                 .collect::<Vec<_>>(),
         );
         let mut bridge_openings: Vec<DoorOpeningItem> = Vec::new();
-        for &(a, b) in virtual_bridges {
-            let w_mm = (b[0] - a[0]).hypot(b[1] - a[1]) * ctx.unit_to_mm;
-            if w_mm.is_finite() && (ctx.door_min_mm..=ctx.door_max_mm).contains(&w_mm) {
+        // A bridge narrower than the narrowest door is never a door's clear width. Drop it
+        // before clustering, so it cannot join a door-wide bridge and then veto the whole hole
+        // as its narrowest member (#1359 review).
+        let door_bridges: Vec<([f64; 2], [f64; 2])> = virtual_bridges
+            .iter()
+            .copied()
+            .filter(|&(a, b)| {
+                (b[0] - a[0]).hypot(b[1] - a[1]) * ctx.unit_to_mm >= ctx.door_min_mm
+            })
+            .collect();
+        let virtual_bridges = door_bridges.as_slice();
+        let bridge_len = |i: usize| {
+            let (a, b) = virtual_bridges[i];
+            (b[0] - a[0]).hypot(b[1] - a[1])
+        };
+        let window_tree = window_span_tree(&ctx.window_spans);
+        for members in cluster_opening_bridges(virtual_bridges, ctx.wall_max) {
+            let near_arc = members.iter().any(|&i| {
+                let (a, b) = virtual_bridges[i];
+                let w_mm = bridge_len(i) * ctx.unit_to_mm;
                 let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
                 let tol_cad = w_mm.max(600.0) * ctx.mm_to_unit;
                 let env = AABB::from_corners(
                     [mid[0] - tol_cad, mid[1] - tol_cad],
                     [mid[0] + tol_cad, mid[1] + tol_cad],
                 );
-                let near_arc = arc_opening_tree
-                    .locate_in_envelope_intersecting(env)
-                    .any(|nb| {
-                        let d = &door_openings[nb.data];
-                        ((d.xy[0] - mid[0]).hypot(d.xy[1] - mid[1]) * ctx.unit_to_mm)
-                            < w_mm.max(600.0)
-                    });
-                if !near_arc {
-                    bridge_openings.push(DoorOpeningItem {
-                        space: None,
-                        clear_width_mm: r2(w_mm),
-                        source: "virtual_bridge",
-                        xy: [r2(mid[0]), r2(mid[1])],
-                    });
-                }
+                arc_opening_tree.locate_in_envelope_intersecting(env).any(|nb| {
+                    let d = &door_openings[nb.data];
+                    ((d.xy[0] - mid[0]).hypot(d.xy[1] - mid[1]) * ctx.unit_to_mm)
+                        < w_mm.max(600.0)
+                })
+            });
+            // A door swing arc wins over a window frame drawn in the same hole.
+            let in_window = !near_arc
+                && members.iter().any(|&i| {
+                    let (a, b) = virtual_bridges[i];
+                    let env = AABB::from_corners(
+                        [a[0].min(b[0]) - ctx.wall_max, a[1].min(b[1]) - ctx.wall_max],
+                        [a[0].max(b[0]) + ctx.wall_max, a[1].max(b[1]) + ctx.wall_max],
+                    );
+                    window_tree.locate_in_envelope_intersecting(env).any(|nb| {
+                        let s = ctx.window_spans[nb.data];
+                        let corners = [[s[0], s[1]], [s[2], s[1]], [s[2], s[3]], [s[0], s[3]]];
+                        spans_bridge(a, b, &corners, ctx.wall_max)
+                    })
+                });
+            if near_arc || in_window {
+                continue;
+            }
+            // The narrowest face of the hole is its clear width.
+            let Some(&i) = members.iter().min_by(|&&i, &&j| {
+                bridge_len(i).total_cmp(&bridge_len(j)).then(i.cmp(&j))
+            }) else {
+                continue;
+            };
+            let (a, b) = virtual_bridges[i];
+            let w_mm = bridge_len(i) * ctx.unit_to_mm;
+            if w_mm.is_finite() && (ctx.door_min_mm..=ctx.door_max_mm).contains(&w_mm) {
+                let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+                bridge_openings.push(DoorOpeningItem {
+                    space: None,
+                    clear_width_mm: r2(w_mm),
+                    source: "virtual_bridge",
+                    xy: [r2(mid[0]), r2(mid[1])],
+                });
             }
         }
         door_openings.extend(bridge_openings);
@@ -2240,6 +2487,170 @@ fn extract_room_spaces(
     spaces::extract(doc, scene_ref, ctx, budget).map_err(String::from)
 }
 
+/// Block inserts of one partition, sorted by what they mean to room closure.
+#[derive(Default)]
+struct InsertIndex {
+    /// Small or repeated fixture/furniture inserts: never walls.
+    fixture: HashSet<Arc<[String]>>,
+    /// Door, window and generic opening inserts.
+    opening: HashSet<Arc<[String]>>,
+    /// Opening inserts whose name says window (#1342).
+    window: HashSet<Arc<[String]>>,
+    /// Extents of the window inserts.
+    window_spans: Vec<[f64; 4]>,
+    /// Opening inserts that only their layer calls a window, by insert path (#1359 review).
+    layer_window: HashMap<Arc<[String]>, usize>,
+    /// Window readings that rest on a layer name alone: layer-only window inserts and, once the
+    /// entity walk adds them, loose frames on window layers.
+    layer_windows: Vec<LayerWindowSpan>,
+    /// Layers (lowercase) that carry a door: door-named inserts here, door swing arcs and
+    /// TArch doors later.
+    door_layers: HashSet<String>,
+}
+
+/// A window reading that rests on a layer name alone (#1359 review). TArch draws doors on its
+/// `WINDOW` layer too, so such a reading counts only while no door is drawn on that layer.
+struct LayerWindowSpan {
+    bbox: [f64; 4],
+    /// Lowercase layer name.
+    layer: String,
+}
+
+/// Window spans plus the layer-only window readings whose layer carries no door. A layer with
+/// a door on it is a shared door/window layer (TArch's `WINDOW`), and saying which of its
+/// openings are windows is left to names and swing arcs.
+fn settle_layer_windows(
+    mut window_spans: Vec<[f64; 4]>,
+    layer_windows: Vec<LayerWindowSpan>,
+    door_layers: &HashSet<String>,
+) -> Vec<[f64; 4]> {
+    window_spans.extend(
+        layer_windows
+            .into_iter()
+            .filter(|w| w.bbox.iter().all(|v| v.is_finite()) && !door_layers.contains(&w.layer))
+            .map(|w| w.bbox),
+    );
+    window_spans
+}
+
+/// Index block instances from `NormalizedScene`, and push an opening hint for each opening
+/// insert on a selected layer:
+/// 1. Identify opening blocks (Tier 1 RulePack or Tier 4 ablatable lexicon).
+/// 2. Identify small repeated fixture blocks (Tier 3 pure geometry: >= 2 placements,
+///    bbox max side <= 1200mm) so furniture blocks like CHAIR_STD don't pollute single-line
+///    walls even when `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`.
+fn index_block_inserts(
+    scene_ref: &NormalizedScene,
+    ctx: &RoomExtractContext<'_>,
+    part: &spaces::Partition<'_>,
+    mm_to_unit: f64,
+    g_min: f64,
+    g_max: f64,
+    opening_hints: &mut Vec<OpeningHint>,
+) -> InsertIndex {
+    let RoomExtractContext { selected, pack, .. } = *ctx;
+    let mut block_name_counts: HashMap<String, usize> = HashMap::new();
+    for &index in &part.blocks {
+        let bi = &scene_ref.block_instances[index];
+        let key = bi
+            .canonical_block
+            .as_deref()
+            .unwrap_or(&bi.block_name)
+            .to_ascii_lowercase();
+        *block_name_counts.entry(key).or_insert(0) += 1;
+    }
+    let small_fixture_max_side = (1800.0 * mm_to_unit).min(g_max);
+    let repeated_fixture_max_side = (4500.0 * mm_to_unit).max(g_max * 1.5);
+    let mut idx = InsertIndex::default();
+    for &index in &part.blocks {
+        let bi = &scene_ref.block_instances[index];
+        let key = bi
+            .canonical_block
+            .as_deref()
+            .unwrap_or(&bi.block_name)
+            .to_ascii_lowercase();
+        let bw = (bi.bbox[2] - bi.bbox[0]).abs();
+        let bh = (bi.bbox[3] - bi.bbox[1]).abs();
+        let max_side = bw.max(bh);
+        let count = block_name_counts.get(&key).copied().unwrap_or(0);
+        // Tier 3 pure geometry (0 lexicons): non-XREF small fixture/furniture/equipment blocks
+        // (any block <= 1.8m, or repeated block >= 2x with side <= 4.5m) are fixtures, never walls.
+        if bi.referenced_document_id.is_none()
+            && max_side > 0.0
+            && (max_side <= small_fixture_max_side
+                || (count >= 2 && max_side <= repeated_fixture_max_side))
+        {
+            idx.fixture.insert(Arc::clone(&bi.insert_handle_path));
+        }
+        let eff_bname = bi.canonical_block.as_deref().unwrap_or(&bi.block_name);
+        let bi_role = classify_entity_role(
+            pack,
+            &bi.layer,
+            None,
+            None,
+            None,
+            Some(eff_bname),
+            false,
+        );
+        // Each name is read once, and the insert counts at most one opening-name hit beyond
+        // the one its role already counted (#1359 review).
+        let reading = read_insert_opening(
+            bi_role == EntityRole::OpeningHint,
+            &bi.block_name,
+            bi.canonical_block.as_deref(),
+            &bi.layer,
+        );
+        if let Some(rule) = reading.rule {
+            crate::rule_telemetry::record_hit(rule);
+        }
+        if reading.is_opening {
+            idx.opening.insert(Arc::clone(&bi.insert_handle_path));
+            let has_extent = bi.bbox.iter().all(|v| v.is_finite()) && max_side > 0.0;
+            // The block name says door or window; the insert layer decides only a generic name.
+            // Both are read before the `on_layer` check on purpose: a window insert off the
+            // `--layers` selection still marks its hole as a window, so a selected wall layer
+            // never reports that hole as a door. Loose window frames have no such reach, since
+            // only selected layers are read at all (#1359 review).
+            match (reading.kind, reading.kind_from_layer) {
+                (Some(OpeningNameKind::Window), false) => {
+                    idx.window.insert(Arc::clone(&bi.insert_handle_path));
+                    if has_extent {
+                        idx.window_spans.push(bi.bbox);
+                    }
+                }
+                // Only the layer says window: not a window block, so its swing arc stays a
+                // door's, and its extent waits on whether the layer also carries a door.
+                (Some(OpeningNameKind::Window), true) => {
+                    idx.layer_window
+                        .insert(Arc::clone(&bi.insert_handle_path), idx.layer_windows.len());
+                    idx.layer_windows.push(LayerWindowSpan {
+                        bbox: if has_extent { bi.bbox } else { [f64::NAN; 4] },
+                        layer: bi.layer.to_ascii_lowercase(),
+                    });
+                }
+                (Some(OpeningNameKind::Door), false) => {
+                    idx.door_layers.insert(bi.layer.to_ascii_lowercase());
+                }
+                _ => {}
+            }
+            let on_layer =
+                selected.is_empty() || selected.contains(&bi.layer.to_ascii_lowercase());
+            if on_layer {
+                let p = [bi.x, bi.y];
+                let pad = g_min * 0.5;
+                opening_hints.push(OpeningHint {
+                    bbox: [p[0] - pad, p[1] - pad, p[0] + pad, p[1] + pad],
+                    center: p,
+                    radius: pad,
+                    seg: None,
+                    span: None,
+                });
+            }
+        }
+    }
+    idx
+}
+
 fn extract_rooms_on_layers_with_budget(
     doc: &CadDocument,
     scene_ref: &NormalizedScene,
@@ -2281,75 +2692,15 @@ fn extract_rooms_on_layers_with_budget(
     let mut room_texts: Vec<RoomText> = Vec::new();
     let mut island_polys: Vec<(Vec<[f64; 2]>, RingSources)> = Vec::new();
 
-    // Index block instances from `NormalizedScene`:
-    // 1. Identify opening blocks (Tier 1 RulePack or Tier 4 ablatable lexicon).
-    // 2. Identify small repeated fixture blocks (Tier 3 pure geometry: >= 2 placements,
-    //    bbox max side <= 1200mm) so furniture blocks like CHAIR_STD don't pollute single-line
-    //    walls even when `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`.
-    let mut block_name_counts: HashMap<String, usize> = HashMap::new();
-    for &index in &part.blocks {
-        let bi = &scene_ref.block_instances[index];
-        let key = bi
-            .canonical_block
-            .as_deref()
-            .unwrap_or(&bi.block_name)
-            .to_ascii_lowercase();
-        *block_name_counts.entry(key).or_insert(0) += 1;
-    }
-    let small_fixture_max_side = (1800.0 * mm_to_unit).min(g_max);
-    let repeated_fixture_max_side = (4500.0 * mm_to_unit).max(g_max * 1.5);
-    let mut fixture_insert_paths: HashSet<Arc<[String]>> = HashSet::new();
-    let mut opening_insert_paths: HashSet<Arc<[String]>> = HashSet::new();
-    for &index in &part.blocks {
-        let bi = &scene_ref.block_instances[index];
-        let key = bi
-            .canonical_block
-            .as_deref()
-            .unwrap_or(&bi.block_name)
-            .to_ascii_lowercase();
-        let bw = (bi.bbox[2] - bi.bbox[0]).abs();
-        let bh = (bi.bbox[3] - bi.bbox[1]).abs();
-        let max_side = bw.max(bh);
-        let count = block_name_counts.get(&key).copied().unwrap_or(0);
-        // Tier 3 pure geometry (0 lexicons): non-XREF small fixture/furniture/equipment blocks
-        // (any block <= 1.8m, or repeated block >= 2x with side <= 4.5m) are fixtures, never walls.
-        if bi.referenced_document_id.is_none()
-            && max_side > 0.0
-            && (max_side <= small_fixture_max_side
-                || (count >= 2 && max_side <= repeated_fixture_max_side))
-        {
-            fixture_insert_paths.insert(Arc::clone(&bi.insert_handle_path));
-        }
-        let eff_bname = bi.canonical_block.as_deref().unwrap_or(&bi.block_name);
-        let bi_role = classify_entity_role(
-            pack,
-            &bi.layer,
-            None,
-            None,
-            None,
-            Some(eff_bname),
-            false,
-        );
-        let is_open_blk = bi_role == EntityRole::OpeningHint
-            || is_opening_name_lexicon(&bi.block_name)
-            || bi.canonical_block.as_deref().is_some_and(is_opening_name_lexicon);
-        if is_open_blk {
-            opening_insert_paths.insert(Arc::clone(&bi.insert_handle_path));
-            let on_layer =
-                selected.is_empty() || selected.contains(&bi.layer.to_ascii_lowercase());
-            if on_layer {
-                let p = [bi.x, bi.y];
-                let pad = g_min * 0.5;
-                opening_hints.push(OpeningHint {
-                    bbox: [p[0] - pad, p[1] - pad, p[0] + pad, p[1] + pad],
-                    center: p,
-                    radius: pad,
-                    seg: None,
-                    span: None,
-                });
-            }
-        }
-    }
+    let InsertIndex {
+        fixture: fixture_insert_paths,
+        opening: opening_insert_paths,
+        window: window_insert_paths,
+        mut window_spans,
+        layer_window: layer_window_inserts,
+        mut layer_windows,
+        mut door_layers,
+    } = index_block_inserts(scene_ref, ctx, part, mm_to_unit, g_min, g_max, &mut opening_hints);
 
     // Precompute non-zero axis layers from geometric `AxisGrid` (Tier 3 pure geometry)
     let axis_grid_layers: HashSet<String> = axis_grid
@@ -2389,10 +2740,24 @@ fn extract_rooms_on_layers_with_budget(
         if !on_layer {
             continue;
         }
-        let in_opening_block = has_path_prefix(&e.insert_handle_path, &opening_insert_paths)
-            || e.block_path.iter().any(|b| is_opening_name_lexicon(b));
+        let in_opening_insert = has_path_prefix(&e.insert_handle_path, &opening_insert_paths);
+        let path_kind = if in_opening_insert {
+            None
+        } else {
+            e.block_path.iter().find_map(|b| opening_name_kind(b))
+        };
+        let in_opening_block = in_opening_insert || path_kind.is_some();
+        let in_window_block = has_path_prefix(&e.insert_handle_path, &window_insert_paths)
+            || path_kind == Some(OpeningNameKind::Window);
         let in_small_repeated_block =
             has_path_prefix(&e.insert_handle_path, &fixture_insert_paths);
+        // The layer-only window insert this entity sits in, if any (#1359 review).
+        let layer_window_insert = if in_opening_insert && !layer_window_inserts.is_empty() {
+            (1..=e.insert_handle_path.len())
+                .find_map(|len| layer_window_inserts.get(&e.insert_handle_path[..len]).copied())
+        } else {
+            None
+        };
         let role = classify_entity_role(
             pack,
             &e.layer,
@@ -2463,13 +2828,26 @@ fn extract_rooms_on_layers_with_budget(
                 if !in_small_repeated_block { wall_arc_candidates.extend(door_arc_from_entity(e, g_min, g_max)); }
                 continue;
             }
-            if !in_small_repeated_block
+            // Door blocks are small enough to be tagged as fixtures, but their swing arc is
+            // still the door's (#1342). A window block's arc is never a door swing.
+            let door_block_arc = in_opening_block && !in_window_block;
+            if (!in_small_repeated_block || door_block_arc)
+                && !in_window_block
                 && !matches!(
                     role,
                     EntityRole::AxisGridline | EntityRole::NonWall | EntityRole::ColumnObstacle
                 )
             {
+                let before = door_arcs.len();
                 door_arcs.extend(door_arc_from_entity(e, g_min, g_max));
+                // A swing arc puts a door on its layer and on the layer of the opening insert
+                // it is drawn in, so neither layer reads as a window layer (#1359 review).
+                if door_arcs.len() > before {
+                    door_layers.insert(e.layer.to_ascii_lowercase());
+                    if let Some(k) = layer_window_insert {
+                        door_layers.insert(layer_windows[k].layer.clone());
+                    }
+                }
             }
             continue;
         }
@@ -2503,6 +2881,12 @@ fn extract_rooms_on_layers_with_budget(
         let is_wall_ly = role == EntityRole::ExplicitWall;
         let is_col = role == EntityRole::ColumnObstacle;
         let is_open_ly = role == EntityRole::OpeningHint;
+        // An exploded window frame on a window layer marks its hole as a window (#1342), unless
+        // that layer also carries a door (`settle_layer_windows`). The role above already
+        // counted this layer's hit, so re-read it without counting.
+        let loose_window_frame = is_open_ly
+            && !in_opening_block
+            && read_opening_name(&e.layer).map(|(k, _)| k) == Some(OpeningNameKind::Window);
 
         if is_line {
             if e.points.len() < 2 {
@@ -2531,6 +2915,12 @@ fn extract_rooms_on_layers_with_budget(
                         seg: Some((a, b)),
                         span: Some(seg_len),
                     });
+                    if loose_window_frame {
+                        layer_windows.push(LayerWindowSpan {
+                            bbox: [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])],
+                            layer: e.layer.to_ascii_lowercase(),
+                        });
+                    }
                 }
                 continue;
             }
@@ -2613,6 +3003,9 @@ fn extract_rooms_on_layers_with_budget(
                     seg: Some(far_pair),
                     span: Some(max_d),
                 });
+                if loose_window_frame {
+                    layer_windows.push(LayerWindowSpan { bbox: bb, layer: e.layer.to_ascii_lowercase() });
+                }
             }
             continue;
         }
@@ -2692,9 +3085,12 @@ fn extract_rooms_on_layers_with_budget(
             opening_hints: &mut opening_hints,
             tarch_spaces: &mut tarch_spaces,
             sheet_table_bboxes: &mut sheet_table_bboxes,
+            window_spans: &mut window_spans,
+            door_layers: &mut door_layers,
         },
     );
     }
+    let window_spans = settle_layer_windows(window_spans, layer_windows, &door_layers);
     if !sheet_table_bboxes.is_empty() {
         room_texts.retain(|rt| !is_segment_in_excluded_box(rt.xy, rt.xy, &sheet_table_bboxes));
         all_segs.retain(|s| {
@@ -2761,6 +3157,8 @@ fn extract_rooms_on_layers_with_budget(
         mm_to_unit,
         door_min_mm: rules.door_min_mm,
         door_max_mm: rules.door_max_mm,
+        wall_max: w_max,
+        window_spans,
     };
     if cand_segs.len() < 4 {
         let virtual_rooms = if tarch_spaces.is_empty() {
@@ -3490,7 +3888,7 @@ fn extract_rooms_on_layers_with_budget(
     let mut dir_tracks: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
     let track_n_tol = (w_min * 0.2).max(12.0 * mm_to_unit);
     let track_n_inv = 1.0 / track_n_tol.max(1e-6);
-    let track_cos_tol = 2.5_f64.to_radians().cos();
+    let track_cos_tol = TRACK_PARALLEL_TOL_DEG.to_radians().cos();
     let mut step2_ops = 0u64;
     let mut step2_budget_hit = false;
 
@@ -4327,6 +4725,7 @@ fn extract_rooms_on_layers_with_budget(
         pts: Vec<[f64; 2]>,
         vcount: usize,
         gross_area: f64,
+        ccw: bool,
         perim: f64,
         bb: [f64; 4],
         interior_pt: [f64; 2],
@@ -4338,7 +4737,8 @@ fn extract_rooms_on_layers_with_budget(
             crate::cache_version::check_cancelled()?;
         }
         // Kernel faces are CCW. Reversing would invalidate edge provenance.
-        let gross_area = poly_signed_area(&pts).abs();
+        let signed_area = poly_signed_area(&pts);
+        let gross_area = signed_area.abs();
         if gross_area < min_island_area_cad {
             continue;
         }
@@ -4353,6 +4753,7 @@ fn extract_rooms_on_layers_with_budget(
             pts,
             vcount,
             gross_area,
+            ccw: signed_area > 0.0,
             perim,
             bb,
             interior_pt,
@@ -4618,10 +5019,10 @@ fn extract_rooms_on_layers_with_budget(
                 }
                 isl.area
             } else {
-                // Reject islands strictly outside the room or inside an already-subtracted child
-                // face before charging the overlay budget (#1069).
+                // Prove separation before charging the overlay budget (#1065).
                 let Some(&vertex) = ipoly.first() else { continue };
-                if island_outside_net_room(&cf.pts, &child_polys, vertex, ibb) {
+                if island_outside_net_room(&cf.pts, &child_polys, vertex, ibb)
+                    || separated_by_room_edge(&cf.pts, cf.ccw, isl) {
                     continue;
                 }
                 // Embedded / straddling / corner island: measure its in-room part while keeping
@@ -5380,6 +5781,133 @@ mod tests {
         assert_eq!(r.name.as_deref(), Some("斜角办公室"));
         assert!((r.area_m2.unwrap() - 28.0).abs() < 0.05, "room={:?}", r);
         assert_eq!(r.virtual_bridges_used, 1);
+    }
+
+    fn add_wall_lines(doc: &mut CadDocument, lines: &[((f64, f64), (f64, f64))]) {
+        for &((x0, y0), (x1, y1)) in lines {
+            let mut ln = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            ln.common.layer = "A-WALL".to_string();
+            doc.add_entity(EntityType::Line(ln)).unwrap();
+        }
+    }
+
+    /// #1374: a doorway jamb drawn twice (collinear overlap left by copy-paste without OVERKILL,
+    /// or a PDF double stroke) is still one wall end, so the doorway keeps its bridge and the
+    /// two rooms neither merge nor vanish.
+    #[test]
+    fn test_single_line_doubled_jamb_keeps_doorway_bridge() {
+        let cases: [&[((f64, f64), (f64, f64))]; 7] = [
+            &[],
+            &[((5000.0, 1000.0), (5000.0, 2000.0))],
+            &[((5000.0, 2000.0), (5000.0, 1000.0))],
+            &[((5000.0, 0.0), (5000.0, 2000.0))],
+            &[((5000.0, 2900.0), (5000.0, 4000.0))],
+            &[((5000.0, 1000.0), (5000.0, 2000.0)), ((5000.0, 2900.0), (5000.0, 5000.0))],
+            // Control: a short copy nested inside the jamb, away from both of its ends. Its own
+            // ends lie on the jamb's interior, so it adds no free end.
+            &[((5000.0, 500.0), (5000.0, 1500.0))],
+        ];
+        for extra in cases {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4; // mm
+            // 10m x 5m split by a single-line partition with a 900mm open doorway [2000..2900].
+            add_wall_lines(
+                &mut doc,
+                &[
+                    ((0.0, 0.0), (10000.0, 0.0)),
+                    ((10000.0, 0.0), (10000.0, 5000.0)),
+                    ((10000.0, 5000.0), (0.0, 5000.0)),
+                    ((0.0, 5000.0), (0.0, 0.0)),
+                    ((5000.0, 0.0), (5000.0, 2000.0)),
+                    ((5000.0, 2900.0), (5000.0, 5000.0)),
+                ],
+            );
+            add_wall_lines(&mut doc, extra);
+            for (name, x) in [("A室", 1000.0), ("B室", 7000.0)] {
+                doc.add_entity(EntityType::Text(
+                    Text::with_value(name.to_string(), Vector3::new(x, 1000.0, 0.0)).with_height(300.0),
+                ))
+                .unwrap();
+            }
+            let rep = extract_virtual_rooms_from_doc(&doc, "jamb.dxf", "Model", false, None).unwrap();
+            let mut got: Vec<(Option<String>, f64)> =
+                rep.virtual_rooms.iter().map(|r| (r.name.clone(), r.area_m2.unwrap_or(0.0))).collect();
+            got.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(got.len(), 2, "extra={extra:?} rooms={got:?}");
+            assert_eq!(got[0].0.as_deref(), Some("A室"), "extra={extra:?} rooms={got:?}");
+            assert_eq!(got[1].0.as_deref(), Some("B室"), "extra={extra:?} rooms={got:?}");
+            assert!(got.iter().all(|r| (r.1 - 25.0).abs() < 0.05), "extra={extra:?} rooms={got:?}");
+            assert_eq!(rep.virtual_bridges_inserted, 1, "extra={extra:?}");
+        }
+    }
+
+    /// #1374 on the 04 takeoff bench room: doubling the wall that ends at the doorway jamb must
+    /// not drop the room.
+    #[test]
+    fn test_single_line_chamfer_room_with_doubled_doorway_wall() {
+        for extra in [
+            [((0.0, 0.0), (2000.0, 0.0))],
+            [((6000.0, 0.0), (2900.0, 0.0))],
+        ] {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4; // mm
+            add_wall_lines(
+                &mut doc,
+                &[
+                    ((0.0, 0.0), (2000.0, 0.0)),
+                    ((2900.0, 0.0), (6000.0, 0.0)),
+                    ((6000.0, 0.0), (6000.0, 3000.0)),
+                    ((6000.0, 3000.0), (4000.0, 5000.0)),
+                    ((4000.0, 5000.0), (0.0, 5000.0)),
+                    ((0.0, 5000.0), (0.0, 0.0)),
+                ],
+            );
+            add_wall_lines(&mut doc, &extra);
+            doc.add_entity(EntityType::Text(
+                Text::with_value("斜角办公室".to_string(), Vector3::new(2200.0, 2600.0, 0.0))
+                    .with_height(250.0),
+            ))
+            .unwrap();
+            let rep = extract_virtual_rooms_from_doc(&doc, "chamfer.dxf", "Model", false, None).unwrap();
+            assert_eq!(rep.virtual_rooms.len(), 1, "extra={extra:?} rooms={:?}", rep.virtual_rooms);
+            let r = &rep.virtual_rooms[0];
+            assert_eq!(r.name.as_deref(), Some("斜角办公室"));
+            assert!((r.area_m2.unwrap() - 28.0).abs() < 0.05, "room={:?}", r);
+            assert_eq!(rep.virtual_bridges_inserted, 1, "extra={extra:?}");
+        }
+    }
+
+    #[test]
+    fn single_line_free_ends_ignore_collinear_backing_only() {
+        let rules = cad_plugin_api::RoomClosureRules::default();
+        let g_min = rules.door_min_mm;
+        let g_max = rules.door_max_mm;
+        let cos_face = rules.door_facing_angle_deg.to_radians().cos();
+        let run = |segs: Vec<RawSeg>| {
+            let idx: Vec<usize> = (0..segs.len()).collect();
+            let mut out = Vec::new();
+            single_line_door_bridges(&segs, &idx, 2.0, g_min, g_max, cos_face, &mut out);
+            out
+        };
+        let jambs = || vec![wall_line([0.0, 0.0], [0.0, 2000.0]), wall_line([0.0, 2900.0], [0.0, 5000.0])];
+
+        // Doubled jamb (behind the doorway end): exactly one bridge across the 900 mm doorway.
+        for dup in [wall_line([0.0, 1000.0], [0.0, 2000.0]), wall_line([0.0, 2000.0], [0.0, 0.0])] {
+            let mut segs = jambs();
+            segs.push(dup);
+            let out = run(segs);
+            assert_eq!(out.len(), 1, "bridges={out:?}");
+            let (p, q) = out[0];
+            let ys = (p[1].min(q[1]), p[1].max(q[1]));
+            assert!(p[0].abs() < 1e-9 && q[0].abs() < 1e-9 && ys == (2000.0, 2900.0), "bridges={out:?}");
+        }
+
+        // A collinear stroke that runs past the jamb end is a real continuation: the wall now ends
+        // at y=2500, 400 mm from the other jamb, so no doorway bridge may start at y=2000.
+        let mut segs = jambs();
+        segs.push(wall_line([0.0, 1000.0], [0.0, 2500.0]));
+        let out = run(segs);
+        assert!(out.is_empty(), "bridges={out:?}");
     }
 
     #[test]
@@ -6170,6 +6698,66 @@ mod tests {
         assert!((rep.virtual_rooms_total_area_m2.unwrap() - 22.0).abs() < 0.01);
     }
 
+    fn tarch_test_ctx(selected: &HashSet<String>) -> TarchIngestCtx<'_> {
+        TarchIngestCtx {
+            selected,
+            do_rot: false,
+            cos_a: 1.0,
+            sin_a: 0.0,
+            w_min: 60.0,
+            unit_to_mm: 1.0,
+            area_to_m2: 1e-6,
+            unit_inferred: false,
+        }
+    }
+
+    #[test]
+    fn tarch_window_openings_mark_their_holes_as_windows() {
+        // #1359 review: the class or the schedule code says window, never the layer.
+        let opening = |h: &str, class: &str, layer: &str, label: Option<&str>, x: f64| {
+            let mut op = make_tarch_entity(h, class, TarchEntityKind::Opening, layer);
+            op.center = Some([x, 0.0]);
+            op.width = Some(1500.0);
+            op.rotation_deg = Some(0.0);
+            op.label = label.map(str::to_owned);
+            op
+        };
+        let tarch = make_tarch_report(vec![
+            opening("W1", "TCH_WINDOW", "WALL", None, 0.0),
+            opening("W2", "TCH_OPENING", "DOOR", Some("C1515"), 10000.0),
+            opening("W3", "TCH_OPENING", "A-OPEN", Some("TC1518"), 20000.0),
+            opening("D1", "TCH_OPENING", "WINDOW", Some("M1021"), 30000.0),
+            opening("D2", "TCH_DOOR", "WINDOW", Some("C1515"), 40000.0),
+            opening("G1", "TCH_OPENING", "WINDOW", None, 50000.0),
+        ]);
+        let empty = HashSet::new();
+        let (mut all_segs, mut hints, mut spaces, mut sheets, mut windows) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut door_layers = HashSet::new();
+        collect_tarch_entities(
+            &tarch,
+            &tarch_test_ctx(&empty),
+            &mut TarchIngestSink {
+                all_segs: &mut all_segs,
+                opening_hints: &mut hints,
+                tarch_spaces: &mut spaces,
+                sheet_table_bboxes: &mut sheets,
+                window_spans: &mut windows,
+                door_layers: &mut door_layers,
+            },
+        );
+        assert_eq!(hints.len(), 6, "every opening still cuts its wall");
+        // The TArch doors put a door on `WINDOW`; the unlabelled generic opening does not.
+        assert_eq!(door_layers, HashSet::from(["window".to_string()]));
+        let xs: Vec<f64> = windows.iter().map(|s: &[f64; 4]| 0.5 * (s[0] + s[2])).collect();
+        assert_eq!(xs, [0.0, 10000.0, 20000.0]);
+        assert_eq!(windows[0], [-750.0, 0.0, 750.0, 0.0]);
+
+        // End to end: the window's bridges no longer come back as a door.
+        let bridges = [([-750.0, 0.0], [750.0, 0.0]), ([750.0, 200.0], [-750.0, 200.0])];
+        assert!(collect_door_openings(&[], &bridges, &door_ctx_mm(windows)).is_empty());
+    }
+
     #[test]
     fn test_curved_tarch_wall_points_ingested_opening_seg_and_sheet_bbox() {
         let mut cw = make_tarch_entity("CW1", "TCH_WALL", TarchEntityKind::Wall, "WALL");
@@ -6195,25 +6783,22 @@ mod tests {
         let mut opening_hints = Vec::new();
         let mut tarch_spaces = Vec::new();
         let mut sheet_table_bboxes = Vec::new();
+        let mut window_spans = Vec::new();
+        let mut door_layers = HashSet::new();
         collect_tarch_entities(
             &tarch,
-            &TarchIngestCtx {
-                selected: &empty,
-                do_rot: false,
-                cos_a: 1.0,
-                sin_a: 0.0,
-                w_min: 60.0,
-                unit_to_mm: 1.0,
-                area_to_m2: 1e-6,
-                unit_inferred: false,
-            },
+            &tarch_test_ctx(&empty),
             &mut TarchIngestSink {
                 all_segs: &mut all_segs,
                 opening_hints: &mut opening_hints,
                 tarch_spaces: &mut tarch_spaces,
                 sheet_table_bboxes: &mut sheet_table_bboxes,
+                window_spans: &mut window_spans,
+                door_layers: &mut door_layers,
             },
         );
+        assert!(window_spans.is_empty(), "an unlabelled TCH_OPENING is no window");
+        assert!(door_layers.is_empty(), "nor a door");
         assert_eq!(all_segs.len(), 6, "curved TCH_WALL must ingest all 6 closed edges");
         assert!(all_segs.iter().all(|s| s.curved_wall && s.is_wall_layer));
         assert_eq!(opening_hints.len(), 1);
@@ -7066,6 +7651,31 @@ mod tests {
     }
 
     #[test]
+    fn island_dedup_keeps_the_provenance_of_the_surviving_ring() {
+        // Tolerance dedupe drops a near-duplicate copy whole; the surviving ring must keep its
+        // own exact sources so area evidence can replay it, never borrow the dropped copy's.
+        let snap_tol = 9.0;
+        let ring = vec![[0.0, 0.0], [500.0, 0.0], [500.0, 500.0], [0.0, 500.0]];
+        let near: Vec<[f64; 2]> = ring.iter().map(|&[x, y]| [x + 1e-6, y - 1e-6]).collect();
+        let far: Vec<[f64; 2]> = ring.iter().map(|&[x, y]| [x + 2000.0, y]).collect();
+        let polys = [
+            (ring.clone(), RingSources::entity(7)),
+            (near, RingSources::entity(8)),
+            (far, RingSources::entity(9)),
+        ];
+        let kept = dedup_island_entries(
+            polys.iter().filter_map(|(p, s)| Some((p.first()?, p.as_slice(), Some(s)))),
+            20_000.0,
+            snap_tol,
+        );
+        let rows = |i: usize| kept[i].sources.unwrap().scene_rows.iter().copied().collect::<Vec<_>>();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].poly, ring.as_slice());
+        assert_eq!(rows(0), [7]);
+        assert_eq!(rows(1), [9]);
+    }
+
+    #[test]
     fn island_dedup_handles_half_grid_boundaries_and_preserves_distinct_shapes() {
         let snap_tol = 9.0;
         let min_area = 20_000.0;
@@ -7180,5 +7790,162 @@ mod tests {
             1,
             "densified copy must collapse"
         );
+    }
+
+    fn door_ctx_mm(window_spans: Vec<[f64; 4]>) -> DoorOpeningCollectCtx {
+        DoorOpeningCollectCtx {
+            unit_to_mm: 1.0,
+            mm_to_unit: 1.0,
+            door_min_mm: 500.0,
+            door_max_mm: 2600.0,
+            wall_max: 500.0,
+            window_spans,
+        }
+    }
+
+    #[test]
+    fn door_openings_report_one_item_per_hole_and_skip_window_holes() {
+        // #1342: a 900 door hole cut through both faces of a 200 mm double-line wall, and a
+        // 600 window hole cut through all three lines of a window wall.
+        let bridges = vec![
+            ([1000.0, 200.0], [1900.0, 200.0]),
+            ([1900.0, 0.0], [1000.0, 0.0]),
+            ([5800.0, 1500.0], [5800.0, 2100.0]),
+            ([5900.0, 1500.0], [5900.0, 2100.0]),
+            ([6000.0, 2100.0], [6000.0, 1500.0]),
+        ];
+        let widths = |d: &[DoorOpeningItem]| d.iter().map(|o| o.clear_width_mm).collect::<Vec<_>>();
+        let doors = collect_door_openings(&[], &bridges, &door_ctx_mm(Vec::new()));
+        assert_eq!(widths(&doors), [600.0, 900.0], "{doors:?}");
+        assert_eq!(doors[1].xy, [1450.0, 200.0]);
+
+        let window = [5800.0, 1500.0, 6000.0, 2100.0];
+        let doors = collect_door_openings(&[], &bridges, &door_ctx_mm(vec![window]));
+        assert_eq!(widths(&doors), [900.0], "{doors:?}");
+        assert_eq!(doors[0].source, "virtual_bridge");
+
+        // A door swing arc wins over a window frame drawn across the same hole.
+        let arc = DoorArc {
+            center: [1000.0, 200.0],
+            radius: 900.0,
+            start_pt: [1900.0, 200.0],
+            end_pt: [1000.0, 1100.0],
+        };
+        let door_frame = [1000.0, 0.0, 1900.0, 200.0];
+        let doors = collect_door_openings(&[arc], &bridges, &door_ctx_mm(vec![window, door_frame]));
+        assert_eq!(widths(&doors), [900.0], "{doors:?}");
+        assert_eq!(doors[0].source, "door_arc");
+    }
+
+    #[test]
+    fn layer_only_windows_yield_to_a_door_on_their_layer() {
+        // #1359 review: TArch draws doors on its `WINDOW` layer too. A sliding door there (leaf
+        // lines along the wall, no swing arc) must keep its bridge once the layer carries a
+        // door, while a dedicated window layer still marks its frames as windows.
+        let bridges = vec![([3000.0, 3800.0], [3900.0, 3800.0]), ([3900.0, 4000.0], [3000.0, 4000.0])];
+        let slider = |layer: &str| LayerWindowSpan {
+            bbox: [3000.0, 3870.0, 3900.0, 3930.0],
+            layer: layer.to_string(),
+        };
+        let doors = |spans: Vec<[f64; 4]>| collect_door_openings(&[], &bridges, &door_ctx_mm(spans));
+
+        let shared = HashSet::from(["window".to_string()]);
+        let spans = settle_layer_windows(Vec::new(), vec![slider("window")], &shared);
+        assert!(spans.is_empty(), "{spans:?}");
+        let found = doors(spans);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].clear_width_mm, found[0].source), (900.0, "virtual_bridge"));
+
+        // A door on another layer leaves a window layer alone; named windows always stay.
+        let named = [5800.0, 1500.0, 6000.0, 2100.0];
+        let spans = settle_layer_windows(vec![named], vec![slider("a-window")], &shared);
+        assert_eq!(spans, [named, [3000.0, 3870.0, 3900.0, 3930.0]]);
+        assert!(doors(spans).is_empty());
+
+        // A layer-only window insert with no usable extent adds nothing.
+        let spans = settle_layer_windows(
+            Vec::new(),
+            vec![LayerWindowSpan { bbox: [f64::NAN; 4], layer: "a-window".into() }],
+            &HashSet::new(),
+        );
+        assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn door_openings_keep_distinct_holes_apart() {
+        let widths = |b: &[([f64; 2], [f64; 2])], w: Vec<[f64; 4]>| {
+            collect_door_openings(&[], b, &door_ctx_mm(w))
+                .iter()
+                .map(|o| o.clear_width_mm)
+                .collect::<Vec<_>>()
+        };
+        // Two doors side by side in one wall face.
+        let side_by_side = [([1000.0, 0.0], [1900.0, 0.0]), ([2500.0, 0.0], [3400.0, 0.0])];
+        assert_eq!(widths(&side_by_side, Vec::new()), [900.0, 900.0]);
+        // Two doors facing each other across a 1500 mm corridor: farther apart than any wall.
+        let facing = [([1000.0, 0.0], [1900.0, 0.0]), ([1000.0, 1500.0], [1900.0, 1500.0])];
+        assert_eq!(widths(&facing, Vec::new()), [900.0, 900.0]);
+        // A narrow door beside a wide parallel opening is not the same hole.
+        let nested = [([1000.0, 0.0], [1900.0, 0.0]), ([500.0, 200.0], [2500.0, 200.0])];
+        assert_eq!(widths(&nested, Vec::new()), [900.0, 2000.0]);
+        // A window next to the door along the wall, or across the corridor, leaves the door.
+        let door = [([1000.0, 0.0], [1900.0, 0.0])];
+        assert_eq!(widths(&door, vec![[2100.0, 0.0, 2700.0, 200.0]]), [900.0]);
+        assert_eq!(widths(&door, vec![[1000.0, 1500.0, 1900.0, 1700.0]]), [900.0]);
+        // Merging never widens the reported clear width: the narrowest face wins.
+        let splayed = [([1000.0, 0.0], [1900.0, 0.0]), ([980.0, 200.0], [1920.0, 200.0])];
+        assert_eq!(widths(&splayed, Vec::new()), [900.0]);
+    }
+
+    #[test]
+    fn door_openings_ignore_bridges_narrower_than_any_door() {
+        let widths = |b: &[([f64; 2], [f64; 2])]| {
+            collect_door_openings(&[], b, &door_ctx_mm(Vec::new()))
+                .iter()
+                .map(|o| o.clear_width_mm)
+                .collect::<Vec<_>>()
+        };
+        // #1359 review: a 450 bridge covers exactly half of the 900 one beside it. It must not
+        // join that hole and veto it as the narrowest face (door_min is 500).
+        let door = ([1000.0, 0.0], [1900.0, 0.0]);
+        assert_eq!(widths(&[door, ([1000.0, 200.0], [1450.0, 200.0])]), [900.0]);
+        assert!(widths(&[([1000.0, 200.0], [1450.0, 200.0])]).is_empty());
+        // door_min itself is a door width, and stays the narrowest face.
+        assert_eq!(widths(&[door, ([1000.0, 200.0], [1500.0, 200.0])]), [500.0]);
+        assert_eq!(widths(&[door, ([1000.0, 200.0], [1499.999, 200.0])]), [900.0]);
+    }
+
+    #[test]
+    fn door_openings_find_windows_on_slanted_walls_through_the_index() {
+        // A 900 hole in a 45-degree wall. The window's box is far wider than the bridge's own
+        // box, and a distant window must not be picked up.
+        let h = 900.0 / std::f64::consts::SQRT_2;
+        let bridges = [([0.0, 0.0], [h, h]), ([-100.0, 100.0], [h - 100.0, h + 100.0])];
+        let found = |w: Vec<[f64; 4]>| collect_door_openings(&[], &bridges, &door_ctx_mm(w)).len();
+        assert_eq!(found(Vec::new()), 1);
+        assert_eq!(found(vec![[-150.0, -50.0, h + 50.0, h + 150.0]]), 0);
+        assert_eq!(found(vec![[50000.0, 50000.0, 50000.0 + h, 50000.0 + h]]), 1);
+        // The grown index agrees with a linear scan over every span.
+        let spans = vec![[-150.0, -50.0, h + 50.0, h + 150.0], [3000.0, 0.0, 3600.0, 200.0]];
+        let tree = window_span_tree(&spans);
+        let (a, b) = bridges[0];
+        let env = AABB::from_corners([a[0] - 500.0, a[1] - 500.0], [b[0] + 500.0, b[1] + 500.0]);
+        let mut hits: Vec<usize> = tree.locate_in_envelope_intersecting(env).map(|n| n.data).collect();
+        hits.sort_unstable();
+        assert_eq!(hits, [0]);
+    }
+
+    #[test]
+    fn door_openings_cluster_is_non_transitive_on_ab_bc_chain() {
+        // Three parallel 900 mm bridges shifted along x by 400 mm each across a 200 mm wall:
+        // A-B and B-C each overlap 500 mm (>= 450 mm), while A-C overlap only 100 mm (< 450 mm).
+        // Non-transitive clustering keeps A and C distinct instead of collapsing all three.
+        let a = ([1000.0, 0.0], [1900.0, 0.0]);
+        let b = ([1400.0, 200.0], [2300.0, 200.0]);
+        let c = ([1800.0, 400.0], [2700.0, 400.0]);
+        for seq in [[a, b, c], [c, b, a], [b, a, c]] {
+            let groups = cluster_opening_bridges(&seq, 500.0);
+            assert_eq!(groups.len(), 2, "seq={seq:?} groups={groups:?}");
+        }
     }
 }
