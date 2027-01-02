@@ -502,13 +502,15 @@ mod tests {
 
     #[test]
     fn zbuf_shades_and_occludes_overlapping_3d_boxes() {
+        // `build_box` takes the box CENTER: the low box spans x/y 0..100, z 0..10 and the
+        // high box x/y 25..75, z 20..30.
         let mut doc = CadDocument::new();
-        let low = build_box([0.0, 0.0, 0.0], 100.0, 100.0, 10.0);
+        let low = build_box([50.0, 50.0, 5.0], 100.0, 100.0, 10.0);
         let mut low_ent = Solid3D::from_sat(&low.to_sat_string());
         low_ent.common.color = acadrust::Color::Rgb { r: 220, g: 40, b: 40 };
         doc.add_entity(EntityType::Solid3D(Box::new(low_ent))).unwrap();
 
-        let high = build_box([25.0, 25.0, 20.0], 50.0, 50.0, 10.0);
+        let high = build_box([50.0, 50.0, 25.0], 50.0, 50.0, 10.0);
         let mut high_ent = Solid3D::from_sat(&high.to_sat_string());
         high_ent.common.color = acadrust::Color::Rgb { r: 40, g: 120, b: 220 };
         doc.add_entity(EntityType::Solid3D(Box::new(high_ent))).unwrap();
@@ -531,26 +533,50 @@ mod tests {
             "expected shaded solid handle to be recorded"
         );
 
-        let (cx, cy) = vp.to_px_f64(50.0, 50.0);
-        let idx = (cy.round() as usize * pw as usize + cx.round() as usize) * 4;
-        let data = pixmap.data();
+        let top = dominant_rgb(&pixmap, &vp, (35.0, 35.0), (65.0, 65.0)).map(i32::from);
         assert!(
-            data[idx + 2] > data[idx],
-            "upper blue box must occlude lower red box at center: rgba={:?}",
-            &data[idx..idx + 4]
+            top[2] > top[0] + 40 && top[2] > top[1] + 40,
+            "upper blue box must occlude lower red box over its footprint: {top:?}"
+        );
+        let low_only = dominant_rgb(&pixmap, &vp, (5.0, 5.0), (20.0, 20.0)).map(i32::from);
+        assert!(
+            low_only[0] > low_only[1] + 40 && low_only[0] > low_only[2] + 40,
+            "lower red box must stay visible outside the upper box: {low_only:?}"
         );
     }
 
-    /// Render one 100x100x10 box of `color` and return the shaded RGB of its top face.
+    /// Most common RGB over the world rectangle `lo..hi`. Shaded flat faces fill it with one
+    /// uniform color, so the thin `ShadedWithEdges` crease lines can never outvote the fill,
+    /// while a rectangle the solid does not cover reads the white background.
+    fn dominant_rgb(pixmap: &Pixmap, vp: &Viewport, lo: (f64, f64), hi: (f64, f64)) -> [u8; 3] {
+        let (x0, y0) = vp.to_px_f64(lo.0, lo.1);
+        let (x1, y1) = vp.to_px_f64(hi.0, hi.1);
+        let (min_x, max_x) = (x0.min(x1).round() as usize, x0.max(x1).round() as usize);
+        let (min_y, max_y) = (y0.min(y1).round() as usize, y0.max(y1).round() as usize);
+        let pw = pixmap.width() as usize;
+        let d = pixmap.data();
+        let mut counts = std::collections::HashMap::<[u8; 3], usize>::new();
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let idx = (py * pw + px) * 4;
+                *counts.entry([d[idx], d[idx + 1], d[idx + 2]]).or_default() += 1;
+            }
+        }
+        counts
+            .into_iter()
+            .max_by_key(|&(rgb, n)| (n, rgb))
+            .map(|(rgb, _)| rgb)
+            .expect("sample rectangle covers pixels")
+    }
+
+    /// Render one box of `color` spanning x/y 0..100, z 0..10 and return the shaded RGB of
+    /// its top face (the dominant color over the face interior 10..90).
     ///
-    /// `ShadedWithEdges` also draws the face's tessellation edges in the theme edge color,
-    /// and they cross at the face center, so a single center pixel reads edge gray
-    /// (`[38, 46, 56]` in Light) instead of the solid's shading. The flat top face shades to
-    /// one uniform color, so take the most common pixel over its interior instead: the thin
-    /// edge lines can never outvote the fill.
+    /// `build_box` takes the box CENTER, so the box is centered at (50, 50, 5); centering it
+    /// at the origin left most of the sampled interior on the white background.
     fn face_rgb_of_box(color: acadrust::Color, lut: &PaletteLut) -> [u8; 3] {
         let mut doc = CadDocument::new();
-        let solid = build_box([0.0, 0.0, 0.0], 100.0, 100.0, 10.0);
+        let solid = build_box([50.0, 50.0, 5.0], 100.0, 100.0, 10.0);
         let mut ent = Solid3D::from_sat(&solid.to_sat_string());
         ent.common.color = color;
         doc.add_entity(EntityType::Solid3D(Box::new(ent))).unwrap();
@@ -560,23 +586,7 @@ mod tests {
         pixmap.fill(tiny_skia::Color::WHITE);
         let out = composite_3d_solids_zbuf(&doc, "Model", &vp, lut, &mut pixmap).expect("zbuf render");
         assert!(out.tris > 0, "box must rasterize");
-        let (x0, y0) = vp.to_px_f64(10.0, 10.0);
-        let (x1, y1) = vp.to_px_f64(90.0, 90.0);
-        let (min_x, max_x) = (x0.min(x1).round() as usize, x0.max(x1).round() as usize);
-        let (min_y, max_y) = (y0.min(y1).round() as usize, y0.max(y1).round() as usize);
-        let d = pixmap.data();
-        let mut counts = std::collections::HashMap::<[u8; 3], usize>::new();
-        for py in min_y..=max_y {
-            for px in min_x..=max_x {
-                let idx = (py * pw as usize + px) * 4;
-                *counts.entry([d[idx], d[idx + 1], d[idx + 2]]).or_default() += 1;
-            }
-        }
-        counts
-            .into_iter()
-            .max_by_key(|&(rgb, n)| (n, rgb))
-            .map(|(rgb, _)| rgb)
-            .expect("top face covers pixels")
+        dominant_rgb(&pixmap, &vp, (10.0, 10.0), (90.0, 90.0))
     }
 
     fn mono_ctb_for_aci1() -> crate::ctb::CtbMap {
@@ -591,7 +601,7 @@ mod tests {
     #[test]
     fn zbuf_applies_ctb_color_to_aci_solids() {
         let plain = PaletteLut::new_with_ctb(ThemeMode::Light, None);
-        let red = face_rgb_of_box(acadrust::Color::Index(1), &plain);
+        let red = face_rgb_of_box(acadrust::Color::Index(1), &plain).map(i32::from);
         assert!(
             red[0] > 100 && red[0] > red[1] + 40 && red[0] > red[2] + 40,
             "without a CTB an ACI 1 solid stays red: {red:?}"
@@ -599,7 +609,7 @@ mod tests {
 
         let ctb = mono_ctb_for_aci1();
         let mono = PaletteLut::new_with_ctb(ThemeMode::Light, Some(&ctb));
-        let black = face_rgb_of_box(acadrust::Color::Index(1), &mono);
+        let black = face_rgb_of_box(acadrust::Color::Index(1), &mono).map(i32::from);
         assert!(
             black.iter().all(|&c| c < 80),
             "a CTB mapping ACI 1 to black must darken the shaded solid like 2D fills (#1759): {black:?}"
@@ -612,8 +622,12 @@ mod tests {
         let mono = PaletteLut::new_with_ctb(ThemeMode::Light, Some(&ctb));
         let plain = PaletteLut::new_with_ctb(ThemeMode::Light, None);
         let rgb = acadrust::Color::Rgb { r: 220, g: 40, b: 40 };
+        let rgb_face = face_rgb_of_box(rgb, &plain).map(i32::from);
+        assert!(rgb_face[0] > rgb_face[2] + 40, "TrueColor solid must shade red: {rgb_face:?}");
         assert_eq!(face_rgb_of_box(rgb, &mono), face_rgb_of_box(rgb, &plain));
         let blue = acadrust::Color::Index(5);
+        let blue_rgb = face_rgb_of_box(blue, &plain).map(i32::from);
+        assert!(blue_rgb[2] > blue_rgb[0] + 40, "ACI 5 solid must shade blue: {blue_rgb:?}");
         assert_eq!(face_rgb_of_box(blue, &mono), face_rgb_of_box(blue, &plain));
     }
 }
