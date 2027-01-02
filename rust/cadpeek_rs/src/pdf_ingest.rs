@@ -1573,17 +1573,37 @@ impl<'b> PdfVectorCollector<'b> {
         loops
     }
 
+    /// A coloured tile (ISO 32000-1 §8.7.3.3) paints every stroke in its own colour and opacity,
+    /// while one HATCH carries one colour: emit one HATCH per `(rgb, alpha)` group over the same
+    /// loops, in first-paint order, and drop only the groups that are fully transparent.
     fn push_or_fuse_pattern_hatch(
         &mut self,
+        mut loops: Vec<Vec<[f64; 2]>>,
+        lines: Vec<crate::pdf_patterns::PdfPatternLineSpec>,
+    ) {
+        type Group = (Option<[u8; 3]>, u8, Vec<crate::pdf_patterns::PdfPatternLineSpec>);
+        let mut groups: Vec<Group> = Vec::new();
+        for ln in lines.into_iter().filter(|l| l.alpha != 0) {
+            match groups.iter_mut().find(|g| g.0 == ln.rgb && g.1 == ln.alpha) {
+                Some(g) => g.2.push(ln),
+                None => groups.push((ln.rgb, ln.alpha, vec![ln])),
+            }
+        }
+        let last = groups.len().saturating_sub(1);
+        for (i, (rgb, alpha, group)) in groups.into_iter().enumerate() {
+            let group_loops = if i == last { std::mem::take(&mut loops) } else { loops.clone() };
+            self.push_or_fuse_pattern_hatch_group(group_loops, rgb, alpha, group);
+        }
+    }
+
+    fn push_or_fuse_pattern_hatch_group(
+        &mut self,
         loops: Vec<Vec<[f64; 2]>>,
+        rgb: Option<[u8; 3]>,
+        alpha: u8,
         lines: Vec<crate::pdf_patterns::PdfPatternLineSpec>,
     ) {
         let layer = self.current_layer();
-        let rgb = lines.first().and_then(|l| l.rgb);
-        let alpha = lines.first().map_or(255, |l| l.alpha);
-        if alpha == 0 {
-            return;
-        }
         if let Some(last) = self.paths.last_mut() {
             if last.layer == layer && last.rgb == rgb && last.alpha == alpha {
                 if let RawGeom::PatternHatch {
@@ -6123,5 +6143,143 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         assert_eq!(cad_error_from_host("EmptyFile: x.pdf").code(), crate::CadErrorCode::EmptyDrawing);
         let forged = json!({ "code": "EMPTY_DRAWING", "message": "no canonical prefix" }).to_string();
         assert_eq!(cad_error_from_host(&forged).code(), crate::CadErrorCode::RuntimeError);
+    }
+
+    /// One page whose `20 20 100 100` square is filled with coloured tiling pattern `/P1`
+    /// (`pattern_dict` and `tile` are its dictionary entries and cell content) inside a black
+    /// border, so the page always has paint of its own.
+    fn tiling_pattern_pdf(pattern_dict: &str, tile: &str) -> Vec<u8> {
+        let page = "q 0 0 0 RG 1 w 0 0 200 200 re S Q\nq /Pattern cs /P1 scn 20 20 100 100 re f Q\n";
+        pdf_from_objects(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Pattern << /P1 4 0 R >> >> /Contents 5 0 R >>".to_string(),
+            format!(
+                "<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 {pattern_dict} /Length {} >>\nstream\n{tile}\nendstream",
+                tile.len()
+            ),
+            format!("<< /Length {} >>\nstream\n{page}\nendstream", page.len()),
+        ])
+    }
+
+    /// `(colour, [(angle, base, dashes)])` of every line-pattern HATCH, in drawing order.
+    #[allow(clippy::type_complexity)]
+    fn pattern_hatches(out: &PdfExportOutcome) -> Vec<(Color, Vec<(f64, [f64; 2], Vec<f64>)>)> {
+        out.doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Hatch(h) if !h.is_solid && !h.gradient_color.enabled => Some((
+                    h.common.color,
+                    h.pattern
+                        .lines
+                        .iter()
+                        .map(|l| (l.angle, [l.base_point.x, l.base_point.y], l.dash_lengths.clone()))
+                        .collect(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Share of the period each dashed family draws, and the circular distances between the
+    /// families' dash starts along the x axis, both as fractions of the period.
+    fn dash_duty_and_phase_gaps(lines: &[(f64, [f64; 2], Vec<f64>)]) -> (Vec<f64>, Vec<f64>) {
+        let period: f64 = lines[0].2.iter().map(|d| d.abs()).sum();
+        let duty = lines.iter().map(|l| l.2[0] / period).collect();
+        let phases: Vec<f64> = lines.iter().map(|l| (l.1[0] / period).rem_euclid(1.0)).collect();
+        let mut gaps = Vec::new();
+        for i in 0..phases.len() {
+            for j in i + 1..phases.len() {
+                let d = (phases[i] - phases[j]).rem_euclid(1.0);
+                gaps.push(d.min(1.0 - d));
+            }
+        }
+        gaps.sort_by(f64::total_cmp);
+        (duty, gaps)
+    }
+
+    fn assert_fractions(got: &[f64], want: &[f64], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: {got:?} != {want:?}");
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() <= 1e-3, "{what}: {got:?} != {want:?}");
+        }
+    }
+
+    #[test]
+    fn tiling_patterns_keep_dashes_bbox_collinear_dashes_and_each_colour_1776() {
+        let cell = "/BBox [0 0 10 10] /XStep 10 /YStep 10";
+        let import = |dict: &str, tile: &str| {
+            let out = export_page(tiling_pattern_pdf(dict, tile), 1);
+            assert_eq!(out.unsupported_patterns, 0, "{tile}");
+            pattern_hatches(&out)
+        };
+        let black = Color::from_rgb(0, 0, 0);
+        let red = Color::from_rgb(255, 0, 0);
+        let blue = Color::from_rgb(0, 0, 255);
+
+        // `[2 2] 0 d` over a 10 unit period paints 0..2, 4..6 and 8..10 of every tile.
+        let hatches = import(cell, "[2 2] 0 d 0 5 m 10 5 l S");
+        assert_eq!(hatches.len(), 1, "{hatches:?}");
+        let (duty, gaps) = dash_duty_and_phase_gaps(&hatches[0].1);
+        assert_fractions(&duty, &[0.2, 0.2, 0.2], "dash duty");
+        assert_fractions(&gaps, &[0.2, 0.4, 0.4], "dash starts");
+
+        // `/BBox [0 0 5 10]` cuts the 10 unit line down to its first half.
+        let hatches = import("/BBox [0 0 5 10] /XStep 10 /YStep 10", "0 5 m 10 5 l S");
+        assert_eq!(hatches.len(), 1, "{hatches:?}");
+        let (duty, _) = dash_duty_and_phase_gaps(&hatches[0].1);
+        assert_fractions(&duty, &[0.5], "bbox duty");
+
+        // Two dashes on one line, 0..3 and 5..8, are two families half a period apart.
+        let hatches = import(cell, "0 5 m 3 5 l S 5 5 m 8 5 l S");
+        assert_eq!(hatches.len(), 1, "{hatches:?}");
+        let (duty, gaps) = dash_duty_and_phase_gaps(&hatches[0].1);
+        assert_fractions(&duty, &[0.3, 0.3], "collinear duty");
+        assert_fractions(&gaps, &[0.5], "collinear starts");
+
+        // A diagonal crossing the tile edge is cut by `/BBox` into two dashes on one lattice
+        // line that together draw it solid again.
+        let hatches = import(cell, "-5 0 m 15 20 l S 5 0 m 25 20 l S");
+        assert_eq!(hatches.len(), 1, "{hatches:?}");
+        assert_eq!(hatches[0].1.len(), 1, "{hatches:?}");
+        assert!(hatches[0].1[0].2.is_empty(), "solid diagonal: {hatches:?}");
+
+        // The same dash painted twice is still one family.
+        let hatches = import(cell, "0 5 m 3 5 l S 0 5 m 3 5 l S");
+        assert_eq!(hatches[0].1.len(), 1, "{hatches:?}");
+        assert_eq!(hatches[0].0, black);
+
+        // An invisible first stroke does not hide the opaque red one after it.
+        let hatches = import(
+            "/BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << /ExtGState << /GS0 << /Type /ExtGState /CA 0.0 /ca 0.0 >> /GS1 << /Type /ExtGState /CA 1.0 /ca 1.0 >> >> >>",
+            "q /GS0 gs 0 0 1 RG 0 2 m 10 2 l S Q\nq /GS1 gs 1 0 0 RG 0 7 m 10 7 l S Q",
+        );
+        assert_eq!(hatches.len(), 1, "{hatches:?}");
+        assert_eq!(hatches[0].0, red);
+        assert_eq!(hatches[0].1.len(), 1);
+        assert!(hatches[0].1[0].2.is_empty(), "solid red line: {hatches:?}");
+
+        // A red horizontal and a blue vertical stroke stay two colours.
+        let hatches = import(cell, "1 0 0 RG 0 5 m 10 5 l S 0 0 1 RG 5 0 m 5 10 l S");
+        assert_eq!(hatches.len(), 2, "{hatches:?}");
+        assert_eq!(hatches[0].0, red);
+        assert_eq!(hatches[1].0, blue);
+        assert!(hatches[0].1[0].0.abs() <= 1e-6, "{hatches:?}");
+        assert!((hatches[1].1[0].0 - std::f64::consts::FRAC_PI_2).abs() <= 1e-6, "{hatches:?}");
+    }
+
+    #[test]
+    fn tiling_patterns_a_hatch_cannot_draw_stay_counted_as_unsupported_1776() {
+        let cell = "/BBox [0 0 10 10] /XStep 10 /YStep 10";
+        for tile in [
+            // A triangular clip cuts the strokes into a shape no line family carries.
+            "0 0 m 10 0 l 5 10 l h W n 0 5 m 10 5 l S",
+            // Round-capped zero-length dashes are dots.
+            "1 J [0 2] 0 d 0 5 m 10 5 l S",
+        ] {
+            let out = export_page(tiling_pattern_pdf(cell, tile), 1);
+            assert_eq!(out.unsupported_patterns, 1, "{tile}");
+            assert!(pattern_hatches(&out).is_empty(), "{tile}");
+        }
     }
 }
