@@ -2819,7 +2819,7 @@ mod tests {
             (21, "0.0".to_string()),
             (43, "240.0".to_string()),
         ]);
-        doc.add_entity(EntityType::Unknown(wall)).unwrap();
+        doc.add_entity(EntityType::Unknown(Box::new(wall))).unwrap();
 
         // TCH_OPENING (door M1021)
         let mut door = UnknownEntity::new("TCH_OPENING");
@@ -2830,7 +2830,7 @@ mod tests {
             (40, "1000.0".to_string()),
             (1, "M1021".to_string()),
         ]);
-        doc.add_entity(EntityType::Unknown(door)).unwrap();
+        doc.add_entity(EntityType::Unknown(Box::new(door))).unwrap();
 
         // TCH_COLUMN
         let mut col = UnknownEntity::new("TCH_COLUMN");
@@ -2841,7 +2841,7 @@ mod tests {
             (40, "500.0".to_string()),
             (41, "500.0".to_string()),
         ]);
-        doc.add_entity(EntityType::Unknown(col)).unwrap();
+        doc.add_entity(EntityType::Unknown(Box::new(col))).unwrap();
 
         // TCH_AXIS
         let mut axis = UnknownEntity::new("TCH_AXIS");
@@ -2853,7 +2853,7 @@ mod tests {
             (21, "8000.0".to_string()),
             (1, "1".to_string()),
         ]);
-        doc.add_entity(EntityType::Unknown(axis)).unwrap();
+        doc.add_entity(EntityType::Unknown(Box::new(axis))).unwrap();
 
         // TCH_ELEVATION
         let mut elev = UnknownEntity::new("TCH_ELEVATION");
@@ -2863,7 +2863,7 @@ mod tests {
             (20, "2000.0".to_string()),
             (1, "±0.000".to_string()),
         ]);
-        doc.add_entity(EntityType::Unknown(elev)).unwrap();
+        doc.add_entity(EntityType::Unknown(Box::new(elev))).unwrap();
 
         let report = decode_tarch_entities(&doc);
         assert_eq!(report.total_tarch_entities, 5);
@@ -3009,7 +3009,7 @@ mod tests {
         let mut ent = UnknownEntity::new("TCH_TEXT");
         ent.common.layer = "TEXT".to_string();
         ent.raw_dwg_data = Some(raw.bytes);
-        let dec = decode_binary_tarch_entity(&EntityType::Unknown(ent))
+        let dec = decode_binary_tarch_entity(&EntityType::Unknown(Box::new(ent)))
             .expect("binary TCH_TEXT should decode");
         assert_eq!(dec.kind, TarchEntityKind::Text);
         assert_eq!(dec.label.as_deref(), Some("测试AB"));
@@ -3062,7 +3062,7 @@ mod tests {
         let mut ent = UnknownEntity::new("TCH_PIPE");
         ent.common.layer = "PIPE".to_string();
         ent.raw_dwg_data = Some(raw.bytes);
-        let dec = decode_binary_tarch_entity(&EntityType::Unknown(ent))
+        let dec = decode_binary_tarch_entity(&EntityType::Unknown(Box::new(ent)))
             .expect("binary TCH_PIPE should decode");
         assert_eq!(dec.kind, TarchEntityKind::Pipe);
         assert_eq!(
@@ -3818,7 +3818,7 @@ mod renderable_tests {
         let mut doc = CadDocument::new();
         let mut u = acadrust::entities::UnknownEntity::new("TCH_MTEXT");
         u.common.layer = "PUB_TEXT".to_string();
-        doc.add_entity(EntityType::Unknown(u)).unwrap();
+        doc.add_entity(EntityType::Unknown(Box::new(u))).unwrap();
         let report = decode_tarch_entities(&doc);
         assert_eq!(report.total_tarch_entities, 1);
         assert_eq!(report.decoded_count, 0);
@@ -4455,7 +4455,7 @@ mod t7_and_trace_tests {
             let mut u = acadrust::entities::UnknownEntity::new("TCH_MTEXT");
             u.common.layer = "PUB_TEXT".to_string();
             u.raw_dwg_data = raw.map(Into::into);
-            let ent = EntityType::Unknown(u);
+            let ent = EntityType::Unknown(Box::new(u));
             let EntityType::Unknown(inner) = &ent else { unreachable!() };
             undecoded_unknown_entity(&ent, inner)
         };

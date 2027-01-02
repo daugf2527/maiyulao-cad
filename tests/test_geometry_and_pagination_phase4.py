@@ -810,18 +810,35 @@ def test_explicit_scale_on_nested_affine_loops(tmp_path, units, factor, scale):
                 "area_m2_confidence", "area_m2_unavailable_reason",
                 "header_insunits_area_m2", "scale_source"):
         assert full.get(key) == summary.get(key), key
-    assert full["scale_source"] == "explicit_override"
     row, = full["loops"]
     assert row["vertices"] == raw["loops"][0]["vertices"]
     assert row["area"] == full["total_net_area"] == pytest.approx(30 * width * scale**2)
     assert row["perimeter"] == pytest.approx((4 * width + 30) * scale)
-    if factor is None:
+    if scale == 1.:
+        # Dimensionless identity scale adds zero unit evidence.
+        assert full["scale_source"] == "uncalibrated"
+        assert full["area_m2_unavailable_reason"] == "no_calibrating_dimensions"
         assert full.get("total_net_area_m2") is None and row.get("area_m2") is None
-        assert full["area_m2_unavailable_reason"] == "unitless_header_requires_explicit_unit"
+        if factor is None:
+            assert full["area_m2_confidence"] == "unavailable"
+        else:
+            assert full["area_m2_confidence"] == "header_declared_unverified"
+            assert full["header_insunits_area_m2"] == pytest.approx(30 * width * (scale * factor)**2)
         override = run("--loops", "--unit", "cm", *args)
+        assert override["scale_source"] == "explicit_override"
         assert override["total_net_area_m2"] == pytest.approx(30 * width * (scale * .01)**2)
     else:
-        assert full["total_net_area_m2"] == row["area_m2"] == pytest.approx(30 * width * (scale * factor)**2)
+        assert full["scale_source"] == "manual_scale_header_unverified"
+        if factor is None:
+            assert full.get("total_net_area_m2") is None and row.get("area_m2") is None
+            assert full["area_m2_unavailable_reason"] == "unitless_header_requires_explicit_unit"
+            assert full["area_m2_confidence"] == "unavailable"
+            override = run("--loops", "--unit", "cm", *args)
+            assert override["scale_source"] == "explicit_override"
+            assert override["total_net_area_m2"] == pytest.approx(30 * width * (scale * .01)**2)
+        else:
+            assert full["area_m2_confidence"] == "header_declared_unverified"
+            assert full["total_net_area_m2"] == row["area_m2"] == pytest.approx(30 * width * (scale * factor)**2)
 
 
 def test_manual_scale_does_not_stack_on_dimlfac_zones(tmp_path):

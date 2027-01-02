@@ -912,9 +912,9 @@ mod tests {
     #[test]
     fn unchanged_geometry_does_not_hide_presentation_loss() {
         let mut text = Text::new();
-        let original = EntityType::Text(text.clone());
+        let original = EntityType::Text(Box::new(text.clone()));
         text.generation_flags = 2;
-        assert!(!same_payload(&original, &EntityType::Text(text)));
+        assert!(!same_payload(&original, &EntityType::Text(Box::new(text))));
 
         let mut mtext = MText::new();
         let original = EntityType::MText(Box::new(mtext.clone()));
@@ -942,9 +942,9 @@ mod tests {
             Vector3::new(4., 0., 0.),
         ]);
         changed.fit_points.clone_from(&fit.fit_points);
-        let original = EntityType::Spline(fit);
+        let original = EntityType::Spline(Box::new(fit));
         assert!(same_payload(&original, &original));
-        assert!(!same_payload(&original, &EntityType::Spline(changed)));
+        assert!(!same_payload(&original, &EntityType::Spline(Box::new(changed))));
     }
 
     fn fit_spline(points: &[Vector3], start: Vector3, end: Vector3) -> Spline {
@@ -1023,7 +1023,7 @@ mod tests {
         for (i, fit) in cases.into_iter().enumerate() {
             let mut doc = CadDocument::new();
             doc.version = acadrust::DxfVersion::AC1015;
-            let h = doc.add_entity(EntityType::Spline(fit)).unwrap();
+            let h = doc.add_entity(EntityType::Spline(Box::new(fit))).unwrap();
             let path = temp.path().join(format!("fit{i}.dxf"));
             DxfWriter::new(&doc).write_to_file(&path).unwrap();
             let reread = acadrust::DxfReader::from_file(&path).unwrap().read().unwrap();
@@ -1075,7 +1075,7 @@ mod tests {
                 fit.begin_tangent = Vector3::ZERO;
                 fit.end_tangent = Vector3::ZERO;
             }
-            handles.push(doc.add_entity(EntityType::Spline(fit)).unwrap());
+            handles.push(doc.add_entity(EntityType::Spline(Box::new(fit))).unwrap());
         }
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("sweep.dxf");
@@ -1247,13 +1247,13 @@ mod tests {
         attr.common.handle = Handle::new(21);
         attr.common.owner_handle = ins.common.owner_handle;
         ins.attributes.push(attr);
-        let source = EntityType::Insert(ins.clone());
+        let source = EntityType::Insert(Box::new(ins.clone()));
         ins.attributes[0].common.owner_handle = ins.common.handle;
-        let normalized = EntityType::Insert(ins.clone());
+        let normalized = EntityType::Insert(Box::new(ins.clone()));
         assert!(same_attributes(&source, &normalized));
         assert!(!same_attributes(&normalized, &source));
         ins.attributes[0].common.owner_handle = Handle::new(23);
-        assert!(!same_attributes(&source, &EntityType::Insert(ins)));
+        assert!(!same_attributes(&source, &EntityType::Insert(Box::new(ins))));
     }
 
     #[test]
@@ -1265,7 +1265,7 @@ mod tests {
         let mut attr = AttributeEntity::new("ID".into(), "ORIGINAL".into());
         attr.common.handle = doc.allocate_handle();
         ins.attributes.push(attr);
-        let h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let h = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         let mut saved = doc.clone();
         let EntityType::Insert(x) = saved.get_entity_mut(h).unwrap() else {
             panic!()
@@ -1288,7 +1288,7 @@ mod tests {
         solid.set_sat_document(&acadrust::entities::acis::primitives::build_box(
             [0.; 3], 1., 2., 3.,
         ));
-        let solid_h = doc.add_entity(EntityType::Solid3D(solid)).unwrap();
+        let solid_h = doc.add_entity(EntityType::Solid3D(Box::new(solid))).unwrap();
         let mut saved = doc.clone();
         assert!(writeback_differences(&doc, &saved).is_empty());
         let EntityType::Solid3D(s) = saved.get_entity_mut(solid_h).unwrap() else {
@@ -1386,7 +1386,7 @@ mod tests {
             t.horizontal_alignment = horizontal;
             t.vertical_alignment = vertical;
             t.alignment_point = point;
-            EntityType::Text(t)
+            EntityType::Text(Box::new(t))
         };
         let (left, right) = (TextHorizontalAlignment::Left, TextHorizontalAlignment::Right);
         let (baseline, top) = (TextVerticalAlignment::Baseline, TextVerticalAlignment::Top);

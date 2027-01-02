@@ -3,7 +3,7 @@
 //! XREF shows the model space of its file only. Notes for a paper layout have sheet coordinates.
 
 use acadrust::{
-    entities::{LwPolyline, Text},
+    entities::LwPolyline,
     types::Vector2,
     CadDocument, DxfReader, DxfWriter, EntityType,
 };
@@ -73,7 +73,34 @@ fn overlay_notes_for_model_and_copies_with_sheet_notes_still_work() {
         let reviewed = DxfReader::from_file(&out).expect("open result").read().expect("read result");
         let note = reviewed
             .entities()
-            .find(|e| matches!(e, EntityType::Text(Text { value, .. }) if value.contains("CHECK")));
+            .find(|e| matches!(e, EntityType::Text(t) if t.value.contains("CHECK")));
         assert!(note.is_some(), "{extra:?}: the note is missing");
+    }
+}
+
+/// A radius near the largest number puts the label of an otherwise valid note at infinity: that is
+/// a mistake in the notes, with and without `--overlay`.
+#[test]
+fn notes_that_place_a_label_at_infinity_are_invalid_arguments() {
+    let tmp = hermetic_tempdir();
+    let plan = tmp.path().join("plan.dxf");
+    write_plan(&plan, true);
+    let notes = tmp.path().join("notes.json");
+    let huge = r#"[{"x": 1, "y": 2, "message": "CHECK", "radius": 1.5e308}]"#;
+    std::fs::write(&notes, huge).expect("write notes");
+    let out = tmp.path().join("review.dxf");
+    let args = [
+        "annotate", path_str(&plan), "-o", path_str(&out), "--notes-json", path_str(&notes), "--json",
+    ];
+    for extra in [&[][..], &["--overlay"][..]] {
+        let res = hermetic_cmd().args(args).args(extra).output().expect("spawn maiyulao-cad");
+        assert_eq!(res.status.code(), Some(2), "{extra:?}");
+        let body: Value = serde_json::from_slice(&res.stdout).expect("JSON error");
+        assert_eq!(body["error_code"], "INVALID_ARGS", "{extra:?}: {body}");
+        assert_eq!(
+            body["message"], "InvalidArgs: ReviewAnnotation coordinates must be finite numbers",
+            "{extra:?}"
+        );
+        assert!(!out.exists(), "{extra:?} wrote the review");
     }
 }

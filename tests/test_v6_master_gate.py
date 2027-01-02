@@ -85,6 +85,73 @@ def test_v6_01_mtext_tabs_colors_stack_overline_and_shift_jis(tmp_path: Path):
     assert "あ" in joined
 
 
+def test_mtext_hanging_indent_is_shared_by_svg_and_query(tmp_path: Path):
+    from xml.etree import ElementTree
+
+    doc = ezdxf.new("R2010")
+    model = doc.modelspace()
+    model.add_mtext(
+        r"\pxi-3,l3,t3;1.\tAAAA BBBB CCCC DDDD EEEE FFFF\P2.\tGGGG",
+        dxfattribs={"char_height": 2.5, "width": 40},
+    )
+    model.add_mtext(r"\pxl3;Indented", dxfattribs={"char_height": 2.5, "insert": (0, 10)})
+    path = tmp_path / "numbered.dxf"
+    doc.saveas(path)
+    rc, _, _, result = _run_cli("query", path, "--type", "MTEXT", "--json")
+    assert rc == 0
+    boxes = {e["text"]: e["bbox"] for e in result["entities"]}
+    assert boxes["Indented"][0] == pytest.approx(7.5)
+    numbered = boxes["1. AAAA BBBB CCCC DDDD EEEE FFFF\n2. GGGG"]
+    assert numbered[0] == pytest.approx(0)
+    assert numbered[2] <= 40
+
+    svg = tmp_path / "numbered.svg"
+    rc, _, _, _ = _run_cli("render", path, "-o", svg, "--max-px", "2000", "--json")
+    assert rc == 0
+    runs = {node.text: node for node in ElementTree.parse(svg).findall(".//{*}text")}
+    label = runs.pop("1.")
+    assert float(runs.pop("2.").attrib["x"]) == pytest.approx(float(label.attrib["x"]))
+    body = next(node for text, node in runs.items() if text.startswith("AAAA"))
+    last = next(node for text, node in runs.items() if text.endswith("FFFF"))
+    assert float(last.attrib["y"]) > float(body.attrib["y"])
+    # An SVG em spans 1.28 text heights. All body lines start three heights in.
+    x = float(label.attrib["x"]) + 3 * float(label.attrib["font-size"]) / 1.28
+    for node in runs.values():
+        assert float(node.attrib["x"]) == pytest.approx(x, abs=0.02)
+
+
+def test_mtext_aligned_lines_sit_between_indent_and_right_margin(tmp_path: Path):
+    def bbox(content: str, width: float) -> list[float]:
+        doc = ezdxf.new("R2010")
+        attribs = {"char_height": 2.5, "attachment_point": 1}
+        if width:
+            attribs["width"] = width
+        doc.modelspace().add_mtext(content, dxfattribs=attribs)
+        path = tmp_path / f"aligned_{len(list(tmp_path.iterdir()))}.dxf"
+        doc.saveas(path)
+        rc, _, _, result = _run_cli("query", path, "--type", "MTEXT", "--json")
+        assert rc == 0
+        (entity,) = result["entities"]
+        return entity["bbox"]
+
+    w = bbox("AAAA", 0)[2]
+    width = 3 + 2 + 1.5 * w + 4
+    # Centered: the first line between left+indent and W-right, the continuation from left.
+    centered = bbox(r"\pqc,i2,l3,r4;AAAA AAAA", width)
+    assert centered[1] < -2.5  # wrapped onto a second line
+    first = 0.5 * (3 + 2 + width - 4) - 0.5 * w
+    continuation = 0.5 * (3 + width - 4) - 0.5 * w
+    assert centered[0] == pytest.approx(continuation)
+    assert centered[2] == pytest.approx(first + w)
+    # Right-aligned: both lines end at W-right.
+    right = bbox(r"\pqr,i2,l3,r4;AAAA AAAA", width)
+    assert right[0] == pytest.approx(width - 4 - w)
+    assert right[2] == pytest.approx(width - 4)
+    # Omitted stops carry over; a trailing tab adds no ink.
+    assert bbox(r"\pt16;A\tB\PC\tD", 0)[2] == pytest.approx(16 + bbox("D", 0)[2])
+    assert bbox(r"\ptr20;A\t", 0) == pytest.approx(bbox("A", 0))
+
+
 def test_v6_02_acad_table_large_integer_cell_not_killed(tmp_path: Path):
     fp = tmp_path / "v6_02_table.dxf"
     fp.write_text(

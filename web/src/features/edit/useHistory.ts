@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { leaves } from '../../../shared/matrix.ts'
-import type { EditAction, EditRequest } from '../../../shared/types.ts'
+import type { AddAction, EditAction, EditRequest } from '../../../shared/types.ts'
 import { api, ApiError } from '../../lib/api.ts'
 import type { Doc } from '../../lib/types.ts'
 import { canRedo, canUndo, currentOf, isUnsaved, markSaved, pushVersion, startHistory, step, type History, type Version } from './history.ts'
@@ -9,7 +9,7 @@ const forget = (docs: Doc[]) => docs.forEach((doc) => api.forget(doc.id))
 
 /** What to remember about an edit. `handles` are the objects that the CLI did change. */
 function difference(action: EditAction, handles: string[]): Partial<Version> {
-  if (action.op === 'add') return { added: action }
+  if (action.op === 'add') return { added: [action] }
   if (action.op === 'set') {
     const { op: _, ...settings } = action
     return { set: { handles, settings } }
@@ -109,6 +109,17 @@ export function useHistory() {
       forget(dropped)
       change(next)
       return skipped
+    },
+    /** Makes a version the newest one that the AI drew on top of `from`. Returns false when another version is on screen by now. */
+    adopt: (doc: Doc, from: string, added: AddAction[]) => {
+      if (!latest.current || currentOf(latest.current).id !== from) {
+        forget([doc])
+        return false
+      }
+      const { history: next, dropped } = pushVersion(latest.current, { ...doc, added })
+      forget(dropped)
+      change(next)
+      return true
     },
     /** Saves the drawing on screen as a new file, and returns its name. */
     save: async (kind: 'drawing' | 'dxf' = 'drawing') => {

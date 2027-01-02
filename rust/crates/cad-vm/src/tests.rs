@@ -2155,3 +2155,100 @@ fn runtime_snapshot_suspended_inside_generator_round_trips() {
         other => panic!("expected Returned, got {other:?}"),
     }
 }
+
+// Issue #1407: every link of a chain spread over several lines keeps its own
+// line. A method call and a property read run at their property name, as V8
+// reports them, never at the head of the chain.
+fn module_frame_line(err: &crate::VmError) -> Option<usize> {
+    err.stack.iter().find(|f| f.function == "<module>").map(|f| f.line)
+}
+
+#[test]
+fn multiline_method_chain_reports_the_failing_link() {
+    let mut host = MockCadHost::new();
+    // A call of a missing method fails at that link's property name.
+    let src = "const b = { n: 0, add(v) { this.n += v; return this; } };\nb.add(1)\n  .add(2)\n  .nope(3);\n";
+    let err = CadVm::default()
+        .eval(src, &mut host)
+        .expect_err("calling a missing method must fail");
+    assert_eq!(err.name, "TypeError", "{err:?}");
+    let at = err.location.as_ref().expect("location");
+    assert_eq!((at.line, at.column), (4, 4), "{err:?}");
+    assert_eq!(module_frame_line(&err), Some(4), "{err:?}");
+    assert!(err.snippet.as_deref().unwrap_or("").contains(".nope(3)"), "{err:?}");
+
+    // A throw inside the method: the caller's frame is the failing link.
+    let src = "const b = {\n  add(v) {\n    if (v < 0) throw new RangeError('negative');\n    return this;\n  },\n};\nb.add(1)\n  .add(2)\n  .add(-1);\n";
+    let err = CadVm::default()
+        .eval(src, &mut host)
+        .expect_err("the third link must throw");
+    assert_eq!(err.name, "RangeError", "{err:?}");
+    assert_eq!(err.location.as_ref().map(|l| l.line), Some(3), "{err:?}");
+    assert!(err.stack.iter().any(|f| f.function == "<module>" && f.line == 9), "{err:?}");
+    assert!(!err.stack.iter().any(|f| f.function == "<module>" && f.line == 7), "{err:?}");
+
+    // Optional-chain and parenthesised callees keep their link too.
+    let src = "const b = { add() { return this; } };\nb?.add()\n  ?.add()\n  .nope();\n";
+    let err = CadVm::default().eval(src, &mut host).expect_err("optional chain");
+    assert_eq!(err.location.as_ref().map(|l| l.line), Some(4), "{err:?}");
+    let src = "const b = { add() { return this; } };\n(b.add()\n  .nope)();\n";
+    let err = CadVm::default().eval(src, &mut host).expect_err("parenthesised callee");
+    assert_eq!(err.location.as_ref().map(|l| l.line), Some(3), "{err:?}");
+}
+
+#[test]
+fn multiline_property_read_reports_the_failing_link() {
+    let mut host = MockCadHost::new();
+    let src = "const x = { a: { b: null } };\nconst v = x.a\n  .b\n  .c;\n";
+    let err = CadVm::default()
+        .eval(src, &mut host)
+        .expect_err("reading a property of null must fail");
+    assert_eq!(err.name, "TypeError", "{err:?}");
+    let at = err.location.as_ref().expect("location");
+    assert_eq!((at.line, at.column), (4, 4), "{err:?}");
+    assert_eq!(module_frame_line(&err), Some(4), "{err:?}");
+    assert!(err.snippet.as_deref().unwrap_or("").contains(".c;"), "{err:?}");
+
+    // A computed key and an optional chain read at their own line.
+    let src = "const x = { a: null };\nconst k = 'b';\nconst v = x\n  .a\n  [k];\n";
+    let err = CadVm::default().eval(src, &mut host).expect_err("computed read");
+    assert_eq!(err.location.as_ref().map(|l| l.line), Some(5), "{err:?}");
+    let src = "const x = { a: { b: null } };\nconst v = x?.a\n  .b\n  .c;\n";
+    let err = CadVm::default().eval(src, &mut host).expect_err("optional read");
+    assert_eq!(err.location.as_ref().map(|l| l.line), Some(4), "{err:?}");
+}
+
+#[test]
+fn single_line_positions_and_lazy_reads_are_unchanged() {
+    let mut host = MockCadHost::new();
+    // Single-line chains still report their own line.
+    let err = CadVm::default()
+        .eval("const x = { a: null };\nconst v = x.a.b;\n", &mut host)
+        .expect_err("null read");
+    assert_eq!(err.location.as_ref().map(|l| l.line), Some(2), "{err:?}");
+    let err = CadVm::default()
+        .eval("const b = { add() { return this; } };\nb.add().add().nope();\n", &mut host)
+        .expect_err("missing method");
+    assert_eq!(err.location.as_ref().map(|l| l.line), Some(2), "{err:?}");
+    assert_eq!(module_frame_line(&err), Some(2), "{err:?}");
+
+    // Reads stay lazy where the language says so: short-circuit, ternary and
+    // optional branches never read, and loop tests re-read every iteration.
+    let out = CadVm::default()
+        .eval(
+            "const x = { a: null, list: [1, 2, 3] };\n\
+             const and = x.a && x.a\n  .b;\n\
+             const or = x.list.length > 0 || x.a.b;\n\
+             const pick = x.a === null ? 0 : x.a\n  .b;\n\
+             const opt = x.a?.b\n  .c;\n\
+             let n = 0;\n\
+             while (x.list\n  .length) { x.list.pop(); n++; }\n\
+             ({ and, or, pick, opt: opt === undefined, n, chained: [1, 2].map((v) => v * 2)\n  .filter((v) => v > 2)\n  .length })",
+            &mut host,
+        )
+        .expect("guarded reads must not throw");
+    assert_eq!(
+        out.value,
+        json!({"and": null, "or": true, "pick": 0, "opt": true, "n": 3, "chained": 1})
+    );
+}

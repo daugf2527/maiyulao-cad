@@ -64,7 +64,7 @@ impl MergedTableLayout {
         }
         let ox = tb.insertion_point.x;
         let oy = tb.insertion_point.y;
-        // Resolve table horizontal direction (rotated tables) & flow direction (Down vs Up via entity or TableStyle).
+        // Resolve table horizontal direction (rotated tables) & flow direction (the table's own Down/Up, else its TableStyle's).
         let (ux, uy, rotation_rad) = {
             let hx = tb.horizontal_direction.x;
             let hy = tb.horizontal_direction.y;
@@ -83,15 +83,13 @@ impl MergedTableLayout {
                     ObjectType::TableStyle(st) if st.flow_direction == TableFlowDirection::Up
                 )
             });
-        let flow_up = if tb
-            .legacy_style_override
-            .as_ref()
-            .is_some_and(|o| o.flow_direction.is_some())
-        {
-            tb.rows_flow_up()
-        } else {
-            tb.rows_flow_up() || style_flow_up
-        };
+        // The table's own flow direction goes before its table style's, in
+        // either direction: the legacy override record's (DXF / pre-R2010),
+        // else the one an R2010+ DWG keeps in the base cell style when that
+        // style overrides it. Only a table with none of its own follows the
+        // style (acadrust `Table::own_flow_direction`; 1 = up, anything else
+        // down, as `Table::rows_flow_up`).
+        let flow_up = tb.own_flow_direction().map_or(style_flow_up, |dir| dir == 1);
         let row_sign = if flow_up { 1.0 } else { -1.0 };
 
         let avg_rh = tb
@@ -576,23 +574,27 @@ pub fn generate_hatch_pattern_or_coverage(
         return (cov > 0.0).then_some(HatchPatternOutput::SolidCoverage(cov));
     }
 
-    const MAX_HATCH_PATTERN_FAMILIES: usize = 64;
+    // Every family is judged by the same line budget, in definition order: one that is
+    // sub-Nyquist or no longer fits folds into `unfilled` instead of being dropped. A kept family
+    // always costs at least one line, so the budget also bounds how many families reach
+    // `explode()`; no separate family-count cap may silently discard custom .pat families.
+    let line_budget = (params.max_segs as f64).max(1000.0);
     let diag = bw.hypot(bh);
-    let mut kept_lines = Vec::with_capacity(lines.len().min(MAX_HATCH_PATTERN_FAMILIES));
+    let mut kept_lines = Vec::new();
     let mut unfilled = 1.0f64;
     let mut est_total_lines = 0.0f64;
-    for mut pl in lines.into_iter().take(MAX_HATCH_PATTERN_FAMILIES) {
+    for mut pl in lines {
         let dir_x = pl.angle.cos();
         let dir_y = pl.angle.sin();
         let step_perp = (pl.offset.x * -dir_y + pl.offset.y * dir_x).abs();
-        if !step_perp.is_finite() || step_perp < 1e-9 {
+        let step_perp_w = step_perp * world_scale;
+        if !step_perp_w.is_finite() || step_perp < 1e-9 {
             continue;
         }
-        let step_perp_w = step_perp * world_scale;
         let d_px = step_perp_w * params.px_per_unit;
         let cov_k = (w_px / d_px).clamp(0.0, 1.0) * hatch_dash_duty_cycle(&pl.dash_lengths);
-        let est_lines = (diag / step_perp_w).ceil();
-        if d_px < 2.0 * w_px || est_total_lines + est_lines > (params.max_segs as f64).max(1000.0) {
+        let est_lines = (diag / step_perp_w).ceil().max(1.0);
+        if d_px < 2.0 * w_px || est_total_lines + est_lines > line_budget {
             unfilled *= 1.0 - cov_k;
             continue;
         }
@@ -1020,6 +1022,97 @@ mod tests {
         assert!((p_row.0 - 0.0).abs() < 1e-6 && (p_row.1 - 20.0).abs() < 1e-6);
     }
 
+    /// Signed height of the first row of a one-row table whose style flows
+    /// `style_dir`, after `own` sets the table's own direction: `+10` when the
+    /// rows go up, `-10` when they go down.
+    fn first_row_rise(style_dir: TableFlowDirection, own: impl FnOnce(&mut Table)) -> f64 {
+        let mut doc = CadDocument::new();
+        let mut style = acadrust::objects::TableStyle::new("FLOW_STYLE");
+        style.flow_direction = style_dir;
+        let style_h = acadrust::Handle::new(0x2345);
+        doc.objects.insert(style_h, ObjectType::TableStyle(Box::new(style)));
+
+        let mut tb = Table::default();
+        tb.table_style_handle = Some(style_h);
+        let mut c0 = acadrust::entities::TableColumn::default();
+        c0.width = 50.0;
+        tb.columns = vec![c0];
+        let mut r0 = TableRow::default();
+        r0.height = 10.0;
+        r0.cells = vec![TableCell::default()];
+        tb.rows = vec![r0];
+        own(&mut tb);
+
+        let layout = MergedTableLayout::from_table_with_doc(Some(&doc), &tb).expect("layout");
+        layout.ys[1] - layout.ys[0]
+    }
+
+    /// An R2010+ DWG keeps the table's own flow direction in its base cell
+    /// style: the override bit says it is set, the property bit says up.
+    fn base_style_flow(override_set: bool, up: bool) -> impl FnOnce(&mut Table) {
+        use acadrust::entities::{CellStyle, CellStylePropertyFlags as P};
+        move |tb: &mut Table| {
+            let mut base = CellStyle::new();
+            if override_set {
+                base.override_flags |= P::FLOW_DIRECTION_BOTTOM_TO_TOP.bits() as i32;
+            }
+            if up {
+                base.property_flags |= P::FLOW_DIRECTION_BOTTOM_TO_TOP;
+            }
+            tb.base_style = Some(base);
+        }
+    }
+
+    fn legacy_flow(direction: i16) -> impl FnOnce(&mut Table) {
+        move |tb: &mut Table| {
+            use acadrust::entities::LegacyTableStyleOverride as Older;
+            tb.legacy_style_override = Some(Older {
+                flags: Older::FLOW_DIRECTION,
+                flow_direction: Some(direction),
+                ..Default::default()
+            });
+        }
+    }
+
+    #[test]
+    fn test_table_own_flow_direction_goes_before_table_style_both_ways() {
+        let (up, down) = (TableFlowDirection::Up, TableFlowDirection::Down);
+        // The base cell style's explicit Down beats the style's Up.
+        assert_eq!(first_row_rise(up, base_style_flow(true, false)), -10.0);
+        // The base cell style's explicit Up beats the style's Down.
+        assert_eq!(first_row_rise(down, base_style_flow(true, true)), 10.0);
+        // A legacy override of 0 (Down) beats the style's Up.
+        assert_eq!(first_row_rise(up, legacy_flow(0)), -10.0);
+        // A legacy override of 1 (Up) beats the style's Down.
+        assert_eq!(first_row_rise(down, legacy_flow(1)), 10.0);
+        // The legacy override goes before the base cell style.
+        assert_eq!(
+            first_row_rise(up, |tb| {
+                base_style_flow(true, true)(tb);
+                legacy_flow(0)(tb);
+            }),
+            -10.0
+        );
+    }
+
+    #[test]
+    fn test_table_without_own_flow_direction_follows_table_style() {
+        let (up, down) = (TableFlowDirection::Up, TableFlowDirection::Down);
+        assert_eq!(first_row_rise(up, |_| {}), 10.0);
+        assert_eq!(first_row_rise(down, |_| {}), -10.0);
+        // A base cell style that does not override the flow direction is not
+        // the table's own, whatever its property bit says.
+        assert_eq!(first_row_rise(up, base_style_flow(false, false)), 10.0);
+        assert_eq!(first_row_rise(down, base_style_flow(false, true)), -10.0);
+        // A legacy record that leaves the direction unset is not one either.
+        assert_eq!(
+            first_row_rise(up, |tb| {
+                tb.legacy_style_override = Some(Default::default());
+            }),
+            10.0
+        );
+    }
+
     #[test]
     fn test_stage1_i_overlay_var_width_polyline_miter_variable_and_arrow() {
         // 1. Constant-width L-shape: StrokeOffset merges corner cleanly into 1 polygon (no gap/overlap).
@@ -1243,5 +1336,146 @@ mod tests {
             matches!(scaled_out, HatchPatternOutput::Segments(_)),
             "1000x scaled INSERT hatch must use world spacing, not collapse to SolidCoverage: {scaled_out:?}"
         );
+    }
+
+    /// An 8x8 square HATCH carrying `lines` as its decoded custom pattern families.
+    fn custom_pattern_square(lines: Vec<HatchPatternLine>) -> Hatch {
+        let mut h = Hatch::default();
+        h.is_solid = false;
+        h.pattern.name = "USER_MANY".to_string();
+        h.pattern.lines = lines;
+        let mut lp = acadrust::entities::BoundaryPath::new();
+        for (a, b) in [
+            ((0.0, 0.0), (8.0, 0.0)),
+            ((8.0, 0.0), (8.0, 8.0)),
+            ((8.0, 8.0), (0.0, 8.0)),
+            ((0.0, 8.0), (0.0, 0.0)),
+        ] {
+            lp.edges.push(acadrust::entities::BoundaryEdge::Line(
+                acadrust::entities::LineEdge {
+                    start: Vector2::new(a.0, a.1),
+                    end: Vector2::new(b.0, b.1),
+                },
+            ));
+        }
+        h.paths.push(lp);
+        h
+    }
+
+    /// `n` horizontal families, each contributing exactly one line inside the square.
+    fn stacked_families(n: usize, offset_y: f64) -> Vec<HatchPatternLine> {
+        (0..n)
+            .map(|i| HatchPatternLine {
+                angle: 0.0,
+                base_point: Vector2::new(0.0, (i as f64 + 0.5) * 8.0 / n as f64),
+                offset: Vector2::new(0.0, offset_y),
+                dash_lengths: Vec::new(),
+            })
+            .collect()
+    }
+
+    fn square_params(px_per_unit: f64, max_segs: usize) -> HatchRenderParams {
+        HatchRenderParams {
+            wcs_bbox: (0.0, 0.0, 8.0, 8.0),
+            px_per_unit,
+            max_segs,
+            stroke_px: 0.95,
+        }
+    }
+
+    #[test]
+    fn custom_pattern_families_past_64_are_all_drawn() {
+        // Landscape / vegetation .pat files ship 69..232 families; 64 is the old cut-off control.
+        for n in [64usize, 65, 80, 232] {
+            let h = custom_pattern_square(stacked_families(n, 8.0));
+            let out = generate_hatch_pattern_or_coverage(
+                &h,
+                square_params(200.0, 3500),
+                &crate::transform::Mat4::IDENTITY,
+            )
+            .expect("resolvable custom pattern");
+            let segs = match out {
+                HatchPatternOutput::Segments(segs) => segs,
+                other => panic!("{n} families at 1600 px spacing must stay vector: {other:?}"),
+            };
+            let mut ys: Vec<i64> = segs.iter().map(|(a, _)| (a[1] * 1e6).round() as i64).collect();
+            ys.sort_unstable();
+            ys.dedup();
+            assert_eq!(ys.len(), n, "{n} families must give {n} distinct lines");
+            let top = ((n as f64 - 0.5) * 8.0 / n as f64 * 1e6).round() as i64;
+            assert_eq!(ys.last().copied(), Some(top), "the last family ({n}) must be drawn");
+        }
+    }
+
+    #[test]
+    fn sub_nyquist_custom_families_past_64_still_count_toward_coverage() {
+        // 80 equally dense families: every one must darken the fill, not only the first 64.
+        let n = 80usize;
+        // 1 px spacing (< 2 * stroke) with a 10% dash duty cycle: each family covers 9.5%.
+        let dotted = |n| {
+            let mut lines = stacked_families(n, 0.1);
+            lines.iter_mut().for_each(|pl| pl.dash_lengths = vec![0.01, -0.09]);
+            lines
+        };
+        let h = custom_pattern_square(dotted(n));
+        let out = generate_hatch_pattern_or_coverage(
+            &h,
+            square_params(10.0, 3500),
+            &crate::transform::Mat4::IDENTITY,
+        )
+        .expect("sub-Nyquist custom pattern");
+        let cov = match out {
+            HatchPatternOutput::SolidCoverage(cov) => cov,
+            other => panic!("1 px spacing must fold into coverage: {other:?}"),
+        };
+        let cov_k: f64 = 0.1 * 0.95;
+        let expected = 1.0 - (1.0 - cov_k).powi(n as i32);
+        let first_64 = 1.0 - (1.0 - cov_k).powi(64);
+        assert!(
+            (cov - expected).abs() < 1e-9,
+            "coverage {cov} must include all {n} families ({expected})"
+        );
+        assert!(
+            cov - first_64 > 1e-4,
+            "families 65..{n} must darken the fill: {cov} vs {first_64}"
+        );
+        assert!((cov - analytical_hatch_coverage(&dotted(n), 10.0, 0.95)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn family_count_is_bounded_by_the_line_budget_not_by_definition_order() {
+        // A hostile pattern: many families whose spacing exceeds the hatch, so each yields one line.
+        // The kept families must stop at the line budget, never at a fixed family count.
+        let n = 1500usize;
+        let h = custom_pattern_square(stacked_families(n, 100.0));
+        let out = generate_hatch_pattern_or_coverage(
+            &h,
+            square_params(200.0, 5000),
+            &crate::transform::Mat4::IDENTITY,
+        )
+        .expect("budgeted custom pattern");
+        let segs = match out {
+            HatchPatternOutput::Segments(segs) => segs,
+            other => panic!("budgeted families must still draw the ones that fit: {other:?}"),
+        };
+        let mut ys: Vec<i64> = segs.iter().map(|(a, _)| (a[1] * 1e6).round() as i64).collect();
+        ys.sort_unstable();
+        ys.dedup();
+        // max(5000, 1000) lines of budget, one line per family: all 1500 fit, 65th onward included.
+        assert_eq!(ys.len(), n, "every family within the line budget must be drawn");
+
+        let h = custom_pattern_square(stacked_families(n, 100.0));
+        let out = generate_hatch_pattern_or_coverage(
+            &h,
+            square_params(200.0, 10),
+            &crate::transform::Mat4::IDENTITY,
+        )
+        .expect("budgeted custom pattern");
+        let segs = match out {
+            HatchPatternOutput::Segments(segs) => segs,
+            other => panic!("budgeted families must still draw the ones that fit: {other:?}"),
+        };
+        // The floor budget of 1000 lines keeps the first 1000 families; `max_segs` caps the output.
+        assert_eq!(segs.len(), 10, "max_segs must cap emitted segments");
     }
 }

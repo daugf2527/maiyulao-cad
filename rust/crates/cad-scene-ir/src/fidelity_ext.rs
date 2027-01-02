@@ -2210,7 +2210,7 @@ mod tests {
         // Duplicate visible edge 2->1 (same as 1->2) should be deduplicated:
         pf.add_face(PolyfaceFace::triangle(2, -1, -3)); // only 2->1 visible
 
-        let edges = collect_mesh_wireframe_edges(&EntityType::PolyfaceMesh(pf));
+        let edges = collect_mesh_wireframe_edges(&EntityType::PolyfaceMesh(Box::new(pf)));
         // Only the 4 outer square edges should remain!
         assert_eq!(edges.len(), 4);
     }
@@ -2253,7 +2253,7 @@ mod tests {
         let mut flags = InvisibleEdgeFlags::NONE;
         flags.set_second_invisible(true);
         f3d.invisible_edges = flags;
-        let f_edges = collect_mesh_wireframe_edges(&EntityType::Face3D(f3d));
+        let f_edges = collect_mesh_wireframe_edges(&EntityType::Face3D(Box::new(f3d)));
         assert_eq!(f_edges.len(), 3);
 
         // Two adjacent quads in a Mesh sharing the middle edge -> 7 unique edges
@@ -2268,7 +2268,7 @@ mod tests {
             ],
             &[(0, 1, 4, 3), (1, 2, 5, 4)],
         );
-        let m_edges = collect_mesh_wireframe_edges(&EntityType::Mesh(mesh));
+        let m_edges = collect_mesh_wireframe_edges(&EntityType::Mesh(Box::new(mesh)));
         assert_eq!(m_edges.len(), 7);
     }
 

@@ -78,7 +78,7 @@ fn fixtures(dir: &Path) -> Vec<(String, Option<Value>)> {
     doc.block_records.add(block).unwrap();
     doc.add_entity(hatch(2049, Some(owner))).unwrap();
     for x in [0., 1000.] {
-        doc.add_entity(EntityType::Insert(Insert::new("Dense", Vector3::new(x, 0., 0.)))).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new("Dense", Vector3::new(x, 0., 0.))))).unwrap();
     }
     write("two-inserts", doc, warn(1));
     cases

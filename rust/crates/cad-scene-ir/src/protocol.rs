@@ -735,6 +735,31 @@ pub struct GdtRow {
     pub datums: Vec<String>,
 }
 
+impl GdtRow {
+    /// Tolerance compartment text, shared by every view of the frame so each diameter and
+    /// material modifier is rendered exactly once (#1458).
+    pub fn value_cell(&self) -> String {
+        let Some(v) = self.tolerance_value else {
+            // A compound value already includes its diameter and modifier.
+            return self.raw_tolerance.clone();
+        };
+        let mut value = String::new();
+        if self.diameter_zone {
+            value.push('⌀');
+        }
+        let s = format!("{v:.4}");
+        value.push_str(s.trim_end_matches('0').trim_end_matches('.'));
+        match self.material_modifier.as_deref() {
+            Some("MMC") => value.push('Ⓜ'),
+            Some("LMC") => value.push('Ⓛ'),
+            Some("RFS") => value.push('Ⓢ'),
+            Some("P") => value.push('Ⓟ'),
+            _ => {}
+        }
+        value
+    }
+}
+
 fn map_gdt_char_symbol(ch: char) -> Option<(&'static str, &'static str)> {
     match ch {
         'a' | '∠' => Some(("angularity", "∠")),

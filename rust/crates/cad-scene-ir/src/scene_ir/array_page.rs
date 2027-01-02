@@ -265,6 +265,28 @@ impl<'a> QueryPage<'a> {
         cursor: PageCursor,
         instances: bool,
     ) -> Result<Self, crate::CadError> {
+        Self::load_with_selector(file, crate::LayoutSelector::Selector(layout), rotate, filter, cursor, instances)
+    }
+
+    pub fn load_exact_with_opts(
+        file: &str,
+        raw_layout: &str,
+        rotate: bool,
+        filter: &SceneQueryFilter<'a>,
+        cursor: PageCursor,
+        instances: bool,
+    ) -> Result<Self, crate::CadError> {
+        Self::load_with_selector(file, crate::LayoutSelector::ExactRaw(raw_layout), rotate, filter, cursor, instances)
+    }
+
+    fn load_with_selector(
+        file: &str,
+        selector: crate::LayoutSelector<'_>,
+        rotate: bool,
+        filter: &SceneQueryFilter<'a>,
+        cursor: PageCursor,
+        instances: bool,
+    ) -> Result<Self, crate::CadError> {
         let request = Request {
             instances,
             offset: cursor.offset,
@@ -292,11 +314,10 @@ impl<'a> QueryPage<'a> {
             total: Default::default(),
             pruned: Default::default(),
         };
-        let scene = cache::load_snapshot_with_hidden(
+        let scene = cache::load_snapshot_with_selector(
             file,
-            layout,
+            selector,
             rotate,
-            None,
             (can_page || window.bounds.is_some()).then_some(&window),
             include_hidden_layers,
         )?;

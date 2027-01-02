@@ -5,7 +5,7 @@ mod support;
 
 use acadrust::{
     entities::{Insert, Line},
-    tables::BlockRecord,
+    tables::{BlockRecord, Layer},
     types::Vector3,
     CadDocument, DwgWriter, DxfVersion, DxfWriter, EntityType,
 };
@@ -230,10 +230,10 @@ fn a_repeated_block_child_requires_a_specific_source_ref() {
     doc.block_records.add(block).unwrap();
     doc.add_entity(EntityType::Line(line)).unwrap();
     for x in [0., 100.] {
-        doc.add_entity(EntityType::Insert(Insert::new(
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new(
             "PART",
             Vector3::new(x, 0., 0.),
-        )))
+        ))))
         .unwrap();
     }
     DxfWriter::new(&doc)
@@ -277,12 +277,12 @@ fn trace_nested_placement_from_model_through_pdf_and_replay_without_writing() {
     doc.block_records.add(part).unwrap();
     doc.block_records.add(holder).unwrap();
     doc.add_entity(EntityType::Line(line)).unwrap();
-    doc.add_entity(EntityType::Insert(child)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(child))).unwrap();
     for x in [0., 100.] {
-        doc.add_entity(EntityType::Insert(Insert::new(
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new(
             "HOLDER",
             Vector3::new(x, 0., 0.),
-        )))
+        ))))
         .unwrap();
     }
     DwgWriter::write_to_file(dir.join("in.dwg"), &doc).unwrap();
@@ -522,6 +522,64 @@ fn recovered_dash_keeps_each_parent_and_an_independent_line_after_reopen() {
 }
 
 #[test]
+fn source_identity_inserts_keep_the_layer_their_members_were_painted_on() {
+    let temp = hermetic_tempdir();
+    let dir = temp.path();
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    doc.header.insertion_units = 4;
+    for name in ["A-WALL", "A-DOOR"] {
+        let mut layer = Layer::new(name);
+        layer.handle = doc.allocate_handle();
+        doc.layers.add(layer).unwrap();
+    }
+    // The usual convention: block members on layer "0", the INSERT on A-DOOR.
+    let mut door = BlockRecord::new("DOOR-900");
+    door.handle = doc.allocate_handle();
+    let owner = door.handle;
+    doc.block_records.add(door).unwrap();
+    for (x, y) in [(900., 0.), (0., 900.)] {
+        let mut line = Line::from_coords(0., 0., 0., x, y, 0.);
+        line.common.owner_handle = owner;
+        doc.add_entity(EntityType::Line(line)).unwrap();
+    }
+    let mut wall = Line::from_coords(0., -500., 0., 12000., -500., 0.);
+    wall.common.layer = "A-WALL".to_owned();
+    doc.add_entity(EntityType::Line(wall)).unwrap();
+    for x in [1000., 4000., 7000., 10000.] {
+        let mut insert = Insert::new("DOOR-900", Vector3::new(x, 0., 0.));
+        insert.common.layer = "A-DOOR".to_owned();
+        doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
+    }
+    DxfWriter::new(&doc)
+        .write_to_file(dir.join("a.dxf"))
+        .unwrap();
+    call(
+        dir,
+        &["render", "a.dxf", "--layout", "Model", "-o", "a.pdf"],
+        true,
+    );
+    let report = eval(
+        dir,
+        "return cad.importPdf('a.pdf','back.dwg',{mode:'recover',useSourceIdentity:true})",
+    );
+    assert_eq!(report["recover_report"]["source_inserts_recovered"], 4, "{report}");
+    let all = call(dir, &["query", "back.dwg", "--type", "INSERT"], true);
+    assert_eq!(all["total"], 4, "{all}");
+    let doors = call(
+        dir,
+        &["query", "back.dwg", "--type", "INSERT", "--layer", "A-DOOR"],
+        true,
+    );
+    assert_eq!(doors["total"], 4, "{doors}");
+    let walls = call(
+        dir,
+        &["query", "back.dwg", "--type", "INSERT", "--layer", "A-WALL"],
+        true,
+    );
+    assert_eq!(walls["total"], 0, "{walls}");
+}
+
+#[test]
 fn recover_uses_page_bound_placements_for_each_nested_array_cell() {
     let temp = hermetic_tempdir();
     let dir = temp.path();
@@ -537,11 +595,11 @@ fn recover_uses_page_bound_placements_for_each_nested_array_cell() {
     doc.block_records.add(part).unwrap();
     doc.block_records.add(holder).unwrap();
     doc.add_entity(EntityType::Line(line)).unwrap();
-    doc.add_entity(EntityType::Insert(child)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(child))).unwrap();
     let mut array = Insert::new("HOLDER", Vector3::ZERO);
     array.column_count = 2;
     array.column_spacing = 40.;
-    doc.add_entity(EntityType::Insert(array)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(array))).unwrap();
     doc.add_entity(EntityType::Line(Line::from_coords(
         5., 30., 0., 75., 30., 0.,
     )))

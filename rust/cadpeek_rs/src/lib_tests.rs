@@ -230,14 +230,14 @@ fn test_single_text_and_mtext_visual_bbox() {
     t.height = 10.0;
     t.width_factor = 0.85;
     t.rotation = 0.0;
-    let te = EntityType::Text(t.clone());
+    let te = EntityType::Text(Box::new(t.clone()));
     let tb = entity_bbox_rotated(&doc, &te, &blk_bboxes, 1.0, 0.0, false).unwrap();
     assert!(tb.2 - tb.0 > 40.0, "expected non-zero text width, got {:?}", tb);
     assert!((tb.3 - tb.1 - 10.0).abs() < 1e-6, "expected height 10, got {:?}", tb);
 
     // Rotated 90 deg: width becomes Y span, height becomes X span
     t.rotation = std::f64::consts::FRAC_PI_2;
-    let te_rot = EntityType::Text(t);
+    let te_rot = EntityType::Text(Box::new(t));
     let tb_rot = entity_bbox_rotated(&doc, &te_rot, &blk_bboxes, 1.0, 0.0, false).unwrap();
     assert!(tb_rot.3 - tb_rot.1 > 40.0, "expected rotated Y span > 40, got {:?}", tb_rot);
     assert!((tb_rot.2 - tb_rot.0 - 10.0).abs() < 1e-6, "expected rotated X span == 10, got {:?}", tb_rot);
@@ -895,7 +895,7 @@ fn test_rotated_35deg_sparse_frame_not_clipped_by_smart_bbox() {
             .unwrap();
         let (tx, ty) = rot(820.0, (k as f64) * 12.0 + 3.0);
         doc.add_entity(EntityType::Text(
-            Text::with_value(format!("ROW-{k}"), Vector3::new(tx, ty, 0.0)).with_height(4.0),
+            Box::new(Text::with_value(format!("ROW-{k}"), Vector3::new(tx, ty, 0.0)).with_height(4.0)),
         ))
         .unwrap();
     }
@@ -1151,7 +1151,9 @@ fn test_dim_anchors_dimlfac_and_bound_targets() {
 #[test]
 fn test_dynamic_block_name_recovery_acad_field_and_rotated_grid_table() {
     use acadrust::entities::{Insert, Line, Text};
-    use acadrust::objects::{Dictionary, Field, XRecord};
+    use acadrust::objects::{
+        BlockRepresentationData, Dictionary, DynamicBlockData, DynamicBlockObject, Field,
+    };
     use acadrust::tables::BlockRecord;
     use acadrust::types::Vector3;
     use acadrust::DxfWriter;
@@ -1181,7 +1183,7 @@ fn test_dynamic_block_name_recovery_acad_field_and_rotated_grid_table() {
     let xdict_h = doc.allocate_handle();
     let rep_h = doc.allocate_handle();
     ins.common.xdictionary_handle = Some(xdict_h);
-    let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+    let ins_h = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
     let mut xdict = Dictionary::default();
     xdict.handle = xdict_h;
@@ -1189,10 +1191,21 @@ fn test_dynamic_block_name_recovery_acad_field_and_rotated_grid_table() {
     xdict.entries.push(("AcDbBlockRepresentation".to_string(), rep_h));
     doc.objects.insert(xdict_h, ObjectType::Dictionary(xdict));
 
-    let mut xrec = XRecord::default();
-    xrec.handle = rep_h;
-    xrec.owner = xdict_h;
-    doc.objects.insert(rep_h, ObjectType::XRecord(xrec));
+    // An empty XRecord loses the in-memory parent link on DXF round-trip.
+    doc.objects.insert(
+        rep_h,
+        ObjectType::DynamicBlock(DynamicBlockObject {
+            handle: rep_h,
+            owner: xdict_h,
+            dxf_name: "ACDB_BLOCKREPRESENTATION_DATA".into(),
+            cpp_class_name: "AcDbBlockRepresentationData".into(),
+            data: DynamicBlockData::Representation(BlockRepresentationData {
+                flags: 0,
+                block: dyn_def_h,
+            }),
+            ..Default::default()
+        }),
+    );
     doc.block_representations.insert(rep_h, dyn_def_h);
 
     // 2. ACAD_FIELD object in doc.objects
@@ -1250,7 +1263,7 @@ fn test_dynamic_block_name_recovery_acad_field_and_rotated_grid_table() {
     ] {
         let (tx, ty) = rot_pt(lx, ly);
         doc.add_entity(EntityType::Text(
-            Text::with_value(txt.to_string(), Vector3::new(tx, ty, 0.0)).with_height(8.0),
+            Box::new(Text::with_value(txt.to_string(), Vector3::new(tx, ty, 0.0)).with_height(8.0)),
         ))
         .unwrap();
     }
@@ -1276,7 +1289,9 @@ fn test_dynamic_block_name_recovery_acad_field_and_rotated_grid_table() {
     );
 
     let st_out = stats_impl(p.to_str().unwrap(), "Model", false, None, None).expect("stats");
-    assert!(st_out.by_block.iter().any(|b| b.count == 1 && b.dynamic_count == 1));
+    assert!(st_out.by_block.iter().any(|b| {
+        b.count == 1 && b.dynamic_count == 1 && b.canonical_block.as_deref() == Some("Door_Single")
+    }), "{:?}", st_out.by_block);
 
     // Explicit --unit m & --scale 20 unit/scale differential test on 2m x 2m structure
     let dir2 = std::env::temp_dir().join(format!("cadpeek_v10_unit_scale_{}", std::process::id()));
@@ -1336,8 +1351,8 @@ fn test_oracle_fixes_hatch_acis_nested_ocs_proxy_and_text_bbox() {
     );
 
     // 2. Empty-wire Solid3D & Region must return None (never (0,0,0,0) sentinel)
-    assert!(entity_raw_bbox_2d(&EntityType::Solid3D(Solid3D::new())).is_none());
-    assert!(entity_raw_bbox_2d(&EntityType::Region(Region::new())).is_none());
+    assert!(entity_raw_bbox_2d(&EntityType::Solid3D(Box::new(Solid3D::new()))).is_none());
+    assert!(entity_raw_bbox_2d(&EntityType::Region(Box::new(Region::new()))).is_none());
 
     // 3. Recursive compute_block_bboxes on nested INSERT + empty-wire REGION inside block
     let mut doc = CadDocument::new();
@@ -1348,7 +1363,7 @@ fn test_oracle_fixes_hatch_acis_nested_ocs_proxy_and_text_bbox() {
             100_000.0, 500.0, 0.0, 100_050.0, 520.0, 0.0,
         )))
         .unwrap();
-    let h_reg = doc.add_entity(EntityType::Region(Region::new())).unwrap();
+    let h_reg = doc.add_entity(EntityType::Region(Box::new(Region::new()))).unwrap();
     if let Some(br) = doc.block_records.get_mut("CHILD_OFFSET") {
         br.entity_handles.push(h_line);
         br.entity_handles.push(h_reg);
@@ -1357,7 +1372,7 @@ fn test_oracle_fixes_hatch_acis_nested_ocs_proxy_and_text_bbox() {
     parent_br.base_point = Vector3::ZERO;
     let _ = doc.block_records.add(parent_br);
     let nested_ins = Insert::new("CHILD_OFFSET", Vector3::new(-99_900.0, -400.0, 0.0));
-    let h_ins = doc.add_entity(EntityType::Insert(nested_ins)).unwrap();
+    let h_ins = doc.add_entity(EntityType::Insert(Box::new(nested_ins))).unwrap();
     if let Some(br) = doc.block_records.get_mut("PARENT_WRAP") {
         br.entity_handles.push(h_ins);
     }
@@ -1405,7 +1420,7 @@ fn test_oracle_fixes_hatch_acis_nested_ocs_proxy_and_text_bbox() {
     tx.insertion_point = Vector3::new(110.0, 150.0, 0.0);
     tx.height = 5.0;
     tx.width_factor = 1.0;
-    tdoc.add_entity(EntityType::Text(tx)).unwrap();
+    tdoc.add_entity(EntityType::Text(Box::new(tx))).unwrap();
 
     // Build an AcGi UnicodeText (rec_type 36) proxy payload
     let mut stream = Vec::new();
@@ -1674,6 +1689,25 @@ fn test_phase3_semantics_v11() {
 
     // 3.1: Partial ELLIPSE arc bbox matches SceneIR query union (not acadrust full-radius box)
     {
+        let extents_and_query = |p: &std::path::Path| {
+            let ins = inspect_impl(p.to_str().unwrap(), "Model", false).expect("inspect p31");
+            let q = scene_ir::query_scene_entities_rs(
+                p.to_str().unwrap(),
+                "Model",
+                &scene_ir::SceneQueryFilter::default(),
+                false,
+                100,
+            )
+            .expect("query p31");
+            (ins.extents_bbox.expect("extents_bbox"), q.entities)
+        };
+        let close = |eb: &BBoxDict, qb: [f64; 4]| {
+            (eb.xmin - qb[0]).abs() < 0.05
+                && (eb.ymin - qb[1]).abs() < 0.05
+                && (eb.xmax - qb[2]).abs() < 0.05
+                && (eb.ymax - qb[3]).abs() < 0.05
+        };
+
         let mut doc = CadDocument::with_version(DxfVersion::AC1027);
         let mut el = Ellipse::new();
         el.center = Vector3::new(100.0, 100.0, 0.0);
@@ -1682,43 +1716,56 @@ fn test_phase3_semantics_v11() {
         // Small arc near bottom (t in [4.5, 4.9], y around 80)
         el.start_parameter = 4.5;
         el.end_parameter = 4.9;
-        doc.add_entity(EntityType::Ellipse(el)).unwrap();
-        let mut attdef = AttributeDefinition::new(
-            "TEMPLATE_ONLY".to_string(),
+        doc.add_entity(EntityType::Ellipse(Box::new(el))).unwrap();
+        // An invisible standalone ATTDEF draws nothing, so it must not pollute extents.
+        let mut hidden = AttributeDefinition::new(
+            "HIDDEN_TAG".to_string(),
             "PROMPT".to_string(),
             "SHOULD_NOT_POLLUTE".to_string(),
         );
-        attdef.insertion_point = Vector3::new(5000.0, 5000.0, 0.0);
-        attdef.height = 5.0;
-        doc.add_entity(EntityType::AttributeDefinition(attdef)).unwrap();
+        hidden.insertion_point = Vector3::new(-5000.0, -5000.0, 0.0);
+        hidden.height = 5.0;
+        hidden.flags.invisible = true;
+        doc.add_entity(EntityType::AttributeDefinition(Box::new(hidden))).unwrap();
         let p = dir.join("p31_ellipse.dxf");
         DxfWriter::new(&doc).write_to_file(&p).unwrap();
 
-        let ins = inspect_impl(p.to_str().unwrap(), "Model", false).expect("inspect p31");
-        let q = scene_ir::query_scene_entities_rs(
-            p.to_str().unwrap(),
-            "Model",
-            &scene_ir::SceneQueryFilter::default(),
-            false,
-            100,
-        )
-        .expect("query p31");
-        let eb = ins.extents_bbox.as_ref().expect("extents_bbox");
-        let ents: Vec<_> = q
-            .entities
+        let (eb, ents) = extents_and_query(p.as_path());
+        let ents: Vec<_> = ents
             .iter()
-            .filter(|e| !matches!(e.etype.as_str(), "ATTDEF" | "STITCHED_TOKEN" | "RAY" | "XLINE"))
+            .filter(|e| !matches!(e.etype.as_str(), "STITCHED_TOKEN" | "RAY" | "XLINE"))
             .collect();
-        assert_eq!(ents.len(), 1);
+        assert_eq!(ents.len(), 1, "hidden ATTDEF must not reach query: {ents:?}");
+        assert_eq!(ents[0].etype, "ELLIPSE");
         let qb = ents[0].bbox;
-        assert!(
-            (eb.xmin - qb[0]).abs() < 0.05
-                && (eb.ymin - qb[1]).abs() < 0.05
-                && (eb.xmax - qb[2]).abs() < 0.05
-                && (eb.ymax - qb[3]).abs() < 0.05,
-            "3.1 partial ellipse mismatch: extents={eb:?} vs query={qb:?}"
-        );
+        assert!(close(&eb, qb), "3.1 partial ellipse mismatch: extents={eb:?} vs query={qb:?}");
         assert!(eb.ymax < 90.0, "partial ellipse must not expand to center+major_r (140): {eb:?}");
+
+        // A visible standalone ATTDEF draws its value, so extents must grow exactly as query does.
+        let mut shown = AttributeDefinition::new(
+            "STANDALONE_TAG".to_string(),
+            "PROMPT".to_string(),
+            "VISIBLE_DEFAULT".to_string(),
+        );
+        shown.insertion_point = Vector3::new(5000.0, 5000.0, 0.0);
+        shown.height = 5.0;
+        doc.add_entity(EntityType::AttributeDefinition(Box::new(shown))).unwrap();
+        let p = dir.join("p31_ellipse_attdef.dxf");
+        DxfWriter::new(&doc).write_to_file(&p).unwrap();
+
+        let (eb, ents) = extents_and_query(p.as_path());
+        let attdef = ents
+            .iter()
+            .find(|e| e.etype == "ATTDEF")
+            .unwrap_or_else(|| panic!("standalone ATTDEF missing from query: {ents:?}"));
+        assert_eq!(attdef.text.as_deref(), Some("VISIBLE_DEFAULT"));
+        let ab = attdef.bbox;
+        assert!(ab[0] >= 5000.0 && ab[2] > ab[0] && ab[3] > ab[1], "bad ATTDEF box: {ab:?}");
+        let union = [qb[0].min(ab[0]), qb[1].min(ab[1]), qb[2].max(ab[2]), qb[3].max(ab[3])];
+        assert!(
+            close(&eb, union),
+            "3.1 standalone ATTDEF extents mismatch: extents={eb:?} vs query union={union:?}"
+        );
     }
 
     // 3.2: Even-Odd hole + island subtraction & duplicate-contour non-cancellation across measure/loops/audit
@@ -2207,7 +2254,7 @@ fn test_audit_fixes_scale_date_horizontal_tb_upright_guard_and_geometry_invarian
         Vector3::new(100.0, 0.0, 0.0),
     ];
     sp.knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
-    let sp_ent = EntityType::Spline(sp);
+    let sp_ent = EntityType::Spline(Box::new(sp));
     let doc_empty = CadDocument::new();
     let blk_empty = HashMap::new();
     let bb_norot = entity_bbox_rotated_indexed(&doc_empty, &sp_ent, &blk_empty, None, 1.0, 0.0, false)
@@ -2523,7 +2570,7 @@ fn test_cut2_xref_texts_cross_pipeline_parity_inspect_query_rich_ir() {
     ctxt.value = "XREF_ROOM_A101".to_string();
     ctxt.insertion_point = Vector3::new(15.0, 25.0, 0.0);
     ctxt.height = 3.5;
-    cdoc.add_entity(EntityType::Text(ctxt)).unwrap();
+    cdoc.add_entity(EntityType::Text(Box::new(ctxt))).unwrap();
 
     let mut cmtxt = MText::default();
     cmtxt.value = "XREF_NOTE_ELEVATION_12M".to_string();
@@ -2549,10 +2596,10 @@ fn test_cut2_xref_texts_cross_pipeline_parity_inspect_query_rich_ir() {
     ptxt.value = "PARENT_SHEET_TITLE".to_string();
     ptxt.insertion_point = Vector3::new(10.0, 10.0, 0.0);
     ptxt.height = 5.0;
-    pdoc.add_entity(EntityType::Text(ptxt)).unwrap();
+    pdoc.add_entity(EntityType::Text(Box::new(ptxt))).unwrap();
 
     let ins = Insert::new("CHILD_ARCH", Vector3::new(100.0, 200.0, 0.0));
-    pdoc.add_entity(EntityType::Insert(ins)).unwrap();
+    pdoc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
     DxfWriter::new(&pdoc).write_to_file(&parent_dxf).unwrap();
 
     let pstr = parent_dxf.to_str().unwrap();
@@ -2632,6 +2679,92 @@ fn test_cut2_xref_texts_cross_pipeline_parity_inspect_query_rich_ir() {
         );
     }
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_xref_model_space_attdef_templates_stay_out_of_extents() {
+    use acadrust::entities::{AttributeDefinition, EntityType, Insert, Line};
+    use acadrust::tables::BlockRecord;
+    use acadrust::types::Vector3;
+    use acadrust::{CadDocument, DxfWriter};
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("cadpeek_xref_attdef_extents_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let attdef = |tag: &str, default: &str, at: (f64, f64), constant: bool, invisible: bool| {
+        let mut def = AttributeDefinition::new(tag.to_string(), "PROMPT".to_string(), default.to_string());
+        def.insertion_point = Vector3::new(at.0, at.1, 0.0);
+        def.height = 5.0;
+        def.flags.constant = constant;
+        def.flags.invisible = invisible;
+        EntityType::AttributeDefinition(Box::new(def))
+    };
+    // Fresh file names per case keep any path-keyed document cache out of the comparison.
+    let write_pair = |with_const: bool| {
+        let mut cdoc = CadDocument::new();
+        cdoc.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0))).unwrap();
+        cdoc.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 0.0, 10.0, 0.0))).unwrap();
+        // Templates inside an XREF instance draw nothing in SceneIR, so their TAG or
+        // prompt default must not reach any extents branch either.
+        cdoc.add_entity(attdef("VAR_TAG_FAR_AWAY", "", (5000.0, 5000.0), false, false)).unwrap();
+        cdoc.add_entity(attdef("VAR_WITH_DEFAULT", "VARDEFAULT", (-3000.0, -3000.0), false, false)).unwrap();
+        cdoc.add_entity(attdef("CONST_EMPTY_TAG", "", (4000.0, -4000.0), true, false)).unwrap();
+        cdoc.add_entity(attdef("CONST_BLANK_TAG", "   ", (-4000.0, 4000.0), true, false)).unwrap();
+        cdoc.add_entity(attdef("CONST_HIDDEN_TAG", "HIDDENVAL", (6000.0, -6000.0), true, true)).unwrap();
+        if with_const {
+            // A visible constant default is real instance text and must still grow extents.
+            cdoc.add_entity(attdef("CONST_TAG", "XCONST", (20.0, 30.0), true, false)).unwrap();
+        }
+        let child_name = format!("child_attdefs_{with_const}.dxf");
+        DxfWriter::new(&cdoc).write_to_file(&dir.join(&child_name)).unwrap();
+        let mut pdoc = CadDocument::new();
+        let mut br = BlockRecord::new("CHILD_ATTDEFS");
+        br.flags.is_xref = true;
+        br.xref_path = child_name;
+        pdoc.block_records.add(br).unwrap();
+        pdoc.add_entity(EntityType::Insert(Box::new(Insert::new("CHILD_ATTDEFS", Vector3::new(100.0, 200.0, 0.0)))))
+            .unwrap();
+        let parent_dxf = dir.join(format!("parent_attdefs_{with_const}.dxf"));
+        DxfWriter::new(&pdoc).write_to_file(&parent_dxf).unwrap();
+        parent_dxf
+    };
+
+    for with_const in [false, true] {
+        let parent_dxf = write_pair(with_const);
+        let pstr = parent_dxf.to_str().unwrap();
+        let ins = inspect_impl(pstr, "Model", false).expect("inspect xref attdefs");
+        let q = scene_ir::query_scene_entities_rs(pstr, "Model", &scene_ir::SceneQueryFilter::default(), false, 100)
+            .expect("query xref attdefs");
+        let texts: Vec<_> = q.entities.iter().filter_map(|e| e.text.as_deref()).collect();
+        assert_eq!(texts, if with_const { vec!["XCONST"] } else { vec![] }, "{:?}", q.entities);
+        let union = q
+            .entities
+            .iter()
+            .filter(|e| !matches!(e.etype.as_str(), "STITCHED_TOKEN" | "RAY" | "XLINE"))
+            .fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |u, e| {
+                [u[0].min(e.bbox[0]), u[1].min(e.bbox[1]), u[2].max(e.bbox[2]), u[3].max(e.bbox[3])]
+            });
+        for (name, b) in [("extents_bbox", ins.extents_bbox.as_ref()), ("bbox", ins.bbox.as_ref())] {
+            let b = b.unwrap_or_else(|| panic!("{name} missing"));
+            assert!(
+                (b.xmin - union[0]).abs() < 0.05
+                    && (b.ymin - union[1]).abs() < 0.05
+                    && (b.xmax - union[2]).abs() < 0.05
+                    && (b.ymax - union[3]).abs() < 0.05,
+                "with_const={with_const}: {name}={b:?} vs query union={union:?}"
+            );
+        }
+        let eb = ins.extents_bbox.as_ref().unwrap();
+        assert!(eb.xmin >= 100.0 - 0.05 && eb.ymin >= 200.0 - 0.05, "template leaked: {eb:?}");
+        if with_const {
+            assert!(eb.xmax > 120.0 && eb.ymax >= 235.0 - 0.05, "constant default dropped: {eb:?}");
+        } else {
+            assert!((eb.xmax - 110.0).abs() < 0.05 && (eb.ymax - 210.0).abs() < 0.05, "{eb:?}");
+        }
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2825,7 +2958,7 @@ fn test_phase5_proxy_extents_and_proxy_polygon_never_contribute_net_area() {
         (21, "0.0".into()),
         (40, "200.0".into()),
     ]);
-    doc.add_entity(EntityType::Unknown(twall)).unwrap();
+    doc.add_entity(EntityType::Unknown(Box::new(twall))).unwrap();
 
     // Proxy bounding boxes, proxy polygons, and unverified custom walls MUST contribute 0 net area
     let scene_proxy_only = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).unwrap();
@@ -2951,7 +3084,7 @@ fn test_issue117_index_table_header_not_promoted_to_drawing_title() {
         t.value = s.to_string();
         t.insertion_point = Vector3::new(x, y, 0.0);
         t.height = h;
-        d.add_entity(EntityType::Text(t)).unwrap();
+        d.add_entity(EntityType::Text(Box::new(t))).unwrap();
     };
     // Outer border (0..1000 x 0..700)
     add_line(&mut doc, 0.0, 0.0, 1000.0, 0.0);
@@ -3181,7 +3314,7 @@ fn test_issue117_frameless_corner_drawing_no_cross_validated_by_index_table() {
         t.value = s.to_string();
         t.insertion_point = Vector3::new(x, y, 0.0);
         t.height = h;
-        d.add_entity(EntityType::Text(t)).unwrap();
+        d.add_entity(EntityType::Text(Box::new(t))).unwrap();
     };
 
     // Frame 1 (x=0..1000, y=0..700): Drawing index sheet with 4-row grid table
@@ -3286,7 +3419,7 @@ fn test_issue76_canonical_block_expand_parity_across_pipelines() {
         txt.insertion_point = Vector3::new(i as f64 * 10.0, 0.0, 0.0);
         txt.height = 3.0;
         txt.common.owner_handle = blk_handles[i];
-        doc.add_entity(EntityType::Text(txt)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(txt))).unwrap();
 
         let mut ln = Line::default();
         ln.start = Vector3::new(i as f64 * 10.0, 5.0, 0.0);
@@ -3297,10 +3430,10 @@ fn test_issue76_canonical_block_expand_parity_across_pipelines() {
         if i + 1 < depth_levels {
             let mut sub = Insert::new(format!("CHAIN_{}", i + 1), Vector3::ZERO);
             sub.common.owner_handle = blk_handles[i];
-            doc.add_entity(EntityType::Insert(sub)).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(sub))).unwrap();
         }
     }
-    doc.add_entity(EntityType::Insert(Insert::new("CHAIN_0", Vector3::ZERO)))
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("CHAIN_0", Vector3::ZERO))))
         .unwrap();
 
     // 2. Mutual 2-block cycle CYC_A <-> CYC_B
@@ -3318,14 +3451,14 @@ fn test_issue76_canonical_block_expand_parity_across_pipelines() {
     ct.insertion_point = Vector3::new(0.0, 100.0, 0.0);
     ct.height = 3.0;
     ct.common.owner_handle = cyc_a_h;
-    doc.add_entity(EntityType::Text(ct)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(ct))).unwrap();
     let mut a_to_b = Insert::new("CYC_B", Vector3::ZERO);
     a_to_b.common.owner_handle = cyc_a_h;
-    doc.add_entity(EntityType::Insert(a_to_b)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(a_to_b))).unwrap();
     let mut b_to_a = Insert::new("CYC_A", Vector3::ZERO);
     b_to_a.common.owner_handle = cyc_b_h;
-    doc.add_entity(EntityType::Insert(b_to_a)).unwrap();
-    doc.add_entity(EntityType::Insert(Insert::new("CYC_A", Vector3::ZERO)))
+    doc.add_entity(EntityType::Insert(Box::new(b_to_a))).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("CYC_A", Vector3::ZERO))))
         .unwrap();
 
     // 3. Frozen-layer INSERT must be excluded identically across pipelines
@@ -3338,10 +3471,10 @@ fn test_issue76_canonical_block_expand_parity_across_pipelines() {
     ft.insertion_point = Vector3::new(0.0, 200.0, 0.0);
     ft.height = 3.0;
     ft.common.owner_handle = fblk_h;
-    doc.add_entity(EntityType::Text(ft)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(ft))).unwrap();
     let mut fins = Insert::new("FROZEN_BLK", Vector3::ZERO);
     fins.common.layer = "FROZEN_LY".to_string();
-    doc.add_entity(EntityType::Insert(fins)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(fins))).unwrap();
 
     DxfWriter::new(&doc).write_to_file(&dxf_path).unwrap();
     let pstr = dxf_path.to_str().unwrap();
@@ -3458,7 +3591,7 @@ fn test_issue75_scene_ir_scale_invariance_micro_to_macro() {
             Vector2::new(-s, 11.0 * s),
             Vector2::new(-s, -s),
         ];
-        doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&ring, 0.0)))
+        doc.add_entity(EntityType::Wipeout(Box::new(Wipeout::polygonal(&ring, 0.0))))
             .unwrap();
 
         // Visible unoccluded square [30s, 40s] x [0, 10s], area = 100 * s^2
@@ -3524,3 +3657,75 @@ fn tarch_custom_entities_stay_counted_as_unknown_for_writeback_and_fallback_gate
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+/// `measure`'s `dynamic_bom_variants` groups exactly the placements `by_block` counts
+/// (#1423): the shared scope follows layers, the region, nesting and the `--instances` filter.
+#[test]
+fn measure_placements_follow_the_counted_block_scope() {
+    let line = "0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n10\n21\n10\n31\n0\n";
+    let insert = |layer: &str, name: &str, x: f64| {
+        format!("0\nINSERT\n8\n{layer}\n2\n{name}\n10\n{x}\n20\n0\n30\n0\n")
+    };
+    let block = |name: &str, body: &str| {
+        format!(
+            "0\nBLOCK\n8\n0\n2\n{name}\n70\n0\n10\n0\n20\n0\n30\n0\n3\n{name}\n1\n\n{body}0\nENDBLK\n8\n0\n"
+        )
+    };
+    let blocks = block("DOOR", line) + &block("ROOM", &insert("0", "DOOR", 0.0));
+    let entities =
+        insert("A", "DOOR", 0.0) + &insert("B", "DOOR", 100.0) + &insert("A", "ROOM", 200.0);
+    let dxf = format!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n0\nSECTION\n2\nBLOCKS\n{blocks}0\nENDSEC\n\
+         0\nSECTION\n2\nENTITIES\n{entities}0\nENDSEC\n0\nEOF\n"
+    );
+    let dir = std::env::temp_dir().join(format!("cadpeek_1423_scope_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("doors.dxf");
+    fs::write(&path, dxf).unwrap();
+    let p = path.to_str().unwrap();
+
+    let handles = |layers: &[&str],
+                   bbox: Option<(f64, f64, f64, f64)>,
+                   instances: bool,
+                   block: Option<&str>| {
+        let layers: Vec<String> = layers.iter().map(|s| (*s).to_string()).collect();
+        let scene = crate::scene_ir::load_or_build_scene_with_rotate(p, "Model", false)
+            .expect("scene");
+        let mut handles = Vec::new();
+        let degraded = crate::measure_search::visit_measure_placements(
+            &scene,
+            &crate::measure_search::MeasureInsertScope {
+                layout: "Model",
+                layers: &layers,
+                bbox,
+                instances,
+                block,
+            },
+            |row| handles.push(row.handle),
+        )
+        .expect("insert scope");
+        assert!(degraded.is_empty(), "{degraded:?}");
+        handles
+    };
+    let counted = |layer: Option<&str>, bbox: Option<(f64, f64, f64, f64)>| {
+        stats_impl(p, "Model", false, layer, bbox).expect("stats").total_inserts
+    };
+
+    // Whole drawing: three top-level placements plus the DOOR nested in ROOM.
+    let all = handles(&[], None, false, None);
+    assert_eq!(all.len(), 4);
+    assert_eq!(all.len(), counted(None, None));
+    // Positive: one layer (case-insensitive) and one region select what `by_block` counts.
+    assert_eq!(handles(&["b"], None, false, None).len(), 1);
+    assert_eq!(counted(Some("B"), None), 1);
+    let window = Some((95.0, -5.0, 115.0, 15.0));
+    assert_eq!(handles(&[], window, false, None).len(), 1);
+    assert_eq!(counted(None, window), 1);
+    // Negative: an unused layer or an empty region selects nothing, never the whole drawing.
+    assert!(handles(&["NO_SUCH_LAYER"], None, false, None).is_empty());
+    assert_eq!(counted(Some("NO_SUCH_LAYER"), None), 0);
+    assert!(handles(&[], Some((5000.0, 5000.0, 6000.0, 6000.0)), false, None).is_empty());
+    // `--instances` pages keep their own block filter (nested DOOR included).
+    assert_eq!(handles(&[], None, true, Some("door")).len(), 3);
+    assert!(handles(&[], None, true, Some("NO_SUCH_BLOCK")).is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}

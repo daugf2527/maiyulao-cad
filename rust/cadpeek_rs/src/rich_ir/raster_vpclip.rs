@@ -858,7 +858,7 @@ mod tests {
 
         // Ellipse VPCLIP
         let el = Ellipse::from_center_axes(Vector3::ZERO, Vector3::new(20.0, 0.0, 0.0), 0.5);
-        let el_h = doc.add_entity(EntityType::Ellipse(el)).unwrap();
+        let el_h = doc.add_entity(EntityType::Ellipse(Box::new(el))).unwrap();
         let mut vp_el = Viewport::new();
         vp_el.clip_boundary_handle = el_h;
         let el_pts = extract_viewport_clip_polygon(&doc, &vp_el).expect("ellipse clip");
@@ -871,7 +871,7 @@ mod tests {
             Vector3::new(20.0, 0.0, 0.0),
             Vector3::new(10.0, -5.0, 0.0),
         ]);
-        let sp_h = doc.add_entity(EntityType::Spline(sp)).unwrap();
+        let sp_h = doc.add_entity(EntityType::Spline(Box::new(sp))).unwrap();
         let mut vp_sp = Viewport::new();
         vp_sp.clip_boundary_handle = sp_h;
         let sp_pts = extract_viewport_clip_polygon(&doc, &vp_sp).expect("spline clip");
@@ -897,7 +897,7 @@ mod tests {
             ],
         );
         sp_disjoint.knots = vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 5.0, 5.0];
-        let h1 = doc.add_entity(EntityType::Spline(sp_disjoint)).unwrap();
+        let h1 = doc.add_entity(EntityType::Spline(Box::new(sp_disjoint))).unwrap();
         let mut vp1 = Viewport::new();
         vp1.clip_boundary_handle = h1;
         let pts1 = extract_viewport_clip_polygon(&doc, &vp1)
@@ -921,7 +921,7 @@ mod tests {
             ],
         );
         sp_chain.knots = vec![0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0];
-        let h2 = doc.add_entity(EntityType::Spline(sp_chain)).unwrap();
+        let h2 = doc.add_entity(EntityType::Spline(Box::new(sp_chain))).unwrap();
         let mut vp2 = Viewport::new();
         vp2.clip_boundary_handle = h2;
         let pts2 = extract_viewport_clip_polygon(&doc, &vp2)

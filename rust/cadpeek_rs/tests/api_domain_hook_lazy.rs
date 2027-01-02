@@ -19,7 +19,7 @@ fn tarch_decode_registers_enabler_registry_lazily() {
         (11, "5000.0".to_string()),
         (21, "2000.0".to_string()),
     ]);
-    let dec = decode_single_tarch_dxf_entity(&EntityType::Unknown(ent));
+    let dec = decode_single_tarch_dxf_entity(&EntityType::Unknown(Box::new(ent)));
     assert!(
         dec.is_some(),
         "内核入口必须自行惰性注册 enabler 注册表（TCH_WALL 经 DXF group codes 可解码）"

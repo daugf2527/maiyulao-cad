@@ -3,7 +3,7 @@ use super::super::geometry::{crossing, translated};
 use super::{cut, replace, Batch, Path, Point};
 use acadrust::{CadDocument, EntityType, Handle, LwPolyline, Vector2};
 use cad_kernel::curves::biarc::arc_sweep_to_bulge;
-use kurbo::{Line, Point as P};
+use kurbo::{Line, Point as P, Vec2};
 
 pub(super) struct PolyCornerOpts {
     pub(super) picks: Option<[Point; 2]>,
@@ -72,6 +72,75 @@ fn select_corners(
     Ok(vec![v])
 }
 
+/// The piece that replaces a sharp corner, in the direction of travel.
+pub(super) struct CornerCut {
+    pub(super) t_in: P,
+    pub(super) t_out: P,
+    pub(super) bulge: f64,
+    pub(super) trim_in: f64,
+    pub(super) trim_out: f64,
+}
+
+/// The unit directions from the corner `p_v` back to `p_prev` and on to `p_next`, and their cross
+/// product. Zero-length, non-finite or (near-)collinear legs have no corner; NaN fails every check.
+pub(super) fn corner_frame(
+    [p_prev, p_v, p_next]: [P; 3],
+) -> Result<(Vec2, Vec2, f64), crate::CadError> {
+    let d_prev = p_prev - p_v;
+    let d_next = p_next - p_v;
+    let (len_prev, len_next) = (d_prev.hypot(), d_next.hypot());
+    let usable = |len: f64| len > 64.0 * f64::EPSILON && len.is_finite();
+    if !(usable(len_prev) && usable(len_next)) {
+        return Err(crate::CadError::invalid_args(
+            "degenerate polyline segment at corner",
+        ));
+    }
+    let u = d_prev / len_prev;
+    let w = d_next / len_next;
+    let cross = u.cross(w);
+    if !(cross.abs() > 64.0 * f64::EPSILON) {
+        return Err(crate::CadError::invalid_args(
+            "collinear polyline segments have no corner",
+        ));
+    }
+    Ok((u, w, cross))
+}
+
+/// Cut the corner `p_v` of a path from `p_prev` to `p_next`. With `bevel` the cut is a chamfer:
+/// `radius` is then its distance on the way in and `bevel` the one on the way out.
+pub(super) fn cut_corner(
+    [p_prev, p_v, p_next]: [P; 3],
+    radius: f64,
+    bevel: Option<f64>,
+) -> Result<CornerCut, crate::CadError> {
+    let (u, w, cross) = corner_frame([p_prev, p_v, p_next])?;
+    if let Some(d2) = bevel {
+        return Ok(CornerCut {
+            t_in: p_v + u * radius,
+            t_out: p_v + w * d2,
+            bulge: 0.0,
+            trim_in: radius,
+            trim_out: d2,
+        });
+    }
+    let l_prev = Line::new(p_prev, p_v);
+    let l_next = Line::new(p_v, p_next);
+    let a = u.turn_90() * (radius * cross.signum());
+    let b = w.turn_90() * (-radius * cross.signum());
+    let center = crossing(translated(l_prev, a), translated(l_next, b))
+        .ok_or_else(|| crate::CadError::invalid_args("unrepresentable fillet center"))?;
+    let t_in = center - a;
+    let t_out = center - b;
+    let trim_in = (t_in - p_v).dot(u);
+    let trim_out = (t_out - p_v).dot(w);
+    let r_in = t_in - center;
+    let r_out = t_out - center;
+    let sweep_mag = r_in.cross(r_out).abs().atan2(r_in.dot(r_out));
+    let signed_sweep = sweep_mag * (-cross.signum());
+    let bulge = arc_sweep_to_bulge(signed_sweep);
+    Ok(CornerCut { t_in, t_out, bulge, trim_in, trim_out })
+}
+
 fn compute_corner(
     poly: &LwPolyline,
     vertex: usize,
@@ -94,58 +163,14 @@ fn compute_corner(
     let p_prev = pt_of(prev_seg);
     let p_v = pt_of(vertex);
     let p_next = pt_of(vertex + 1);
-    let d_prev = p_prev - p_v;
-    let d_next = p_next - p_v;
-    let (len_prev, len_next) = (d_prev.hypot(), d_next.hypot());
-    if len_prev <= 64.0 * f64::EPSILON || len_next <= 64.0 * f64::EPSILON {
-        return Err(crate::CadError::invalid_args(
-            "degenerate polyline segment at corner",
-        ));
-    }
-    let u = d_prev / len_prev;
-    let w = d_next / len_next;
-    let cross = u.cross(w);
-    if cross.abs() <= 64.0 * f64::EPSILON {
-        return Err(crate::CadError::invalid_args(
-            "collinear polyline segments have no corner",
-        ));
-    }
-    if let Some(d2) = bevel {
-        let t_in = p_v + u * radius;
-        let t_out = p_v + w * d2;
-        return Ok(CornerReplacement {
-            vertex,
-            t_in,
-            t_out,
-            bulge: 0.0,
-            trim_in: radius,
-            trim_out: d2,
-            prev_seg,
-            next_seg,
-        });
-    }
-    let l_prev = Line::new(p_prev, p_v);
-    let l_next = Line::new(p_v, p_next);
-    let a = u.turn_90() * (radius * cross.signum());
-    let b = w.turn_90() * (-radius * cross.signum());
-    let center = crossing(translated(l_prev, a), translated(l_next, b))
-        .ok_or_else(|| crate::CadError::invalid_args("unrepresentable fillet center"))?;
-    let t_in = center - a;
-    let t_out = center - b;
-    let trim_in = (t_in - p_v).dot(u);
-    let trim_out = (t_out - p_v).dot(w);
-    let r_in = t_in - center;
-    let r_out = t_out - center;
-    let sweep_mag = r_in.cross(r_out).abs().atan2(r_in.dot(r_out));
-    let signed_sweep = sweep_mag * (-cross.signum());
-    let bulge = arc_sweep_to_bulge(signed_sweep);
+    let cut = cut_corner([p_prev, p_v, p_next], radius, bevel)?;
     Ok(CornerReplacement {
         vertex,
-        t_in,
-        t_out,
-        bulge,
-        trim_in,
-        trim_out,
+        t_in: cut.t_in,
+        t_out: cut.t_out,
+        bulge: cut.bulge,
+        trim_in: cut.trim_in,
+        trim_out: cut.trim_out,
         prev_seg,
         next_seg,
     })
@@ -219,4 +244,35 @@ pub(super) fn apply_polyline_corner(
     replace(doc, h, EntityType::LwPolyline(next)).map_err(crate::CadError::invalid_args)?;
     batch.modified.insert(h);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{corner_frame, cut_corner};
+    use kurbo::Point as P;
+
+    #[test]
+    fn a_corner_needs_two_legs_with_length_and_an_angle() {
+        let v = P::new(60., 0.);
+        let (a, b) = (P::new(0., 0.), P::new(60., 40.));
+        let (u, w, cross) = corner_frame([a, v, b]).expect("a right angle is a corner");
+        assert_eq!((u.x, u.y, w.x, w.y, cross), (-1., 0., 0., 1., -1.));
+        let refused = [
+            ([v, v, b], "degenerate"),
+            ([a, v, v], "degenerate"),
+            ([P::new(f64::NAN, 0.), v, b], "degenerate"),
+            ([a, v, P::new(60., f64::INFINITY)], "degenerate"),
+            ([a, v, P::new(120., 0.)], "collinear"),
+            ([a, v, P::new(0., 0.)], "collinear"),
+            // About 1e-15 rad from the straight continuation.
+            ([P::new(0., 0.), P::new(1., 0.), P::new(2., 1e-15)], "collinear"),
+        ];
+        for (way, reason) in refused {
+            let message = corner_frame(way).map(|_| ()).expect_err("refused").message().to_owned();
+            assert!(message.contains(reason), "{way:?}: {message}");
+            for bevel in [None, Some(1.)] {
+                assert!(cut_corner(way, 1., bevel).is_err(), "{way:?} {bevel:?}");
+            }
+        }
+    }
 }
