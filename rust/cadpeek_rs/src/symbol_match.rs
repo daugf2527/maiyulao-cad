@@ -1318,7 +1318,6 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
 
     false
     };
-    let mut budget_capped = false;
     let remaining_hyps = MAX_CANDIDATE_HYPOTHESES.saturating_sub(hypotheses.len());
     if extra_ring_capped || extra_ring_hyps.len() > remaining_hyps {
         capped = true;
@@ -1408,7 +1407,7 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
             .collect();
         // Charge the shared work budget for the actual neighbor candidates scanned in this box.
         if !budget.try_consume(local_seg_idxs.len().saturating_add(local_circ_idxs.len())) {
-            budget_capped = true;
+            capped = true;
             break;
         }
         if local_seg_idxs.is_empty() && local_circ_idxs.is_empty() {
@@ -1576,14 +1575,13 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
     let kept: Vec<SymbolMatchItem> = kept_pending.into_iter().map(|p| p.item).collect();
     let total_matches = kept.len();
     let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
-        let mut degraded_reasons = Vec::new();
-        if capped {
-            degraded_reasons.push("hypothesis_cap_reached");
-        }
-        if budget_capped {
-            degraded_reasons.push("work_budget_reached");
-        }
-        Ok(SymbolMatchOutcome {
+    // Reuse the registered frozen reason code for both candidate-count and work-budget limits.
+    let degraded_reasons = if capped {
+        vec!["hypothesis_cap_reached"]
+    } else {
+        Vec::new()
+    };
+    Ok(SymbolMatchOutcome {
         ok: true,
         layout: index.active_layout.clone(),
         template: SymbolTemplateStats {
@@ -1599,7 +1597,7 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
         allow_mirror,
         total_matches,
         returned: total_matches,
-        truncated: capped || budget_capped,
+        truncated: capped,
         degraded_reasons,
         matches: kept,
     })
@@ -2060,11 +2058,8 @@ mod tests {
         )
         .unwrap();
         assert!(out.truncated, "dense cell neighbor scans must trip budget: {out:?}");
-        assert!(
-            out.degraded_reasons.contains(&"work_budget_reached"),
-            "expected work_budget_reached, got {:?}",
-            out.degraded_reasons
-        );
+        assert!(budget.is_exhausted(), "neighbor scan must exhaust the shared budget");
+        assert_eq!(out.degraded_reasons, ["hypothesis_cap_reached"]);
     }
 
     #[test]
