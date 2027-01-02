@@ -286,6 +286,23 @@ impl WipeoutMask<'_> {
     }
 }
 
+/// Whether a `WIPEOUT` mask in `mask_space` can occlude an entity in `entity_space`
+/// within the same sheet coordinate frame (when `mask.rank > entity_rank`).
+///
+/// Same-space masks (`"Model"` -> `"Model"`, `"Layout1"` -> `"Layout1"`,
+/// `"Layout1:VP2"` -> `"Layout1:VP2"`) always apply. An unclipped PaperSpace mask on
+/// `"Layout1"` drawn above a viewport also occludes entities projected through that
+/// sheet's viewports (`"Layout1:VP<id>"`), while sibling viewports (`VP2` vs `VP3`)
+/// and viewport-clipped masks (`"Layout1:VP2"` -> `"Layout1"`) remain isolated.
+#[inline]
+pub fn wipeout_space_covers(mask_space: &str, entity_space: &str) -> bool {
+    mask_space == entity_space
+        || entity_space
+            .strip_prefix(mask_space)
+            .and_then(|rest| rest.strip_prefix(":VP"))
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Original ranks preserve draw order and allow binary search without copying geometry.
 fn covered_ranks(
     entities: &[SceneEntity],
@@ -328,7 +345,7 @@ fn covered_ranks(
         let mut is_occluded = false;
         for cand in mask_tree.locate_in_envelope_intersecting(env) {
             let m = &masks[cand.data];
-            if m.rank <= rank || m.space != ent.space {
+            if m.rank <= rank || !wipeout_space_covers(m.space, &ent.space) {
                 continue;
             }
             higher_cands.push(cand.data);
@@ -441,5 +458,23 @@ pub(super) fn viewport_occlusion(
         e.occluded_by_wipeout && e.area_candidate()
             && hits.is_none_or(|rows| rows.binary_search(&rank).is_ok())
     }))
+}
+
+#[cfg(test)]
+mod space_cover_tests {
+    use super::wipeout_space_covers;
+
+    #[test]
+    fn paperspace_mask_covers_own_viewports_only() {
+        assert!(wipeout_space_covers("Model", "Model"));
+        assert!(wipeout_space_covers("Layout1", "Layout1"));
+        assert!(wipeout_space_covers("Layout1:VP2", "Layout1:VP2"));
+        assert!(wipeout_space_covers("Layout1", "Layout1:VP2"));
+        assert!(wipeout_space_covers("Layout1", "Layout1:VP10"));
+        assert!(!wipeout_space_covers("Layout1:VP2", "Layout1:VP3"));
+        assert!(!wipeout_space_covers("Layout1:VP2", "Layout1"));
+        assert!(!wipeout_space_covers("Layout1", "Layout10:VP2"));
+        assert!(!wipeout_space_covers("Model", "Layout1:VP2"));
+    }
 }
 

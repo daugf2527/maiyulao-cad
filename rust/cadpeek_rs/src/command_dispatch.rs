@@ -1936,6 +1936,7 @@ pub fn pyo3_audit_json_with_spec(
             &prepared.metrics,
             &AuditNativeOpts {
                 dwg_path: Some(file_path),
+                layout: Some(&ctx.audit.active_layout),
                 ..AuditNativeOpts::default()
             },
             &EnvelopeFinalizeOpts {
@@ -2217,6 +2218,39 @@ fn refuse_unconsumed_overlays(
     Ok(())
 }
 
+/// Whether a layer filter was given: blank entries, which the CSV parser drops, do not count.
+fn has_layer_filter(layers: &[String]) -> bool {
+    layers.iter().any(|l| !l.trim().is_empty())
+}
+
+fn layer_filter_not_applied(mode: &str) -> CadError {
+    CadError::invalid_args(format!(
+        "{mode} does not apply the layer filter and would draw every layer; omit layer, or render a single .png/.jpg/.pdf/.svg or tiles"
+    ))
+}
+
+/// Refuse `layers` on a route that never filters by layer, instead of exiting 0 with the excluded
+/// layers drawn into its images or written into its CAD sheets (#1757, completing #1341).
+///
+/// The single raster, `.pdf` and `.svg` writers and the tile pyramid filter by layer. The
+/// split-frame plan (per-frame rasters and PDFs, the combined PDF and the `export_cad_dir` sheets
+/// that may accompany it), `export_cad_dir` alone, the embedded DWG preview and the source
+/// highlight draw or copy every layer.
+fn refuse_unconsumed_layers(route: RenderRoute, layers: &[String]) -> Result<(), CadError> {
+    if !has_layer_filter(layers) {
+        return Ok(());
+    }
+    let mode = match route {
+        RenderRoute::SplitFrames { .. } => "split_frames",
+        RenderRoute::ExportCad => "export_cad_dir",
+        RenderRoute::Preview => "preview",
+        RenderRoute::Source => "source",
+        RenderRoute::Raster | RenderRoute::Pdf | RenderRoute::Svg => return Ok(()),
+        RenderRoute::Tiles => return Ok(()),
+    };
+    Err(layer_filter_not_applied(mode))
+}
+
 /// Only the JPEG encoder (`render::encode_pixmap`) reads `max_kb`. PNG is written lossless, and
 /// the PDF/SVG writers, the tile pyramid, the embedded DWG preview, source highlights (PNG) and
 /// CAD-only exports never see it. `output` names the non-JPEG output of the request, or is `None`
@@ -2269,6 +2303,7 @@ impl<'a> RenderRequest<'a> {
             self.grid,
             self.export_cad_writes_pdf(),
         )?;
+        refuse_unconsumed_layers(route, self.layers)?;
         Ok(route)
     }
 
@@ -2280,6 +2315,33 @@ impl<'a> RenderRequest<'a> {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
         ext_is_pdf || self.format.is_some_and(|f| f.eq_ignore_ascii_case("pdf"))
+    }
+
+    /// `source`, `preview`, `tiles`, `split_frames` and `export_cad_dir` each select their own
+    /// output plan and the router serves exactly one of them, so a second mode is refused instead
+    /// of exiting 0 with its artifacts never written (#1738, completing #1341). `export_cad_dir`
+    /// next to `split_frames` is not a conflict: it is an extra artifact of that plan (#918).
+    fn refuse_conflicting_output_modes(&self) -> Result<(), CadError> {
+        let modes: Vec<&str> = [
+            (self.source.is_some(), "source"),
+            (self.preview, "preview"),
+            (self.tiles, "tiles"),
+            (self.split_frames, "split_frames"),
+            (
+                self.export_cad_dir.is_some_and(|s| !s.trim().is_empty()),
+                "export_cad_dir",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect();
+        if modes.len() < 2 || modes == ["split_frames", "export_cad_dir"] {
+            return Ok(());
+        }
+        Err(CadError::invalid_args(format!(
+            "render modes {} cannot be combined; each writes its own output, so choose one (export_cad_dir may only accompany split_frames)",
+            modes.join(" + ")
+        )))
     }
 
     fn resolve_route(&self) -> Result<RenderRoute, CadError> {
@@ -2325,6 +2387,10 @@ impl<'a> RenderRequest<'a> {
                  (defaults: --mode recover, useSourceIdentity=true). Use `render` for .jpg/.png/.pdf/.svg output.",
             ));
         }
+        // Mode conflicts and the theme are checked before any route returns early, so `--source`
+        // and `--preview` cannot skip them (#1738).
+        self.refuse_conflicting_output_modes()?;
+        error_classify::validate_theme_typed(self.theme)?;
         if self.source.is_some() {
             return Ok(RenderRoute::Source);
         }
@@ -2333,7 +2399,6 @@ impl<'a> RenderRequest<'a> {
             refuse_region(has_region, "preview")?;
             return Ok(RenderRoute::Preview);
         }
-        error_classify::validate_theme_typed(self.theme)?;
         if self.tiles {
             refuse_region(has_region, "tiles")?;
             if let Some(fmt) = self.format {
@@ -2451,6 +2516,10 @@ impl<'a> RasterRenderRequest<'a> {
             ));
         }
         error_classify::validate_theme_typed(self.theme)?;
+        // The split-frame plan and its CAD sheets never read `layers` (#1757).
+        if self.split_frames && self.layers.is_some_and(has_layer_filter) {
+            return Err(layer_filter_not_applied("split_frames"));
+        }
         if self.export_cad_dir.is_some() {
             if !self.split_frames {
                 return Err(CadError::invalid_args(
@@ -2644,6 +2713,10 @@ impl<'a> PdfRenderRequest<'a> {
         }
         error_classify::validate_theme_typed(self.theme)?;
         if self.split_frames {
+            // Split-frame PDFs are drawn without `layers` (#1757).
+            if self.layers.is_some_and(has_layer_filter) {
+                return Err(layer_filter_not_applied("split_frames"));
+            }
             validate_split_frame_pdf_crop(self.bbox.is_some() || self.norm.is_some())?;
             // Same route-time `-o` directory check as the CLI and raster split routes (#997).
             validate_split_frames_out_dir(self.out)?;
@@ -2805,6 +2878,10 @@ impl<'a> TileRenderRequest<'a> {
                 "'{}' (expected 'png', 'jpg', or 'geojson')",
                 self.format
             )));
+        }
+        // #1777: --gcp fits into EPSG:3857 on its own; refuse a co-passed --epsg before reading the file.
+        if let (Some(ep), false) = (self.epsg, self.gcps.is_empty()) {
+            return Err(CadError::invalid_args(crate::tiles::gcp_epsg_conflict_message(ep)));
         }
         validate_output_dir_path(crate::batch_frames::TILES_OUT_LABEL, self.out)?;
         Ok(())
@@ -4087,6 +4164,102 @@ mod tests {
         );
     }
 
+    /// #1738: each of source / preview / tiles / split_frames / export_cad_dir owns its output, so
+    /// asking for two of them is refused at route time (exit 2) instead of exiting 0 with the
+    /// second artifact missing; `--preview` and `--source` no longer skip that check or `--theme`.
+    #[test]
+    fn render_refuses_conflicting_output_modes_and_checks_theme_before_early_routes() {
+        let mut tiles_split = sample_render_req();
+        tiles_split.out = "./tiles_split";
+        tiles_split.tiles = true;
+        tiles_split.split_frames = true;
+        let mut tiles_cad = sample_render_req();
+        tiles_cad.out = "./tiles_cad";
+        tiles_cad.tiles = true;
+        tiles_cad.export_cad_dir = Some("./exported_cad");
+        let mut preview_all = sample_render_req();
+        preview_all.out = "prev.jpg";
+        preview_all.preview = true;
+        preview_all.tiles = true;
+        preview_all.split_frames = true;
+        preview_all.theme = "invalid_theme";
+        let mut preview_split = sample_render_req();
+        preview_split.preview = true;
+        preview_split.split_frames = true;
+        let mut preview_cad = sample_render_req();
+        preview_cad.preview = true;
+        preview_cad.export_cad_dir = Some("./exported_cad");
+        let mut split_cad_tiles = sample_render_req();
+        split_cad_tiles.out = "./frames";
+        split_cad_tiles.split_frames = true;
+        split_cad_tiles.export_cad_dir = Some("./exported_cad");
+        split_cad_tiles.tiles = true;
+        let mut source_preview = sample_render_req();
+        source_preview.source = Some("1A.deadbeef");
+        source_preview.preview = true;
+        let mut source_tiles = sample_render_req();
+        source_tiles.source = Some("1A.deadbeef");
+        source_tiles.tiles = true;
+
+        for (req, expect) in [
+            (tiles_split, "tiles + split_frames"),
+            (tiles_cad, "tiles + export_cad_dir"),
+            (preview_all, "preview + tiles + split_frames"),
+            (preview_split, "preview + split_frames"),
+            (preview_cad, "preview + export_cad_dir"),
+            (split_cad_tiles, "tiles + split_frames + export_cad_dir"),
+            (source_preview, "source + preview"),
+            (source_tiles, "source + tiles"),
+        ] {
+            let err = req.validate_and_route().unwrap_err();
+            assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{expect}: {err}");
+            assert_eq!(err.classify().exit_code, 2, "{expect}");
+            let msg = err.to_string();
+            assert!(msg.contains(expect) && msg.contains("cannot be combined"), "{msg}");
+        }
+
+        // `--preview` and `--source` now validate the theme like every other route.
+        for (preview, source) in [(true, None), (false, Some("1A.deadbeef"))] {
+            let mut req = sample_render_req();
+            req.preview = preview;
+            req.source = source;
+            req.theme = "invalid_theme";
+            let err = req.validate_and_route().unwrap_err();
+            assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{err}");
+            assert_eq!(err.classify().exit_code, 2);
+            assert!(err.to_string().contains("theme"), "{err}");
+        }
+
+        // Positive: single modes keep routing, split_frames keeps export_cad_dir as its extra
+        // artifact (#918), and a blank export_cad_dir stays "not requested".
+        let mut preview = sample_render_req();
+        preview.preview = true;
+        preview.theme = "dark";
+        assert_eq!(preview.validate_and_route().unwrap(), RenderRoute::Preview);
+        let mut source = sample_render_req();
+        source.source = Some("1A.deadbeef");
+        assert_eq!(source.validate_and_route().unwrap(), RenderRoute::Source);
+        let mut tiles = sample_render_req();
+        tiles.out = "./tiles_only";
+        tiles.tiles = true;
+        assert_eq!(tiles.validate_and_route().unwrap(), RenderRoute::Tiles);
+        tiles.export_cad_dir = Some("  ");
+        assert_eq!(tiles.validate_and_route().unwrap(), RenderRoute::Tiles);
+        let mut split_cad = sample_render_req();
+        split_cad.out = "./frames_with_cad";
+        split_cad.split_frames = true;
+        split_cad.export_cad_dir = Some("./exported_cad_ok");
+        assert_eq!(
+            split_cad.validate_and_route().unwrap(),
+            RenderRoute::SplitFrames {
+                format: SplitFramesFormat::Jpg
+            }
+        );
+        let mut cad = sample_render_req();
+        cad.export_cad_dir = Some("./exported_cad_ok");
+        assert_eq!(cad.validate_and_route().unwrap(), RenderRoute::ExportCad);
+    }
+
     /// #1341: `labels_json` is written only by the single-image raster route, and `grid` is never
     /// drawn by SVG, tiles, preview or source; every other route refuses them instead of exiting 0
     /// with the option dropped. Routes that do consume them keep accepting them.
@@ -4533,6 +4706,112 @@ mod tests {
                 format: SplitFramesFormat::Png
             }
         );
+    }
+
+    /// #1757: a layer filter on a route that draws every layer is refused, never dropped; the
+    /// routes that filter by layer keep it, and blank entries are no filter.
+    #[test]
+    fn render_routes_that_ignore_layers_refuse_a_layer_filter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("out");
+        let cad = dir.path().join("cad");
+        let (out_s, cad_s) = (out.to_str().unwrap(), cad.to_str().unwrap());
+        let layers = vec!["L1".to_owned()];
+        let blank = vec![" ".to_owned()];
+        let base = RenderRequest {
+            layers: &layers,
+            ..sample_render_req()
+        };
+        let refused = [
+            RenderRequest { split_frames: true, out: out_s, ..base.clone() },
+            RenderRequest { split_frames: true, out: out_s, format: Some("png"), ..base.clone() },
+            RenderRequest { split_frames: true, out: out_s, format: Some("pdf"), ..base.clone() },
+            RenderRequest {
+                split_frames: true,
+                out: out_s,
+                export_cad_dir: Some(cad_s),
+                cad_format: "dxf",
+                ..base.clone()
+            },
+            RenderRequest {
+                export_cad_dir: Some(cad_s),
+                cad_format: "dxf",
+                out: "frames.pdf",
+                ..base.clone()
+            },
+            RenderRequest { export_cad_dir: Some(cad_s), out: out_s, ..base.clone() },
+            RenderRequest { preview: true, ..base.clone() },
+            RenderRequest { source: Some("1A.deadbeef"), ..base.clone() },
+        ];
+        for req in refused {
+            let err = req.validate_and_route().expect_err("the layer filter is not applied");
+            assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{req:?}");
+            assert!(
+                err.to_string().contains("does not apply the layer filter"),
+                "{req:?}: {err}"
+            );
+            let unfiltered = RenderRequest {
+                layers: &blank,
+                ..req.clone()
+            };
+            assert!(unfiltered.validate_and_route().is_ok(), "{unfiltered:?}");
+        }
+        for (req, route) in [
+            (base.clone(), RenderRoute::Raster),
+            (RenderRequest { out: "out.pdf", ..base.clone() }, RenderRoute::Pdf),
+            (RenderRequest { out: "out.svg", ..base.clone() }, RenderRoute::Svg),
+            (RenderRequest { tiles: true, out: out_s, ..base.clone() }, RenderRoute::Tiles),
+        ] {
+            assert_eq!(req.validate_and_route().unwrap(), route, "{req:?}");
+        }
+
+        // The sub-request validators behind MCP refuse the same drop.
+        let raster = RasterRenderRequest {
+            file: "sample.dxf",
+            out: out_s,
+            layout: "Model",
+            auto_rotate: true,
+            theme: "dark",
+            split_frames: true,
+            split_frames_png: true,
+            layers: Some(&layers),
+            ..Default::default()
+        };
+        let err = raster.validate().unwrap_err();
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{err}");
+        assert!(err.to_string().contains("does not apply the layer filter"), "{err}");
+        let raster_blank = RasterRenderRequest {
+            layers: Some(&blank),
+            ..raster.clone()
+        };
+        raster_blank.validate().expect("blank layers are no filter");
+        let single = RasterRenderRequest {
+            out: "out.png",
+            split_frames: false,
+            split_frames_png: false,
+            ..raster.clone()
+        };
+        single.validate().expect("a single raster render filters by layer");
+
+        let pdf = PdfRenderRequest {
+            file: "sample.dxf",
+            out: out_s,
+            layout: "Model",
+            auto_rotate: true,
+            theme: "dark",
+            split_frames: true,
+            layers: Some(&layers),
+            ..Default::default()
+        };
+        let err = pdf.validate().unwrap_err();
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{err}");
+        assert!(err.to_string().contains("does not apply the layer filter"), "{err}");
+        let doc_pdf = PdfRenderRequest {
+            out: "out.pdf",
+            split_frames: false,
+            ..pdf.clone()
+        };
+        doc_pdf.validate().expect("a single PDF filters by layer");
     }
 
     /// #997: `-o` of `--split-frames` and `--tiles` gets the same route-time directory check

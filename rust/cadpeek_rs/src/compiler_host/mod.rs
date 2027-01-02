@@ -25,7 +25,10 @@ use crate::command_dispatch::{canonical_query_group, QueryFlagSpec, DEFAULT_QUER
 use crate::scene_ir::PageCursor;
 use cad_vm::{CadVm, CadVmConfig, CadVmHost, HostReturn, VmError, VmPhaseTelemetry};
 use construction_ir::{ConstructionIr, IrNodeSpec};
-use count_options::{count_option, page_cursor};
+use count_options::{
+    bool_option, count_option, finite_f64_option, opt_bool_option, options_object, page_cursor,
+    str_option,
+};
 use doc_handle::{parse_string_list, resolve_relative, OpenDocHandle, RegionOpts};
 use geometry_audit::verify_protected_geometry;
 use log_guard::{
@@ -508,7 +511,7 @@ impl CadCompilerHost {
         let out_raw = req_arg_str(args, 1, "importPdf(pdfPath, outPath, opts?)")?;
         let pdf_path = self.resolve_path(pdf_raw)?;
         let out_path = self.resolve_path(out_raw)?;
-        let i_opts = args.get(2).and_then(Value::as_object);
+        let i_opts = options_object(args.get(2), "opts")?;
         pdf_import::import_pdf_in_process(&pdf_path, &out_path, i_opts).map(HostReturn::Json)
     }
 
@@ -522,42 +525,44 @@ impl CadCompilerHost {
             "inspect" => {
                 let raw = req_arg_str(args, 0, "inspect(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                call_inspect_in_process(&p, args.get(1).and_then(Value::as_object))
-                    .map(HostReturn::Json)
+                let i_opts = options_object(args.get(1), "opts")?;
+                call_inspect_in_process(&p, i_opts).map(HostReturn::Json)
             }
             "query" => {
                 let raw = req_arg_str(args, 0, "query(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                in_file_layout(&p, args.get(1).and_then(Value::as_object), call_query_in_process)
-                    .map(HostReturn::Json)
+                let q_opts = options_object(args.get(1), "opts")?;
+                in_file_layout(&p, q_opts, call_query_in_process).map(HostReturn::Json)
             }
             "measure" => {
                 let raw = req_arg_str(args, 0, "measure(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                in_file_layout(&p, args.get(1).and_then(Value::as_object), call_measure_in_process)
+                let m_opts = options_object(args.get(1), "opts")?;
+                let ws = self.workspace.as_deref();
+                in_file_layout(&p, m_opts, |p, o| call_measure_in_process(p, o, ws))
                     .map(HostReturn::Json)
             }
             "audit" => {
                 let raw = req_arg_str(args, 0, "audit(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                in_file_layout(&p, args.get(1).and_then(Value::as_object), call_audit_in_process)
-                    .map(HostReturn::Json)
+                let a_opts = options_object(args.get(1), "opts")?;
+                in_file_layout(&p, a_opts, call_audit_in_process).map(HostReturn::Json)
             }
             "diff" => {
                 let raw_a = req_arg_str(args, 0, "diff(a, b, opts?)")?;
                 let raw_b = req_arg_str(args, 1, "diff(a, b, opts?)")?;
                 let pa = self.resolve_str(raw_a)?;
                 let pb = self.resolve_str(raw_b)?;
-                call_diff_in_process(&pa, &pb, args.get(2).and_then(Value::as_object))
-                    .map(HostReturn::Json)
+                let d_opts = options_object(args.get(2), "opts")?;
+                call_diff_in_process(&pa, &pb, d_opts).map(HostReturn::Json)
             }
             "render" => {
                 let raw_in = req_arg_str(args, 0, "render(path, out, opts?)")?;
                 let raw_out = req_arg_str(args, 1, "render(path, out, opts?)")?;
                 let pi = self.resolve_str(raw_in)?;
                 let po = self.resolve_str(raw_out)?;
-                render_call::render_file(&pi, &po, args.get(2).and_then(Value::as_object))
-                    .map(HostReturn::Json)
+                let r_opts = options_object(args.get(2), "opts")?;
+                render_call::render_file(&pi, &po, r_opts).map(HostReturn::Json)
             }
             "compileDrawing" => self.handle_compile_drawing(args).map_err(String::from),
             "importPdf" => self.handle_import_pdf(args),
@@ -1067,8 +1072,7 @@ impl CadVmHost for CadCompilerHost {
             Ok(HostReturn::Json(json!({ "ok": true, "closed": removed })))
         } else if let Some(doc) = self.docs.get(handle_id) {
             let ws = self.workspace.as_deref();
-            doc.call_method(method, &args, |raw| resolve_relative(ws, raw))
-                .map(HostReturn::Json)
+            doc.call_method(method, &args, ws).map(HostReturn::Json)
         } else {
             Err(format!(
                 "ReferenceError: DrawingDoc handle '{handle_id}' not found"
@@ -1198,6 +1202,16 @@ pub(super) fn call_inspect_in_process(
     // an error even where this kind of path does not use it.
     let max_files = count_option(opts, "max_files")?;
     let max_kb = count_option(opts, "max_kb")?;
+    let layout = str_option(opts, "layout")?.unwrap_or("auto");
+    let auto_rotate = !bool_option(opts, "no_rotate")?;
+    let include_occluded = bool_option(opts, "include_occluded")?;
+    let include_entities = bool_option(opts, "full")?;
+    let fields = str_option(opts, "fields")?;
+    let recursive = if opts.and_then(|o| o.get("recursive")).is_some_and(|v| !v.is_null()) {
+        bool_option(opts, "recursive")?
+    } else {
+        true
+    };
     let p = Path::new(path);
     let non_jpeg_output = if crate::project_audit::is_dst_path(p) {
         "a .dst sheet set inspect"
@@ -1212,10 +1226,6 @@ pub(super) fn call_inspect_in_process(
         return crate::project_audit::inspect_dst_path(p).map_err(|e| e.message().to_owned());
     }
     if p.is_dir() {
-        let recursive = opts
-            .and_then(|o| o.get("recursive"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
         let found = crate::batch_frames::discover_project_files(
             path,
             recursive,
@@ -1256,23 +1266,6 @@ pub(super) fn call_inspect_in_process(
             "depth_limited": found.depth_limited,
         }));
     }
-    let layout = opts
-        .and_then(|o| o.get("layout"))
-        .and_then(Value::as_str)
-        .unwrap_or("auto");
-    let auto_rotate = !opts
-        .and_then(|o| o.get("no_rotate"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let include_occluded = opts
-        .and_then(|o| o.get("include_occluded"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let include_entities = opts
-        .and_then(|o| o.get("full"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let fields = opts.and_then(|o| o.get("fields")).and_then(Value::as_str);
     let cached = crate::doc_loader::load_cad_doc_for_layout_cached(path, layout)?;
     let (out, _frames) = crate::inspect_for_output(
         path,
@@ -1302,55 +1295,28 @@ pub(super) fn call_query_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
-    let layout = opts
-        .and_then(|o| o.get("layout"))
-        .and_then(Value::as_str)
-        .unwrap_or("auto");
-    let auto_rotate = !opts
-        .and_then(|o| o.get("no_rotate"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let layout = str_option(opts, "layout")?.unwrap_or("auto");
+    let auto_rotate = !bool_option(opts, "no_rotate")?;
     let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
     let etypes = parse_string_list(opts.and_then(|o| o.get("type").or_else(|| o.get("types"))));
-    let block = opts
-        .and_then(|o| o.get("block").or_else(|| o.get("block_name")))
-        .and_then(Value::as_str);
+    let block_primary = str_option(opts, "block")?;
+    let block_alias = str_option(opts, "block_name")?;
+    let block = block_primary.or(block_alias);
     let region = RegionOpts::parse(opts)?;
-    let text = opts.and_then(|o| o.get("text")).and_then(Value::as_str);
-    let regex = opts
-        .and_then(|o| o.get("regex"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let include_points = opts
-        .and_then(|o| o.get("include_points"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let include_occluded = opts
-        .and_then(|o| o.get("include_occluded"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let include_hidden = opts
-        .and_then(|o| o.get("include_hidden").or_else(|| o.get("include_hidden_layers")))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let include_properties = opts
-        .and_then(|o| o.get("include_properties"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let instances = opts
-        .and_then(|o| o.get("instances"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let count_only = opts
-        .and_then(|o| o.get("count_only"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let raw_group = opts.and_then(|o| o.get("group_by")).and_then(Value::as_str);
+    let text = str_option(opts, "text")?;
+    let regex = bool_option(opts, "regex")?;
+    let include_points = bool_option(opts, "include_points")?;
+    let include_occluded = bool_option(opts, "include_occluded")?;
+    let include_hidden_primary = opt_bool_option(opts, "include_hidden")?;
+    let include_hidden_alias = opt_bool_option(opts, "include_hidden_layers")?;
+    let include_hidden = include_hidden_primary.or(include_hidden_alias).unwrap_or(false);
+    let include_properties = bool_option(opts, "include_properties")?;
+    let instances = bool_option(opts, "instances")?;
+    let count_only = bool_option(opts, "count_only")?;
+    let raw_group = str_option(opts, "group_by")?;
     let cursor = page_cursor(opts, DEFAULT_QUERY_LIMIT)?;
     let PageCursor { offset, limit } = cursor;
-    let expected_snapshot = opts
-        .and_then(|o| o.get("snapshot_version"))
-        .and_then(Value::as_str);
+    let expected_snapshot = str_option(opts, "snapshot_version")?;
     if let Some(args) = opts.filter(|o| o.get("source").is_some_and(|v| !v.is_null())) {
         use crate::scene_ir::source::{from_options, Action};
         crate::verify_request_snapshot_version(Path::new(path), expected_snapshot)?;
@@ -1436,62 +1402,91 @@ pub(super) fn call_query_in_process(
     }
 }
 
+struct ValidatedMeasureOpts<'a> {
+    layout: &'a str,
+    auto_rotate: bool,
+    loops_mode: bool,
+    instances: bool,
+    include_nonplot: bool,
+    include_occluded: bool,
+    include_vertices: bool,
+    gap_tol: Option<f64>,
+    min_area: f64,
+    explicit_unit: Option<&'a str>,
+    explicit_scale: Option<f64>,
+    block: Option<&'a str>,
+}
+
+impl<'a> ValidatedMeasureOpts<'a> {
+    fn parse(opts: Option<&'a Map<String, Value>>) -> Result<Self, count_options::InvalidOption> {
+        let block_primary = str_option(opts, "block")?;
+        let block_alias = str_option(opts, "block_filter")?;
+        Ok(Self {
+            layout: str_option(opts, "layout")?.unwrap_or("auto"),
+            auto_rotate: !bool_option(opts, "no_rotate")?,
+            loops_mode: bool_option(opts, "loops")?,
+            instances: bool_option(opts, "instances")?,
+            include_nonplot: bool_option(opts, "include_nonplot_layers")?,
+            include_occluded: bool_option(opts, "include_occluded")?,
+            include_vertices: !bool_option(opts, "no_vertices")?,
+            gap_tol: finite_f64_option(opts, "gap_tol")?,
+            min_area: finite_f64_option(opts, "min_area")?.unwrap_or(0.0),
+            explicit_unit: str_option(opts, "unit")?,
+            explicit_scale: finite_f64_option(opts, "scale")?,
+            block: block_primary.or(block_alias),
+        })
+    }
+}
+
+/// With a `workspace`, a `context` file path and the `.maiyulao-context.toml` discovery are
+/// both confined to it before any rule pack is read.
 fn resolve_measure_priors_opt(
     path: &str,
     opts: Option<&Map<String, Value>>,
+    m_opts: &ValidatedMeasureOpts<'_>,
+    workspace: Option<&Path>,
 ) -> Result<(Option<String>, Option<f64>, bool), crate::CadError> {
     let context_arg = match opts {
         Some(o) => crate::rule_pack_ctx::extract_mcp_context_arg(&Value::Object(o.clone()))?,
         None => None,
     };
-    let (_source_file, pack) =
-        crate::rule_pack_ctx::resolve_rule_pack_readonly(Path::new(path), context_arg.as_deref())?;
-    let explicit_unit = opts.and_then(|o| o.get("unit")).and_then(Value::as_str);
-    let (eff_unit, eff_scale, unit_from_context) =
-        crate::rule_pack_ctx::resolve_measure_priors(explicit_unit, explicit_scale(opts), &pack);
+    let (_source_file, pack) = crate::rule_pack_ctx::resolve_rule_pack_readonly_bounded(
+        Path::new(path),
+        context_arg.as_deref(),
+        workspace,
+    )?;
+    let (eff_unit, eff_scale, unit_from_context) = crate::rule_pack_ctx::resolve_measure_priors(
+        m_opts.explicit_unit,
+        m_opts.explicit_scale,
+        &pack,
+    );
     Ok((eff_unit.map(str::to_string), eff_scale, unit_from_context))
 }
 
-/// The scale the caller gave, before the saved context fills one in.
-fn explicit_scale(opts: Option<&Map<String, Value>>) -> Option<f64> {
-    opts.and_then(|o| o.get("scale")).and_then(Value::as_f64)
-}
-
 fn scale_prior(
-    opts: Option<&Map<String, Value>>,
+    explicit: Option<f64>,
     effective: Option<f64>,
 ) -> crate::command_dispatch::unit_prior::ScalePrior {
-    crate::command_dispatch::unit_prior::ScalePrior::new(explicit_scale(opts), effective)
+    crate::command_dispatch::unit_prior::ScalePrior::new(explicit, effective)
 }
 
 fn measure_all_layouts_in_process(
     path: &str,
-    opts: Option<&Map<String, Value>>,
+    m_opts: &ValidatedMeasureOpts<'_>,
     layers: &[String],
     region: RegionOpts,
     PageCursor { offset, limit }: PageCursor,
     priors: (Option<&str>, Option<f64>, bool),
 ) -> Result<Value, crate::CadError> {
-    let auto_rotate = !opts
-        .and_then(|o| o.get("no_rotate"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let loops_mode = opts
-        .and_then(|o| o.get("loops"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let instances = opts
-        .and_then(|o| o.get("instances"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let auto_rotate = m_opts.auto_rotate;
+    let loops_mode = m_opts.loops_mode;
+    let instances = m_opts.instances;
     // Each layout projects `norm` onto its own extent, like `measure --layout all --norm`.
     let bounds = |lay: &str| region.resolve(path, lay, auto_rotate);
     let layout_names =
         crate::list_target_layouts_for_all_file(path).map_err(crate::CadError::from)?;
     if instances && !loops_mode {
-        let block = opts
-            .and_then(|o| o.get("block").or_else(|| o.get("block_filter")))
-            .and_then(Value::as_str);
+        let block = m_opts.block;
         // Resolve each layout's region once so `query_layouts_paged` and `PlacementScope` share
         // the exact same `(layout, bbox)` pairs (including `norm` regions).
         let regions: Vec<(&str, Option<[f64; 4]>)> = layout_names
@@ -1536,23 +1531,11 @@ fn measure_all_layouts_in_process(
         });
     }
     let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
-    let include_vertices = !opts
-        .and_then(|o| o.get("no_vertices"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let min_area = opts
-        .and_then(|o| o.get("min_area"))
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let include_nonplot = opts
-        .and_then(|o| o.get("include_nonplot_layers"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let include_occluded = opts
-        .and_then(|o| o.get("include_occluded"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let gap_tol = opts.and_then(|o| o.get("gap_tol")).and_then(Value::as_f64);
+    let include_vertices = m_opts.include_vertices;
+    let min_area = m_opts.min_area;
+    let include_nonplot = m_opts.include_nonplot;
+    let include_occluded = m_opts.include_occluded;
+    let gap_tol = m_opts.gap_tol;
     let mut agg = crate::command_dispatch::MultiLayoutMeasureAggregator::new(loops_mode);
     let req = crate::command_dispatch::LayoutMeasureRequest {
         file: path,
@@ -1568,7 +1551,7 @@ fn measure_all_layouts_in_process(
         gap_tol,
         include_occluded,
         unit_from_context: priors.2,
-        scale_from_context: scale_prior(opts, priors.1).from_context,
+        scale_from_context: scale_prior(m_opts.explicit_scale, priors.1).from_context,
         skip_closed_loops: false,
     };
     let mut layouts_data = Vec::with_capacity(layout_names.len());
@@ -1585,40 +1568,45 @@ fn measure_all_layouts_in_process(
         .map_err(|e| crate::CadError::runtime(e.to_string()))
 }
 
+/// `workspace` is the host's `--workspace`, which also bounds the rule pack `measure` reads.
 pub(super) fn call_measure_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
+    workspace: Option<&Path>,
 ) -> Result<Value, String> {
     let cursor = page_cursor(opts, DEFAULT_QUERY_LIMIT)?;
     if let Some(args) = opts {
-        match args.get("rooms") {
-            Some(Value::Bool(true)) => {
-                return room_measure::measure(path, args, cursor.limit).map_err(String::from)
-            }
-            None | Some(Value::Null | Value::Bool(false)) => {}
-            _ => return Err("InvalidArgs: rooms must be a boolean".to_owned()),
+        if bool_option(Some(args), "rooms")? {
+            return room_measure::measure(path, args, cursor.limit, workspace)
+                .map_err(String::from);
         }
     }
+    let m_opts = ValidatedMeasureOpts::parse(opts)?;
     if let Some(args) = opts.filter(|o| o.get("source").is_some_and(|v| !v.is_null())) {
         use crate::scene_ir::source::{from_options, Action};
         return from_options(path, args, Action::Measure).map_err(String::from);
     }
-    // A boolean option the caller set to `true`; absent, null or non-boolean reads as false.
-    let flag = |key: &str| opts.and_then(|o| o.get(key)).and_then(Value::as_bool) == Some(true);
-    let layout = opts
-        .and_then(|o| o.get("layout"))
-        .and_then(Value::as_str)
-        .unwrap_or("auto");
-    let auto_rotate = !flag("no_rotate");
-    let loops_mode = flag("loops");
+    let ValidatedMeasureOpts {
+        layout,
+        auto_rotate,
+        loops_mode,
+        instances,
+        include_nonplot,
+        include_occluded,
+        include_vertices,
+        gap_tol,
+        min_area,
+        block,
+        ..
+    } = m_opts;
     let region = RegionOpts::parse(opts)?;
     let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
     let (eff_unit, eff_scale, unit_from_context) =
-        resolve_measure_priors_opt(path, opts).map_err(|e| e.to_string())?;
+        resolve_measure_priors_opt(path, opts, &m_opts, workspace).map_err(|e| e.to_string())?;
     if layout.eq_ignore_ascii_case("all") {
         return measure_all_layouts_in_process(
             path,
-            opts,
+            &m_opts,
             &layers,
             region,
             cursor,
@@ -1627,17 +1615,11 @@ pub(super) fn call_measure_in_process(
         .map_err(|e| e.to_string());
     }
     let bbox = region.resolve_for_measure(path, layout, auto_rotate)?;
-    let gap_tol = opts.and_then(|o| o.get("gap_tol")).and_then(Value::as_f64);
-    let include_nonplot = flag("include_nonplot_layers");
-    let include_occluded = flag("include_occluded");
-    if !loops_mode && flag("instances") {
+    if !loops_mode && instances {
         // Resolve auto as a measurement before loading the page. A query on "auto"
         // may select a paper layout even when measure defaults to Model.
         let read_page = || -> Result<_, crate::CadError> {
             let (active, reason) = crate::command_dispatch::resolve_measure_norm_layout(path, layout)?;
-            let block = opts
-                .and_then(|o| o.get("block").or_else(|| o.get("block_filter")))
-                .and_then(Value::as_str);
             let filter = crate::scene_ir::SceneQueryFilter {
                 bbox,
                 layers: &layers,
@@ -1679,13 +1661,8 @@ pub(super) fn call_measure_in_process(
         auto_rotate,
         bounds: bbox,
         include_occluded,
-    }.decide(eff_unit.as_deref(), unit_from_context, scale_prior(opts, eff_scale), false).map_err(String::from)?;
+    }.decide(eff_unit.as_deref(), unit_from_context, scale_prior(m_opts.explicit_scale, eff_scale), false).map_err(String::from)?;
     if loops_mode {
-        let min_area = opts
-            .and_then(|o| o.get("min_area"))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let include_vertices = !flag("no_vertices");
         let mut out = crate::scene_ir::extract_closed_loops_rs_with_all_opts(
             path,
             layout,

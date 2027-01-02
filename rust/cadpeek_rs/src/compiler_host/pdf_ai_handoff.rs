@@ -23,6 +23,16 @@ pub(super) struct PdfHandoffCtx<'a> {
     pub stroked_text_rois: &'a [StrokedTextRoi],
 }
 
+/// The `cad.render` call a task suggests for its crop. `max_px` sizes a raster or `.svg` crop
+/// only: a `.pdf` render refuses it (#1736), so the template says which outputs it is for.
+fn crop_render_call(path: &str, crop_bbox: [f64; 4]) -> Value {
+    json!({
+        "path": path,
+        "opts": { "bbox": crop_bbox, "max_px": 800 },
+        "note": "max_px is for a .png, .jpg or .svg crop; drop it to render a .pdf"
+    })
+}
+
 fn push_block_tasks(
     report: &PdfRecoverReport,
     out_path: &str,
@@ -40,10 +50,7 @@ fn push_block_tasks(
             "sample_insert_handle": blk.sample_insert_handle,
             "bbox": blk.sample_bbox,
             "crop_bbox": blk.crop_bbox,
-            "render_call": {
-                "path": out_path,
-                "opts": { "bbox": blk.crop_bbox, "max_px": 800 }
-            },
+            "render_call": crop_render_call(out_path, blk.crop_bbox),
             "writeback_call": format!("tx.renameBlock({:?}, \"<SemanticBlockName>\")", blk.name),
         }));
     }
@@ -58,10 +65,7 @@ fn push_block_tasks(
             "centroid": sym.centroid,
             "bbox": sym.bbox,
             "crop_bbox": sym.crop_bbox,
-            "render_call": {
-                "path": out_path,
-                "opts": { "bbox": sym.crop_bbox, "max_px": 800 }
-            },
+            "render_call": crop_render_call(out_path, sym.crop_bbox),
             "writeback_call": format!(
                 "tx.blockify(\"<SymbolName>\", task.handles, {{ base_point: [{:.3}, {:.3}] }})",
                 sym.centroid[0], sym.centroid[1]
@@ -86,10 +90,7 @@ fn push_clipped_and_scale_tasks(
                 "handles_truncated": roi.handles_truncated,
                 "bbox": roi.bbox,
                 "crop_bbox": roi.crop_bbox,
-                "render_call": {
-                    "path": ctx.out_path,
-                    "opts": { "bbox": roi.crop_bbox, "max_px": 800 }
-                },
+                "render_call": crop_render_call(ctx.out_path, roi.crop_bbox),
                 "writeback_call": "tx.extend(handle, boundary) / tx.line(x1, y1, x2, y2) / tx.alignedDim(p1, p2, { of: target })",
             }));
         }
@@ -132,10 +133,7 @@ fn push_stroked_text_tasks(
             "insert_at": insert_at,
             "bbox": roi.bbox,
             "crop_bbox": roi.crop_bbox,
-            "render_call": {
-                "path": out_path,
-                "opts": { "bbox": roi.crop_bbox, "max_px": 800 }
-            },
+            "render_call": crop_render_call(out_path, roi.crop_bbox),
             "writeback_call": writeback_call,
         }));
     }

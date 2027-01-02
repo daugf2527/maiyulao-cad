@@ -1583,7 +1583,7 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/bin/cadpeek_rs.rs": 13,
     "rust/cadpeek_rs/src/bin/cadpeek_rs/measure_cache.rs": 1,
     "rust/cadpeek_rs/src/compiler_host/construction_ir.rs": 58,
-    "rust/cadpeek_rs/src/compiler_host/doc_handle.rs": 16,
+    "rust/cadpeek_rs/src/compiler_host/doc_handle.rs": 14,
     "rust/cadpeek_rs/src/compiler_host/drawing_session.rs": 3,
     "rust/cadpeek_rs/src/compiler_host/geometry_audit.rs": 1,
     "rust/cadpeek_rs/src/compiler_host/mod.rs": 24,
@@ -1732,7 +1732,6 @@ LEGACY_MAP_ERR_TO_STRING_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/pdf_export/publication.rs": 3,
     "rust/cadpeek_rs/src/pyo3_bindings.rs": 7,
     "rust/cadpeek_rs/src/render.rs": 1,
-    "rust/cadpeek_rs/src/rich_ir/normalize.rs": 1,
     "rust/crates/cad-render-assets/src/ctb.rs": 3,
     "rust/crates/cad-scene-ir/src/scene_ir.rs": 1,
     "rust/crates/cad-scene-ir/src/scene_ir/paperspace_measure.rs": 1,
@@ -1841,7 +1840,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-enablers/src/native_engines.rs", "extract_underlays_and_gis"): 180,
     ("rust/crates/cad-enablers/src/vertical_classes.rs", "inspect_vertical_classes"): 421,
     ("rust/crates/cad-kernel/src/entity_geom/leader.rs", "extract_multileader_with_decoder"): 223,
-    ("rust/crates/cad-kernel/src/expander.rs", "visit_entity_rec"): 158,
     ("rust/crates/cad-kernel/src/expander.rs", "visit_insert_rec"): 320,
     ("rust/crates/cad-kernel/src/format_units.rs", "detect_declared_unit_vote_from_texts"): 232,
     ("rust/crates/cad-plugin-api/src/elicitation.rs", "collect_scene_ambiguities_into"): 985,
@@ -3149,6 +3147,36 @@ def check_wasm_portable_vm(repo_root: Path = REPO) -> list[str]:
     return errors
 
 
+# Forbid direct `.layer == "0"` checks outside `cad-kernel/src/expander.rs` (use `cad_kernel::{effective_child_layer, inherits_parent_layer, is_zero_or_empty_layer}`).
+LAYER_ZERO_BYPASS_RE = re.compile(r'\.layer(?:\.as_str\(\))?\s*==\s*"0"')
+LEGACY_LAYER_ZERO_BYPASS_FILES: dict[str, int] = {}
+
+
+def check_no_new_layer_zero_bypass(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_LAYER_ZERO_BYPASS_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        if rel == "rust/crates/cad-kernel/src/expander.rs":
+            continue
+        blob = read_prod_blob(p)
+        if '"0"' not in blob or ".layer" not in blob:
+            continue
+        c = len(LAYER_ZERO_BYPASS_RE.findall(blob))
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-LAYER-ZERO-BYPASS-RATCHET",
+        "single-source-layer0",
+        'direct `.layer == "0"` checks (reuse `cad_kernel::expander::effective_child_layer`)',
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
 def check_p2_standards_ratchets(
     repo_root: Path = REPO,
     notices: list[str] | None = None,
@@ -3165,6 +3193,7 @@ def check_p2_standards_ratchets(
     errors.extend(check_max_new_fn_lines(repo_root, notices=notices))
     errors.extend(check_string_error_budget(repo_root, notices=notices))
     errors.extend(check_no_new_map_err_to_string(repo_root, notices=notices))
+    errors.extend(check_no_new_layer_zero_bypass(repo_root, notices=notices))
     errors.extend(check_overlay_ogc_only(repo_root, notices=notices))
     errors.extend(check_kernel_no_shadow_solver(repo_root))
     errors.extend(check_error_classify_guesses(repo_root, notices=notices))

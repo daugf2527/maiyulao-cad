@@ -776,9 +776,11 @@ fn validate_cad_eval_args(args: &Value) -> Result<(), CadError> {
                 }
             }
             "timeout_ms" => {
-                if !val.is_null() && val.as_i64().is_none() && val.as_u64().is_none() {
+                // `run_cad_eval` reads it with `as_u64()`, which turns a negative value into
+                // `None` (no budget hint at all), so only a positive integer may reach it.
+                if !val.is_null() && val.as_u64().is_none_or(|ms| ms == 0) {
                     return Err(CadError::invalid_args(
-                        "argument 'timeout_ms' expects an integer",
+                        "argument 'timeout_ms' expects a positive integer",
                     ));
                 }
             }
@@ -966,6 +968,7 @@ pub fn mcp_tool_definitions() -> Value {
                 },
                 "timeout_ms": {
                     "type": "integer",
+                    "minimum": 1,
                     "description": "Optional execution time/instruction budget hint in milliseconds (default 30000)"
                 }
             },
@@ -979,6 +982,20 @@ pub fn mcp_tool_definitions() -> Value {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn cad_eval_timeout_ms_must_be_a_positive_integer() {
+        let check = |timeout: Value| validate_cad_eval_args(&json!({"code": "1", "timeout_ms": timeout}));
+        for bad in [json!(0), json!(-1), json!(-30000), json!(i64::MIN), json!(1.5), json!("100"), json!(true)] {
+            let err = check(bad.clone()).expect_err(&bad.to_string());
+            assert_eq!(err.code(), crate::error_classify::CadErrorCode::InvalidArgs, "{bad}");
+            assert!(err.to_string().contains("positive integer"), "{bad}: {err}");
+        }
+        for good in [json!(1), json!(30000), json!(u64::MAX), Value::Null] {
+            assert!(check(good.clone()).is_ok(), "{good}");
+        }
+        assert!(validate_cad_eval_args(&json!({"code": "1"})).is_ok());
+    }
 
     #[test]
     fn test_base64_encode_rfc4648() {

@@ -163,10 +163,22 @@ pub fn attrib_display_visible(att: &acadrust::entities::AttributeEntity, mode: i
     }
 }
 
+/// Whether an entity's raw layer name is empty or `"0"` (eligible for parent-layer inheritance).
+#[inline]
+pub fn is_zero_or_empty_layer(raw_layer: &str) -> bool {
+    raw_layer.is_empty() || raw_layer == "0"
+}
+
+/// Whether an entity inside a block (`depth > 0`) inherits `parent_layer` under AutoCAD's Layer `"0"` rule.
+#[inline]
+pub fn inherits_parent_layer(raw_layer: &str, parent_layer: &str, depth: usize) -> bool {
+    depth > 0 && is_zero_or_empty_layer(raw_layer) && !parent_layer.is_empty()
+}
+
 /// Unified AutoCAD Layer `"0"` inheritance rule for entities inside blocks (`depth > 0`).
 #[inline]
 pub fn effective_child_layer<'a>(raw_layer: &'a str, parent_layer: &'a str, depth: usize) -> &'a str {
-    if depth > 0 && (raw_layer.is_empty() || raw_layer == "0") && !parent_layer.is_empty() {
+    if inherits_parent_layer(raw_layer, parent_layer, depth) {
         parent_layer
     } else {
         raw_layer
@@ -1683,9 +1695,8 @@ impl<'a> SceneWalker<'a> {
         }
 
         let eff_layer = effective_child_layer(c.layer.as_str(), inherit.parent_layer, inherit.depth);
-        let inherited_parent = inherit.depth > 0
-            && (c.layer.is_empty() || c.layer == "0")
-            && !inherit.parent_layer.is_empty();
+        let inherited_parent =
+            inherits_parent_layer(c.layer.as_str(), inherit.parent_layer, inherit.depth);
         let ins_opt = as_insert(e);
         let (skip_reason, ins_layer_hidden) =
             self.evaluate_entity_layer_visibility(env, eff_layer, ins_opt, rt);
@@ -2143,8 +2154,7 @@ impl<'a> SceneWalker<'a> {
                 let att_layer =
                     effective_child_layer(att.common.layer.as_str(), eff_ins_layer, depth + 1);
                 let att_inherited =
-                    (att.common.layer.is_empty() || att.common.layer == "0")
-                        && !eff_ins_layer.is_empty();
+                    is_zero_or_empty_layer(att.common.layer.as_str()) && !eff_ins_layer.is_empty();
                 if !self.opts.include_hidden_layers {
                     if env
                         .vp_frozen

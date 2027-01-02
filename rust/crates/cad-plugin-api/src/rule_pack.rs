@@ -1068,9 +1068,32 @@ impl RulePack {
     /// Always embeds the rule pack file path and `RulePackError:` prefix in any parse/validation
     /// error so auto-discovered ancestor `.maiyulao-context.toml` errors are immediately actionable (#5.29).
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let content = fs::read_to_string(path).map_err(|e| {
+        use std::io::Read;
+        const MAX_RULE_PACK_BYTES: u64 = 1024 * 1024;
+        let file = fs::File::open(path).map_err(|e| {
             format!(
                 "RulePackError: failed reading context file '{}': {e}",
+                path.display()
+            )
+        })?;
+        let mut buf = Vec::new();
+        file.take(MAX_RULE_PACK_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| {
+                format!(
+                    "RulePackError: failed reading context file '{}': {e}",
+                    path.display()
+                )
+            })?;
+        if buf.len() as u64 > MAX_RULE_PACK_BYTES {
+            return Err(format!(
+                "RulePackError: context file '{}' exceeds 1 MiB limit",
+                path.display()
+            ));
+        }
+        let content = String::from_utf8(buf).map_err(|e| {
+            format!(
+                "RulePackError: context file '{}' is not valid UTF-8: {e}",
                 path.display()
             )
         })?;
@@ -1256,21 +1279,54 @@ pub fn discover_context_for_drawing_bounded(
         Some(stop) => Some(resolve_abs_and_canonicalize_prefix(stop)?),
         None => None,
     };
+    if let Some(ref stop) = stop_boundary {
+        if !start_dir.starts_with(stop) {
+            return Err(format!(
+                "InvalidArgs: path '{}' escapes workspace boundary '{}'",
+                drawing_path.display(),
+                stop.display()
+            ));
+        }
+    }
     let mut current: Option<&Path> = Some(start_dir.as_path());
 
     while let Some(dir) = current {
         let candidate = dir.join(CONTEXT_FILE_NAME);
-        if candidate.is_file() {
-            let pack = RulePack::from_file(&candidate)?;
-            return Ok(Some((candidate, pack)));
-        }
         if let Some(ref stop) = stop_boundary {
+            if let Ok(meta) = fs::symlink_metadata(&candidate) {
+                if meta.file_type().is_symlink() || meta.is_file() {
+                    let canon = fs::canonicalize(&candidate).map_err(|_| {
+                        format!(
+                            "InvalidArgs: context file '{}' escapes workspace boundary '{}' (dangling or looping symbolic link)",
+                            candidate.display(),
+                            stop.display()
+                        )
+                    })?;
+                    if !canon.starts_with(stop) {
+                        return Err(format!(
+                            "InvalidArgs: context file '{}' escapes workspace boundary '{}'",
+                            candidate.display(),
+                            stop.display()
+                        ));
+                    }
+                    if canon.is_file() {
+                        let pack = RulePack::from_file(&canon)?;
+                        return Ok(Some((canon, pack)));
+                    }
+                }
+            }
             if dir == stop.as_path() {
                 break;
             }
-        } else if dir.join(".git").exists() {
-            // Reached repository/workspace root without finding `.maiyulao-context.toml`.
-            break;
+        } else {
+            if candidate.is_file() {
+                let pack = RulePack::from_file(&candidate)?;
+                return Ok(Some((candidate, pack)));
+            }
+            if dir.join(".git").exists() {
+                // Reached repository/workspace root without finding `.maiyulao-context.toml`.
+                break;
+            }
         }
         current = dir.parent();
     }

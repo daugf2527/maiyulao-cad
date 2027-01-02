@@ -83,7 +83,9 @@ class TestReleaseReuse(unittest.TestCase):
         self.assertEqual(plan["build_android"], "false")
         self.assertEqual(plan["build_sdist"], "false")
         self.assertEqual(plan["build_macos_intel"], "false")
+        self.assertEqual(plan["build_wheels_macos_intel"], "false")
         self.assertEqual(plan["build_macos_arm64"], "true")
+        self.assertEqual(plan["build_wheels_macos_arm64"], "true")
         self.assertEqual(json.loads(plan["linux_matrix"]), [])
         self.assertEqual(json.loads(plan["wheels_matrix"]), [])
         self.assertEqual(plan["reuse_bins"], "true")
@@ -96,8 +98,24 @@ class TestReleaseReuse(unittest.TestCase):
         self.assertEqual(p2["build_linux"], "true")
         self.assertEqual([m["asset_target"] for m in json.loads(p2["linux_matrix"])], ["linux-x86_64"])
         self.assertEqual(p2["build_macos_arm64"], "false")
+        self.assertEqual(p2["build_wheels_macos_arm64"], "false")
         self.assertEqual(p2["build_macos_intel"], "false")
+        self.assertEqual(p2["build_wheels_macos_intel"], "false")
         self.assertNotIn("darwin", p2["reusable_csv"])
+
+    def test_half_lane_macos_reuse(self) -> None:
+        arts = [
+            {"name": "bin-darwin-arm64", "expired": False, "size_in_bytes": 1024},
+            {"name": "wheels-macos-x86_64", "expired": False, "size_in_bytes": 1024},
+        ]
+        plan = rr.plan_reuse(arts, skip_macos=False)
+        self.assertEqual(plan["build_macos_arm64"], "false")
+        self.assertEqual(plan["build_wheels_macos_arm64"], "true")
+        self.assertEqual(plan["build_macos_intel"], "true")
+        self.assertEqual(plan["build_wheels_macos_intel"], "false")
+        self.assertEqual(plan["reuse_bins"], "true")
+        self.assertEqual(plan["reuse_wheels"], "true")
+        self.assertEqual(plan["reusable_csv"], "bin-darwin-arm64,wheels-macos-x86_64")
 
     def test_stage_verified_artifacts_validates_headers_and_rejects_mismatch(self) -> None:
         tag = "v13.5.0"
@@ -183,7 +201,9 @@ class TestReleaseReuse(unittest.TestCase):
             "build-windows",
             "build-windows-win7",
             "build-macos-arm64",
+            "build-wheels-macos-arm64",
             "build-macos-intel",
+            "build-wheels-macos-intel",
             "build-android",
             "build-wheels",
             "build-sdist",

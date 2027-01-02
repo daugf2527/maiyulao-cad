@@ -1,6 +1,7 @@
 //! `cad.render(path, out, opts)` and `doc.render(out, opts)`: the options of the `render` command
 //! that draw one picture. An option that scripts cannot use is refused, because ignoring it would
-//! return another picture than the one asked for.
+//! return another picture than the one asked for. (`max_px` is still clamped to 8..=4096 by the
+//! renderer, the same range as the CLI's `--max-px`.)
 
 use super::doc_handle::{parse_region_opt, parse_string_list};
 use crate::command_dispatch::{
@@ -12,14 +13,17 @@ use serde_json::{Map, Value};
 use std::path::Path;
 
 /// Options of the `render` command that change the picture or the files written, and that read or
-/// write other paths or several files.
-const COMMAND_ONLY: [&str; 10] = [
+/// write other paths or several files. A script's output path alone picks the encoder and the
+/// raster backend is fixed, so `format` and `renderer` would be dropped here (#1736).
+const COMMAND_ONLY: [&str; 12] = [
     "ctb",
     "export_cad_dir",
     "font",
+    "format",
     "labels_json",
     "plot",
     "preview",
+    "renderer",
     "shx_dir",
     "split_frames",
     "stb_layers",
@@ -42,26 +46,30 @@ pub(super) fn call_render_in_process(
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
     let get = |name: &str| opts.and_then(|o| o.get(name)).filter(|v| !v.is_null());
-    let flag = |name: &str| get(name).and_then(Value::as_bool).unwrap_or(false);
     let region =
         |name: &str| parse_region_opt(opts, name).map(|r| r.map(|[a, b, c, d]| (a, b, c, d)));
     if let Some(name) = COMMAND_ONLY
         .into_iter()
         .find(|name| get(name).is_some_and(|v| *v != Value::Bool(false)))
     {
-        return Err(format!(
-            "InvalidArgs: render in a script does not support '{name}'; use the render command for it"
-        ));
+        // `format`/`renderer` are refused even when they name what the script would get anyway
+        // (e.g. `format: "png"` with a `.png` path), so say what decides them instead.
+        let how = match name {
+            "format" => "the output extension (.png, .jpg, .svg, .pdf) picks the format",
+            "renderer" => "scripts always use the built-in raster backend",
+            _ => "use the render command for it",
+        };
+        return Err(format!("InvalidArgs: render in a script does not support '{name}'; {how}"));
     }
-    let layout = get("layout").and_then(Value::as_str).unwrap_or("auto");
-    let auto_rotate = !flag("no_rotate");
-    let theme = get("theme").and_then(Value::as_str).unwrap_or("color");
+    let layout = super::count_options::str_option(opts, "layout")?.unwrap_or("auto");
+    let auto_rotate = !super::count_options::bool_option(opts, "no_rotate")?;
+    let theme = super::count_options::str_option(opts, "theme")?.unwrap_or("color");
     let bbox = region("bbox")?;
     let norm = region("norm")?;
     let layers = parse_string_list(get("layer").or_else(|| get("layers")));
     let layers = (!layers.is_empty()).then_some(layers.as_slice());
-    let grid = flag("grid");
-    let max_px = get("max_px").and_then(Value::as_u64).map(|n| n as u32);
+    let grid = super::count_options::bool_option(opts, "grid")?;
+    let max_px = super::count_options::pixel_option(opts, "max_px")?;
     let max_kb = super::count_options::count_option(opts, "max_kb")?;
     let ext = Path::new(out_path)
         .extension()
@@ -95,6 +103,13 @@ pub(super) fn call_render_in_process(
 
     let result = match ext.as_str() {
         "pdf" => {
+            // A vector page has no pixel size, the same rule as the Python `render` (#1303).
+            if max_px.is_some() {
+                return Err(
+                    "InvalidArgs: max_px does not apply to .pdf output; omit max_px or render a .jpg, .png or .svg"
+                        .to_owned(),
+                );
+            }
             let out = execute_pdf_render(&PdfRenderRequest {
                 file: path,
                 out: out_path,
