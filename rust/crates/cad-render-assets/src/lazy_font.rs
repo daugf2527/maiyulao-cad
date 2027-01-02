@@ -243,9 +243,11 @@ impl LazyFont {
             pen_x += f64::from(face.glyph_hor_advance(gid).unwrap_or(0));
         }
         if min_x.is_finite() && max_x.is_finite() {
-            Some((min_x * scale, max_x * scale))
+            let (lo, hi) = (min_x * scale, max_x * scale);
+            (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
         } else {
-            Some((0.0, pen_x * scale))
+            let w = pen_x * scale;
+            w.is_finite().then_some((0.0, w))
         }
     }
 

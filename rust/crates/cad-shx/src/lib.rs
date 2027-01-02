@@ -142,15 +142,23 @@ impl ShxTextFonts<'_> {
                 continue;
             }
             let glyph = self.glyph(ch, height, wf)?;
+            if !glyph.advance.is_finite() {
+                return None;
+            }
             for poly in &glyph.polylines {
                 for &(x, _y) in poly {
-                    if x.is_finite() {
-                        min_x = min_x.min(pen_x + x);
-                        max_x = max_x.max(pen_x + x);
+                    let wx = pen_x + x;
+                    if !x.is_finite() || !wx.is_finite() {
+                        return None;
                     }
+                    min_x = min_x.min(wx);
+                    max_x = max_x.max(wx);
                 }
             }
             pen_x += glyph.advance;
+            if !pen_x.is_finite() {
+                return None;
+            }
         }
         if min_x.is_finite() && max_x.is_finite() {
             Some((min_x, max_x))

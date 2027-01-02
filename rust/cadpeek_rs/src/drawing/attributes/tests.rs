@@ -585,9 +585,10 @@ fn justified_attribute_matches_bricscad_v27_real_font_metrics_when_installed() {
             let got = anchored_start(&doc, &attr, "AA", "WW", text);
             assert!((got.x - want_x).abs() < 1e-3, "{h:?}: got={got:?}, want_x={want_x}");
         }
-        // Negative check: unknown font filename must NOT substitute a system fallback font.
-        assert!(crate::render::load_exact_style_font("__nonexistent_style_font__.ttf").is_none());
     }
+    // Negative check (runs regardless of installed system fonts): unknown font filename must
+    // NOT substitute a system fallback font.
+    assert!(crate::render::load_exact_style_font("__nonexistent_style_font__.ttf").is_none());
     // 2. SHX: txt.shx (matches BricsCAD V27 when caller supplies a font directory via env)
     if let Some(shx_dir) = std::env::var_os("CAD_PARITY_SHX_DIR").map(std::path::PathBuf::from) {
         if shx_dir.join("txt.shx").is_file() {
