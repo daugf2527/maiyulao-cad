@@ -243,6 +243,96 @@ class RealRepositoryTest(unittest.TestCase):
         self.assertEqual(uses, ["v4"])
 
 
+# ------------------------------------------------------------ web filter
+
+WEB_ROOT = "web"
+WEB_SOURCE_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs")
+# 引号或反引号包住、以 ``../`` 开头、不含模板插值的字面量。
+_WEB_RELATIVE_LITERAL = re.compile(r"""(['"`])(\.\./[^'"`$\n\\]*)\1""")
+
+
+def collect_web_external_inputs(tracked: gate.TrackedTree, read_text) -> list[gate.ExternalInput]:
+    """``web/`` 下脚本与测试读取的 ``web/`` 外受跟踪文件（PR #1304 复核）。
+
+    与 Rust 侧同一套保守上界：每个 ``'../…'`` 字面量分别相对所在文件目录（``new URL(…, import.meta.url)``、
+    ``path.join(here, …)``）和 ``web/`` 包根（``path.join(root, …)``，root 为 ``web/``）解析；只保留落在
+    ``web/`` 外、命中受跟踪文件或目录的结果，引用文件的祖先目录（拼接基准）不算。
+    盲区：分段拼接（``path.join(here, '..', 'docs', …)``）与运行时拼出的路径。
+    """
+    found: dict[str, gate.ExternalInput] = {}
+    for rel in tracked.files:
+        if not gate.is_under(rel, WEB_ROOT) or not rel.endswith(WEB_SOURCE_SUFFIXES):
+            continue
+        file_dir = Path(rel).parent.as_posix()
+        for lineno, line in enumerate(read_text(rel).splitlines(), 1):
+            if "../" not in line:
+                continue
+            for m in _WEB_RELATIVE_LITERAL.finditer(line):
+                for base in (file_dir, WEB_ROOT):
+                    resolved = gate.normalize(gate.PurePosixPath(base), m.group(2))
+                    if resolved is None or gate.is_under(resolved, WEB_ROOT) or gate.is_under(rel, resolved):
+                        continue
+                    for f in tracked.resolve(resolved):
+                        found.setdefault(f, gate.ExternalInput(f, f"{rel}:{lineno}"))
+    return list(found.values())
+
+
+class WebFilterRepositoryInputsTest(unittest.TestCase):
+    """``web`` 过滤必须命中 web 测试读取的 ``web/`` 外输入，否则只改这些输入的 PR 跳过 ``npm test``。"""
+
+    @classmethod
+    def setUpClass(cls):
+        tracked = gate.TrackedTree(gate.git_tracked_files(REPO))
+        cls.inputs = collect_web_external_inputs(
+            tracked, lambda rel: (REPO / rel).read_text(encoding="utf-8", errors="replace")
+        )
+        cls.paths = {i.path for i in cls.inputs}
+
+    def _uncovered(self, workflow_text: str) -> set[str]:
+        pf = gate.load_path_filter(workflow_text, "web", REPO)
+        return {u.path for u in gate.uncovered_inputs(self.inputs, pf)}
+
+    def test_known_inputs_are_discovered(self):
+        self.assertIn("docs/api_surface.json", self.paths)  # web/server/apiSurface.test.ts
+        self.assertIn("tests/fixtures/public_dwgs/canteen.dwg", self.paths)  # store.ts / cli.smoke.ts
+        self.assertFalse(any(gate.is_under(p, WEB_ROOT) for p in self.paths))
+
+    def test_current_web_filter_covers_every_input_for_every_status(self):
+        self.assertEqual(self._uncovered(WORKFLOW.read_text(encoding="utf-8")), set())
+
+    def test_dropping_api_surface_reproduces_the_pr_1304_defect(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        line = "              - 'docs/api_surface.json'\n"
+        self.assertEqual(text.count(line), 1)
+        self.assertIn("docs/api_surface.json", self._uncovered(text.replace(line, "")))
+
+    def test_scanner_resolution_rules(self):
+        tracked = gate.TrackedTree([
+            "web/server/a.test.ts",
+            "web/server/b.ts",
+            "web/shared/types.ts",
+            "docs/api_surface.json",
+            "docs/other.md",
+            "tests/fixtures/public_dwgs/x.dwg",
+        ])
+        sources = {
+            "web/server/a.test.ts": "\n".join([
+                "readFileSync(path.join(here, '../../docs/api_surface.json'))",  # 相对文件目录
+                "import type { T } from '../shared/types.ts'",  # web/ 内，不算
+                "const p = path.join(root, `../tests/fixtures/public_dwgs/x.dwg`)",  # 相对 web/ 包根
+                "new URL(`../../${name}.json`, import.meta.url)",  # 模板插值，跳过
+                "path.join(here, '../..')",  # 仓库根是拼接基准
+                "'../../docs/missing.json'",  # 未入库，不算
+            ]),
+            "web/server/b.ts": "const s = '/docs/${id}'",
+        }
+        got = {i.path: i.origin for i in collect_web_external_inputs(tracked, lambda rel: sources.get(rel, ""))}
+        self.assertEqual(got, {
+            "docs/api_surface.json": "web/server/a.test.ts:1",
+            "tests/fixtures/public_dwgs/x.dwg": "web/server/a.test.ts:3",
+        })
+
+
 # ------------------------------------------------------------- glob engine
 
 

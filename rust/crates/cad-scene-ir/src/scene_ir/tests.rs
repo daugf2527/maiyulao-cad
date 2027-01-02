@@ -510,12 +510,39 @@ fn test_minsert_3x4_instances_and_attribs() {
     let mut att = AttributeEntity::default();
     att.tag = "CODE".to_string();
     att.value = "C-01".to_string();
+    att.height = 1.0;
+    att.insertion_point = Vector3::new(12.0, 21.0, 0.0);
     ins.attributes.push(att);
     doc.add_entity(EntityType::Insert(ins)).unwrap();
 
     let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
     assert_eq!(scene.block_instances.len(), 12);
     assert!(!scene.truncated);
+    // #1371: every cell that reports the ATTRIB also shows it, moved by (10 c, 5 r).
+    let attribs: Vec<_> = scene
+        .entities
+        .iter()
+        .filter(|e| e.etype == "ATTRIB" && e.text.as_deref() == Some("C-01"))
+        .collect();
+    assert_eq!(attribs.len(), 12, "one ATTRIB row per MINSERT cell");
+    let attrib_of = |path: &std::sync::Arc<[String]>| {
+        attribs.iter().find(|e| &e.insert_handle_path == path).copied()
+    };
+    let origin = scene
+        .block_instances
+        .iter()
+        .find(|b| (b.minsert_row, b.minsert_col) == (0, 0))
+        .and_then(|b| attrib_of(&b.insert_handle_path))
+        .expect("cell (0, 0) ATTRIB");
+    let mut seen = std::collections::HashSet::new();
+    for b in &scene.block_instances {
+        let row = attrib_of(&b.insert_handle_path)
+            .unwrap_or_else(|| panic!("cell ({}, {}) lost its ATTRIB", b.minsert_row, b.minsert_col));
+        let (dx, dy) = (10.0 * f64::from(b.minsert_col), 5.0 * f64::from(b.minsert_row));
+        assert!((row.bbox[0] - origin.bbox[0] - dx).abs() < 1e-9, "x offset of {:?}", row.insert_handle_path);
+        assert!((row.bbox[1] - origin.bbox[1] - dy).abs() < 1e-9, "y offset of {:?}", row.insert_handle_path);
+        assert!(seen.insert((b.minsert_row, b.minsert_col)));
+    }
 
     let r2c3 = scene
         .block_instances
@@ -603,6 +630,142 @@ fn test_minsert_3x4_instances_and_attribs() {
     assert!(estimate_scene_bytes(&scene) > shared);
     scene.block_instances[0].attribs = attrs;
     assert_eq!(estimate_scene_bytes(&scene), shared);
+}
+
+fn insert_with_attribs(doc: &mut CadDocument, block: &str, attribs: &[(&str, &str)]) {
+    minsert_with_attribs(doc, block, attribs, |_| {});
+}
+
+fn minsert_with_attribs(
+    doc: &mut CadDocument,
+    block: &str,
+    attribs: &[(&str, &str)],
+    grid: impl FnOnce(&mut Insert),
+) {
+    let mut br = BlockRecord::new(block);
+    let br_h = doc.allocate_handle();
+    br.handle = br_h;
+    doc.block_records.add(br).unwrap();
+    let mut ln = Line::default();
+    ln.common.owner_handle = br_h;
+    ln.end = Vector3::new(1.0, 1.0, 0.0);
+    doc.add_entity(EntityType::Line(ln)).unwrap();
+    let mut ins = Insert::new(block, Vector3::new(0.0, 0.0, 0.0));
+    for &(tag, value) in attribs {
+        let mut att = AttributeEntity::default();
+        att.common.handle = doc.allocate_handle();
+        att.tag = tag.to_string();
+        att.value = value.to_string();
+        ins.attributes.push(att);
+    }
+    grid(&mut ins);
+    doc.add_entity(EntityType::Insert(ins)).unwrap();
+}
+
+/// #1360: AutoCAD allows repeated ATTRIB tags in one INSERT; `attribs` keeps the first value
+/// (same rule as inspect and the properties panel) and `attrib_entries` keeps every ATTRIB.
+#[test]
+fn repeated_attrib_tags_keep_every_value_and_mark_instances_degraded() {
+    let mut doc = CadDocument::new();
+    let rows = [
+        ("NAME", "ALICE"),
+        ("NAME", "BOB"),
+        ("REV", "A first"),
+        ("REV", "B second"),
+        ("REV", "C for construction"),
+    ];
+    insert_with_attribs(&mut doc, "REVTB", &rows);
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    let row = &scene.block_instances[0];
+    assert_eq!(row.attribs.get("NAME").map(String::as_str), Some("ALICE"));
+    assert_eq!(row.attribs.get("REV").map(String::as_str), Some("A first"));
+    assert!(row.has_duplicate_attrib_tags());
+    let got: Vec<_> = row.attrib_entries.iter().map(|e| (e.tag.as_str(), e.value.as_str())).collect();
+    assert_eq!(got, rows);
+    let handles: std::collections::HashSet<_> =
+        row.attrib_entries.iter().map(|e| e.handle_hex.as_str()).collect();
+    assert_eq!(handles.len(), rows.len());
+
+    let page = list_block_instances_in_scene(&scene, None, None, None, 0);
+    assert!(page.degraded);
+    assert!(page.degraded_reasons.iter().any(|r| r == "duplicate_attrib_tags(1)"), "{:?}", page.degraded_reasons);
+    // Every raw reason must reach a registered code, or degraded_hints reports it as unclassified.
+    use cad_plugin_api::reason_codes::{classify, ReasonCode};
+    for reason in &page.degraded_reasons {
+        assert_ne!(classify(reason), ReasonCode::Unclassified, "{reason}");
+    }
+    assert_eq!(classify("duplicate_attrib_tags(1)"), ReasonCode::DuplicateAttribTags);
+    let wire = serde_json::to_value(&page).unwrap();
+    let inst = &wire["instances"][0];
+    assert_eq!(inst["attribs"], serde_json::json!({"NAME": "ALICE", "REV": "A first"}));
+    let values: Vec<_> = inst["attrib_entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(values, ["ALICE", "BOB", "A first", "B second", "C for construction"]);
+    // A block filter that excludes the INSERT drops the reason with it.
+    let other = list_block_instances_in_scene(&scene, Some("nomatch"), None, None, 0);
+    assert!(!other.degraded_reasons.iter().any(|r| r.starts_with("duplicate_attrib_tags")));
+}
+
+#[test]
+fn distinct_attrib_tags_stay_a_plain_map_without_entries_or_degradation() {
+    let mut doc = CadDocument::new();
+    insert_with_attribs(&mut doc, "TB", &[("NAME", "ALICE"), (" DATE ", "2026-12-31"), ("", "no tag")]);
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    let row = &scene.block_instances[0];
+    assert!(!row.has_duplicate_attrib_tags());
+    assert_eq!(row.attribs.len(), 2);
+    assert_eq!(row.attribs.get("DATE").map(String::as_str), Some("2026-12-31"));
+    let page = list_block_instances_in_scene(&scene, None, None, None, 0);
+    assert!(!page.degraded_reasons.iter().any(|r| r.starts_with("duplicate_attrib_tags")));
+    let wire = serde_json::to_value(&page).unwrap();
+    assert!(wire["instances"][0].get("attrib_entries").is_none());
+}
+
+/// #1360: the full ATTRIB list belongs to the INSERT, so every MINSERT cell shares one copy and
+/// the scene estimate charges it once. A per-cell copy or pointer grows each row and pushes large
+/// arrays over the working-set budget (`test_sparse_layout_retains_intersections_and_layer_jobs`).
+#[test]
+fn repeated_attrib_tags_are_shared_by_every_minsert_cell_and_charged_once() {
+    let repeated = [("NAME", "ALICE"), ("NAME", "BOB"), ("REV", "A")];
+    let distinct = [("NAME", "ALICE"), ("NAMX", "BOB"), ("REV", "A")];
+    let scene_for = |attribs: &[(&str, &str)], array: bool| {
+        let mut doc = CadDocument::new();
+        minsert_with_attribs(&mut doc, "REVTB", attribs, |ins| {
+            if array {
+                ins.row_count = 3;
+                ins.column_count = 4;
+                ins.row_spacing = 5.0;
+                ins.column_spacing = 10.0;
+            }
+        });
+        build_normalized_scene(&doc, "Model", &[]).unwrap()
+    };
+    let grid = scene_for(&repeated, true);
+    assert_eq!(grid.block_instances.len(), 12);
+    let first = &grid.block_instances[0];
+    for cell in &grid.block_instances {
+        assert!(cell.has_duplicate_attrib_tags());
+        assert!(std::sync::Arc::ptr_eq(&cell.definition, &first.definition));
+        let got: Vec<_> = cell.attrib_entries.iter().map(|e| (e.tag.as_str(), e.value.as_str())).collect();
+        assert_eq!(got, repeated);
+    }
+    let page = list_block_instances_in_scene(&grid, None, None, None, 0);
+    assert!(page.degraded_reasons.iter().any(|r| r == "duplicate_attrib_tags(12)"), "{:?}", page.degraded_reasons);
+    let wire = serde_json::to_value(&page).unwrap();
+    for inst in wire["instances"].as_array().unwrap() {
+        assert_eq!(inst["attrib_entries"].as_array().map(Vec::len), Some(repeated.len()));
+    }
+    let plain = scene_for(&distinct, true);
+    assert!(plain.block_instances.iter().all(|cell| !cell.has_duplicate_attrib_tags()));
+    let cost = |a: &NormalizedScene, b: &NormalizedScene| {
+        estimate_scene_bytes(a) as i128 - estimate_scene_bytes(b) as i128
+    };
+    // The same INSERT costs the same extra bytes as one cell or as twelve.
+    assert_eq!(cost(&grid, &plain), cost(&scene_for(&repeated, false), &scene_for(&distinct, false)));
 }
 
 #[test]
@@ -1418,6 +1581,7 @@ fn test_scene_cache_byte_budget_lru_eviction() {
             key: SceneKey {
                 path: name.to_string(),
                 layout: "Model".to_string(),
+                exact_layout: false,
                 auto_rotate: true,
                 policy: crate::fidelity_ext::XrefSandboxPolicy::Disabled,
                 include_hidden_layers: false,
@@ -1708,6 +1872,63 @@ fn dimension_samples_borrow_contiguous_rows_and_preserve_fallback() {
     let sparse = scene.dim_samples_view(Some([2., 1., 0., 0.]));
     assert!(matches!(sparse, Cow::Owned(_)));
     assert_eq!(sparse.iter().map(|s| s.dimlfac).collect::<Vec<_>>(), [1., 2., 3.]);
+}
+
+#[test]
+fn model_unit_reads_the_dimensions_measure_reads_under_a_wipeout() {
+    use crate::scene_ir::spatial::Representation;
+    // `$INSUNITS = 1` from an English template on a millimetre room with a 900 mm door.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../tests/fixtures/takeoff_bench/02_fake_inches_metric_mm.dxf");
+    let (doc, _) = crate::doc_loader::load_cad_doc(&path).unwrap();
+    assert_eq!(doc.header.insertion_units, 1);
+    let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    // The fixture carries its own dimensions; verify Rule 1 fires with calibrating samples,
+    // then clear them to test empty/unscoped behavior against measure's exact contract.
+    assert!(!scene.dim_samples.is_empty());
+    assert_eq!(scene.model_unit_mm(), Some(1.));
+    scene.dim_samples.clear();
+    // Without calibrating dimensions, measure returns `no_calibrating_dimensions` (not
+    // `insunits`), so Rule 1 does not run and `model_unit_mm` leaves the declared header.
+    assert_eq!(scene.model_unit_mm(), Some(25.4));
+    let (none, unscoped) = scene.unit_dim_samples(None, false);
+    assert!(none.is_empty() && !unscoped);
+
+    // A host dimension whose DIMPOST names a unit, hidden under a WIPEOUT.
+    scene.dim_samples.push(crate::DimScaleSample {
+        bbox: [0., 0., 900., 50.],
+        dimlfac: 1.,
+        dimpost_unit_to_m: Some(0.001),
+        explicit_m_per_cad: None,
+    });
+    scene.entities.push(SceneEntity {
+        representation: Representation::Dimension,
+        occluded_by_wipeout: true,
+        bbox: [0., 0., 900., 50.],
+        ..Default::default()
+    });
+    let (hidden, unscoped) = scene.unit_dim_samples(None, false);
+    assert!(hidden.is_empty() && unscoped);
+    for bbox in [None, Some([0., 0., 900., 50.]), Some([-1e8, -1e8, 1e8, 1e8])] {
+        assert!(scene.unit_dim_samples(bbox, false).1);
+        assert_eq!(scene.unit_dim_samples(bbox, true).0.len(), 1);
+    }
+    // With the host dimension hidden under a WIPEOUT, `unit_dim_samples` abstains and returns
+    // `&[]`, so measure gets `no_calibrating_dimensions` rather than `insunits` or the hidden
+    // `DIMPOST`, and `model_unit_mm` leaves the declared header untouched.
+    assert_eq!(scene.model_unit_mm(), Some(25.4));
+
+    // An occluded dimension from an XREF says nothing about the host's samples.
+    let last = scene.entities.len() - 1;
+    scene.entities[last].source_document_id = 1;
+    let (kept, unscoped) = scene.unit_dim_samples(None, false);
+    assert_eq!((kept.len(), unscoped), (1, false));
+    // A visible host dimension is evidence as before.
+    scene.entities[last].source_document_id = 0;
+    scene.entities[last].occluded_by_wipeout = false;
+    let (kept, unscoped) = scene.unit_dim_samples(None, false);
+    assert_eq!((kept.len(), unscoped), (1, false));
+    assert_eq!(kept.as_ptr(), scene.dim_samples.as_ptr());
 }
 
 #[test]
@@ -4050,6 +4271,111 @@ fn layer_budget_request_cancellation_is_not_exhaustion() {
     });
 }
 
+/// Two PaperSpace viewports over one model that holds a missing block definition, a block
+/// cycle and an unresolved XREF. Each viewport must report each reference once whether its
+/// ModelSpace comes from a shared snapshot, a failed snapshot fallback or its own walk.
+fn viewport_reference_diagnostics_case(spline: bool, share: bool) -> NormalizedScene {
+    use acadrust::entities::{Insert, Spline, Viewport};
+    let mut doc = CadDocument::new();
+    let mut cyc = BlockRecord::new("CYC");
+    cyc.handle = doc.allocate_handle();
+    let cyc_h = cyc.handle;
+    doc.block_records.add(cyc).unwrap();
+    let mut self_ref = Insert::new("CYC", Vector3::ZERO);
+    self_ref.common.owner_handle = cyc_h;
+    doc.add_entity(EntityType::Insert(self_ref)).unwrap();
+    let mut xr = BlockRecord::new("XR");
+    xr.handle = doc.allocate_handle();
+    xr.flags.is_xref = true;
+    doc.block_records.add(xr).unwrap();
+    for name in ["MISSING", "CYC", "XR"] {
+        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(2., 2., 0.))))
+            .unwrap();
+    }
+    doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.)))
+        .unwrap();
+    if spline {
+        // A spline snapshot cannot be translated exactly, so both viewports walk again.
+        let mut s = Spline::new();
+        s.degree = 1;
+        s.control_points = vec![Vector3::new(0., 5., 0.), Vector3::new(10., 5., 0.)];
+        s.knots = vec![0., 0., 1., 1.];
+        doc.add_entity(EntityType::Spline(s)).unwrap();
+    }
+    let mut decoy = Layer::new("DECOY");
+    decoy.handle = doc.allocate_handle();
+    let decoy_h = decoy.handle;
+    doc.layers.add(decoy).unwrap();
+    for (id, px) in [(2, 50.0), (3, 150.0)] {
+        let mut vp = Viewport::new();
+        vp.id = id;
+        vp.width = 40.0;
+        vp.height = 40.0;
+        vp.view_height = 40.0;
+        vp.center = Vector3::new(px, 50.0, 0.0);
+        vp.view_center = Vector3::new(5.0, 0.0, 0.0);
+        if !share && id == 3 {
+            // A different frozen set gives the second viewport its own expansion signature.
+            vp.frozen_layers.push(decoy_h);
+        }
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+            .unwrap();
+    }
+    build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap()
+}
+
+#[test]
+fn shared_viewport_snapshots_count_reference_diagnostics_once_per_viewport() {
+    for (spline, share) in [(false, true), (true, true), (false, false), (true, false)] {
+        let scene = viewport_reference_diagnostics_case(spline, share);
+        let case = format!("spline={spline} share={share}");
+        assert_eq!(scene.unresolved_blocks.count, 2, "{case}");
+        assert_eq!(scene.unresolved_blocks.names, ["MISSING"], "{case}");
+        assert_eq!(scene.cycle_refs_count, 2, "{case}");
+        assert_eq!(scene.depth_truncated_count, 0, "{case}");
+        assert_eq!(scene.missing_xrefs_count, 2, "{case}");
+        assert_eq!(scene.missing_xref_blocks, ["xr"], "{case}");
+        let issues: Vec<_> = scene
+            .xref_issues
+            .iter()
+            .map(|i| (i.block_name.as_str(), i.count))
+            .collect();
+        assert_eq!(issues, [("xr", 2)], "{case}");
+        assert!(scene.truncated, "{case}: the block cycle is a traversal limit");
+        let reasons = scene.degraded_reasons();
+        for reason in ["unresolved_block_refs(2)", "block_cycle_refs(2)", "missing_xrefs(2)"] {
+            assert!(reasons.iter().any(|r| r == reason), "{case}: {reasons:?}");
+        }
+        // Only what drops a host placement: XREFs and geometry errors never do.
+        assert_eq!(
+            scene.placement_expansion_reasons(),
+            ["unresolved_block_refs(2)", "block_cycle_refs(2)"],
+            "{case}"
+        );
+        // Both viewports still show the valid geometry.
+        assert_eq!(scene.entities.iter().filter(|e| e.etype == "LINE").count(), 2, "{case}");
+    }
+}
+
+#[test]
+fn placement_expansion_reasons_report_unresolved_blocks_without_truncation() {
+    let mut doc = CadDocument::new();
+    doc.add_entity(EntityType::Insert(Insert::new("MISSING", Vector3::new(2., 2., 0.))))
+        .unwrap();
+    doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.)))
+        .unwrap();
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    // The dropped placement never sets `truncated`, yet any placement count is a lower bound.
+    assert!(!scene.truncated);
+    assert_eq!(scene.placement_expansion_reasons(), ["unresolved_block_refs(1)"]);
+    let mut clean = CadDocument::new();
+    clean
+        .add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.)))
+        .unwrap();
+    let scene = build_normalized_scene(&clean, "Model", &[]).unwrap();
+    assert!(scene.placement_expansion_reasons().is_empty());
+}
+
 #[test]
 fn default_work_ceiling_admits_the_same_component_prefix_in_every_pool() {
     use area_engine::{partitioned_area_indices, AreaContour};
@@ -4098,6 +4424,29 @@ fn default_work_ceiling_admits_the_same_component_prefix_in_every_pool() {
 }
 
 #[test]
+fn clean_shared_viewports_report_no_reference_diagnostics() {
+    let mut doc = CadDocument::new();
+    doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.)))
+        .unwrap();
+    for (id, px) in [(2, 50.0), (3, 150.0)] {
+        let mut vp = acadrust::entities::Viewport::new();
+        vp.id = id;
+        vp.width = 40.0;
+        vp.height = 40.0;
+        vp.view_height = 40.0;
+        vp.center = Vector3::new(px, 50.0, 0.0);
+        vp.view_center = Vector3::new(5.0, 0.0, 0.0);
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+            .unwrap();
+    }
+    let scene = build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap();
+    assert_eq!(scene.unresolved_blocks, cad_kernel::expander::UnresolvedBlocks::default());
+    assert_eq!((scene.cycle_refs_count, scene.missing_xrefs_count), (0, 0));
+    assert!(!scene.truncated && scene.xref_issues.is_empty());
+    assert_eq!(scene.entities.iter().filter(|e| e.etype == "LINE").count(), 2);
+}
+
+#[test]
 fn invalid_coords_are_not_double_reported_as_skipped_scene_inputs() {
     let mut doc = CadDocument::new();
     let line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
@@ -4119,4 +4468,390 @@ fn invalid_coords_are_not_double_reported_as_skipped_scene_inputs() {
         scene.degraded_reasons(),
         ["skipped_scene_inputs(1)", "invalid_coordinates(1)"]
     );
+}
+
+/// Resolve every instance placed as `raw` to `name`, the way a dynamic block representation
+/// (`*U..`) resolves to its own block name. Everything else on the shared definition is carried
+/// over unchanged, in particular the INSERT's full ATTRIB list (`attrib_entries`, #1360).
+fn resolve_dynamic_block_name(scene: &mut NormalizedScene, raw: &str, name: &str) {
+    for row in &mut scene.block_instances {
+        if row.raw_block_name == raw {
+            let d = std::sync::Arc::clone(&row.definition);
+            row.definition = std::sync::Arc::new(InsertFields {
+                handle: d.handle,
+                handle_hex: d.handle_hex.clone(),
+                block_name: name.into(),
+                canonical_block: Some(name.into()),
+                raw_block_name: d.raw_block_name.clone(),
+                is_dynamic_block: true,
+                layer: d.layer.clone(),
+                space: d.space.clone(),
+                attrib_entries: std::sync::Arc::clone(&d.attrib_entries),
+            });
+        }
+    }
+}
+
+/// #1325 x #1360: a dynamic block matched through its resolved name by entity `--block` keeps
+/// every repeated ATTRIB on its instance row (positive), while a sibling dynamic block with
+/// distinct tags neither matches that name nor grows `attrib_entries` (negative).
+#[test]
+fn dynamic_block_filter_keeps_repeated_attrib_entries_and_rejects_other_blocks() {
+    let repeated = [("TAG", "D-01"), ("TAG", "D-02")];
+    let distinct = [("TAG", "W-01"), ("REV", "A")];
+    let mut doc = CadDocument::new();
+    insert_with_attribs(&mut doc, "*U9", &repeated);
+    insert_with_attribs(&mut doc, "*U8", &distinct);
+    let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert_eq!(scene.block_instances.len(), 2);
+    resolve_dynamic_block_name(&mut scene, "*U9", "Door");
+    resolve_dynamic_block_name(&mut scene, "*U8", "Window");
+
+    let lines = ["LINE".to_string()];
+    let entity_rows = |pattern: &str| {
+        let filter = SceneQueryFilter {
+            etypes: &lines,
+            block_name: Some(pattern),
+            ..SceneQueryFilter::default()
+        };
+        let page = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+        let paths: Vec<Vec<String>> =
+            page.entities.iter().map(|row| row.entity.block_path.to_vec()).collect();
+        (page.total, paths)
+    };
+    // Positive: the resolved name, its case fold, its glob and the raw `*U9` reach only the
+    // LINE inside the `*U9` placement.
+    for pattern in ["Door", "DOOR", "Do?r", "D*", "*U9"] {
+        let (total, paths) = entity_rows(pattern);
+        assert_eq!(total, 1, "{pattern}");
+        assert!(paths.iter().all(|p| p.iter().any(|b| b == "*U9")), "{pattern}: {paths:?}");
+    }
+    // Negative: no substring widening, no cross-match onto the sibling, nothing for empty.
+    for pattern in ["Doo", "oor", "Doors", "*U", "", "*U10"] {
+        assert_eq!(entity_rows(pattern).0, 0, "{pattern}");
+    }
+
+    let door = list_block_instances_in_scene(&scene, Some("Door"), None, None, 0);
+    assert_eq!(door.instances.len(), 1);
+    assert!(door.degraded_reasons.iter().any(|r| r == "duplicate_attrib_tags(1)"), "{:?}", door.degraded_reasons);
+    let wire = serde_json::to_value(&door).unwrap();
+    let inst = &wire["instances"][0];
+    assert_eq!(inst["block_name"], "Door");
+    assert_eq!(inst["is_dynamic_block"], true);
+    let values: Vec<_> = inst["attrib_entries"]
+        .as_array()
+        .expect("resolved dynamic block keeps attrib_entries")
+        .iter()
+        .map(|e| e["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(values, ["D-01", "D-02"]);
+
+    let window = list_block_instances_in_scene(&scene, Some("Window"), None, None, 0);
+    assert_eq!(window.instances.len(), 1);
+    assert!(!window.degraded_reasons.iter().any(|r| r.starts_with("duplicate_attrib_tags")));
+    let wire = serde_json::to_value(&window).unwrap();
+    assert!(wire["instances"][0].get("attrib_entries").is_none());
+    assert_eq!(wire["instances"][0]["attribs"], serde_json::json!({"TAG": "W-01", "REV": "A"}));
+}
+
+/// Issue #1325: entity-mode `--block` resolves dynamic block names via `BlockInstanceRow`
+/// placements (including nested children) with exact ASCII case-insensitive matching by default
+/// (anonymous names like `*U7` always stay literal) and explicit `*`/`?` globbing; empty patterns
+/// match nothing. Instance mode (`--instances`) preserves substring matching. Both modes fold
+/// ASCII case only, like the raw INSERT listings (`block_name_filter_matches`).
+#[test]
+fn entity_block_filter_matches_dynamic_names_without_silent_substring_widening() {
+    let mut doc = CadDocument::new();
+    let mut owners = Vec::new();
+    for name in ["*U7", "CHAIR", "Window2", "Window_Frame", "tür", "MY_U7"] {
+        let mut br = BlockRecord::new(name);
+        let h = doc.allocate_handle();
+        br.handle = h;
+        doc.block_records.add(br).unwrap();
+        owners.push(h);
+    }
+    let line = |x: f64| {
+        let mut ln = Line::default();
+        ln.start = Vector3::new(x, 0.0, 0.0);
+        ln.end = Vector3::new(x + 1.0, 1.0, 0.0);
+        ln
+    };
+    for &owner in &owners {
+        let mut ln = line(0.0);
+        ln.common.owner_handle = owner;
+        doc.add_entity(EntityType::Line(ln)).unwrap();
+    }
+    let mut nested = Insert::new("CHAIR", Vector3::new(5.0, 0.0, 0.0));
+    nested.common.owner_handle = owners[0];
+    doc.add_entity(EntityType::Insert(nested)).unwrap();
+    for x in [0.0, 100.0] {
+        doc.add_entity(EntityType::Insert(Insert::new("*U7", Vector3::new(x, 0.0, 0.0))))
+            .unwrap();
+    }
+    for (name, x) in [
+        ("CHAIR", 0.0),
+        ("Window2", 200.0),
+        ("Window_Frame", 300.0),
+        ("tür", 400.0),
+        ("MY_U7", 500.0),
+    ] {
+        let y = if name == "CHAIR" { 50.0 } else { 0.0 };
+        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(x, y, 0.0))))
+            .unwrap();
+    }
+    doc.add_entity(EntityType::Line(line(600.0))).unwrap();
+
+    let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    // 2 `*U7`, 2 nested `CHAIR`, 1 top-level `CHAIR`, `Window2`, `Window_Frame`, `tür`, `MY_U7`.
+    assert_eq!(scene.block_instances.len(), 9);
+    resolve_dynamic_block_name(&mut scene, "*U7", "Window");
+    assert!(scene.entities.iter().all(|e| !e.block_path.iter().any(|p| p == "Window")));
+
+    let lines = ["LINE".to_string()];
+    let all_instances = block_instance_view(&scene, None, None, &[], 0, 0);
+    for (pattern, inst_total, ent_total) in [
+        ("Window", 4, 4),
+        ("WINDOW", 4, 4),
+        ("Window*", 0, 6),
+        ("Win?ow", 0, 4),
+        ("wind", 4, 0),
+        ("*u7", 2, 4),
+        // AutoCAD WCMATCH semantics: with no block literally named `*U*`, the leading `*` is a
+        // wildcard, so `*U*` means "contains u" and matches the 4 rows under the two `*U7`
+        // placements plus the one LINE inside `MY_U7` (`Window`/`tür` contain no ASCII `u`).
+        ("*U*", 0, 5),
+        ("MY_U7", 1, 1),
+        ("CHAIR", 3, 3),
+        ("chai", 3, 0),
+        // ASCII-only folding in both modes (same as `inserts`/`rawEntities`): `Ü` is not `ü`.
+        ("TÜR", 0, 0),
+        ("TüR", 1, 1),
+        ("tür", 1, 1),
+        ("", 9, 0),
+        ("Door", 0, 0),
+        ("Window2", 1, 1),
+        ("Window_Frame", 1, 1),
+    ] {
+        let listed = block_instance_view(&scene, Some(pattern), None, &[], 0, 0);
+        assert_eq!(listed.total, inst_total, "{pattern}: instances");
+        let filter = SceneQueryFilter {
+            etypes: &lines,
+            block_name: Some(pattern),
+            ..SceneQueryFilter::default()
+        };
+        let page = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+        assert_eq!(page.total, ent_total, "{pattern}: entities");
+        for row in &page.entities {
+            let path = &*row.entity.insert_handle_path;
+            assert!(
+                all_instances
+                    .instances
+                    .iter()
+                    .any(|inst| path.starts_with(&inst.insert_handle_path)),
+                "{pattern}: row outside every block instance"
+            );
+            if pattern == "Window" {
+                assert!(
+                    !row.entity
+                        .block_path
+                        .iter()
+                        .any(|b| b == "Window2" || b == "Window_Frame"),
+                    "exact Window must not match Window2 or Window_Frame"
+                );
+            }
+            if pattern == "*U*" {
+                assert!(
+                    row.entity.block_path.iter().any(|b| b == "*U7" || b == "MY_U7"),
+                    "*U* glob must only match rows under a name containing u"
+                );
+            }
+            if pattern.eq_ignore_ascii_case("*u7") {
+                assert!(
+                    !row.entity.block_path.iter().any(|b| b == "MY_U7"),
+                    "literal *U7 must not glob-match MY_U7"
+                );
+            }
+        }
+    }
+    // `*U*` globbing reaches `MY_U7` exactly once, through its own placement.
+    let filter = SceneQueryFilter {
+        etypes: &lines,
+        block_name: Some("*U*"),
+        ..SceneQueryFilter::default()
+    };
+    let page = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+    let my_u7 = page
+        .entities
+        .iter()
+        .filter(|row| row.entity.block_path.iter().any(|b| b == "MY_U7"))
+        .count();
+    assert_eq!(my_u7, 1, "*U* glob must reach MY_U7 exactly once");
+    // The model-space LINE never matches a block filter.
+    let filter = SceneQueryFilter { etypes: &lines, ..SceneQueryFilter::default() };
+    let all = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+    assert_eq!(all.total, 10);
+}
+
+/// #1328 review: an anonymous-shaped `--block` (`*U4`, `*D12`, ...) that no block in this scene
+/// carries stays literal and matches nothing, instead of globbing its leading `*` onto unrelated
+/// names like `LU4`; any other `*`/`?` pattern keeps WCMATCH globbing.
+#[test]
+fn entity_block_filter_keeps_absent_anonymous_refs_literal() {
+    let mut doc = CadDocument::new();
+    for (name, x) in [("LU4", 0.0), ("XD12", 100.0)] {
+        let mut br = BlockRecord::new(name);
+        let h = doc.allocate_handle();
+        br.handle = h;
+        doc.block_records.add(br).unwrap();
+        let mut ln = Line::default();
+        ln.end = Vector3::new(1.0, 1.0, 0.0);
+        ln.common.owner_handle = h;
+        doc.add_entity(EntityType::Line(ln)).unwrap();
+        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(x, 0.0, 0.0))))
+            .unwrap();
+    }
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert_eq!(scene.block_instances.len(), 2);
+
+    let lines = ["LINE".to_string()];
+    for (pattern, inst_total, ent_total) in [
+        ("*U4", 0, 0),
+        ("*u4", 0, 0),
+        ("*D12", 0, 0),
+        ("*LU4", 0, 1),
+        ("*U4*", 0, 1),
+        ("*4", 0, 1),
+        ("*d1?", 0, 1),
+        ("lu4", 1, 1),
+        ("U4", 1, 0),
+    ] {
+        let listed = block_instance_view(&scene, Some(pattern), None, &[], 0, 0);
+        assert_eq!(listed.total, inst_total, "{pattern}: instances");
+        let filter = SceneQueryFilter {
+            etypes: &lines,
+            block_name: Some(pattern),
+            ..SceneQueryFilter::default()
+        };
+        let page = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+        assert_eq!(page.total, ent_total, "{pattern}: entities");
+    }
+}
+
+/// #1328 review: anonymous-block boundaries of entity-mode `--block` next to instance mode.
+/// `*U7` stays literal (never `*U70`), `*7`/`*`/`*U?`/`*U7?` glob WCMATCH-style, an absent
+/// anonymous `*U4` matches nothing even though `*U40`-like names exist, and `""` matches no
+/// entity while instance mode keeps listing every placement (substring contract).
+#[test]
+fn entity_block_filter_anonymous_boundaries_match_review() {
+    let mut doc = CadDocument::new();
+    for (name, x) in [("*U7", 0.0), ("*U70", 100.0), ("MY_U7", 200.0), ("*U40", 300.0)] {
+        let mut br = BlockRecord::new(name);
+        let h = doc.allocate_handle();
+        br.handle = h;
+        doc.block_records.add(br).unwrap();
+        let mut ln = Line::default();
+        ln.end = Vector3::new(1.0, 1.0, 0.0);
+        ln.common.owner_handle = h;
+        doc.add_entity(EntityType::Line(ln)).unwrap();
+        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(x, 0.0, 0.0))))
+            .unwrap();
+    }
+    let mut loose = Line::default();
+    loose.start = Vector3::new(900.0, 0.0, 0.0);
+    loose.end = Vector3::new(901.0, 1.0, 0.0);
+    doc.add_entity(EntityType::Line(loose)).unwrap();
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert_eq!(scene.block_instances.len(), 4);
+
+    let lines = ["LINE".to_string()];
+    for (pattern, inst_total, ent_total) in [
+        ("*U7", 2, 1),
+        ("*u70", 1, 1),
+        ("*U4", 1, 0),
+        ("*7", 0, 2),
+        ("*", 3, 4),
+        ("*U?", 0, 2),
+        ("*U7?", 0, 1),
+        ("", 4, 0),
+    ] {
+        let listed = block_instance_view(&scene, Some(pattern), None, &[], 0, 0);
+        assert_eq!(listed.total, inst_total, "{pattern:?}: instances");
+        let filter = SceneQueryFilter {
+            etypes: &lines,
+            block_name: Some(pattern),
+            ..SceneQueryFilter::default()
+        };
+        let page = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+        assert_eq!(page.total, ent_total, "{pattern:?}: entities");
+        for row in &page.entities {
+            assert!(!row.entity.block_path.is_empty(), "{pattern:?}: loose LINE matched");
+            if pattern == "*U7" {
+                assert_eq!(row.entity.block_path.last().map(String::as_str), Some("*U7"));
+            }
+        }
+    }
+}
+
+/// #1328 review: when an enclosing XCLIP drops an insert cell from `scene.block_instances`
+/// (`model_vp_cache.rs`, `on_insert_cell_leave`) while some of its entities are still present,
+/// those orphaned rows have no placement to resolve a dynamic name through. Entity-mode
+/// `--block` then only reaches them through their raw `block_path` names (`*U5`), never through
+/// the dynamic block name (`Window`), in literal and glob mode alike. Pins the documented
+/// fallback so a change to it is deliberate.
+#[test]
+fn entity_block_filter_orphaned_by_xclip_falls_back_to_raw_block_path_only() {
+    let mut doc = CadDocument::new();
+    let mut br = BlockRecord::new("*U5");
+    let h = doc.allocate_handle();
+    br.handle = h;
+    doc.block_records.add(br).unwrap();
+    let mut ln = Line::default();
+    ln.end = Vector3::new(1.0, 1.0, 0.0);
+    ln.common.owner_handle = h;
+    doc.add_entity(EntityType::Line(ln)).unwrap();
+    for x in [0.0, 100.0] {
+        doc.add_entity(EntityType::Insert(Insert::new("*U5", Vector3::new(x, 0.0, 0.0))))
+            .unwrap();
+    }
+    let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert_eq!(scene.block_instances.len(), 2);
+    resolve_dynamic_block_name(&mut scene, "*U5", "Window");
+    // Model the XCLIP drop of the second placement: its row goes, its LINE stays.
+    let dropped = scene
+        .block_instances
+        .iter()
+        .position(|row| row.x > 50.0)
+        .expect("second placement");
+    let dropped_path = scene.block_instances.remove(dropped).insert_handle_path;
+    let orphan = |row: &SceneEntity| row.insert_handle_path.starts_with(&dropped_path);
+    assert_eq!(scene.entities.iter().filter(|&e| orphan(e)).count(), 1);
+
+    let lines = ["LINE".to_string()];
+    for (pattern, inst_total, ent_total, reaches_orphan) in [
+        // Dynamic name: only the placement that still has an instance row.
+        ("Window", 1, 1, false),
+        ("WINDOW", 1, 1, false),
+        ("Win*", 0, 1, false),
+        ("W?ndow", 0, 1, false),
+        // Raw anonymous name (literal) and its glob: the placement plus the orphan's block_path.
+        ("*U5", 1, 2, true),
+        ("*u5", 1, 2, true),
+        ("*U?", 0, 2, true),
+        ("", 1, 0, false),
+    ] {
+        let listed = block_instance_view(&scene, Some(pattern), None, &[], 0, 0);
+        assert_eq!(listed.total, inst_total, "{pattern:?}: instances");
+        let filter = SceneQueryFilter {
+            etypes: &lines,
+            block_name: Some(pattern),
+            ..SceneQueryFilter::default()
+        };
+        let page = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+        assert_eq!(page.total, ent_total, "{pattern:?}: entities");
+        assert_eq!(
+            page.entities.iter().any(|row| orphan(row.entity)),
+            reaches_orphan,
+            "{pattern:?}: orphaned row"
+        );
+    }
 }

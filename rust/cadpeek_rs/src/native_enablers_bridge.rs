@@ -11,12 +11,13 @@ use std::path::{Path, PathBuf};
 use acadrust::CadDocument;
 use cad_enablers::{
     decode_document_custom_entities_with_registry, document_anno_all_visible,
-    document_annotation_scale, evaluate_document_fields, extract_all_dynamic_blocks,
-    extract_document_upstream_metadata, extract_underlays_and_gis, group_dynamic_bom_variants,
-    inspect_vertical_classes, list_document_scales, run_db_integrity_audit, run_smart_block_count,
-    run_smart_block_count_in_area, AnnotativeScaleInfo, DbAuditFinding, DocumentEnablersReport,
-    DocumentUpstreamMetadata, DuplicateBlockAnomaly, DynamicBomVariant, EvaluatedFieldEntry,
-    UnderlaysAndGisReport, VbaProjectAuditSummary, VerticalClassesReport,
+    document_annotation_scale, evaluate_document_fields, extract_document_upstream_metadata,
+    extract_dynamic_block_instance_in, extract_underlays_and_gis,
+    group_dynamic_bom_variants_from_placements, inspect_vertical_classes, list_document_scales,
+    run_db_integrity_audit, run_smart_block_count, run_smart_block_count_in_area,
+    AnnotativeScaleInfo, DbAuditFinding, DocumentEnablersReport, DocumentUpstreamMetadata,
+    DuplicateBlockAnomaly, DynamicBlockInstanceInfo, DynamicBomVariant, DynamicInsertMemo,
+    EvaluatedFieldEntry, UnderlaysAndGisReport, VbaProjectAuditSummary, VerticalClassesReport,
 };
 use cad_sidecar::{detect_exploded_stroke_text, ExplodedStrokeDiagnosis, StrokeOcrConfig};
 use cad_standards::{
@@ -33,6 +34,83 @@ use serde_json::Value;
 pub struct DynamicBlocksSummary {
     pub count: usize,
     pub variants: Vec<DynamicBomVariant>,
+}
+
+/// Dynamic INSERTs among `handles` (host-document INSERT handles, one per placement), each
+/// paired with how many placements it stands for, in first-seen order. A nested or MINSERT
+/// placement repeats its INSERT handle; each INSERT is evaluated once.
+fn dynamic_placements(
+    doc: &CadDocument,
+    handles: impl IntoIterator<Item = u64>,
+) -> Vec<(DynamicBlockInstanceInfo, usize)> {
+    // One memo for every selected INSERT: each one without an extension dictionary of
+    // its own walked every object of the drawing, once per parameter node of its
+    // definition, and direct references of one definition share its answers.
+    dynamic_placements_in(doc, handles, &DynamicInsertMemo::new())
+}
+
+/// [`dynamic_placements`] through `memo`, the one memo of `doc` every INSERT asks.
+fn dynamic_placements_in<'a>(
+    doc: &'a CadDocument,
+    handles: impl IntoIterator<Item = u64>,
+    memo: &DynamicInsertMemo<'a>,
+) -> Vec<(DynamicBlockInstanceInfo, usize)> {
+    let mut order = Vec::new();
+    let mut counts: HashMap<u64, usize> = HashMap::new();
+    for handle in handles {
+        let count = counts.entry(handle).or_insert(0);
+        if *count == 0 {
+            order.push(handle);
+        }
+        *count += 1;
+    }
+    order
+        .into_iter()
+        .filter_map(|handle| {
+            let insert = doc
+                .get_entity(acadrust::Handle::new(handle))
+                .and_then(cad_kernel::as_insert)?;
+            let info = extract_dynamic_block_instance_in(doc, insert, memo)?;
+            Some((info, counts[&handle]))
+        })
+        .collect()
+}
+
+/// Dynamic-block info for the INSERTs a response already selected (one entry per INSERT),
+/// so `dynamic_blocks` reports the same scope as the rows next to it.
+pub fn dynamic_blocks_for_handles(
+    doc: &CadDocument,
+    handles: impl IntoIterator<Item = u64>,
+) -> Vec<DynamicBlockInstanceInfo> {
+    dynamic_placements(doc, handles).into_iter().map(|(info, _)| info).collect()
+}
+
+/// `dynamic_blocks` for the instance rows a response lists, given as
+/// `(source_document_id, insert handle)`: each dynamic INSERT of the host drawing once, in row
+/// order, and `None` when no listed row is dynamic. Rows of an external reference
+/// (`source_document_id != 0`) belong to another drawing. Reads only the cached drawing and never
+/// builds a scene, so it is bounded by the page it describes (filters and `--offset`/`--limit`
+/// included) and stays within the working-set budget that page was planned under.
+pub fn listed_dynamic_blocks(
+    file: &str,
+    rows: impl IntoIterator<Item = (usize, u64)>,
+) -> Option<Vec<DynamicBlockInstanceInfo>> {
+    let cached = crate::load_cad_doc_cached(file).ok()?;
+    let host = rows.into_iter().filter(|&(document, _)| document == 0).map(|(_, handle)| handle);
+    let blocks = dynamic_blocks_for_handles(&cached.doc, host);
+    (!blocks.is_empty()).then_some(blocks)
+}
+
+/// Top-level INSERT handles of every layout (Model and each paper sheet), for
+/// document-wide summaries such as `inspect`.
+fn document_layout_insert_handles(doc: &CadDocument) -> Vec<u64> {
+    let mut seen = HashSet::new();
+    crate::collect_layouts(doc)
+        .into_iter()
+        .flat_map(|(_, block)| crate::layout_entities(doc, block))
+        .filter_map(|e| cad_kernel::as_insert(e).map(|insert| insert.common.handle.value()))
+        .filter(|handle| seen.insert(*handle))
+        .collect()
 }
 
 /// Summary payload for `"annotative_scale"` on `inspect`.
@@ -117,12 +195,11 @@ pub fn build_inspect_native_enrichments(
     let mut out = InspectNativeEnrichments::default();
 
     if wants("dynamic_blocks") {
-        let instances = extract_all_dynamic_blocks(doc);
-        if !instances.is_empty() {
-            let variants = group_dynamic_bom_variants(doc);
+        let placements = dynamic_placements(doc, document_layout_insert_handles(doc));
+        if !placements.is_empty() {
             out.dynamic_blocks = Some(DynamicBlocksSummary {
-                count: instances.len(),
-                variants,
+                count: placements.len(),
+                variants: group_dynamic_bom_variants_from_placements(placements),
             });
         }
     }
@@ -229,11 +306,22 @@ pub struct MeasureNativeEnrichments {
     pub dynamic_bom_variants: Option<Vec<DynamicBomVariant>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overlapping_block_duplicates_count: Option<usize>,
+    /// Placement-scoped callers only: why the measured scene left host placements unexpanded
+    /// (unresolved block references, block depth or cycle limits, MINSERT cap, entity budget).
+    /// Present only then, when the variant counts and the duplicate count are lower bounds;
+    /// geometry, XREF and document reasons never appear here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_bom_degraded_reasons: Option<Vec<String>>,
 }
 
-/// Build strongly-typed native enrichments for `measure` (automatically scoping smart block
-/// duplicate detection to `region_bbox` when supplied, and skipping block-specific fields for
-/// `measure --only lengths`).
+/// Build strongly-typed native enrichments for `measure` responses that counted no block
+/// placements (automatically scoping smart block duplicate detection to `region_bbox` when
+/// supplied, and skipping block-specific fields for `measure --only lengths` /
+/// `--only layer-areas`, which count no blocks).
+///
+/// `dynamic_bom_variants` are never reported here: variants describe exactly the placements a
+/// response counted, which only the measure `PlacementScope` knows, never the
+/// whole drawing.
 pub fn build_measure_native_enrichments(
     doc: &CadDocument,
     region_bbox: Option<[f64; 4]>,
@@ -242,16 +330,15 @@ pub fn build_measure_native_enrichments(
     if skip_for_lengths {
         return MeasureNativeEnrichments::default();
     }
-    let variants = group_dynamic_bom_variants(doc);
-    let dynamic_bom_variants = (!variants.is_empty()).then_some(variants);
     let region_poly = region_bbox.map(|[x0, y0, x1, y1]| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]);
     let report = match region_poly.as_ref() {
         Some(poly) => run_smart_block_count_in_area(doc, Some(poly.as_slice())),
         None => run_smart_block_count(doc),
     };
     MeasureNativeEnrichments {
-        dynamic_bom_variants,
+        dynamic_bom_variants: None,
         overlapping_block_duplicates_count: Some(report.overlapping_duplicates.len()),
+        dynamic_bom_degraded_reasons: None,
     }
 }
 
@@ -468,6 +555,84 @@ mod tests {
     use acadrust::EntityType;
     use acadrust::types::Vector3;
     use serde_json::json;
+
+    /// #1423: variants only ever come from the placements the response counted.
+    #[test]
+    fn measure_variants_never_fall_back_to_the_whole_drawing() {
+        let mut doc = CadDocument::new();
+        let plain = doc
+            .add_entity(EntityType::Insert(Insert::new("PLAIN", Vector3::ZERO)))
+            .unwrap()
+            .value();
+        let none = build_measure_native_enrichments(&doc, None, false);
+        assert!(none.dynamic_bom_variants.is_none());
+        // Static INSERTs and handles that are not in the drawing are never dynamic placements.
+        assert!(dynamic_blocks_for_handles(&doc, [plain, plain, 0xDEAD_BEEF]).is_empty());
+    }
+
+    /// The selected INSERTs are decided by one shared memo and its index, not one walk each.
+    #[test]
+    fn dynamic_placements_ask_one_shared_index() {
+        use acadrust::objects::{
+            BlockEvaluationGraph, Dictionary, DynamicBlockData, DynamicBlockObject, ObjectType,
+        };
+        // A DWG definition whose graph is found only by its owner, and a static block.
+        let mut doc = CadDocument::new();
+        doc.dwg_source_version = Some(acadrust::types::DxfVersion::AC1032);
+        let mut records = Vec::new();
+        for name in ["Parent", "Bench"] {
+            let mut record = acadrust::tables::BlockRecord::new(name);
+            record.handle = doc.allocate_handle();
+            records.push(record.handle);
+            doc.block_records.add(record).unwrap();
+        }
+        let (root, node) = (doc.allocate_handle(), doc.allocate_handle());
+        let mut dict = Dictionary::new();
+        dict.handle = root;
+        dict.owner = records[0];
+        dict.add_entry("ACAD_ENHANCEDBLOCK", node);
+        doc.objects.insert(root, ObjectType::Dictionary(dict));
+        doc.objects.insert(
+            node,
+            ObjectType::DynamicBlock(DynamicBlockObject {
+                handle: node,
+                owner: root,
+                data: DynamicBlockData::EvaluationGraph(BlockEvaluationGraph::default()),
+                ..Default::default()
+            }),
+        );
+        let mut add = |name: &str| {
+            doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::ZERO)))
+                .unwrap()
+                .value()
+        };
+        let (dynamic, fixed) = (add("Parent"), add("Bench"));
+        let selected = [dynamic, fixed, dynamic];
+        let counted = |rows: Vec<(DynamicBlockInstanceInfo, usize)>| -> Vec<usize> {
+            rows.into_iter().map(|(_, n)| n).collect()
+        };
+
+        // Positive: the dynamic INSERT is found once, standing for both its placements,
+        // through the public entry and through an index built from this drawing.
+        assert_eq!(counted(dynamic_placements(&doc, selected)), [2]);
+        let owned = doc.owned_dictionaries();
+        let full = DynamicInsertMemo::with_index(
+            cad_kernel::DynamicBlockIndex::with_owned_dictionaries(owned),
+        );
+        assert_eq!(counted(dynamic_placements_in(&doc, selected, &full)), [2]);
+        assert_eq!(dynamic_blocks_for_handles(&doc, selected).len(), 1);
+        // The static INSERT alone, and an empty selection, are no dynamic placements.
+        assert!(dynamic_placements_in(&doc, [fixed], &full).is_empty());
+        assert!(dynamic_placements_in(&doc, std::iter::empty(), &full).is_empty());
+
+        // Negative: a memo whose index's owner table lacks Parent proves every selected
+        // INSERT asks only that index; a per-INSERT walk over every object would
+        // still find the graph.
+        let blind = DynamicInsertMemo::with_index(
+            cad_kernel::DynamicBlockIndex::with_owned_dictionaries(Default::default()),
+        );
+        assert!(dynamic_placements_in(&doc, selected, &blind).is_empty());
+    }
 
     #[test]
     fn test_p2_all_six_newly_wired_plugin_capabilities() {

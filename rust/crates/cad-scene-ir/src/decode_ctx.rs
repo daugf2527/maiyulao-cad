@@ -118,13 +118,32 @@ pub fn parent_dir_or_dot(path: &Path) -> Option<&Path> {
 impl DocDecodeCtx {
     /// Build a fresh per-document decode context from `doc` and its optional on-disk `source_path`.
     pub fn from_doc(doc: &CadDocument, source_path: Option<&Path>) -> Arc<Self> {
+        Self::from_doc_with_shx_dir(doc, source_path, None)
+    }
+
+    /// Use the drawing's own fonts and the optional search directory of this render.
+    pub fn from_doc_with_shx_dir(
+        doc: &CadDocument,
+        source_path: Option<&Path>,
+        shx_dir: Option<&Path>,
+    ) -> Arc<Self> {
+        let shx_registry = crate::shx_font::cached_shx_registry_for_drawing(shx_dir, source_path);
+        Self::from_doc_with_shx_registry(doc, source_path, shx_registry)
+    }
+
+    /// Build a decode context using a caller-supplied [`ShxFontRegistry`] snapshot so cache
+    /// keying and measurement share the exact same `Arc` without a second registry lookup.
+    pub fn from_doc_with_shx_registry(
+        doc: &CadDocument,
+        source_path: Option<&Path>,
+        shx_registry: Arc<ShxFontRegistry>,
+    ) -> Arc<Self> {
         let code_page_name = doc.header.code_page.trim().to_string();
         let legacy_encoding = encoding_from_code_page(&code_page_name)
             .unwrap_or_else(|| LegacyEncoding::from(encoding_rs::WINDOWS_1252));
         let doc_dir = source_path
             .and_then(parent_dir_or_dot)
             .map(Path::to_path_buf);
-        let shx_registry = ShxFontRegistry::for_doc_dir(doc_dir.as_deref());
         crate::cad_trace!(
             "text.decode",
             "code_page" => &code_page_name,
@@ -134,6 +153,19 @@ impl DocDecodeCtx {
             code_page_name,
             legacy_encoding,
             doc_dir,
+            shx_registry,
+            undecodable_percent_codes: AtomicUsize::new(0),
+            rebar_font_inferred_by_name: AtomicBool::new(false),
+        })
+    }
+
+    /// Keep this document's code page and folder, but measure and stroke SHX glyphs from
+    /// `shx_registry`: an XREF painted inside a host reads the host's font search path.
+    pub fn with_shx_registry(&self, shx_registry: Arc<ShxFontRegistry>) -> Arc<Self> {
+        Arc::new(Self {
+            code_page_name: self.code_page_name.clone(),
+            legacy_encoding: self.legacy_encoding,
+            doc_dir: self.doc_dir.clone(),
             shx_registry,
             undecodable_percent_codes: AtomicUsize::new(0),
             rebar_font_inferred_by_name: AtomicBool::new(false),
@@ -255,15 +287,27 @@ impl DocDecodeCtx {
     /// honoring this document's SHX registry (glyph-first rebar), `$DWGCODEPAGE` `%%nnn`,
     /// `\M+1..5` & `\U+XXXX` (including UTF-16 surrogates via `acadrust`), and C0/C1 stripping.
     pub fn decode_text(&self, raw: &str, font_name: &str) -> String {
+        self.decode_text_stages(raw, font_name, LegacyEscapes::Decode)
+    }
+
+    /// [`Self::decode_text`] for one span of a parsed MTEXT, whose `\U+` / `\M+` escapes the MTEXT
+    /// tokenizer has already decoded: a backslash left in the span is a literal (`\\`) and the
+    /// text after it must not be decoded a second time (#1032).
+    pub fn decode_mtext_span(&self, raw: &str, font_name: &str) -> String {
+        self.decode_text_stages(raw, font_name, LegacyEscapes::AlreadyDecoded)
+    }
+
+    fn decode_text_stages(&self, raw: &str, font_name: &str, escapes: LegacyEscapes) -> String {
         if raw.is_empty() {
             return String::new();
         }
-        let (decoded, undecodable, rebar_inferred) = decode_cad_text_with_registry(
+        let (decoded, undecodable, rebar_inferred) = decode_cad_text_stages(
             raw,
             font_name,
             &self.code_page_name,
             self.legacy_encoding,
             Some(&self.shx_registry),
+            escapes,
         );
         if undecodable > 0 {
             self.undecodable_percent_codes
@@ -279,7 +323,13 @@ impl DocDecodeCtx {
     /// GDT font runs have already been expanded. Decode the remaining cell
     /// text using the drawing's code page and the GD&T diameter glyph.
     pub(crate) fn decode_gdt_cell(&self, raw: &str) -> String {
-        let (text, undecodable) = decode_text_codes(raw, &self.code_page_name, self.legacy_encoding, '⌀');
+        let (text, undecodable) = decode_text_codes(
+            raw,
+            &self.code_page_name,
+            self.legacy_encoding,
+            '⌀',
+            LegacyEscapes::Decode,
+        );
         if undecodable > 0 {
             self.undecodable_percent_codes.fetch_add(undecodable, Ordering::Relaxed);
         }
@@ -323,7 +373,7 @@ impl DocDecodeCtx {
             font_name,
             Some(self.legacy_encoding),
             mappers,
-            |piece, eff_font| self.decode_text(piece, eff_font),
+            |piece, eff_font| self.decode_mtext_span(piece, eff_font),
         )
     }
 
@@ -577,7 +627,18 @@ fn decode_mif_and_unicode_escapes(s: &str, legacy_encoding: LegacyEncoding) -> S
     cad_kernel::mtext::decode_mif_and_unicode_escapes(s, legacy_encoding)
 }
 
+/// Whether the `\U+XXXX` / `\M+nXXXX` escapes of a text are still to be decoded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegacyEscapes {
+    /// A plain string (TEXT, ATTRIB value): it has no escaped backslash, every `\U+` is an escape.
+    Decode,
+    /// A span of a parsed MTEXT: the MTEXT tokenizer decoded its escapes once, honoring `\\`.
+    AlreadyDecoded,
+}
+
 /// Full explicit decoder using a supplied `ShxFontRegistry` and `$DWGCODEPAGE` (zero TLS).
+///
+/// For plain strings. A span of a parsed MTEXT goes through [`decode_mtext_span_with_registry`].
 pub fn decode_cad_text_with_registry(
     raw: &str,
     font_name: &str,
@@ -585,11 +646,50 @@ pub fn decode_cad_text_with_registry(
     legacy_encoding: LegacyEncoding,
     shx_registry: Option<&ShxFontRegistry>,
 ) -> (String, usize, bool) {
+    decode_cad_text_stages(
+        raw,
+        font_name,
+        code_page,
+        legacy_encoding,
+        shx_registry,
+        LegacyEscapes::Decode,
+    )
+}
+
+/// [`decode_cad_text_with_registry`] for one span of a parsed MTEXT
+/// (`cad_kernel::mtext::parse_mtext_spans_with_mappers`): the MTEXT tokenizer already decoded its
+/// `\U+` / `\M+` escapes, so a backslash left in the span is a literal and `C:\\U+0041` stays
+/// `C:\U+0041` instead of being decoded again to `C:A` (#1032).
+pub fn decode_mtext_span_with_registry(
+    raw: &str,
+    font_name: &str,
+    code_page: &str,
+    legacy_encoding: LegacyEncoding,
+    shx_registry: Option<&ShxFontRegistry>,
+) -> (String, usize, bool) {
+    decode_cad_text_stages(
+        raw,
+        font_name,
+        code_page,
+        legacy_encoding,
+        shx_registry,
+        LegacyEscapes::AlreadyDecoded,
+    )
+}
+
+fn decode_cad_text_stages(
+    raw: &str,
+    font_name: &str,
+    code_page: &str,
+    legacy_encoding: LegacyEncoding,
+    shx_registry: Option<&ShxFontRegistry>,
+    escapes: LegacyEscapes,
+) -> (String, usize, bool) {
     if raw.is_empty() {
         return (String::new(), 0, false);
     }
     let (s, rebar_inferred) = apply_private_pua_decoder(raw, font_name, shx_registry);
-    let (text, undecodable) = decode_text_codes(&s, code_page, legacy_encoding, 'Ø');
+    let (text, undecodable) = decode_text_codes(&s, code_page, legacy_encoding, 'Ø', escapes);
     (text, undecodable, rebar_inferred)
 }
 
@@ -598,10 +698,25 @@ fn decode_text_codes(
     code_page: &str,
     legacy_encoding: LegacyEncoding,
     diameter: char,
+    escapes: LegacyEscapes,
 ) -> (String, usize) {
     let (after_pct, undecodable) = crate::text_decode::decode_percent_with_diameter(s, code_page, diameter);
-    let after_esc = decode_mif_and_unicode_escapes(&after_pct, legacy_encoding);
+    let after_esc = match escapes {
+        LegacyEscapes::Decode => decode_mif_and_unicode_escapes(&after_pct, legacy_encoding),
+        LegacyEscapes::AlreadyDecoded => after_pct,
+    };
     (crate::strip_control_chars_c0_c1(after_esc), undecodable)
+}
+
+/// Visible content of a decoded single-line `TEXT` value, or `None` when it draws nothing.
+///
+/// Whitespace decides only whether the entity is empty. Leading spaces, ASCII or the
+/// full-width `U+3000` of a CJK paragraph indent, advance the pen before the first glyph,
+/// so they stay in the reported text, its width and its anchoring. Only trailing
+/// whitespace is dropped, as on the DIMENSION text path.
+pub fn single_line_visible_text(decoded: &str) -> Option<&str> {
+    let visible = decoded.trim_end();
+    (!visible.is_empty()).then_some(visible)
 }
 
 /// Deterministic single-pass MTEXT pre-adapter delegated to `cad_kernel::mtext`.
@@ -809,5 +924,24 @@ mod host_text_syntax_tests {
         let mut att = AttributeEntity::new("FILE".into(), "####".into());
         att.common.xdictionary_handle = Some(path_xd);
         assert_eq!(c.extract_attrib_text(&doc, &att, ""), PATH);
+    }
+}
+#[cfg(test)]
+mod single_line_visible_text_tests {
+    use super::single_line_visible_text;
+
+    #[test]
+    fn keeps_leading_indent_and_drops_only_trailing_whitespace() {
+        assert_eq!(single_line_visible_text("\u{3000}\u{3000}1.标高"), Some("\u{3000}\u{3000}1.标高"));
+        assert_eq!(single_line_visible_text("    C30"), Some("    C30"));
+        assert_eq!(single_line_visible_text("\tA  B \u{3000}\t"), Some("\tA  B"));
+        assert_eq!(single_line_visible_text("A"), Some("A"));
+    }
+
+    #[test]
+    fn whitespace_only_text_draws_nothing() {
+        for blank in ["", " ", "\u{3000}", " \u{3000}\t "] {
+            assert_eq!(single_line_visible_text(blank), None, "{blank:?}");
+        }
     }
 }

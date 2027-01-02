@@ -86,21 +86,129 @@ pub(super) fn parse_numeric_dim_text(raw: &str) -> Option<f64> {
     s[..end].parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// A top-level entity as the active layout shows it: drawn in the layout itself, or a
+/// model-space entity seen through one of the sheet's viewports. `viewport_space` is set only
+/// for viewport-projected model rows (e.g. `"Layout2:VP2"`). `bbox` is its extent in the
+/// layout's scene, so every placement of one layout shares one coordinate system.
+pub(super) struct LayoutPlacement<'a> {
+    pub entity: &'a EntityType,
+    pub viewport_space: Option<String>,
+    pub bbox: Option<[f64; 4]>,
+}
+
+/// Optional filters for [`extract_inserts`].
+pub(super) struct InsertFilter<'a> {
+    pub block: Option<&'a str>,
+    pub layers: &'a HashSet<String>,
+    pub include_hidden: bool,
+}
+
+fn layout_space_kind(scene: &NormalizedScene) -> &'static str {
+    if scene.is_model_space {
+        "model"
+    } else {
+        "paper"
+    }
+}
+
+fn stamp_placement(row: &mut Value, scene: &NormalizedScene, viewport_space: Option<&str>) {
+    if let Some(obj) = row.as_object_mut() {
+        obj.insert("space".into(), json!(layout_space_kind(scene)));
+        obj.insert("active_layout".into(), json!(scene.active_layout));
+        if let Some(vp) = viewport_space {
+            obj.insert("viewport_space".into(), json!(vp));
+        }
+    }
+}
+
+/// The placements of the active layout, in the order `doc.entities()` lists them: its own
+/// top-level entities (`own`, in draw order), then on a sheet each model-space top-level entity
+/// once per viewport whose scene shows it. A scene row matches only by the handle of a host
+/// top-level entity, so entities inside block definitions (a dimension's arrowheads, an INSERT
+/// nested in a block), entities of other layouts, and XREF rows never become placements, and a
+/// model entity no viewport shows stays off the sheet.
+///
+/// `scene_rows` yields `(source_document_id, handle, space, bbox)` for the scene rows of the
+/// entity kind being listed; rows of one handle in one space (MINSERT cells) merge into one
+/// extent.
+pub(super) fn layout_placements<'a, 's>(
+    doc: &'a CadDocument,
+    own: &[&'a EntityType],
+    scene: &NormalizedScene,
+    scene_rows: impl Iterator<Item = (usize, u64, &'s str, [f64; 4])>,
+) -> Vec<LayoutPlacement<'a>> {
+    let own_handles: HashSet<u64> = own.iter().map(|e| e.common().handle.value()).collect();
+    let model_by_handle: HashMap<u64, &'a EntityType> = if scene.is_model_space {
+        HashMap::new()
+    } else {
+        crate::model_block_handle(doc)
+            .map(|bh| {
+                crate::layout_entities(doc, bh)
+                    .into_iter()
+                    .map(|e| (e.common().handle.value(), e))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let mut own_extent: HashMap<u64, [f64; 4]> = HashMap::new();
+    let mut seen_through_viewports: Vec<(u64, String, [f64; 4])> = Vec::new();
+    let mut viewport_slot: HashMap<(u64, &'s str), usize> = HashMap::new();
+    for (source_document_id, handle, space, bbox) in scene_rows {
+        if source_document_id != 0 {
+            continue;
+        }
+        if own_handles.contains(&handle) {
+            own_extent
+                .entry(handle)
+                .and_modify(|b| *b = union_bbox(*b, bbox))
+                .or_insert(bbox);
+        } else if model_by_handle.contains_key(&handle) {
+            match viewport_slot.get(&(handle, space)) {
+                Some(&slot) => {
+                    let row = &mut seen_through_viewports[slot];
+                    row.2 = union_bbox(row.2, bbox);
+                }
+                None => {
+                    viewport_slot.insert((handle, space), seen_through_viewports.len());
+                    seen_through_viewports.push((handle, space.to_owned(), bbox));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(own.len() + seen_through_viewports.len());
+    for &entity in own {
+        let bbox = own_extent.remove(&entity.common().handle.value());
+        out.push(LayoutPlacement { entity, viewport_space: None, bbox });
+    }
+    for (handle, space, bbox) in seen_through_viewports {
+        if let Some(&entity) = model_by_handle.get(&handle) {
+            out.push(LayoutPlacement {
+                entity,
+                viewport_space: Some(space),
+                bbox: Some(bbox),
+            });
+        }
+    }
+    out
+}
+
+fn union_bbox(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+/// The dimensions the active layout shows, one row per placement (see [`layout_placements`]).
 pub(super) fn extract_dimensions(
     doc: &CadDocument,
+    placements: &[LayoutPlacement<'_>],
     scene: &NormalizedScene,
     layer_filter: &HashSet<String>,
     include_hidden: bool,
 ) -> Vec<Value> {
-    let scene_bbox_by_handle: HashMap<u64, [f64; 4]> = scene
-        .entities
-        .iter()
-        .filter(|e| e.etype.eq_ignore_ascii_case("DIMENSION"))
-        .map(|e| (e.handle, e.bbox))
-        .collect();
-
     let mut out = Vec::new();
-    for e in doc.entities() {
+    for placement in placements {
+        let e = placement.entity;
         let EntityType::Dimension(d) = e else {
             continue;
         };
@@ -152,13 +260,12 @@ pub(super) fn extract_dimensions(
             acadrust::entities::Dimension::Arc(_) => "ARC",
             acadrust::entities::Dimension::LargeRadial(_) => "LARGE_RADIAL",
         };
-        let bbox = scene_bbox_by_handle
-            .get(&c.handle.value())
-            .copied()
-            .unwrap_or_else(|| {
-                crate::dimension_text_middle_wcs(d).map_or([0.0; 4], |(x, y)| [x, y, x, y])
-            });
-        out.push(json!({
+        // Only a dimension of the layout itself can lack a scene row, and its own coordinates
+        // are this layout's: a model dimension on a sheet is placed only by a viewport row.
+        let bbox = placement.bbox.unwrap_or_else(|| {
+            crate::dimension_text_middle_wcs(d).map_or([0.0; 4], |(x, y)| [x, y, x, y])
+        });
+        let mut row = json!({
             "handle": format!("{:X}", c.handle.value()),
             "type": dim_type,
             "layer": scene.layers.canonical_name(&c.layer),
@@ -170,30 +277,42 @@ pub(super) fn extract_dimensions(
             "is_overridden": is_overridden,
             "mismatch_delta": mismatch_delta,
             "bbox": bbox,
-        }));
+        });
+        stamp_placement(&mut row, scene, placement.viewport_space.as_deref());
+        out.push(row);
     }
     out
 }
 
+/// The block references the active layout shows, one row per placement (see
+/// [`layout_placements`]).
 pub(super) fn extract_inserts(
     doc: &CadDocument,
     parent_path: &Path,
+    placements: &[LayoutPlacement<'_>],
     scene: &NormalizedScene,
-    block_filter: Option<&str>,
-    layer_filter: &HashSet<String>,
-    include_hidden: bool,
+    filter: &InsertFilter<'_>,
+) -> Vec<Value> {
+    // One filter, so one index, for every placement: each unindexed lookup of an
+    // INSERT without an extension dictionary walked every object of the drawing.
+    let block = filter.block.map(crate::BlockNameFilter::new);
+    collect_inserts(doc, parent_path, placements, scene, filter, block.as_ref())
+}
+
+/// [`extract_inserts`] with its block filter, and that filter's one index, built by
+/// the caller.
+fn collect_inserts(
+    doc: &CadDocument,
+    parent_path: &Path,
+    placements: &[LayoutPlacement<'_>],
+    scene: &NormalizedScene,
+    filter: &InsertFilter<'_>,
+    block: Option<&crate::BlockNameFilter>,
 ) -> Vec<Value> {
     let decode_ctx = DocDecodeCtx::from_doc(doc, Some(parent_path));
-    let bbox_by_handle: HashMap<u64, [f64; 4]> = scene
-        .block_instances
-        .iter()
-        .map(|row| (row.handle, row.bbox))
-        .collect();
-    let blk_pat = block_filter.map(str::to_ascii_lowercase);
-
     let mut out = Vec::new();
-    for e in doc.entities() {
-        let Some(ins) = cad_kernel::as_insert(e) else {
+    for placement in placements {
+        let Some(ins) = cad_kernel::as_insert(placement.entity) else {
             continue;
         };
         let c = &ins.common;
@@ -201,32 +320,26 @@ pub(super) fn extract_inserts(
             continue;
         }
         let layer_hidden = scene.is_layer_hidden(&c.layer);
-        if layer_hidden && !include_hidden {
+        if layer_hidden && !filter.include_hidden {
             continue;
         }
-        if !layer_filter.is_empty() && !layer_filter.contains(&c.layer.to_ascii_lowercase()) {
+        if !filter.layers.is_empty() && !filter.layers.contains(&c.layer.to_ascii_lowercase()) {
             continue;
         }
-        if let Some(ref pat) = blk_pat {
-            if !ins.block_name.to_ascii_lowercase().contains(pat) {
-                continue;
-            }
+        if block.is_some_and(|block| !block.matches(doc, ins)) {
+            continue;
         }
-        let mut attrs: BTreeMap<String, String> = BTreeMap::new();
-        for att in &ins.attributes {
-            let tag = decode_ctx.decode_text(&att.tag, "").trim().to_string();
-            let val = decode_ctx.decode_text(&att.value, "").trim().to_string();
-            if !tag.is_empty() {
-                attrs.insert(tag, val);
-            }
-        }
+        let folded = cad_kernel::fold_insert_attribs(ins.attributes.iter().map(|att| {
+            cad_kernel::AttribEntry::new(
+                decode_ctx.decode_text(&att.tag, ""),
+                decode_ctx.decode_text(&att.value, "").trim(),
+                att.common.handle.value(),
+            )
+        }));
         let x = ins.insert_point.x;
         let y = ins.insert_point.y;
-        let bbox = bbox_by_handle
-            .get(&c.handle.value())
-            .copied()
-            .unwrap_or([x, y, x, y]);
-        out.push(json!({
+        let bbox = placement.bbox.unwrap_or([x, y, x, y]);
+        let mut row = json!({
             "handle": format!("{:X}", c.handle.value()),
             "block": ins.block_name,
             "layer": scene.layers.canonical_name(&c.layer),
@@ -236,8 +349,13 @@ pub(super) fn extract_inserts(
             "scale": [ins.x_scale(), ins.y_scale()],
             "rotation": ins.rotation.to_degrees(),
             "bbox": bbox,
-            "attrs": attrs,
-        }));
+            "attrs": folded.map,
+        });
+        if !folded.entries.is_empty() {
+            row["attrib_entries"] = json!(folded.entries);
+        }
+        stamp_placement(&mut row, scene, placement.viewport_space.as_deref());
+        out.push(row);
     }
     out
 }
@@ -916,5 +1034,105 @@ mod tests {
         let top_json = entity_to_rich_json(&top_line, &doc, &sc, false);
         assert_eq!(top_json["start"], json!([10.0, 20.0]));
         assert_eq!(top_json["end"], json!([30.0, 40.0]));
+    }
+
+    /// A DWG drawing with `Parent` (a dynamic definition whose graph is found only by
+    /// its owner), its evaluated copy `*U1` (linked by the record's own
+    /// `AcDbBlockRepBTag`) and the static `Bench`, one model-space INSERT of `*U1`
+    /// and one of `Bench`.
+    fn owner_only_dynamic_copy() -> acadrust::CadDocument {
+        use acadrust::objects::{
+            BlockEvaluationGraph, Dictionary, DynamicBlockData, DynamicBlockObject, ObjectType,
+        };
+        use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+        let mut doc = acadrust::CadDocument::new();
+        doc.dwg_source_version = Some(acadrust::types::DxfVersion::AC1032);
+        let mut handles = Vec::new();
+        for (name, anonymous) in [("Parent", false), ("*U1", true), ("Bench", false)] {
+            let mut record = acadrust::tables::BlockRecord::new(name);
+            record.handle = doc.allocate_handle();
+            record.flags.anonymous = anonymous;
+            handles.push(record.handle);
+            doc.block_records.add(record).expect("add block");
+        }
+        let (root, node) = (doc.allocate_handle(), doc.allocate_handle());
+        let mut dict = Dictionary::new();
+        dict.handle = root;
+        dict.owner = handles[0];
+        dict.add_entry("ACAD_ENHANCEDBLOCK", node);
+        doc.objects.insert(root, ObjectType::Dictionary(dict));
+        doc.objects.insert(
+            node,
+            ObjectType::DynamicBlock(DynamicBlockObject {
+                handle: node,
+                owner: root,
+                data: DynamicBlockData::EvaluationGraph(BlockEvaluationGraph::default()),
+                ..Default::default()
+            }),
+        );
+        let mut tag = ExtendedDataRecord::new("AcDbBlockRepBTag");
+        tag.add_value(XDataValue::Integer16(1));
+        tag.add_value(XDataValue::Handle(handles[0]));
+        doc.set_object_xdata_record(handles[1], tag);
+        for (name, x) in [("*U1", 0.0), ("Bench", 10.0)] {
+            let insert = acadrust::entities::Insert::new(name, acadrust::Vector3::new(x, 0.0, 0.0));
+            doc.add_entity(EntityType::Insert(insert)).expect("insert");
+        }
+        doc
+    }
+
+    #[test]
+    fn insert_block_filter_decides_every_placement_by_one_index() {
+        let doc = owner_only_dynamic_copy();
+        let scene =
+            crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+                .unwrap();
+        let placements: Vec<LayoutPlacement<'_>> = doc
+            .entities()
+            .filter(|e| cad_kernel::as_insert(e).is_some())
+            .map(|entity| LayoutPlacement { entity, viewport_space: None, bbox: None })
+            .collect();
+        assert_eq!(placements.len(), 2);
+        let layers = HashSet::new();
+        let filter = |block| InsertFilter { block, layers: &layers, include_hidden: true };
+        let path = Path::new("fixture.dwg");
+        let blocks = |rows: Vec<Value>| -> Vec<String> {
+            let mut names: Vec<String> =
+                rows.iter().map(|r| r["block"].as_str().unwrap().to_owned()).collect();
+            names.sort();
+            names
+        };
+
+        // Positive: the copy is listed by its parent's name, through the public entry
+        // (one fresh index) and through an index built from this drawing.
+        assert_eq!(
+            blocks(extract_inserts(&doc, path, &placements, &scene, &filter(Some("PARENT")))),
+            ["*U1"]
+        );
+        let full = crate::BlockNameFilter::with_index(
+            "parent",
+            cad_kernel::DynamicBlockIndex::with_owned_dictionaries(doc.owned_dictionaries()),
+        );
+        let rows = collect_inserts(&doc, path, &placements, &scene, &filter(Some("parent")), Some(&full));
+        assert_eq!(blocks(rows), ["*U1"]);
+        // No block filter lists every placement; the static block by its own name.
+        assert_eq!(
+            blocks(extract_inserts(&doc, path, &placements, &scene, &filter(None))),
+            ["*U1", "Bench"]
+        );
+        assert_eq!(
+            blocks(extract_inserts(&doc, path, &placements, &scene, &filter(Some("bench")))),
+            ["Bench"]
+        );
+
+        // Negative: an index whose owner table lacks Parent proves every placement is
+        // decided by the filter's one index; a per-INSERT walk over every object would
+        // still find the graph and list the copy.
+        let blind = crate::BlockNameFilter::with_index(
+            "parent",
+            cad_kernel::DynamicBlockIndex::with_owned_dictionaries(Default::default()),
+        );
+        let rows = collect_inserts(&doc, path, &placements, &scene, &filter(Some("parent")), Some(&blind));
+        assert!(rows.is_empty(), "{rows:?}");
     }
 }

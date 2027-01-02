@@ -14,6 +14,7 @@ use crate::rich_ir::{
     build_rich_scene_ir_prepared_with_font, PreparedLayout, RichBuildOptions, RichPrimitive, RichSceneIR,
 };
 use crate::{is_finite_box, rot_xy};
+use clip_view::{ClipView, Shape, Visible};
 use acadrust::objects::ObjectType;
 use acadrust::CadDocument;
 use crate::lazy_font::LazyFont as Font;
@@ -30,12 +31,16 @@ use std::sync::Arc;
 use std::time::Instant;
 use tiny_skia::{Color as SkColor, Pixmap};
 
+mod clip_view;
 mod wkt_lex;
 
 const EARTH_RADIUS_M: f64 = 6_378_137.0;
 const EARTH_HALF_CIRC_M: f64 = PI * EARTH_RADIUS_M;
 const MAX_MERCATOR_LAT: f64 = 85.0511287798066;
 const MAX_TILES_HARD_CAP: usize = 4096;
+/// Deepest zoom a tile export emits; `min_zoom`/`max_zoom` are clamped to it and a previous
+/// export's manifest is trusted only up to it (#1293).
+const MAX_EXPORT_ZOOM: u32 = 22;
 const MAX_TILE_CLIP_MASKS: usize = 16;
 const MAX_TILE_GLYPH_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -2314,6 +2319,7 @@ fn collect_text_label_points_from_ir(
 ) -> Vec<(f64, f64, String)> {
     let mut out = Vec::new();
     let mut seen_groups: HashSet<u32> = HashSet::new();
+    let clip = ClipView::new(&ir.clips);
     for prim in &ir.primitives {
         if let RichPrimitive::PositionedText(pt_data) = prim {
             let crate::rich_ir::PositionedTextData {
@@ -2323,9 +2329,18 @@ fn collect_text_label_points_from_ir(
                 label_group,
                 group_full_text,
                 group_anchor_world,
+                clip_id,
                 ..
             } = pt_data.as_ref();
             if !*is_label {
+                continue;
+            }
+            // Index only labels the tiles show, judged at the anchor the index records: a search
+            // hit jumps to that point, so a label whose anchor is clipped away would land on hidden
+            // drawing. This is deliberately stricter than the SVG text layer (`svg_labels.rs`),
+            // which keeps a label while any part of its estimated text box shows (#1251).
+            let a = group_anchor_world.unwrap_or(*anchor_world);
+            if !clip.shows_point(*clip_id, a) {
                 continue;
             }
             if let Some(gid) = *label_group {
@@ -2338,7 +2353,6 @@ fn collect_text_label_points_from_ir(
             if clean.is_empty() {
                 continue;
             }
-            let a = group_anchor_world.unwrap_or(*anchor_world);
             let (rx, ry) = if do_rot {
                 rot_xy(a[0], a[1], cos_a, sin_a)
             } else {
@@ -2425,6 +2439,109 @@ struct GeoJsonExportStats {
     truncated_segment_features: usize,
 }
 
+/// Segments of one `StrokeSegments` primitive kept in its GeoJSON feature.
+const MAX_GEOJSON_SEGMENTS: usize = 2048;
+
+// Zero-DOM streaming GeoJSON writer: serializes typed structs directly into a
+// BufWriter<NamedTempFile> + atomic persist, eliminating 350 MB – 1.2 GB of
+// intermediate `Vec<serde_json::Value>` DOM nodes on large drawings.
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum GeoGeom<'a> {
+    Polygon { coordinates: &'a [Vec<[f64; 2]>] },
+    MultiPolygon { coordinates: &'a [Vec<Vec<[f64; 2]>>] },
+    LineString { coordinates: &'a [[f64; 2]] },
+    MultiLineString { coordinates: GeoLines<'a> },
+    Point { coordinates: [f64; 2] },
+}
+#[derive(Serialize)]
+#[serde(untagged)]
+enum GeoLines<'a> {
+    /// Two-point segments of one `StrokeSegments` primitive.
+    Segments(&'a [[[f64; 2]; 2]]),
+    /// Visible pieces of one clipped polyline.
+    Paths(&'a [Vec<[f64; 2]>]),
+}
+#[derive(Serialize)]
+struct GeoProps<'a> {
+    layer: &'a str,
+    etype: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    radius: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<&'a str>,
+}
+#[derive(Serialize)]
+struct GeoFeature<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    geometry: GeoGeom<'a>,
+    properties: GeoProps<'a>,
+}
+
+fn area_geom(areas: &[Vec<Vec<[f64; 2]>>]) -> Option<GeoGeom<'_>> {
+    match areas {
+        [] => None,
+        [area] => Some(GeoGeom::Polygon { coordinates: area }),
+        _ => Some(GeoGeom::MultiPolygon { coordinates: areas }),
+    }
+}
+
+/// The 33-vertex closed ring a circle is exported as; `None` for a degenerate radius.
+fn circle_ring(center: [f64; 2], radius: f64) -> Option<Vec<[f64; 2]>> {
+    if !radius.is_finite() || radius <= 1e-9 {
+        return None;
+    }
+    Some(
+        (0..=32)
+            .map(|i| {
+                let ang = std::f64::consts::TAU * (i as f64) / 32.0;
+                [center[0] + radius * ang.cos(), center[1] + radius * ang.sin()]
+            })
+            .collect(),
+    )
+}
+
+fn paths_geom(paths: &[Vec<[f64; 2]>]) -> Option<GeoGeom<'_>> {
+    match paths {
+        [] => None,
+        [path] => Some(GeoGeom::LineString { coordinates: path }),
+        _ => Some(GeoGeom::MultiLineString { coordinates: GeoLines::Paths(paths) }),
+    }
+}
+
+/// The feature left of a primitive its clip chain cuts (issue #1251), in output coordinates;
+/// `None` when nothing of it is visible. A cut closed polyline or circle keeps the `etype`,
+/// `closed` and `radius` of its source entity, while its geometry is the stroke pieces the tiles
+/// draw, as `LineString`/`MultiLineString`.
+fn clipped_feature<'a>(
+    prim: &RichPrimitive,
+    shape: &'a Shape,
+    layer: &'a str,
+    r4: impl Fn(f64) -> f64,
+) -> Option<GeoFeature<'a>> {
+    let (geometry, etype, closed, radius) = match (prim, shape) {
+        (RichPrimitive::StrokePolyline { pts, closed, .. }, Shape::Paths(p)) => {
+            let closed = *closed && pts.len() >= 3;
+            let etype = if closed { "LWPOLYLINE" } else { "POLYLINE" };
+            (paths_geom(p)?, etype, Some(closed), None)
+        }
+        (RichPrimitive::Circle { radius, .. }, Shape::Paths(p)) => {
+            (paths_geom(p)?, "CIRCLE", None, Some(r4(*radius)))
+        }
+        (RichPrimitive::FilledContours { .. }, Shape::Areas(a)) => (area_geom(a)?, "HATCH", None, None),
+        (RichPrimitive::StrokeSegments(_), Shape::Segments(s)) if !s.is_empty() => {
+            let geometry = GeoGeom::MultiLineString { coordinates: GeoLines::Segments(s) };
+            (geometry, "SEGMENTS", None, None)
+        }
+        _ => return None,
+    };
+    let properties = GeoProps { layer, etype, closed, radius, text: None };
+    Some(GeoFeature { kind: "Feature", geometry, properties })
+}
+
 /// Contours of one filled shape as GeoJSON polygons, each `[outer, holes…]`.
 ///
 /// A contour inside an odd number of larger ones is a hole of the smallest of them. Every other
@@ -2509,36 +2626,8 @@ fn export_ir_to_geojson(
             .unwrap_or("0")
     };
 
-    // Zero-DOM streaming GeoJSON writer: serializes typed structs directly into a
-    // BufWriter<NamedTempFile> + atomic persist, eliminating 350 MB – 1.2 GB of
-    // intermediate `Vec<serde_json::Value>` DOM nodes on large drawings.
-    #[derive(Serialize)]
-    #[serde(tag = "type")]
-    enum GeoGeom<'a> {
-        Polygon { coordinates: &'a [Vec<[f64; 2]>] },
-        MultiPolygon { coordinates: &'a [Vec<Vec<[f64; 2]>>] },
-        LineString { coordinates: &'a [[f64; 2]] },
-        MultiLineString { coordinates: &'a [[ [f64; 2]; 2 ]] },
-        Point { coordinates: [f64; 2] },
-    }
-    #[derive(Serialize)]
-    struct GeoProps<'a> {
-        layer: &'a str,
-        etype: &'static str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        closed: Option<bool>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        radius: Option<f64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        text: Option<&'a str>,
-    }
-    #[derive(Serialize)]
-    struct GeoFeature<'a> {
-        #[serde(rename = "type")]
-        kind: &'static str,
-        geometry: GeoGeom<'a>,
-        properties: GeoProps<'a>,
-    }
+    // RichSceneIR leaves clipping to its consumers; cut each primitive as the raster tiles do.
+    let clip = ClipView::new(&ir.clips);
 
     use std::io::{BufWriter, Write as IoWrite};
     let parent_dir = out_path
@@ -2585,6 +2674,20 @@ fn export_ir_to_geojson(
                 })
                 .count();
             break;
+        }
+        let truncated =
+            matches!(prim, RichPrimitive::StrokeSegments(d) if d.segments.len() > MAX_GEOJSON_SEGMENTS);
+        if let Visible::Pieces(shape) = clip.primitive(prim) {
+            let shape = shape.map(&to_xy);
+            if let Some(feat) = clipped_feature(prim, &shape, layer_of(prim.style_id()), r4) {
+                write_feat(&mut count, &feat)?;
+                // A feature clipped away entirely was not exported, so it was not truncated.
+                truncated_segment_features += usize::from(truncated);
+            }
+            continue;
+        }
+        if truncated {
+            truncated_segment_features += 1;
         }
         match prim {
             RichPrimitive::StrokePolyline {
@@ -2640,18 +2743,10 @@ fn export_ir_to_geojson(
                 ..
             } => {
                 let layer = layer_of(*style);
-                if !radius.is_finite() || *radius <= 1e-9 {
+                let Some(world) = circle_ring(*center, *radius) else {
                     continue;
-                }
-                let mut ring: Vec<[f64; 2]> = Vec::with_capacity(33);
-                for i in 0..=32 {
-                    let ang = std::f64::consts::TAU * (i as f64) / 32.0;
-                    if let Some(pt) =
-                        to_xy(center[0] + radius * ang.cos(), center[1] + radius * ang.sin())
-                    {
-                        ring.push(pt);
-                    }
-                }
+                };
+                let mut ring: Vec<[f64; 2]> = world.iter().filter_map(|p| to_xy(p[0], p[1])).collect();
                 if ring.len() >= 4 {
                     if let Some(&first) = ring.first() {
                         if ring.last() != Some(&first) {
@@ -2677,11 +2772,8 @@ fn export_ir_to_geojson(
                     segments, style, ..
                 } = seg_data.as_ref();
                 let layer = layer_of(*style);
-                if segments.len() > 2048 {
-                    truncated_segment_features += 1;
-                }
                 let mut lines: Vec<[[f64; 2]; 2]> = Vec::with_capacity(segments.len().min(512));
-                for &(p0, p1) in segments.iter().take(2048) {
+                for &(p0, p1) in segments.iter().take(MAX_GEOJSON_SEGMENTS) {
                     if let (Some(a), Some(b)) = (to_xy(p0[0], p0[1]), to_xy(p1[0], p1[1])) {
                         lines.push([a, b]);
                     }
@@ -2690,7 +2782,7 @@ fn export_ir_to_geojson(
                     write_feat(&mut count, &GeoFeature {
                         kind: "Feature",
                         geometry: GeoGeom::MultiLineString {
-                            coordinates: &lines,
+                            coordinates: GeoLines::Segments(&lines),
                         },
                         properties: GeoProps {
                             layer,
@@ -2872,6 +2964,53 @@ pub fn generate_tiles_with_opts_rs(
     )
 }
 
+mod stale_purge;
+
+/// Replace `tilemap.json` through a temp file in the same directory and a rename, so a failed or
+/// cancelled write leaves the previous manifest whole instead of truncated (#1293).
+fn write_tilemap_atomic(tilemap_path: &Path, json_text: &str) -> Result<(), crate::CadError> {
+    use std::io::Write as IoWrite;
+    let dir = tilemap_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    stale_purge::require_real_dir(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| crate::CadError::runtime(format!("create temp tilemap.json failed: {e}")))?;
+    tmp.write_all(json_text.as_bytes())
+        .and_then(|()| tmp.flush())
+        .map_err(|e| crate::CadError::runtime(format!("write tilemap.json failed: {e}")))?;
+    crate::cache_version::persist_named_temp_with_umask(tmp, tilemap_path)
+        .map_err(|e| crate::CadError::runtime(format!("write tilemap.json failed: {}", e.error)))
+}
+
+/// Publish the new `tilemap.json`, and only then purge what the previous export listed and the
+/// new one no longer writes (#1293). If publishing fails, the previous manifest and its outputs
+/// stay in place, so the next run can still purge them. A purge that leaves outputs behind is
+/// added to `outcome.degradation` and the manifest is published again to record it.
+fn publish_tilemap_then_purge(
+    out_root: &Path,
+    outcome: &mut TilePyramidOutcome,
+    prior: &stale_purge::PriorExport,
+    next: &stale_purge::NewExport<'_>,
+    render: impl Fn(&TilePyramidOutcome) -> serde_json::Result<String>,
+) -> Result<(), crate::CadError> {
+    let serialize = |o: &TilePyramidOutcome| {
+        render(o).map_err(|e| crate::CadError::runtime(format!("serialize tilemap.json failed: {e}")))
+    };
+    let tilemap_path = out_root.join("tilemap.json");
+    let json_text = serialize(&*outcome)?;
+    crate::cache_version::check_cancelled_typed()?;
+    stale_purge::require_real_dir(out_root)?;
+    write_tilemap_atomic(&tilemap_path, &json_text)?;
+    let reasons = prior.purge_superseded(out_root, next).degraded_reasons();
+    if !reasons.is_empty() {
+        outcome.degradation.extend(reasons);
+        write_tilemap_atomic(&tilemap_path, &serialize(&*outcome)?)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn generate_tiles_with_opts_and_layers_rs(
     path_str: &str,
@@ -2902,8 +3041,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         }
     };
     let tile_size = tile_size.clamp(128, 1024);
-    let min_z = min_zoom.min(22);
-    let max_z = max_zoom.max(min_z).min(22);
+    let min_z = min_zoom.min(MAX_EXPORT_ZOOM);
+    let max_z = max_zoom.max(min_z).min(MAX_EXPORT_ZOOM);
 
     let path = Path::new(path_str);
     let (doc, probe, _hit) = load_cached_doc(path)?;
@@ -2916,7 +3055,12 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     };
 
     // Unrotated prepared layout first so geographic-degree detection works cleanly
-    let raw_prepared = PreparedLayout::prepare(&doc, path, layout_arg, false, true)?;
+    let prepare = |auto_rotate| PreparedLayout::prepare_render(
+        &doc, path, layout_arg, crate::rich_ir::normalize::RenderFrame {
+            auto_rotate, need_bbox: true, shx_dir,
+        },
+    );
+    let raw_prepared = prepare(false)?;
     let raw_cad_bbox = raw_prepared.smart_bbox.ok_or_else(|| {
         "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
     })?;
@@ -2933,7 +3077,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let is_geo = mapper.is_some();
 
     let prepared = if !is_geo && auto_rotate {
-        PreparedLayout::prepare(&doc, path, layout_arg, true, true)?
+        prepare(true)?
     } else {
         raw_prepared
     };
@@ -2988,7 +3132,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let font = load_tile_font(font_path);
     let fallback_fonts = crate::render::load_fallback_fonts(font_path);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
-    ir.check_text_layout()?;
+    ir.check_publish_limits()?;
     let mut tile_degraded_reasons: Vec<String> = mapper
         .as_ref()
         .map(|m| m.degraded_reasons.clone())
@@ -3000,6 +3144,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         let out_root = Path::new(out_dir);
         crate::batch_frames::create_output_dir(crate::batch_frames::TILES_OUT_LABEL, out_dir)
             .map_err(String::from)?;
+        stale_purge::require_real_dir(out_root).map_err(String::from)?;
+        let prior_export = stale_purge::PriorExport::read(out_root);
         let gj_path = out_root.join("features.geojson");
         let gj_stats =
             export_ir_to_geojson(&ir, mapper.as_ref(), do_rot, cos_a, sin_a, &gj_path)?;
@@ -3029,7 +3175,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                 gj_stats.truncated_segment_features
             ));
         }
-        let outcome = TilePyramidOutcome {
+        let mut outcome = TilePyramidOutcome {
             ok: true,
             out_dir: out_dir.to_string(),
             tilemap_path: tilemap_path.to_string_lossy().into_owned(),
@@ -3066,12 +3212,17 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             truncated_segment_features: (gj_stats.truncated_segment_features > 0)
                 .then_some(gj_stats.truncated_segment_features),
         };
-        let portable = portable_tile_outcome(&outcome);
-        let json_text = serde_json::to_string_pretty(&portable)
-            .map_err(|e| format!("serialize tilemap.json failed: {e}"))?;
-        crate::cache_version::check_cancelled()?;
-        fs::write(&tilemap_path, json_text)
-            .map_err(|e| format!("write tilemap.json failed: {e}"))?;
+        let no_tiles = HashSet::new();
+        let next = stale_purge::NewExport {
+            tiles: &no_tiles,
+            tile_ext: None,
+            writes_geojson: true,
+            writes_index_html: false,
+        };
+        publish_tilemap_then_purge(out_root, &mut outcome, &prior_export, &next, |o| {
+            serde_json::to_string_pretty(&portable_tile_outcome(o))
+        })
+        .map_err(String::from)?;
         return Ok(outcome);
     }
 
@@ -3265,6 +3416,9 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let out_root = Path::new(out_dir);
     crate::batch_frames::create_output_dir(crate::batch_frames::TILES_OUT_LABEL, out_dir)
         .map_err(String::from)?;
+    stale_purge::require_real_dir(out_root).map_err(String::from)?;
+    // Read before any tile is written: it lists what the previous export owns here (#1293).
+    let prior_export = stale_purge::PriorExport::read(out_root);
 
     let mut dirs = HashSet::new();
     for job in &jobs {
@@ -3282,6 +3436,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let transparent_bg = is_geo && fmt == "png";
 
     let request = cad_kernel::request_ctx::RequestContext::capture();
+    // A fill spans many tiles; count each primitive that fell back once.
+    let fill_fallback_prims = std::sync::Mutex::new(std::collections::BTreeSet::<usize>::new());
     let tile_bytes = (tile_size as usize).pow(2) * (12 + MAX_TILE_CLIP_MASKS + 2)
         + MAX_TILE_GLYPH_CACHE_BYTES;
     let results: Result<Vec<_>, String> =
@@ -3383,16 +3539,28 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                             drawn: 0,
                             text_drawn: 0,
                             text_greeked: 0,
+                            fill_fallbacks: 0,
                         },
                         MAX_TILE_CLIP_MASKS,
                     );
+                    let mut fell_back = Vec::new();
                     for (i, &idx) in job.indices.iter().enumerate() {
                         if i % 256 == 0 && cad_kernel::request_ctx::request_cancelled() {
                             return (Err("Cancelled: request cancelled".to_owned()), emitter.canvas.pixmap);
                         }
                         if let Some(prim) = ir.primitives.get(idx) {
+                            let before = emitter.canvas.fill_fallbacks;
                             emitter.emit_primitive(prim);
+                            if emitter.canvas.fill_fallbacks > before {
+                                fell_back.push(idx);
+                            }
                         }
+                    }
+                    if !fell_back.is_empty() {
+                        fill_fallback_prims
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .extend(fell_back);
                     }
 
                     let empty = emitter.canvas.drawn == 0
@@ -3447,6 +3615,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             skipped_after_render += 1;
         }
     }
+    let kept_tiles: HashSet<(u32, u32, u32)> =
+        generated_tiles.iter().map(|&(z, x, y, _)| (z, x, y)).collect();
     let tile_count = generated_tiles.len();
     let tiles_index = build_tiles_index(&label_points, &label_rtree, &generated_tiles, fmt);
 
@@ -3461,6 +3631,10 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         .or(max_candidate_zoom)
         .unwrap_or(min_z);
     let tile_truncated = zoom_grid_capped || capped_by_max_tiles;
+    crate::rich_ir::report_fill_fallbacks(
+        fill_fallback_prims.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).len(),
+        &mut tile_degraded_reasons,
+    );
     if zoom_grid_capped {
         tile_degraded_reasons.push(format!(
             "tile_zoom_grid_budget_capped(requested_max_zoom={max_z},effective_max_zoom={effective_max_zoom})"
@@ -3469,7 +3643,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     if capped_by_max_tiles {
         tile_degraded_reasons.push(format!("tile_max_tiles_capped({MAX_TILES_HARD_CAP})"));
     }
-    let outcome = TilePyramidOutcome {
+    let mut outcome = TilePyramidOutcome {
         ok: true,
         out_dir: out_dir.to_string(),
         tilemap_path: tilemap_path.to_string_lossy().into_owned(),
@@ -3517,15 +3691,17 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         tiles_index: &'a [TileLabelEntry],
     }
 
-    let portable = portable_tile_outcome(&outcome);
-    let tilemap = TilemapFile {
-        portable: &portable,
-        tiles_index: &tiles_index,
+    let next = stale_purge::NewExport {
+        tiles: &kept_tiles,
+        tile_ext: Some(fmt),
+        writes_geojson: false,
+        writes_index_html: true,
     };
-    let json_text = serde_json::to_string_pretty(&tilemap)
-        .map_err(|e| format!("serialize tilemap.json failed: {e}"))?;
-    crate::cache_version::check_cancelled()?;
-    fs::write(&tilemap_path, json_text).map_err(|e| format!("write tilemap.json failed: {e}"))?;
+    publish_tilemap_then_purge(out_root, &mut outcome, &prior_export, &next, |o| {
+        let portable = portable_tile_outcome(o);
+        serde_json::to_string_pretty(&TilemapFile { portable: &portable, tiles_index: &tiles_index })
+    })
+    .map_err(String::from)?;
     crate::cache_version::check_cancelled()?;
     fs::write(&index_html_path, build_leaflet_html(&outcome))
         .map_err(|e| format!("write index.html failed: {e}"))?;

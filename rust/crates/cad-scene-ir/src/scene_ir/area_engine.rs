@@ -1845,6 +1845,17 @@ pub struct CollectedSceneAreaInputs<'a> {
 }
 
 pub(super) fn collect_scene_input_degradations(scene: &NormalizedScene) -> Vec<String> {
+    collect_view_input_degradations(scene, &HashSet::new())
+}
+
+/// [`collect_scene_input_degradations`] for a view of `scene` that freezes the lowercase layer
+/// names in `vp_frozen` (a PaperSpace viewport's `VPLAYER` set). A frozen INSERT
+/// hides its entire subtree, including missing definitions, XREF failures and
+/// block depth limits. Untracked paths conservatively keep their counts.
+pub(super) fn collect_view_input_degradations(
+    scene: &NormalizedScene,
+    vp_frozen: &HashSet<String>,
+) -> Vec<String> {
     let mut reasons = scene.spline_errors.clone();
     reasons.extend(scene.skipped_inputs_reason());
     if let Some(ref r) = scene.units.units_unavailable_reason {
@@ -1852,25 +1863,36 @@ pub(super) fn collect_scene_input_degradations(scene: &NormalizedScene) -> Vec<S
             reasons.push(r.clone());
         }
     }
-    if scene.missing_xrefs_count > 0 {
-        reasons.push(
-            crate::DegradedReasonKind::MissingXrefs.format_with_count(scene.missing_xrefs_count),
-        );
+    let unresolved = scene
+        .unresolved_blocks
+        .count
+        .saturating_sub(scene.unresolved_blocks.hidden_by(vp_frozen));
+    if unresolved > 0 {
+        reasons.push(crate::DegradedReasonKind::UnresolvedBlockRefs.format_with_count(unresolved));
     }
-    let xref_cycle_count = scene.xref_cycle_count();
+    let gates = &scene.view_inputs;
+    let missing = scene.missing_xrefs_count.saturating_sub(gates.missing.hidden_by(vp_frozen));
+    if missing > 0 {
+        reasons.push(crate::DegradedReasonKind::MissingXrefs.format_with_count(missing));
+    }
+    let xref_cycle_count = scene.xref_cycle_count().saturating_sub(gates.cycles.hidden_by(vp_frozen));
     if xref_cycle_count > 0 {
         reasons.push(
             crate::DegradedReasonKind::XrefCycleTruncated.format_with_count(xref_cycle_count),
         );
     }
-    if scene.truncated {
+    let depth = scene.depth_truncated_count.saturating_sub(gates.depth.hidden_by(vp_frozen));
+    // The walker also sets the general truncation flag for a depth stop.
+    // Never clear an independent budget limit or a local block cycle.
+    let only_hidden_depth = scene.depth_truncated_count > 0
+        && depth == 0
+        && !gates.budget_truncated
+        && scene.cycle_refs_count == 0;
+    if scene.truncated && !only_hidden_depth {
         reasons.push("scene_entity_limit_truncated".to_string());
     }
-    if scene.depth_truncated_count > 0 {
-        reasons.push(
-            crate::DegradedReasonKind::SceneTruncated
-                .format_with_count(scene.depth_truncated_count),
-        );
+    if depth > 0 {
+        reasons.push(crate::DegradedReasonKind::SceneTruncated.format_with_count(depth));
     }
     reasons
 }
@@ -2166,6 +2188,46 @@ impl<'s, 'b: 's> AreaScopeArg<'s, 'b> for (&'s AreaCollectScope<'b>, Option<f64>
     }
 }
 
+/// Recovered contours must obey the same INSERT gates as the diagnostics:
+/// an explicitly layered sibling of a hidden reference is also hidden.
+/// Borrow placement paths so two instances of one definition remain distinct.
+struct ViewportFreeze<'a> {
+    layers: &'a HashSet<String>,
+    gates: HashMap<&'a [String], &'a BlockInstanceRow>,
+}
+
+impl<'a> ViewportFreeze<'a> {
+    fn new(scene: &'a NormalizedScene, layers: &'a HashSet<String>) -> Self {
+        let gates = scene.block_instances.iter()
+            .filter(|row| row.referenced_document_id.is_some()
+                || row.source_document_id != 0
+                || layers.contains(&row.layer.to_ascii_lowercase()))
+            .map(|row| (row.insert_handle_path.as_ref(), row))
+            .collect();
+        Self { layers, gates }
+    }
+
+    fn hides(&self, entity: &SceneEntity) -> bool {
+        let path = entity.insert_handle_path.as_ref();
+        let mut prefix = String::new();
+        if !self.gates.is_empty() {
+            for depth in 1..=path.len() {
+                let Some(row) = self.gates.get(&path[..depth]) else { continue };
+                if self.layers.contains(&format!("{prefix}{}", row.layer.to_ascii_lowercase())) {
+                    return true;
+                }
+                if row.referenced_document_id.is_some() {
+                    prefix.push_str(&row.raw_block_name.to_ascii_lowercase());
+                    prefix.push('|');
+                }
+            }
+        }
+        prefix.push_str(&entity.layer);
+        prefix.make_ascii_lowercase();
+        self.layers.contains(&prefix)
+    }
+}
+
 pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
     scene: &'a NormalizedScene,
     candidate_indices: Option<Vec<usize>>,
@@ -2177,6 +2239,10 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
         .iter()
         .map(|s| s.to_ascii_lowercase())
         .collect();
+    let freeze = scope.frozen_layers.filter(|f| !f.is_empty()).map(|f| ViewportFreeze::new(scene, f));
+    let covered = freeze.as_ref().filter(|_| !scope.include_occluded).and_then(|view| {
+        wipeout::viewport_occlusion(scene, candidate_indices.as_deref(), |mask| view.hides(mask))
+    });
     let cont_axes = scope.norm_bbox.map(bbox_axis_eps);
 
     let mut by_space: HashMap<String, AreaSpaceBucket<'a>> = HashMap::new();
@@ -2185,7 +2251,9 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
     let mut omitted: Vec<usize> = Vec::new();
     let mut visible = |&idx: &usize| {
         let ent = &scene.entities[idx];
-        if !scope.include_occluded && ent.occluded_by_wipeout {
+        if !scope.include_occluded && ent.occluded_by_wipeout
+            && covered.as_ref().is_none_or(|rows| rows.binary_search(&idx).is_ok())
+        {
             return false;
         }
         if let Some(nb) = scope.norm_bbox {
@@ -2193,13 +2261,10 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
                 return false;
             }
         }
-        if scope.frozen_layers.is_some() || !layer_set.is_empty() {
-            let layer = ent.layer.to_ascii_lowercase();
-            if scope.frozen_layers.is_some_and(|frozen| frozen.contains(&layer))
-                || (!layer_set.is_empty() && !layer_set.contains(&layer))
-            {
-                return false;
-            }
+        if freeze.as_ref().is_some_and(|view| view.hides(ent))
+            || (!layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()))
+        {
+            return false;
         }
         // T5 non-plotting layer rule (v5 §5): `Defpoints` and `Layer.is_plottable == false`
         // do NOT participate in default area/loop calculations unless `--include-nonplot-layers`
@@ -3664,6 +3729,7 @@ pub(super) fn scaled_closed_loops(
         total_gross_area: total_gross_area_out,
         total_net_area_lower_bound: total_net_area_lb_out,
         total_gross_area_lower_bound: total_gross_area_lb_out,
+        total_area_scope: (min_area > 0.0).then(|| "unfiltered_geometry".to_owned()),
         hatch_area: hatch_area_out,
         total_net_area_m2,
         header_insunits_area_m2,
@@ -3726,6 +3792,11 @@ mod convex_fast_path_tests {
         ]));
         // Collinear backtrack
         assert!(!is_simple_convex_ring(&[[0.0, 0.0], [4.0, 0.0], [2.0, 0.0], [0.0, 4.0]]));
+        // Bow tie and asymmetric figure eight: |signed area| nets their lobes (0 and 32) while
+        // the even-odd fill paints 50 and 64, so the shortcut must leave them to the overlay,
+        // the same split the canonical metrics make (#1156).
+        assert!(!is_simple_convex_ring(&[[0.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 10.0]]));
+        assert!(!is_simple_convex_ring(&[[0.0, 0.0], [16.0, 16.0], [8.0, 0.0], [0.0, 8.0]]));
         // Non-finite
         assert!(!is_simple_convex_ring(&[[0.0, 0.0], [f64::NAN, 0.0], [0.0, 1.0]]));
         // Tiny concave dent at large coordinates where naive f64 cross products lose precision

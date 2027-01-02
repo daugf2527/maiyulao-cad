@@ -1400,8 +1400,8 @@ fn collect_mcad_space_from_scene(
                 continue;
             }
             // Skip AutoCAD parametric dynamic constraint dimensions (non-plotting expressions
-            // such as `BHtopLeft=BOLTHOLE` on `*LayerNameForDynamicConstraint`, #8.10).
-            if ent.layer.eq_ignore_ascii_case("*LayerNameForDynamicConstraint") {
+            // such as `BHtopLeft=BOLTHOLE` on `*LayerNameForDynamicConstraint`, #8.10, #1329).
+            if cad_kernel::is_dynamic_constraint_layer(&ent.layer) {
                 continue;
             }
             let cad_kernel::entity_geom::dimension::DimensionGeometry {
@@ -2360,6 +2360,12 @@ fn extract_pmi_from_scene_with_harvester(
             primary_scene.cycle_refs_count
         ));
     }
+    if primary_scene.unresolved_blocks.count > 0 {
+        degradation.push(
+            crate::DegradedReasonKind::UnresolvedBlockRefs
+                .format_with_count(primary_scene.unresolved_blocks.count),
+        );
+    }
     for hl in &harvested_layouts {
         degradation.push(format!("pmi_harvested_from_other_layout:{hl}"));
     }
@@ -3071,6 +3077,37 @@ mod tests {
             !pmi.degradation.degraded,
             "unexpected degradation: {:?}",
             pmi.degradation
+        );
+    }
+
+    #[test]
+    fn test_pmi_degradation_reports_unresolved_block_refs_without_truncation() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let t = Text::with_value("M8".to_string(), Vector3::new(0.0, 0.0, 0.0)).with_height(2.5);
+        doc.add_entity(EntityType::Text(t)).unwrap();
+        for name in ["MISSING_PMI_BLOCK", "missing_pmi_block"] {
+            let ins = acadrust::entities::Insert::new(name, Vector3::new(50.0, 0.0, 0.0));
+            doc.add_entity(EntityType::Insert(ins)).unwrap();
+        }
+
+        let pmi = extract_pmi_from_doc(&doc, "missing_block_pmi.dxf", "Model", false).unwrap();
+        assert_eq!(pmi.thread_count, 1, "resolvable PMI must still be extracted");
+        let reasons = pmi.degradation.reasons();
+        assert!(pmi.degradation.degraded, "{reasons:?}");
+        assert_eq!(
+            reasons
+                .iter()
+                .filter(|r| r.starts_with("unresolved_block_refs("))
+                .collect::<Vec<_>>(),
+            ["unresolved_block_refs(2)"],
+            "each dangling INSERT counts once"
+        );
+        assert!(
+            !reasons.iter().any(|r| r == "scene_entity_limit_truncated"
+                || r.starts_with("block_depth_truncated(")
+                || r.starts_with("block_cycle_refs(")),
+            "missing definitions are not traversal limits: {reasons:?}"
         );
     }
 }

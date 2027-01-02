@@ -20,7 +20,7 @@ fn is_visible_plottable_entity(doc: &CadDocument, e: &EntityType) -> bool {
         return false;
     }
     let layer_name = &e.common().layer;
-    !layer_name.eq_ignore_ascii_case("defpoints")
+    !cad_kernel::is_never_plotted_layer(layer_name)
         && doc
             .layers
             .get(layer_name)

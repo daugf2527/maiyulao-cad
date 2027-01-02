@@ -66,8 +66,13 @@ pub fn dispatch_sheet(
         }),
         "audit" => {
             let layout = layout_of(query)?;
-            run_json_job(&doc, &format!("audit:{layout}"), cancel, |l| {
-                app.backend.audit(&doc.file, &l)
+            let spec = match query_opt(query, "spec") {
+                None | Some("false" | "0") => false,
+                Some("true" | "1") => true,
+                _ => return Err(WebError::bad_request("BAD_SPEC", "spec must be true or false.")),
+            };
+            run_json_job(&doc, &format!("audit:{spec}:{layout}"), cancel, |l| {
+                app.backend.audit_with_spec(&doc.file, &l, spec)
             }, layout)
         }
         "instances" => get_instances(app, &doc, query, cancel),
