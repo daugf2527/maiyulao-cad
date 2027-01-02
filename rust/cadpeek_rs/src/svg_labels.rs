@@ -2008,6 +2008,24 @@ impl<'a> SvgEmitter<'a> {
         if ![tl_px, tl_py, a, ky, kx, d].iter().all(|v| v.is_finite()) {
             return;
         }
+        // #1728: honour the IMAGECLIP boundary like render.rs (mask, inverted) and pdf_export.rs.
+        // A keep-inside clip that leaves nothing on the canvas draws nothing; an empty
+        // inverted clip keeps the whole image.
+        let mut image_clip_d = String::new();
+        if let Some(poly) = spec.clip_polygon.as_deref().filter(|p| p.len() >= 3) {
+            let raw: Vec<(f64, f64)> = poly
+                .iter()
+                .map(|p| self.vp.to_px_f64(p[0], p[1]))
+                .filter(|&(x, y)| x.is_finite() && y.is_finite())
+                .collect();
+            let clipped = crate::render::clip_polygon_f64(&raw, self.vp.clip_rect());
+            if clipped.len() >= 3 {
+                let _ = push_compact_svg_subpath(&mut image_clip_d, &clipped, true);
+            }
+            if image_clip_d.is_empty() && !spec.clip_inverted {
+                return;
+            }
+        }
         let (mime, encoded) = if let Some(ref raw) = decoded.raw_jpeg {
             ("image/jpeg", base64::engine::general_purpose::STANDARD.encode(raw.as_slice()))
         } else {
@@ -2039,12 +2057,36 @@ impl<'a> SvgEmitter<'a> {
         } else {
             String::new()
         };
-        let clip_attr = self.clip_attr(clip_id, None);
+        let mut image_clip_id: Option<String> = None;
+        if !image_clip_d.is_empty() {
+            self.clip_seq += 1;
+            let cid = format!("ic_{}", self.clip_seq);
+            let parent_attr = self.clip_attr(clip_id, None);
+            if spec.clip_inverted {
+                let outer = format!(
+                    "M0 0 H{} V{} H0 Z ",
+                    fmt_coord(self.vp.width as f64),
+                    fmt_coord(self.vp.height as f64)
+                );
+                let _ = writeln!(
+                    self.defs_buf,
+                    "  <clipPath id=\"{cid}\"{parent_attr} clip-rule=\"evenodd\"><path clip-rule=\"evenodd\" fill-rule=\"evenodd\" d=\"{outer}{image_clip_d}\"/></clipPath>"
+                );
+            } else {
+                let _ = writeln!(
+                    self.defs_buf,
+                    "  <clipPath id=\"{cid}\"{parent_attr}><path d=\"{image_clip_d}\"/></clipPath>"
+                );
+            }
+            image_clip_id = Some(cid);
+        }
+        let clip_attr = self.clip_attr(clip_id, image_clip_id.as_deref());
         let elem = format!(
             "  <image width=\"{}\" height=\"{}\" transform=\"matrix({a:.6} {ky:.6} {kx:.6} {d:.6} {tl_px:.2} {tl_py:.2})\" href=\"data:{mime};base64,{encoded}\"{op_attr}{clip_attr}/>\n",
             decoded.width, decoded.height
         );
         self.layer_buf_mut(layer).push_str(&elem);
+        self.elements_written += 1;
     }
 }
 
