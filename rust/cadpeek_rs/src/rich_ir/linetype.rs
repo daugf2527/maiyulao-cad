@@ -125,18 +125,16 @@ pub fn expand_complex_linetype(
     };
 
     // Dot elements do not advance the cursor and cannot cover any of the path.
-    let pattern_len: f64 = lt
-        .elements
-        .iter()
-        .map(|e| {
-            if e.length.is_finite() {
-                e.length.abs() * eff_scale
-            } else {
-                0.0
+    let mut pattern_acc = NeumaierSum::default();
+    for e in &lt.elements {
+        if e.length.is_finite() {
+            let step = e.length.abs() * eff_scale;
+            if step > DOT_THRESHOLD {
+                pattern_acc.add(step);
             }
-        })
-        .filter(|&step| step > DOT_THRESHOLD)
-        .sum();
+        }
+    }
+    let pattern_len = pattern_acc.value();
 
     if !pattern_len.is_finite() || pattern_len <= DOT_THRESHOLD {
         return ComplexLinetypeOutput {
@@ -156,11 +154,14 @@ pub fn expand_complex_linetype(
 
     let reps = (total_len / pattern_len).ceil() as usize;
     let mut out = ComplexLinetypeOutput::default();
-    let mut cursor = 0.0f64;
 
-    'outer: for _ in 0..reps {
+    // Compute cursor from cycle index + compensated intra-cycle offset instead of
+    // accumulating across hundreds of cycles, avoiding drift without a wide slack.
+    'outer: for rep in 0..reps {
+        let mut elem_acc = NeumaierSum::default();
         for elem in &lt.elements {
-            if cursor >= total_len - 1e-9 {
+            let cursor = (rep as f64).mul_add(pattern_len, elem_acc.value());
+            if cursor >= total_len {
                 break 'outer;
             }
 
@@ -178,8 +179,9 @@ pub fn expand_complex_linetype(
 
             if let Some(cx) = &elem.complex {
                 let origin_s = cursor + advance;
-                let sample = if origin_s <= total_len + 1e-9 {
-                    sample_along_path(&path, &cum_len, origin_s)
+                let end_tol = end_ulp_slack(total_len, origin_s);
+                let sample = if origin_s <= total_len + end_tol {
+                    sample_along_path(&path, &cum_len, origin_s.min(total_len))
                 } else {
                     None
                 };
@@ -281,35 +283,64 @@ pub fn expand_complex_linetype(
 
             if seg_len > DOT_THRESHOLD {
                 let end_s = (cursor + seg_len).min(total_len);
-                if end_s > cursor + 1e-9 {
+                if end_s > cursor {
                     let sub = extract_polyline_interval(&path, &cum_len, cursor, end_s);
                     if sub.len() >= 2 {
                         out.dashes.push(sub);
                     }
                 }
-                cursor += seg_len;
+                elem_acc.add(seg_len);
             } else if seg_len.abs() <= DOT_THRESHOLD {
                 // Zero-length element: emit a tiny dot segment unless it only carries a complex mark.
                 if elem.complex.is_none() {
-                    if let Some((pos, tangent)) = sample_along_path(&path, &cum_len, cursor) {
-                        let dot_len = (0.01 * eff_scale)
-                            .clamp(1e-4, 0.05)
-                            .min((total_len - cursor).max(1e-5));
-                        let (sin_t, cos_t) = tangent.sin_cos();
-                        out.dashes.push(vec![
-                            pos,
-                            [pos[0] + cos_t * dot_len, pos[1] + sin_t * dot_len],
-                        ]);
+                    let rem = total_len - cursor;
+                    if rem > 0.0 {
+                        if let Some((pos, tangent)) = sample_along_path(&path, &cum_len, cursor) {
+                            let dot_len = (0.01 * eff_scale).clamp(1e-4, 0.05).min(rem);
+                            let (sin_t, cos_t) = tangent.sin_cos();
+                            out.dashes.push(vec![
+                                pos,
+                                [pos[0] + cos_t * dot_len, pos[1] + sin_t * dot_len],
+                            ]);
+                        }
                     }
                 }
             } else {
                 // Negative length: gap/space
-                cursor += seg_len.abs();
+                elem_acc.add(seg_len.abs());
             }
         }
     }
 
     out
+}
+
+#[derive(Clone, Copy, Default)]
+struct NeumaierSum {
+    sum: f64,
+    comp: f64,
+}
+
+impl NeumaierSum {
+    fn add(&mut self, value: f64) {
+        let next = self.sum + value;
+        if self.sum.abs() >= value.abs() {
+            self.comp += (self.sum - next) + value;
+        } else {
+            self.comp += (value - next) + self.sum;
+        }
+        self.sum = next;
+    }
+
+    fn value(self) -> f64 {
+        self.sum + self.comp
+    }
+}
+
+/// Tight IEEE-754 rounding slack (4 ULPs of the larger operand), never a bare
+/// absolute epsilon or a wide arbitrary multiplier that swallows valid dashes.
+fn end_ulp_slack(a: f64, b: f64) -> f64 {
+    4.0 * f64::EPSILON * a.abs().max(b.abs())
 }
 
 fn build_path_and_cum_len(pts: &[[f64; 2]], closed: bool) -> (Vec<[f64; 2]>, Vec<f64>) {
@@ -326,12 +357,12 @@ fn build_path_and_cum_len(pts: &[[f64; 2]], closed: bool) -> (Vec<[f64; 2]>, Vec
         }
     }
     let mut cum_len = Vec::with_capacity(path.len());
-    let mut acc = 0.0f64;
+    let mut acc = NeumaierSum::default();
     if !path.is_empty() {
         cum_len.push(0.0);
         for w in path.windows(2) {
-            acc += (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
-            cum_len.push(acc);
+            acc.add((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]));
+            cum_len.push(acc.value());
         }
     }
     (path, cum_len)
@@ -594,6 +625,63 @@ mod tests {
             [[triangle[0], triangle[1], triangle[2], triangle[0]]]
         );
         assert!(closed.shape_strokes.is_empty());
+    }
+
+    #[test]
+    fn test_complex_linetype_end_tolerance_and_drift_across_scales() {
+        let make_lt = |elems: &[(f64, bool)]| {
+            let mut lt = LineType::new("SCALE");
+            let mut total = 0.0;
+            for &(len, mark) in elems {
+                let mut e = if len >= 0.0 {
+                    LineTypeElement::dash(len)
+                } else {
+                    LineTypeElement::space(len)
+                };
+                if mark {
+                    e.complex = Some(LineTypeComplexData {
+                        content: LineTypeComplexContent::Text { text: "X".into() },
+                        scale: 0.1,
+                        ..LineTypeComplexData::default()
+                    });
+                }
+                lt.add_element(e);
+                total += len.abs();
+            }
+            lt.pattern_length = total;
+            lt
+        };
+
+        // Tiny path: cursor sits at 0.5e-4 < total_len (1.0e-4), gap ends 5e-10 past end.
+        // Bare 1e-9 wrongly drew this mark; 4*EPS*total_len rejects it cleanly.
+        let tiny_lt = make_lt(&[(0.5e-4, false), (-(0.5e-4 + 5.0e-10), true)]);
+        let tiny_out = expand_complex_linetype(&[[0.0, 0.0], [1.0e-4, 0.0]], false, &tiny_lt, 1.0, None);
+        assert!(tiny_out.texts.is_empty(), "tiny overhang must not be drawn: {:?}", tiny_out.texts);
+
+        // Huge path (2^47): short dash (1.0) and final gap mark survive, while +1.0 overhang is rejected.
+        let big = (1u64 << 47) as f64;
+        let big_lt = make_lt(&[(1.0, false), (-(big - 1.0), true)]);
+        let big_out = expand_complex_linetype(&[[0.0, 0.0], [big, 0.0]], false, &big_lt, 1.0, None);
+        assert_eq!(big_out.dashes.len(), 1);
+        assert_eq!(big_out.texts.len(), 1);
+        let overhang_lt = make_lt(&[(1.0, false), (-big, true)]);
+        assert!(expand_complex_linetype(&[[0.0, 0.0], [big, 0.0]], false, &overhang_lt, 1.0, None).texts.is_empty());
+
+        // Drift resistance: 500 cycles of 0.3/-0.3 (open & closed perimeter 300) and 2000 segments of 0.1.
+        let drift_lt = make_lt(&[(0.3, false), (-0.3, true)]);
+        let open_out = expand_complex_linetype(&[[0.0, 0.0], [300.0, 0.0]], false, &drift_lt, 1.0, None);
+        assert_eq!(open_out.texts.len(), 500);
+        let rect = [[0.0, 0.0], [75.0, 0.0], [75.0, 75.0], [0.0, 75.0]];
+        let closed_out = expand_complex_linetype(&rect, true, &drift_lt, 1.0, None);
+        assert_eq!(closed_out.texts.len(), 500);
+        let zigzag: Vec<[f64; 2]> = (0..=2000).map(|i| [(i % 2) as f64 * 0.1, 0.0]).collect();
+        let zig_lt = make_lt(&[(0.05, false), (-199.95, true)]);
+        assert_eq!(expand_complex_linetype(&zigzag, false, &zig_lt, 1.0, None).texts.len(), 1);
+
+        // Plain dot element must not extend past the path end.
+        let dot_lt = make_lt(&[(1.0, false), (0.0, false), (-1.0, true)]);
+        let dot_out = expand_complex_linetype(&[[0.0, 0.0], [1.000_000_000_5, 0.0]], false, &dot_lt, 1.0, None);
+        assert!(dot_out.dashes.iter().flatten().all(|p| p[0] <= 1.000_000_000_5), "{:?}", dot_out.dashes);
     }
 
     /// `A,.5,<gap1>,["GAS",STANDARD,S=.1,U=<upright>,X=<x>,Y=-.05],<gap2>` as AutoCAD writes it:
