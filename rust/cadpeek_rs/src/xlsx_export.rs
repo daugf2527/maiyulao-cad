@@ -1973,7 +1973,10 @@ mod tests {
         assert_eq!(name, "Foo");
         let mut used = BTreeSet::new();
         assert_eq!(sanitize_sheet_name("Äpfel", &mut used).unwrap(), "Äpfel");
-        assert_eq!(sanitize_sheet_name("äpfel", &mut used).unwrap(), "äpfel (2)");
+        assert_eq!(
+            sanitize_sheet_name("äpfel", &mut used).unwrap(),
+            "äpfel (2)"
+        );
     }
 
     #[test]
