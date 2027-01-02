@@ -357,6 +357,60 @@ fn entity_part_range(buf: &[u8], o: &PickOffsets, entity_idx: usize) -> Result<(
     Ok((p_start, p_end))
 }
 
+/// Liang–Barsky closed-segment vs. axis-aligned rectangle test (mirrors `segTouches` in `web/src/lib/pickBinary.ts`).
+fn segment_touches_rect(bbox: [f64; 4], a: [f64; 2], b: [f64; 2]) -> bool {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for (p, q) in [(-dx, a[0] - bbox[0]), (dx, bbox[2] - a[0]), (-dy, a[1] - bbox[1]), (dy, bbox[3] - a[1])] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else if p < 0.0 {
+            t0 = t0.max(q / p);
+        } else {
+            t1 = t1.min(q / p);
+        }
+    }
+    t0 <= t1
+}
+
+/// Crossing test for one part (mirrors `partIntersectsRtc` in `web/src/lib/pickBinary.ts`): part AABB
+/// overlap first, then exact polyline geometry for linework parts, closing the ring for closed parts and `CIRCLE`.
+fn part_intersects_bbox(buf: &[u8], o: &PickOffsets, pi: usize, bbox: [f64; 4]) -> Result<bool, CadError> {
+    let pb = read_world_bbox(buf, checked_region_end(o.pbox_off, pi, 16, "pick")?, o.rtc_x, o.rtc_y)?;
+    if pb[0] > bbox[2] || pb[2] < bbox[0] || pb[1] > bbox[3] || pb[3] < bbox[1] {
+        return Ok(false);
+    }
+    let pm = checked_region_end(o.pm_off, pi, 16, "pick")?;
+    let flags = read_u32_le(buf, pm + 12, "pick")?;
+    let pps_i = checked_region_end(o.pps_off, pi, 4, "pick")?;
+    let pt_start = read_u32_le(buf, pps_i, "pick")? as usize;
+    let pt_end = read_u32_le(buf, checked_region_end(pps_i, 1, 4, "pick")?, "pick")? as usize;
+    if pt_start > pt_end || pt_end > o.ptc {
+        return Err(CadError::runtime("pick part point range out of bounds"));
+    }
+    if flags & 2 == 0 || pt_end - pt_start < 2 {
+        return Ok(true);
+    }
+    let point = |ti: usize| -> Result<[f64; 2], CadError> {
+        let off = checked_region_end(o.coords_off, ti, 8, "pick")?;
+        Ok([f64::from(read_f32_le(buf, off, "pick")?) + o.rtc_x, f64::from(read_f32_le(buf, off + 4, "pick")?) + o.rtc_y])
+    };
+    let mut prev = point(pt_start)?;
+    for ti in pt_start + 1..pt_end {
+        let cur = point(ti)?;
+        if segment_touches_rect(bbox, prev, cur) {
+            return Ok(true);
+        }
+        prev = cur;
+    }
+    let closed = flags & 1 != 0 || read_pick_str(buf, o, read_u32_le(buf, pm + 4, "pick")? as usize)? == "CIRCLE";
+    Ok(closed && segment_touches_rect(bbox, prev, point(pt_start)?))
+}
+
+/// Window pick (`inside_only`, mirrors `queryPickArea(!crossing)`) needs at least one part and every part's
+/// bbox inside `bbox`; crossing pick needs any part whose exact geometry touches `bbox`.
 pub(super) fn pick_entity_parts_match_bbox(
     buf: &[u8],
     entity_idx: usize,
@@ -365,18 +419,22 @@ pub(super) fn pick_entity_parts_match_bbox(
 ) -> Result<bool, CadError> {
     let o = parse_pick_offsets(buf)?;
     let (p_start, p_end) = entity_part_range(buf, &o, entity_idx)?;
+    if inside_only && p_start == p_end {
+        return Ok(false);
+    }
     for pi in p_start..p_end {
-        let pb = read_world_bbox(buf, checked_region_end(o.pbox_off, pi, 16, "pick")?, o.rtc_x, o.rtc_y)?;
         let hit = if inside_only {
+            let pb = read_world_bbox(buf, checked_region_end(o.pbox_off, pi, 16, "pick")?, o.rtc_x, o.rtc_y)?;
             pb[0] >= bbox[0] && pb[1] >= bbox[1] && pb[2] <= bbox[2] && pb[3] <= bbox[3]
         } else {
-            pb[0] <= bbox[2] && pb[2] >= bbox[0] && pb[1] <= bbox[3] && pb[3] >= bbox[1]
+            part_intersects_bbox(buf, &o, pi, bbox)?
         };
-        if hit {
-            return Ok(true);
+        // Window: first part outside decides `false`; crossing: first touching part decides `true`.
+        if hit != inside_only {
+            return Ok(hit);
         }
     }
-    Ok(false)
+    Ok(inside_only)
 }
 
 pub(super) fn decode_pick_entity_v1(
@@ -505,5 +563,96 @@ mod tests {
         assert_eq!((u32_at(&buf, pm_off + 12), u32_at(&buf, pm_off + 28)), (2, 1));
         assert!((f64::from(f32_at(&buf, coords_off)) + rtc_x - 100.0).abs() < 1e-4);
         assert!((f64::from(f32_at(&buf, coords_off + 4)) + rtc_y - 200.0).abs() < 1e-4);
+    }
+
+    fn part_of(etype: &str, points: &[[f64; 2]], closed: bool) -> WebPartDto {
+        let mut bbox = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        for p in points {
+            bbox = [bbox[0].min(p[0]), bbox[1].min(p[1]), bbox[2].max(p[0]), bbox[3].max(p[1])];
+        }
+        WebPartDto { etype: etype.to_owned(), layer: "0".to_owned(), bbox, points: points.to_vec(), closed }
+    }
+
+    fn line_part(a: [f64; 2], b: [f64; 2]) -> WebPartDto { part_of("LINE", &[a, b], false) }
+
+    fn entity_of(handle: &str, etype: &str, parts: Vec<WebPartDto>) -> WebEntityDto {
+        let mut bbox = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        for p in &parts {
+            bbox = [bbox[0].min(p.bbox[0]), bbox[1].min(p.bbox[1]), bbox[2].max(p.bbox[2]), bbox[3].max(p.bbox[3])];
+        }
+        if parts.is_empty() {
+            bbox = [0.0, 0.0, 1.0, 1.0];
+        }
+        WebEntityDto {
+            handle_hex: handle.to_owned(), space: None, etype: etype.to_owned(), layer: "0".to_owned(), bbox,
+            text: None, length: 0.0, area: 0.0, block: None, parts,
+        }
+    }
+
+    fn hits(entities: &[WebEntityDto], bbox: [f64; 4], inside_only: bool) -> Vec<bool> {
+        let buf = encode_pick_binary_v1(&crate::scene_ir::drawing_units_from_code(0), entities).unwrap();
+        (0..entities.len()).map(|i| pick_entity_parts_match_bbox(&buf, i, bbox, inside_only).unwrap()).collect()
+    }
+
+    /// #1775 ①: `inside=1` window must require every sub-part inside, not any.
+    #[test]
+    fn window_pick_requires_every_part_inside_bbox() {
+        let block = entity_of(
+            "1", "INSERT",
+            vec![line_part([5.0, 5.0], [15.0, 15.0]), line_part([900.0, 900.0], [1000.0, 1000.0])],
+        );
+        let small = entity_of("2", "LINE", vec![line_part([5.0, 10.0], [15.0, 10.0])]);
+        let all_in = entity_of(
+            "3", "INSERT",
+            vec![line_part([1.0, 1.0], [2.0, 2.0]), line_part([3.0, 3.0], [19.0, 19.0])],
+        );
+        let empty = entity_of("4", "INSERT", Vec::new());
+        let ents = [block, small, all_in, empty];
+        assert_eq!(hits(&ents, [0.0, 0.0, 20.0, 20.0], true), vec![false, true, true, false]);
+        assert_eq!(hits(&ents, [0.0, 0.0, 20.0, 20.0], false), vec![true, true, true, false]);
+        assert_eq!(hits(&ents, [-1.0, -1.0, 1001.0, 1001.0], true), vec![true, true, true, false]);
+    }
+
+    /// #1775 ②: `inside=0` crossing must test the encoded segments, not only the part AABB.
+    #[test]
+    fn crossing_pick_uses_segment_geometry_not_part_bbox() {
+        let diag = [entity_of("1", "LINE", vec![line_part([0.0, 100.0], [100.0, 0.0])])];
+        assert_eq!(hits(&diag, [0.0, 0.0, 10.0, 10.0], false), vec![false]);
+        assert_eq!(hits(&diag, [45.0, 45.0, 55.0, 55.0], false), vec![true]);
+        // Touching the query rectangle's corner exactly still counts as crossing (closed test).
+        assert_eq!(hits(&diag, [50.0, 50.0, 60.0, 60.0], false), vec![true]);
+        // An open polyline whose bbox covers the query box but whose segments all miss it.
+        let l_shape = [entity_of(
+            "2", "LWPOLYLINE",
+            vec![part_of("LWPOLYLINE", &[[0.0, 100.0], [0.0, 0.0], [100.0, 0.0]], false)],
+        )];
+        assert_eq!(hits(&l_shape, [40.0, 40.0, 60.0, 60.0], false), vec![false]);
+        assert_eq!(hits(&l_shape, [-5.0, 40.0, 5.0, 60.0], false), vec![true]);
+    }
+
+    /// Closed rings and `CIRCLE` close back to the first vertex, like `partIntersectsRtc`; open ones do not.
+    #[test]
+    fn crossing_pick_closes_rings_for_closed_parts_and_circles() {
+        // The only segment reaching the box is the implicit closing edge (100,100)->(0,0).
+        let pts = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0]];
+        let ents = [
+            entity_of("1", "LWPOLYLINE", vec![part_of("LWPOLYLINE", &pts, true)]),
+            entity_of("2", "LWPOLYLINE", vec![part_of("LWPOLYLINE", &pts, false)]),
+            entity_of("3", "CIRCLE", vec![part_of("CIRCLE", &pts, false)]),
+        ];
+        assert_eq!(hits(&ents, [20.0, 30.0, 40.0, 60.0], false), vec![true, false, true]);
+    }
+
+    /// Non-linework parts (TEXT, HATCH, points) keep the part-AABB crossing test.
+    #[test]
+    fn crossing_pick_keeps_bbox_test_for_non_linework_and_point_parts() {
+        let mut text = part_of("TEXT", &[[0.0, 100.0], [100.0, 0.0]], false);
+        text.bbox = [0.0, 0.0, 100.0, 100.0];
+        let ents = [
+            entity_of("1", "TEXT", vec![text]),
+            entity_of("2", "LINE", vec![part_of("LINE", &[[5.0, 5.0]], false)]),
+        ];
+        assert_eq!(hits(&ents, [0.0, 0.0, 10.0, 10.0], false), vec![true, true]);
+        assert_eq!(hits(&ents, [200.0, 200.0, 210.0, 210.0], false), vec![false, false]);
     }
 }
