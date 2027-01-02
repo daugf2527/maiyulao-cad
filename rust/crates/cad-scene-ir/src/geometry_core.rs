@@ -3630,7 +3630,8 @@ pub fn exact_insert_bbox_mat4_with_clips(
                             push_clipped_box!(b, &cell_clips);
                         }
                     } else {
-                        // Fall back cleanly on complex entities (TEXT, TABLE, DIMENSION, 3DSOLID, etc.)
+                        // Fall back cleanly on complex entities (TEXT, DIMENSION, 3DSOLID, a TABLE with
+                        // no `MergedTableLayout`, etc.)
                         // so block_bboxes path handles full visual corners & layer visibility.
                         stack.pop();
                         return ExactInsertBbox::Fallback;
@@ -4628,7 +4629,9 @@ mod leaf_bbox_tests {
         };
         let near = |got: Option<(f64, f64, f64, f64)>, want: (f64, f64, f64, f64)| {
             let got = got.expect("table bbox");
-            let tol = 1e-9 * 200.0;
+            // Fixed absolute tolerance: every expected coordinate here is <= 200, so 2e-7 is
+            // ~1e-9 relative; test-only, never applied on a production path.
+            let tol = 2e-7;
             assert!(
                 (got.0 - want.0).abs() < tol
                     && (got.1 - want.1).abs() < tol
