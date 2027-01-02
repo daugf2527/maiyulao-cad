@@ -1776,6 +1776,50 @@ mod tests {
     }
 
     #[test]
+    fn exploded_chairs_group_the_same_way_in_any_entity_order() {
+        // Issue #1833: 8 chairs (450 square seat + back line), four upright and four turned
+        // 180 deg. Listing the upright chairs' back line before their seat used to change the
+        // template anchor and let an offset hypothesis claim the flipped chairs' dedup cells,
+        // splitting them into a second group of 4.
+        let spots = [(4000.0, 3000.0, 1.0), (5000.0, 3000.0, 1.0), (6000.0, 3000.0, 1.0),
+            (7000.0, 3000.0, 1.0), (4000.0, 5000.0, -1.0), (5000.0, 5000.0, -1.0),
+            (6000.0, 5000.0, -1.0), (7000.0, 5000.0, -1.0)];
+        for back_first in [false, true] {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4; // mm
+            add_rect(&mut doc, 0.0, 0.0, 12000.0, 8000.0);
+            for &(cx, cy, s) in &spots {
+                let p = |x: f64, y: f64| (cx + s * x, cy + s * y);
+                let seat = [
+                    (p(-225.0, -225.0), p(225.0, -225.0)),
+                    (p(225.0, -225.0), p(225.0, 225.0)),
+                    (p(225.0, 225.0), p(-225.0, 225.0)),
+                    (p(-225.0, 225.0), p(-225.0, -225.0)),
+                ];
+                let back = (p(-225.0, 180.0), p(225.0, 180.0));
+                let mut lines = seat.to_vec();
+                if back_first && s > 0.0 {
+                    lines.insert(0, back);
+                } else {
+                    lines.push(back);
+                }
+                for ((x0, y0), (x1, y1)) in lines {
+                    let mut l = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+                    l.common.layer = "0".to_string();
+                    doc.add_entity(EntityType::Line(l)).unwrap();
+                }
+            }
+            let scene =
+                crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+                    .expect("scene");
+            let rep = extract_exploded_symbols_from_scene(&scene, &[], &[], &[], None, Default::default())
+                .expect("symbol takeoff");
+            let counts: Vec<usize> = rep.symbols.iter().map(|s| s.field_count).collect();
+            assert_eq!(counts, vec![8], "back_first={back_first} symbols={:?}", rep.symbols);
+        }
+    }
+
+    #[test]
     fn cancelled_request_stops_takeoff_with_the_cancelled_error() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),

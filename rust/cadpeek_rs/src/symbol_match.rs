@@ -32,6 +32,10 @@ const MAX_RETURNED_MATCHES: usize = 2_000;
 const HYPOTHESIS_CELL_FRAC: f64 = 0.15;
 /// Floor on the hypothesis dedup cell so a degenerate template diagonal cannot make it vanish.
 const MIN_HYPOTHESIS_CELL: f64 = 1e-3;
+/// Forward-recall tolerance, as a fraction of the scaled template diagonal: a mapped template
+/// sample within this distance of drawing geometry counts as a hit. Shared by hypothesis
+/// scoring and the per-cell located-fit comparison so the two can never disagree.
+const FWD_RECALL_TOL_FRAC: f64 = 0.055;
 
 /// How a hypothesis was proposed, weakest first. In one dedup cell a stronger proposal displaces
 /// a weaker one, so a lone circle's zero-angle guess cannot shadow an evidenced fit nearby.
@@ -773,6 +777,29 @@ pub(crate) fn match_bbox_in_index(
     match_template_from_geoms_with_budget(index, sb, tpl_segs, tpl_circs, request, &budget)
 }
 
+/// Lexicographic `(x, y)` order on points, used to break ties by geometry, not input order.
+fn cmp_point(p: [f64; 2], q: [f64; 2]) -> std::cmp::Ordering {
+    p[0].total_cmp(&q[0]).then_with(|| p[1].total_cmp(&q[1]))
+}
+
+/// Direction-free geometric order on segments: compare their lower endpoints, then the upper.
+fn cmp_seg_geometry(a: &Seg2, b: &Seg2) -> std::cmp::Ordering {
+    let ends = |s: &Seg2| {
+        if cmp_point(s.a, s.b).is_le() { (s.a, s.b) } else { (s.b, s.a) }
+    };
+    let (a_lo, a_hi) = ends(a);
+    let (b_lo, b_hi) = ends(b);
+    cmp_point(a_lo, b_lo).then_with(|| cmp_point(a_hi, b_hi))
+}
+
+/// Geometric order on transforms, the last tie-break between equally good hypotheses.
+fn cmp_sim(a: &Sim2D, b: &Sim2D) -> std::cmp::Ordering {
+    cmp_point([a.tx, a.ty], [b.tx, b.ty])
+        .then_with(|| a.rot_rad.total_cmp(&b.rot_rad))
+        .then_with(|| a.scale.total_cmp(&b.scale))
+        .then_with(|| a.mirror_y.cmp(&b.mirror_y))
+}
+
 fn center_key(center: [f64; 2]) -> [u64; 2] {
     // Signed zero denotes the same coordinate in geometric comparisons.
     center.map(|v| if v == 0.0 { 0 } else { v.to_bits() })
@@ -991,10 +1018,12 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
         )));
     }
 
-    // Keep longest segments / largest circles if template is overly dense
-    tpl_segs.sort_by(|a, b| b.len.total_cmp(&a.len));
+    // Keep longest segments / largest circles if template is overly dense. Equal lengths
+    // (a square seat's four sides) and equal radii fall back to a geometric order, so the
+    // anchor primitive, the truncation and the sample points never follow entity order.
+    tpl_segs.sort_by(|a, b| b.len.total_cmp(&a.len).then_with(|| cmp_seg_geometry(a, b)));
     tpl_segs.truncate(MAX_TEMPLATE_SEGMENTS);
-    tpl_circs.sort_by(|a, b| b.r.total_cmp(&a.r));
+    tpl_circs.sort_by(|a, b| b.r.total_cmp(&a.r).then_with(|| cmp_point(a.c, b.c)));
     tpl_circs.truncate(MAX_TEMPLATE_CIRCLES);
 
     let tpl_tight = compute_geom_bbox(&tpl_segs, &tpl_circs).unwrap_or(sb);
@@ -1073,7 +1102,42 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
         && local_circs.iter().all(|c| circles_share_center(&local_circs[0], c))
         && local_circs.iter().any(|c| c.r != local_circs[0].r);
     let mut seeded = HashSet::new();
-    let mut seen_grid: HashMap<_, (usize, Proposal)> = HashMap::new();
+    // Per cell: hypothesis slot, proposal kind, and (for `Located`) its cached template fit.
+    let mut seen_grid: HashMap<_, (usize, Proposal, Option<(usize, f64)>)> = HashMap::new();
+    // Forward fit of a located transform over the template samples, at the scoring tolerance:
+    // (samples that land on drawing geometry, summed squared miss distance clamped at `tol`).
+    // Two located proposals in one cell are not interchangeable: an anchor mapped onto the
+    // wrong equal-length edge can pass the looser landmark pre-filter yet sit ~0.07 x diag off
+    // and fail `min_score`, so the cell keeps the better fit instead of the first one scanned.
+    // Charged like one hypothesis's forward-recall pass in scoring below; `None` once the
+    // shared work budget is spent.
+    let located_fit = |sim: &Sim2D| -> Option<(usize, f64)> {
+        if !budget.try_consume(8) {
+            return None;
+        }
+        let tol = (tpl_diag * sim.scale * FWD_RECALL_TOL_FRAC).max(1e-3);
+        let tol_sq = tol * tol;
+        let mut hits = 0usize;
+        let mut residual = 0.0_f64;
+        for &p in &local_samples {
+            let wp = sim.apply(p);
+            let env = AABB::from_corners([wp[0] - tol, wp[1] - tol], [wp[0] + tol, wp[1] + tol]);
+            let mut best = f64::INFINITY;
+            for n in seg_tree.locate_in_envelope_intersecting(env) {
+                best = best.min(point_to_segment_dist_sq(wp, &all_segs[n.data]));
+            }
+            for n in circ_tree.locate_in_envelope_intersecting(env) {
+                let c = &all_circs[n.data];
+                let gap = ((wp[0] - c.c[0]).hypot(wp[1] - c.c[1]) - c.r).abs();
+                best = best.min(gap * gap);
+            }
+            if best <= tol_sq {
+                hits += 1;
+            }
+            residual += best.min(tol_sq);
+        }
+        Some((hits, residual))
+    };
     // Complete ring fits already proposed, by exact transform. Two different fits can share a
     // grid cell: 10.2/5.1 and 10/5 around one center fall in one scale bin. Seed order says
     // nothing about which one is the symbol, so every distinct fit is scored and NMS keeps the
@@ -1109,16 +1173,44 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
                 if hypotheses.len() == MAX_CANDIDATE_HYPOTHESES {
                     return false;
                 }
-                cell.insert((hypotheses.len(), kind));
+                cell.insert((hypotheses.len(), kind, None));
                 hypotheses.push(sim);
             }
             Entry::Occupied(mut cell) => {
-                let (slot, held) = cell.get_mut();
+                let (slot, held, held_fit) = cell.get_mut();
                 if kind > *held {
                     // A weaker proposal (e.g. a lone nearby circle's zero-angle fallback)
                     // claimed this cell first.
                     hypotheses[*slot] = sim;
                     *held = kind;
+                    *held_fit = None;
+                } else if kind == Proposal::Located && *held == Proposal::Located {
+                    // Keep the better-fitting transform; exact ties fall back to a geometric
+                    // order, so scan (entity) order never decides which one is scored.
+                    let cached_fit = *held_fit;
+                    let old_fit = match cached_fit {
+                        Some(fit) => fit,
+                        None => match located_fit(&hypotheses[*slot]) {
+                            Some(fit) => {
+                                *held_fit = Some(fit);
+                                fit
+                            }
+                            None => return false,
+                        },
+                    };
+                    let Some(new_fit) = located_fit(&sim) else {
+                        return false;
+                    };
+                    let better = new_fit
+                        .0
+                        .cmp(&old_fit.0)
+                        .then_with(|| old_fit.1.total_cmp(&new_fit.1))
+                        .then_with(|| cmp_sim(&hypotheses[*slot], &sim))
+                        .is_gt();
+                    if better {
+                        hypotheses[*slot] = sim;
+                        *held_fit = Some(new_fit);
+                    }
                 } else if kind == Proposal::CompleteRing && *held == Proposal::CompleteRing {
                     // Another distinct complete fit in an already-occupied cell: hold in the
                     // secondary queue so it never crowds out primary cells elsewhere on the sheet.
@@ -1128,7 +1220,7 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
                         extra_ring_capped = true;
                     }
                 }
-                // Otherwise proposals of one kind in one cell are interchangeable.
+                // Otherwise the held proposal of an equal or stronger kind stays.
             }
         }
         true
@@ -1342,7 +1434,7 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
             capped = true;
             break;
         }
-        let tol = (tpl_diag * sim.scale * 0.055).max(1e-3);
+        let tol = (tpl_diag * sim.scale * FWD_RECALL_TOL_FRAC).max(1e-3);
         let tol_sq = tol * tol;
 
         // Sample envelope for scoring and suppression only.
@@ -1703,7 +1795,11 @@ fn suppress_overlapping_matches<T>(
     mut raw_matches: Vec<T>,
     view: impl Fn(&T) -> (&SymbolMatchItem, [f64; 4]),
 ) -> Vec<T> {
-    // Sort highest score first (tie-break: non-mirrored & closest to 0° rotation)
+    // Sort highest score first (tie-break: non-mirrored & closest to 0° rotation). Scores are
+    // discrete hit rates, so equal-score, equal-pose overlapping candidates from neighbouring
+    // cells are common; they fall back to a geometric order (center, as in the final `kept`
+    // sort, then scale and bbox), so which one survives NMS never follows hypothesis insertion
+    // order, i.e. the drawing scan order.
     raw_matches.sort_by(|lhs, rhs| {
         let (a, _) = view(lhs);
         let (b, _) = view(rhs);
@@ -1711,6 +1807,14 @@ fn suppress_overlapping_matches<T>(
             .total_cmp(&a.score)
             .then_with(|| a.mirrored.cmp(&b.mirrored))
             .then_with(|| a.rotation_deg.total_cmp(&b.rotation_deg))
+            .then_with(|| a.center[0].total_cmp(&b.center[0]))
+            .then_with(|| a.center[1].total_cmp(&b.center[1]))
+            .then_with(|| a.scale.total_cmp(&b.scale))
+            .then_with(|| {
+                a.bbox.iter().zip(&b.bbox).fold(std::cmp::Ordering::Equal, |acc, (x, y)| {
+                    acc.then_with(|| x.total_cmp(y))
+                })
+            })
     });
 
     // Non-Maximum Suppression (NMS)
@@ -2713,5 +2817,32 @@ mod tests {
             "INVALID_ARGS",
             "InvalidArgs: EmptyTemplate: failed to sample template geometry",
         );
+    }
+
+    #[test]
+    fn nms_tie_between_overlapping_equal_candidates_ignores_insertion_order() {
+        // PR #1850 review: two neighbouring-cell candidates with the same score, pose and
+        // mirroring overlap; which one NMS keeps must follow geometry, not scan order.
+        let item = |cx: f64| SymbolMatchItem {
+            index: 0,
+            center: [cx, 0.0],
+            bbox: [cx - 5.0, -5.0, cx + 5.0, 5.0],
+            rotation_deg: 0.0,
+            scale: 1.0,
+            mirrored: false,
+            score: 0.9,
+            forward_recall: 0.9,
+            local_precision: 0.9,
+            is_sample: false,
+            in_legend: false,
+            source_handles: Vec::new(),
+            source_layers: Vec::new(),
+        };
+        for order in [[1.0, 0.0], [0.0, 1.0]] {
+            let raw: Vec<SymbolMatchItem> = order.iter().map(|&cx| item(cx)).collect();
+            let kept = suppress_overlapping_matches(raw, |m| (m, m.bbox));
+            let centers: Vec<[f64; 2]> = kept.iter().map(|m| m.center).collect();
+            assert_eq!(centers, vec![[0.0, 0.0]], "input order {order:?}");
+        }
     }
 }
