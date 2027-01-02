@@ -2806,6 +2806,12 @@ impl<'a> TileRenderRequest<'a> {
                 self.format
             )));
         }
+        if let (Some(ep), false) = (self.epsg, self.gcps.is_empty()) {
+            return Err(CadError::invalid_args(format!(
+                "--gcp and --epsg are mutually exclusive (--gcp always fits into EPSG:3857); \
+                 drop --epsg {ep} or the --gcp control points"
+            )));
+        }
         validate_output_dir_path(crate::batch_frames::TILES_OUT_LABEL, self.out)?;
         Ok(())
     }
