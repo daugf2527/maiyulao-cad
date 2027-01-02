@@ -628,7 +628,9 @@ impl Batch {
                     self.source_lines.get(&index).copied(),
                 )
             })?;
-            self.targets.check(i, &self.lineage[checkpoint..])?;
+            self.targets.check(i, &self.lineage[checkpoint..]).map_err(|(next, e)| {
+                super::with_script_line(e, self.source_lines.get(&(base + next)).copied())
+            })?;
             if crate::cad_trace::is_enabled() { self.trace_ends.push(self.lineage.len()); }
             self.changes.push(change);
         }
@@ -685,6 +687,28 @@ mod tests {
         batch.source_lines.insert(1, 12);
         let error = batch.run(&mut doc, vec![invalid], false).unwrap_err();
         assert_eq!(error, format!("{message} (script line 12)"));
+    }
+
+    #[test]
+    fn stale_target_errors_cite_the_later_operation_line() {
+        let setup = |lines: &[(usize, u64)]| {
+            let add = json!({"op":"add","id":"wall","type":"line","layer":"0","from":[0,0],"to":[100,0]});
+            let (doc, mut batch) = run(&[add]).unwrap();
+            let wall = batch.reference("wall").unwrap().value();
+            batch.targets = crate::drawing::lineage::Targets::targeted_at(wall, 1);
+            batch.source_lines.extend(lines.iter().copied());
+            (doc, batch)
+        };
+        let ops = || {
+            vec![json!({"op":"delete","ref":"wall","etype":"LINE"}), shift("wall", "LINE", 5.)]
+        };
+        let message = "StaleSource: operations[1] targets an identity retired by operations[0]";
+        let (mut doc, mut batch) = setup(&[]);
+        assert_eq!(batch.run(&mut doc, ops(), false).unwrap_err(), message);
+        // The add used input index 0, so operations[0] is input 1 and operations[1] is input 2.
+        let (mut doc, mut batch) = setup(&[(1, 4), (2, 9)]);
+        let error = batch.run(&mut doc, ops(), false).unwrap_err();
+        assert_eq!(error, format!("{message} (script line 9)"));
     }
 
     #[test]

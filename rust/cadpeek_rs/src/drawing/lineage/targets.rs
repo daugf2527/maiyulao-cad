@@ -79,20 +79,34 @@ impl Targets {
         Ok(targets)
     }
 
-    pub(in crate::drawing) fn check(&self, i: usize, events: &[Event]) -> Result<(), CadError> {
+    /// Fails when `operations[i]` retired an identity a later operation targets.
+    /// The error carries that later operation's index, so the caller can cite its line.
+    pub(in crate::drawing) fn check(
+        &self,
+        i: usize,
+        events: &[Event],
+    ) -> Result<(), (usize, CadError)> {
         if !self.last_use.is_empty() {
             for h in events
                 .iter()
                 .filter(|e| e.retires())
                 .flat_map(|e| &e.inputs)
             {
-                if let Some(next) = self.last_use.get(h).filter(|&&next| next > i) {
-                    return Err(CadError::stale_source(format!(
-                        "operations[{next}] targets an identity retired by operations[{i}]"
-                    )));
+                if let Some(&next) = self.last_use.get(h).filter(|&&next| next > i) {
+                    return Err((
+                        next,
+                        CadError::stale_source(format!(
+                            "operations[{next}] targets an identity retired by operations[{i}]"
+                        )),
+                    ));
                 }
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::drawing) fn targeted_at(handle: u64, operation: usize) -> Self {
+        Self { last_use: HashMap::from([(handle, operation)]) }
     }
 }
