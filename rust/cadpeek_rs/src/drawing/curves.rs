@@ -111,7 +111,7 @@ pub(super) fn ellipse(spec: EllipseSpec) -> Result<EntityType, String> {
         el.start_parameter = s_rad;
         el.end_parameter = e_rad.min(s_rad + TAU);
     }
-    Ok(EntityType::Ellipse(el))
+    Ok(EntityType::Ellipse(Box::new(el)))
 }
 
 fn parse_parameterization(raw: Option<&str>) -> Result<i32, String> {
@@ -161,7 +161,7 @@ fn spline_from_fit_points(spec: SplineSpec) -> Result<EntityType, String> {
     sp.normal = Vector3::UNIT_Z;
     sp.knot_parameterization = param_code;
     sp.dwg_scenario = Some(1);
-    Ok(EntityType::Spline(sp))
+    Ok(EntityType::Spline(Box::new(sp)))
 }
 
 fn spline_from_control_points(spec: SplineSpec) -> Result<EntityType, String> {
@@ -222,7 +222,7 @@ fn spline_from_control_points(spec: SplineSpec) -> Result<EntityType, String> {
     sp.flags.planar = true;
     sp.normal = Vector3::UNIT_Z;
     sp.dwg_scenario = Some(1);
-    Ok(EntityType::Spline(sp))
+    Ok(EntityType::Spline(Box::new(sp)))
 }
 
 pub(super) fn spline(spec: SplineSpec) -> Result<EntityType, String> {
@@ -354,6 +354,14 @@ pub(crate) fn accepts_hatch_boundary(boundary: &Value) -> bool {
     HatchSpec::deserialize(boundary).is_ok_and(|spec| hatch(spec).is_ok())
 }
 
+pub(crate) fn check_hatch_boundary(raw: &Value) -> Result<(), crate::CadError> {
+    if super::session::is_deferred_raw(raw) {
+        return Ok(());
+    }
+    let spec = HatchSpec::deserialize(raw).map_err(|e| crate::CadError::invalid_args(e.to_string()))?;
+    hatch(spec).map(|_| ()).map_err(crate::CadError::invalid_args)
+}
+
 pub(super) fn hatch(spec: HatchSpec) -> Result<EntityType, String> {
     let mut hatch = Hatch::solid();
     match (spec.points, spec.edges) {
@@ -389,9 +397,9 @@ pub(super) fn hatch(spec: HatchSpec) -> Result<EntityType, String> {
                     LineString::from(outer_pts.clone()),
                     holes.iter().map(|(h, _)| LineString::from(h.clone())).collect(),
                 );
-                if !polygon.is_valid() {
-                    return Err("invalid hatch polygon or hole".into());
-                }
+                polygon.check_validation().map_err(|error| {
+                    format!("invalid hatch polygon or hole: {error}")
+                })?;
             }
             for (i, (ring, bs)) in std::iter::once((outer_pts, outer_b)).chain(holes).enumerate() {
                 let mut flags = BoundaryPathFlags::POLYLINE;

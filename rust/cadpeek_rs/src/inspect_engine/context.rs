@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::decode_ctx;
 use crate::dimensions_scale::{DimItem, GeomAnchorEntry, NativeTableItem};
-use crate::geometry_core::{compute_block_bboxes_with_xclip, TextItem};
+use crate::geometry_core::{compute_block_bboxes_with_decode, TextItem};
 use crate::render;
 #[cfg(test)]
 use crate::scene_ir::SceneMat2D;
@@ -134,7 +134,9 @@ impl<'a> DocViewContext<'a> {
         let xclip_index = crate::scene_ir::build_xclip_index(doc);
         let sort_index = crate::rich_ir::SortOrderIndex::build(doc);
         let anno_active_scale_name = cad_enablers::document_annotation_scale(doc).name;
-        let blk_bboxes = compute_block_bboxes_with_xclip(doc, &layer_states, Some(&xclip_index));
+        // Block members are measured with the drawing's fonts, as render frames them.
+        let blk_bboxes =
+            compute_block_bboxes_with_decode(doc, &layer_states, Some(&xclip_index), None, &decode_ctx);
         let proxy_banners = crate::cad_protocol::ProxyBannerRegistry::from_doc(doc);
         Self {
             doc,
@@ -223,6 +225,9 @@ impl ProxyBanners {
 /// Mutable accumulator collected during the active layout entity pass.
 pub(crate) struct ExtractionAccum {
     pub visible_entities: usize,
+    /// Visible top-level entities that can frame the sheet: `visible_entities` minus those on
+    /// dimensional-constraint system layers, which never plot (#1329).
+    pub framing_entities: usize,
     pub tarch_decoded_count: usize,
     pub unknown_decoded_count: usize,
     pub proxy_fallback_extracted_count: usize,
@@ -243,6 +248,9 @@ pub(crate) struct ExtractionAccum {
     pub box_is_text: Vec<bool>,
     pub minsert_cells_truncated: usize,
     pub table_non_finite_bbox_count: usize,
+    /// Dangling `INSERT` references of every walk whose content reaches the output (the active
+    /// layout, plus PaperSpace layouts merged by hybrid inspect); published once in diagnostics.
+    pub unresolved_blocks: cad_kernel::expander::UnresolvedBlocks,
     pub entity_rows: Vec<EntityRow>,
     pub entity_rows_total: usize,
     pub geom_anchors: Vec<GeomAnchorEntry>,
@@ -253,6 +261,7 @@ impl ExtractionAccum {
     pub(crate) fn with_capacity(ent_count: usize, retain_rows: bool) -> Self {
         Self {
             visible_entities: 0,
+            framing_entities: 0,
             tarch_decoded_count: 0,
             unknown_decoded_count: 0,
             proxy_fallback_extracted_count: 0,
@@ -273,10 +282,25 @@ impl ExtractionAccum {
             box_is_text: Vec::with_capacity(ent_count),
             minsert_cells_truncated: 0,
             table_non_finite_bbox_count: 0,
+            unresolved_blocks: Default::default(),
             entity_rows: Vec::with_capacity(if retain_rows { ent_count } else { 0 }),
             entity_rows_total: 0,
             geom_anchors: Vec::with_capacity(ent_count.min(8192)),
             spline_error_counts: BTreeMap::new(),
         }
+    }
+
+    /// Publish the merged dangling-`INSERT` diagnostics (reference count + bounded name samples)
+    /// into the warning maps and return the matching degraded reason, if any.
+    pub(crate) fn publish_unresolved_blocks(&mut self) -> Option<String> {
+        const KEY: &str = "unresolved_block_refs";
+        let count = self.unresolved_blocks.count;
+        if count == 0 {
+            return None;
+        }
+        self.warning_counts.insert(KEY.to_string(), count);
+        self.warning_samples
+            .insert(KEY.to_string(), self.unresolved_blocks.names.clone());
+        Some(crate::DegradedReasonKind::UnresolvedBlockRefs.format_with_count(count))
     }
 }

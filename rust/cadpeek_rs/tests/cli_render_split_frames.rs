@@ -37,7 +37,7 @@ fn build_two_sheet_fixture(path: &Path) {
         label.insertion_point = Vector3::new(x0 + 100.0, 300.0, 0.0);
         label.height = 12.0;
         label.common.layer = "0".to_string();
-        doc.add_entity(EntityType::Text(label)).expect("add label");
+        doc.add_entity(EntityType::Text(Box::new(label))).expect("add label");
     }
     DxfWriter::new(&doc).write_to_file(path).expect("write dxf");
 }
@@ -72,7 +72,7 @@ fn build_sheet_row_fixture(path: &Path, counts: &[usize]) {
             label.insertion_point = Vector3::new(x0 + 100.0, 300.0 + j as f64 * 45.0, 0.0);
             label.height = 24.0;
             label.common.layer = "0".to_string();
-            doc.add_entity(EntityType::Text(label)).expect("add label");
+            doc.add_entity(EntityType::Text(Box::new(label))).expect("add label");
         }
     }
     DxfWriter::new(&doc).write_to_file(path).expect("write dxf");
@@ -648,7 +648,7 @@ fn paper_fixture(path: &Path, views: Views, units: i16) {
             text.insertion_point = Vector3::new(x + 620., y, 0.);
             text.height = 10.;
             text.value = val.into();
-            doc.add_entity_to_layout(EntityType::Text(text), "Layout1")
+            doc.add_entity_to_layout(EntityType::Text(Box::new(text)), "Layout1")
                 .unwrap();
         }
         let mut vp = Viewport::new();

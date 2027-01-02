@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from 'react'
-import { ArrowLeftIcon, ArrowRightIcon, CheckIcon, GlobeIcon, MessageCircleQuestionMarkIcon, PencilIcon, SquareIcon } from 'lucide-react'
+import { ArrowLeftIcon, ArrowRightIcon, CheckIcon, GlobeIcon, MessageCircleQuestionMarkIcon, PencilIcon, PencilRulerIcon, SquareIcon } from 'lucide-react'
 import { MAX_QUESTION, type PersonQuestion, type Reply, type Request } from '../../../shared/chat'
 import { useI18n } from '../../i18n/useI18n'
 import { IconButton } from '../../ui/Buttons'
@@ -31,14 +31,16 @@ export function RequestCard({ ref, request, progress, onProgress, onReply, onSto
     const now = progress?.id === id ? progress : { id, index: 0, answers: questions.map(firstAnswer), replies: [] }
     return <Questions ref={ref} questions={questions} progress={now} onProgress={onProgress} onReply={(answers) => onReply({ answers })} onStop={onStop} />
   }
+  const isSearch = request.kind === 'search'
+  const Icon = isSearch ? GlobeIcon : PencilRulerIcon
   return (
-    <Card ref={ref} icon={<GlobeIcon className="size-3.5" />} title={ask.permission} question={ask.maySearch} onStop={onStop}>
-      <p className="mb-2 min-h-8 overflow-y-auto px-1.5 text-xs break-words text-muted">{ask.onlyThese(request.words)}</p>
+    <Card ref={ref} icon={<Icon className="size-3.5" />} title={ask.permission} question={isSearch ? ask.maySearch : ask.mayDraw} onStop={onStop}>
+      <p className="mb-2 min-h-8 overflow-y-auto px-1.5 text-xs break-words text-muted">{isSearch ? ask.onlyThese(request.words) : ask.drawnSoFar(request.drawn)}</p>
       <div className="flex shrink-0 gap-1">
         <button type="button" className="control outlined flex-1 text-xs text-ink" onClick={() => onReply({ permission: 'no' })}>{ask.no}</button>
         <button type="button" className="primary flex-1 text-xs" onClick={() => onReply({ permission: 'once' })}>{ask.yesOnce}</button>
       </div>
-      <button type="button" className="control mt-0.5 w-full shrink-0 text-xs" onClick={() => onReply({ permission: 'always' })}>{ask.always}</button>
+      {isSearch && <button type="button" className="control mt-0.5 w-full shrink-0 text-xs" onClick={() => onReply({ permission: 'always' })}>{ask.always}</button>}
     </Card>
   )
 }

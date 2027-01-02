@@ -4,10 +4,9 @@ version = 4
 
 [[package]]
 name = "acadrust"
-version = "0.6.9"
-source = "git+https://github.com/daugf2527/acadrust.git?rev=d38da920d4fde007e8cdc45ee47b7ac2de888b6c#d38da920d4fde007e8cdc45ee47b7ac2de888b6c"
+version = "0.7.0"
+source = "git+https://github.com/daugf2527/acadrust.git?rev=6d66e917cb98d52909175060453f6c85a173e65e#6d66e917cb98d52909175060453f6c85a173e65e"
 dependencies = [
- "anyhow",
  "bitflags",
  "byteorder",
  "earcut",
@@ -18,7 +17,6 @@ dependencies = [
  "itoa",
  "memchr",
  "memmap2",
- "nom 7.1.3",
  "oem_cp",
  "once_cell",
  "rayon",
@@ -34,6 +32,12 @@ name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
+name = "adler32furious"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50728490b66730cd4c31f60e94bcc7e28cbbecd088a0896fa4356eae549dbcaf"
 
 [[package]]
 name = "aes"
@@ -250,9 +254,9 @@ dependencies = [
 
 [[package]]
 name = "bnum"
-version = "0.13.0"
+version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "119771309b95163ec7aaf79810da82f7cd0599c19722d48b9c03894dca833966"
+checksum = "b1b08cb4ecbb540b940016b0a0f35b7e48ab0cc372ab88150c351de4cc469959"
 dependencies = [
  "num-integer",
  "num-traits",
@@ -1096,12 +1100,13 @@ checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 
 [[package]]
 name = "flate2"
-version = "1.1.11"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
+checksum = "975a0ab832310b6b56696e262b2e54af2f39ef6bdf51a5b82a2f559d5e3986c7"
 dependencies = [
  "crc32fast",
  "miniz_oxide 0.9.1",
+ "sirocco",
  "zlib-rs",
 ]
 
@@ -2127,7 +2132,7 @@ dependencies = [
  "itoa",
  "log",
  "md-5",
- "nom 8.0.0",
+ "nom",
  "rangemap",
  "sha2 0.11.3",
  "stringprep",
@@ -2187,6 +2192,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "skrifa 0.50.0",
+ "syn 2.0.119",
  "tempfile",
  "tiny-skia",
  "vello_cpu",
@@ -2238,12 +2244,6 @@ dependencies = [
  "libmimalloc-sys",
  "rustversion",
 ]
-
-[[package]]
-name = "minimal-lexical"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "miniz_oxide"
@@ -2427,16 +2427,6 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
-]
-
-[[package]]
-name = "nom"
-version = "7.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
-dependencies = [
- "memchr",
- "minimal-lexical",
 ]
 
 [[package]]
@@ -2820,7 +2810,7 @@ checksum = "58c81c82adeaefed1216edce88aae980cba2c1eff3e8be8fc0f405b04765f82a"
 dependencies = [
  "console_log",
  "js-sys",
- "nom 8.0.0",
+ "nom",
  "thiserror 2.0.24",
  "wasm-bindgen",
  "web-sys",
@@ -3385,6 +3375,16 @@ name = "siphasher"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cec46f711611ccc34f2e73b2c8a1ae785dc993c84467a374c7f9f70cc30acfb5"
+
+[[package]]
+name = "sirocco"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe0bb60b4d32f2b470fe03345e9595395ea33f6ae1e41d2b2d83a8d7efe03fab"
+dependencies = [
+ "adler32furious",
+ "crc32fast",
+]
 
 [[package]]
 name = "skrifa"

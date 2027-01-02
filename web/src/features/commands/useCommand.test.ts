@@ -3,7 +3,7 @@ import { afterEach, beforeEach, test } from 'node:test'
 import { JSDOM } from 'jsdom'
 import { act, createElement, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import type { DimStyle, Entity } from '../../../shared/types.ts'
+import type { DimStyle, Entity, Shape } from '../../../shared/types.ts'
 import type { Edit, PickStatus } from '../../lib/types.ts'
 import { NEEDS_SELECTION } from './changes/scripts.ts'
 import { useCommand } from './useCommand.ts'
@@ -15,6 +15,7 @@ let command: ReturnType<typeof useCommand>
 let selection: Entity[]
 let select: (entities: Entity[]) => void
 let edits: Edit[]
+let drawn: Shape[][]
 let editable: boolean
 let picks: PickStatus
 
@@ -27,7 +28,7 @@ function Page({ onRender }: { onRender: (seen: Seen) => void }) {
       edits.push(edit)
       if (edit.action.op !== 'copy') setChosen([])
     },
-    onProblem: () => {}, onDraw: () => {}, onZoom: () => {}, onUndo: () => true, onSelectAll: () => {}, onSelectPrevious: () => {},
+    onProblem: () => {}, onDraw: (shapes) => void drawn.push(shapes), onZoom: () => {}, onUndo: () => true, onSelectAll: () => {}, onSelectPrevious: () => {},
     onClear: () => setChosen([]),
     onDrop: () => setChosen([]),
   })
@@ -39,6 +40,7 @@ beforeEach(() => {
   page = new JSDOM('<div id="root"></div>')
   Object.assign(globalThis, { window: page.window, document: page.window.document, IS_REACT_ACT_ENVIRONMENT: true })
   edits = []
+  drawn = []
   editable = true
   picks = 'ready'
   root = createRoot(page.window.document.querySelector('#root')!)
@@ -271,4 +273,63 @@ test('Under waits for a delayed reference and Escape cancels a pending confirmat
     if (outcome === 'failed') act(() => command.stop())
   }
   assert.deepEqual(edits[0]?.action, { op: 'draw_order', below: ['B2', 'C3'] })
+})
+
+test('a drawing that gets locked during a command lets it wait, and nothing is written', () => {
+  act(() => command.start('line'))
+  act(() => command.point({ x: 0, y: 0 }))
+  act(() => command.point({ x: 10, y: 0 }))
+  editable = false
+  act(() => command.enter())
+  assert.deepEqual([drawn.length, command.tool, command.shapes.length], [0, 'line', 1])
+  act(() => command.stop())
+  assert.deepEqual([drawn.length, command.tool], [0, 'select'])
+})
+
+test('it can end the same command once the drawing is free again', () => {
+  act(() => command.start('line'))
+  act(() => command.point({ x: 0, y: 0 }))
+  act(() => command.point({ x: 10, y: 0 }))
+  editable = false
+  act(() => command.enter())
+  editable = true
+  act(() => command.enter())
+  assert.deepEqual([drawn.length, command.tool], [1, 'select'])
+})
+
+test('a shape that its last point finishes waits for that point', () => {
+  act(() => command.start('circle'))
+  act(() => command.point({ x: 0, y: 0 }))
+  editable = false
+  act(() => command.point({ x: 5, y: 0 }))
+  assert.deepEqual([drawn.length, command.tool], [0, 'circle'])
+  editable = true
+  act(() => command.point({ x: 5, y: 0 }))
+  assert.deepEqual([drawn.length, command.tool], [1, 'select'])
+})
+
+test('a change waits too, with what it was told so far', () => {
+  act(() => command.start('move'))
+  act(() => select([LINE]))
+  act(() => command.enter())
+  act(() => command.point({ x: 0, y: 0 }))
+  editable = false
+  act(() => command.point({ x: 5, y: 0 }))
+  assert.deepEqual([edits.length, command.tool, command.prompt], [0, 'move', 'second'])
+  editable = true
+  act(() => command.point({ x: 5, y: 0 }))
+  assert.equal(edits.length, 1)
+})
+
+test('a text that cannot be written now stays in its box', () => {
+  act(() => command.start('text'))
+  act(() => command.point({ x: 0, y: 0 }))
+  act(() => command.enter())
+  act(() => command.enter())
+  editable = false
+  act(() => assert.equal(command.writing?.onFinish('Room'), false))
+  assert.deepEqual([drawn.length, command.mode], [0, 'write'])
+  editable = true
+  act(() => assert.equal(command.writing?.onFinish('Room'), true))
+  assert.equal(drawn.length, 1)
 })
