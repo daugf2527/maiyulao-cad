@@ -317,6 +317,9 @@ fn multileader_block_placement_validates_group_47_matrix() {
     moved_transposed[13] -= 0.315;
     // Column-major `transposed` with its translation cleared reads row-major, so its
     // linear part is the reverse rotation: rejected even though the translation is zero.
+    // With zero translation the storage order cannot be told apart (a row-major matrix
+    // with the reverse rotation is bit-identical), so this deliberately tightens the
+    // pre-#1822 behaviour, which accepted it through the transposed comparison.
     let mut transposed_linear_at_origin = transposed;
     transposed_linear_at_origin[12..15].fill(0.);
     // Translation in both slots has no affine reading.

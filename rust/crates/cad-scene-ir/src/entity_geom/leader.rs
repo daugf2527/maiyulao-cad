@@ -80,12 +80,25 @@ fn without_translation(m: &[f64; 16]) -> [f64; 16] {
 /// is compared: a column-major matrix (the transpose) carries it in `tm[12..15]`, which a
 /// row-major affine matrix keeps zero. With nothing there the matrix is row-major, so a
 /// transposed linear part (the reverse rotation) is rejected whatever its translation.
+///
+/// When the translation is zero in both slots (content stored at the WCS origin) the
+/// storage order cannot be told apart, and the matrix is read row-major. A column-major
+/// matrix with a non-zero rotation and exactly zero translation therefore reads as the
+/// reverse rotation and is rejected (`UnsupportedBlockTransform`, a block skip). Before
+/// #1822 it passed through the transposed comparison; it is refused on purpose, since
+/// accepting it would also accept a row-major matrix carrying the reverse rotation, and
+/// the two are bit-identical. The case is pinned by `transposed_linear_at_origin` in
+/// `multileader_block_placement_validates_group_47_matrix`.
 fn block_transform_matches_or_unset(tm: &[f64; 16], composed: &[f64; 16]) -> bool {
     if tm.iter().all(|&v| v == 0.0) {
         return true;
     }
-    // Same bound as `matrix_approx_eq` against 0; the caller has already refused
-    // non-finite entries.
+    // An absolute bound (about 1.4e-14) that does not grow with the coordinates: the same
+    // floor `matrix_approx_eq` uses against 0. It only picks the storage order, and a wrong
+    // pick fails closed: noise in `tm[12..15]` of a row-major matrix moves its translation
+    // (`tm[3]/[7]/[11]`) into the bottom row, where a non-zero value matches neither
+    // comparison, so the leader is refused rather than silently misplaced. The caller has
+    // already refused non-finite entries.
     let column_major = tm[12..15].iter().any(|&v| v.abs() > 64.0 * f64::EPSILON);
     let row_major: [f64; 16] = if column_major {
         std::array::from_fn(|i| tm[(i % 4) * 4 + i / 4])
