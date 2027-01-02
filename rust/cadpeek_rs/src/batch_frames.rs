@@ -185,6 +185,9 @@ pub struct SplitFrameExportItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cad_path: Option<String>,
     pub error: Option<String>,
+    /// Diagnostics of this frame's raster image, such as `canonical_fill_fallback(n)`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub raster_degraded_reasons: Vec<String>,
     pub frame: FrameInfo,
 }
 
@@ -2293,6 +2296,43 @@ fn collect_raw_frame_candidates(
     raw_cands
 }
 
+// Only auto Model appends tables and design notes from other layouts, in those
+// layouts' paper coordinates. A paper layout can include viewport projections in
+// its own coordinates, so keep those items there.
+fn item_in_frame_space(inspect: &InspectOutput, space: Option<&str>) -> bool {
+    !inspect.raw_layout.eq_ignore_ascii_case("Model")
+        || space.is_none_or(|name| name.eq_ignore_ascii_case("Model"))
+}
+
+// Enumerate before filtering: frame indices refer to the full inspect arrays.
+fn frame_grid_entries(inspect: &InspectOutput) -> impl Iterator<Item = (usize, &GridTableItem)> {
+    inspect
+        .grid_tables
+        .iter()
+        .enumerate()
+        .filter(move |(_, table)| item_in_frame_space(inspect, table.space.as_deref()))
+}
+
+fn frame_native_entries(
+    inspect: &InspectOutput,
+) -> impl Iterator<Item = (usize, &NativeTableItem)> {
+    inspect
+        .native_tables
+        .iter()
+        .enumerate()
+        .filter(move |(_, table)| item_in_frame_space(inspect, table.space.as_deref()))
+}
+
+fn frame_note_entries(
+    inspect: &InspectOutput,
+) -> impl Iterator<Item = (usize, &DesignNoteBlock)> {
+    inspect
+        .design_notes
+        .iter()
+        .enumerate()
+        .filter(move |(_, note)| item_in_frame_space(inspect, note.space.as_deref()))
+}
+
 pub fn detect_frames_from_loaded(
     path_str: &str,
     doc: &CadDocument,
@@ -2492,10 +2532,7 @@ pub fn detect_frames_from_loaded(
             frame_texts.push(inspect.texts[item.data].clone());
         }
 
-        let frame_grid_with_idx: Vec<(usize, &GridTableItem)> = inspect
-            .grid_tables
-            .iter()
-            .enumerate()
+        let frame_grid_with_idx: Vec<(usize, &GridTableItem)> = frame_grid_entries(inspect)
             .filter(|(_, gt)| {
                 gt.bbox[0] >= xmin - pad
                     && gt.bbox[2] <= xmax + pad
@@ -2508,10 +2545,7 @@ pub fn detect_frames_from_loaded(
             .map(|(_, gt)| (*gt).clone())
             .collect();
 
-        let frame_native_with_idx: Vec<(usize, &NativeTableItem)> = inspect
-            .native_tables
-            .iter()
-            .enumerate()
+        let frame_native_with_idx: Vec<(usize, &NativeTableItem)> = frame_native_entries(inspect)
             .filter(|(_, nt)| {
                 nt.bbox[0] >= xmin - pad
                     && nt.bbox[2] <= xmax + pad
@@ -2528,10 +2562,7 @@ pub fn detect_frames_from_loaded(
             .map(|(idx, _)| *idx)
             .chain(frame_grid_with_idx.iter().map(|(idx, _)| inspect.native_tables.len() + *idx))
             .collect();
-        let design_note_indices: Vec<usize> = inspect
-            .design_notes
-            .iter()
-            .enumerate()
+        let design_note_indices: Vec<usize> = frame_note_entries(inspect)
             .filter(|(_, dn)| {
                 dn.bbox[0] >= xmin - pad
                     && dn.bbox[2] <= xmax + pad
@@ -2683,14 +2714,10 @@ pub fn detect_frames_from_loaded(
         let f_area = ((fx1 - fx0).abs() * (fy1 - fy0).abs()).max(0.0);
         let area_ratio = f_area / smart_area;
         if area_ratio < 0.35 && f.title_block.is_none() {
-            let coincides_with_table = inspect
-                .grid_tables
-                .iter()
-                .any(|gt| coincident_table_iou(f.bbox, gt.bbox) >= 0.80)
-                || inspect
-                    .native_tables
-                    .iter()
-                    .any(|nt| coincident_table_iou(f.bbox, nt.bbox) >= 0.80);
+            let coincides_with_table = frame_grid_entries(inspect)
+                .any(|(_, gt)| coincident_table_iou(f.bbox, gt.bbox) >= 0.80)
+                || frame_native_entries(inspect)
+                    .any(|(_, nt)| coincident_table_iou(f.bbox, nt.bbox) >= 0.80);
             let fw = (fx1 - fx0).abs();
             let fh = (fy1 - fy0).abs();
             let is_border_or_paper = {
@@ -2786,14 +2813,14 @@ pub fn detect_frames_from_loaded(
             if let Some(ref t) = f.title_block {
                 excl.push(t.bbox);
             }
-            for gt in &inspect.grid_tables {
+            for (_, gt) in frame_grid_entries(inspect) {
                 let cx = 0.5 * (gt.bbox[0] + gt.bbox[2]);
                 let cy = 0.5 * (gt.bbox[1] + gt.bbox[3]);
                 if cx >= xmin - fpad && cx <= xmax + fpad && cy >= ymin - fpad && cy <= ymax + fpad {
                     excl.push(gt.bbox);
                 }
             }
-            for nt in &inspect.native_tables {
+            for (_, nt) in frame_native_entries(inspect) {
                 let cx = 0.5 * (nt.bbox[0] + nt.bbox[2]);
                 let cy = 0.5 * (nt.bbox[1] + nt.bbox[3]);
                 if cx >= xmin - fpad && cx <= xmax + fpad && cy >= ymin - fpad && cy <= ymax + fpad {
@@ -2901,28 +2928,28 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo
     let tb = inspect.title_block.clone();
     let drawing_no = tb.as_ref().and_then(|t| t.drawing_no.clone());
     let drawing_title = tb.as_ref().and_then(|t| t.drawing_title.clone());
-    let fallback_table_indices: Vec<usize> =
-        (0..(inspect.native_tables.len() + inspect.grid_tables.len())).collect();
-    let fallback_note_indices: Vec<usize> = (0..inspect.design_notes.len()).collect();
-    let fallback_note_counts =
-        DesignNoteCounts::uncapped(&inspect.design_notes, &fallback_note_indices);
+    let fallback_table_indices: Vec<usize> = frame_native_entries(inspect)
+        .map(|(idx, _)| idx)
+        .chain(frame_grid_entries(inspect).map(|(idx, _)| inspect.native_tables.len() + idx))
+        .collect();
+    let (fallback_note_indices, fallback_notes): (Vec<usize>, Vec<DesignNoteBlock>) =
+        frame_note_entries(inspect).map(|(idx, note)| (idx, note.clone())).unzip();
+    let fallback_note_counts = DesignNoteCounts::uncapped(&fallback_notes, &fallback_note_indices);
     let dim_refs: Vec<&DimItem> = inspect.dims.iter().collect();
     let fallback_scale = infer_subview_scale(&dim_refs);
-    let mut table_titles: Vec<String> = inspect
-        .grid_tables
-        .iter()
-        .filter_map(|t| t.table_title.clone())
-        .chain(inspect.native_tables.iter().filter_map(|t| t.table_title.clone()))
+    let mut table_titles: Vec<String> = frame_grid_entries(inspect)
+        .filter_map(|(_, t)| t.table_title.clone())
+        .chain(frame_native_entries(inspect).filter_map(|(_, t)| t.table_title.clone()))
         .collect();
     table_titles.dedup();
     let mut excl: Vec<[f64; 4]> = Vec::new();
     if let Some(ref t) = tb {
         excl.push(t.bbox);
     }
-    for gt in &inspect.grid_tables {
+    for (_, gt) in frame_grid_entries(inspect) {
         excl.push(gt.bbox);
     }
-    for nt in &inspect.native_tables {
+    for (_, nt) in frame_native_entries(inspect) {
         excl.push(nt.bbox);
     }
     let sv_res = extract_sub_views_in_frame(
@@ -2952,11 +2979,11 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo
             drawing_no_confidence: None,
             drawing_title,
             text_count: inspect.texts.len(),
-            table_count: inspect.grid_tables.len() + inspect.native_tables.len(),
+            table_count: fallback_table_indices.len(),
             dims_count: inspect.dims.len(),
             table_titles,
             table_indices: fallback_table_indices,
-            design_notes: inspect.design_notes.clone(),
+            design_notes: fallback_notes,
             design_note_indices: fallback_note_indices,
             design_note_counts: fallback_note_counts,
             inferred_scale: fallback_scale,
@@ -3026,13 +3053,13 @@ pub(crate) fn backfill_corner_drawing_nos_from_tables(
 
     let mut table_bboxes: Vec<[f64; 4]> = Vec::new();
     let mut grids: Vec<&[Vec<String>]> = Vec::new();
-    for gt in &inspect.grid_tables {
+    for (_, gt) in frame_grid_entries(inspect) {
         table_bboxes.push(gt.bbox);
         if gt.grid.len() >= 3 {
             grids.push(&gt.grid);
         }
     }
-    for nt in &inspect.native_tables {
+    for (_, nt) in frame_native_entries(inspect) {
         table_bboxes.push(nt.bbox);
         if nt.grid.len() >= 3 {
             grids.push(&nt.grid);
@@ -3370,16 +3397,19 @@ fn assemble_split_frame_items(
     opts: &SplitFramesExportOpts<'_>,
     out_root: &Path,
     export_frames: &[FrameInfo],
-    raster_results: Vec<((f64, f64, f64, f64), String, Result<String, crate::CadError>)>,
+    raster_results: Vec<((f64, f64, f64, f64), String, Result<(String, usize), crate::CadError>)>,
     is_png: bool,
 ) -> (Vec<SplitFrameExportItem>, Vec<PdfFrameCrop>) {
     let mut items = Vec::with_capacity(export_frames.len());
     let mut pdf_frame_args = Vec::with_capacity(export_frames.len());
     for (frame, (padded, stem, raster_res)) in export_frames.iter().zip(raster_results) {
         let mut errs: Vec<String> = Vec::new();
+        let mut raster_degraded_reasons = Vec::new();
         let (jpg_path, png_path) = match raster_res {
-            Ok(p) if is_png => (None, Some(p)),
-            Ok(p) => (Some(p), None),
+            Ok((p, fill_fallbacks)) => {
+                crate::rich_ir::report_fill_fallbacks(fill_fallbacks, &mut raster_degraded_reasons);
+                if is_png { (None, Some(p)) } else { (Some(p), None) }
+            }
             Err(e) => {
                 errs.push(format!("{}: {e}", if is_png { "png" } else { "jpg" }));
                 (None, None)
@@ -3435,6 +3465,7 @@ fn assemble_split_frame_items(
             pdf_path,
             cad_path: None,
             error: (!errs.is_empty()).then(|| errs.join("; ")),
+            raster_degraded_reasons,
             frame: frame.clone(),
         });
     }
@@ -3544,7 +3575,7 @@ fn frame_padded_and_stem(frame: &FrameInfo) -> ((f64, f64, f64, f64), String) {
 fn render_split_frame_jpgs_shared(
     opts: &SplitFrameJpgBatchOpts<'_>,
     export_frames: &[FrameInfo],
-) -> Vec<((f64, f64, f64, f64), String, Result<String, crate::CadError>)> {
+) -> Vec<((f64, f64, f64, f64), String, Result<(String, usize), crate::CadError>)> {
     let planned: Vec<((f64, f64, f64, f64), String, String)> = export_frames
         .iter()
         .map(|frame| {
@@ -3601,7 +3632,7 @@ fn render_split_frame_jpgs_shared(
     let run_one = |(padded, stem, target): &((f64, f64, f64, f64), String, String)| {
         let res = request
             .run(|| batch.render_frame_jpg(target, *padded))
-            .map(|()| target.clone())
+            .map(|fill_fallbacks| (target.clone(), fill_fallbacks))
             .map_err(crate::CadError::from);
         (*padded, stem.clone(), res)
     };
@@ -4231,6 +4262,7 @@ pub fn write_frame_cad_files(
                 pdf_path: None,
                 cad_path,
                 error: err_opt,
+                raster_degraded_reasons: Vec::new(),
                 frame: frame.clone(),
             });
         }
@@ -6388,6 +6420,67 @@ pub fn search_dir_or_catalog_paged_rs(
 mod tests {
     use super::*;
 
+    /// Each frame's raster reports its own fill fallbacks, and a clean frame keeps the exact
+    /// manifest shape it had before the field existed.
+    #[test]
+    fn split_frame_item_reports_raster_fill_fallbacks_only_when_present() {
+        let item = |fallbacks: usize| {
+            let mut raster_degraded_reasons = Vec::new();
+            crate::rich_ir::report_fill_fallbacks(fallbacks, &mut raster_degraded_reasons);
+            SplitFrameExportItem {
+                index: 1,
+                bbox: [0.0, 0.0, 10.0, 5.0],
+                padded_bbox: [-1.0, -1.0, 11.0, 6.0],
+                drawing_no: None,
+                drawing_title: None,
+                text_count: 0,
+                table_count: 0,
+                jpg_path: Some("out/frame_1.jpg".into()),
+                png_path: None,
+                pdf_path: None,
+                cad_path: None,
+                error: None,
+                raster_degraded_reasons,
+                frame: FrameInfo {
+                    index: 1,
+                    bbox: [0.0, 0.0, 10.0, 5.0],
+                    width: 10.0,
+                    height: 5.0,
+                    aspect_ratio: 2.0,
+                    source: "test".into(),
+                    layer: String::new(),
+                    drawing_no: None,
+                    drawing_no_source: None,
+                    drawing_no_confidence: None,
+                    drawing_title: None,
+                    text_count: 0,
+                    table_count: 0,
+                    dims_count: 0,
+                    table_titles: Vec::new(),
+                    table_indices: Vec::new(),
+                    design_notes: Vec::new(),
+                    design_note_indices: Vec::new(),
+                    design_note_counts: DesignNoteCounts::default(),
+                    inferred_scale: None,
+                    sub_views: Vec::new(),
+                    sub_views_truncated: false,
+                    total_sub_views_detected: 0,
+                    title_block: None,
+                },
+            }
+        };
+        let clean = serde_json::to_value(item(0)).unwrap();
+        assert!(clean.get("raster_degraded_reasons").is_none(), "{clean}");
+        let single = serde_json::to_value(item(1)).unwrap();
+        assert_eq!(
+            single["raster_degraded_reasons"],
+            serde_json::json!(["canonical_fill_fallback(1)"])
+        );
+        let many = serde_json::to_value(item(usize::MAX)).unwrap();
+        let expected = format!("canonical_fill_fallback({})", usize::MAX);
+        assert_eq!(many["raster_degraded_reasons"], serde_json::json!([expected]));
+    }
+
     #[test]
     fn bbox_overlap_preserves_inverted_and_tiny_frame_rules() {
         let unit = [0.0, 0.0, 1.0, 1.0];
@@ -7590,7 +7683,7 @@ mod tests {
         assert!(fr.frames.iter().all(|f| (f.height - 594.0).abs() < 0.01));
     }
 
-    fn dimensioned_subviews(left: &str, right: &str) -> FramesOutput {
+    fn dimensioned_sheet(left: &str, right: &str) -> CadDocument {
         use acadrust::entities::{Dimension, DimensionAligned, Line, LwPolyline, LwVertex, Text};
         let mut doc = CadDocument::new();
 
@@ -7641,9 +7734,191 @@ mod tests {
         doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim_b)))).unwrap();
         doc.add_entity(EntityType::Text(Box::new(Text::with_value("键槽大样图".to_string(), Vector3::new(720.0, 580.0, 0.0)).with_height(14.0)))).unwrap();
 
+        doc
+    }
+
+    fn dimensioned_subviews(left: &str, right: &str) -> FramesOutput {
+        let doc = dimensioned_sheet(left, right);
         let probe = crate::ProbeInfo::default();
         let ins = inspect_doc_rs("subview_test.dxf", &doc, probe, "Model", false).unwrap();
         detect_frames_from_loaded("subview_test.dxf", &doc, &ins, "Model", false).unwrap()
+    }
+
+    #[test]
+    fn test_sub_views_use_only_tables_in_the_frame_space() {
+        use acadrust::entities::Text;
+
+        // Three text items qualify the border independently of any title block.
+        let mut doc = dimensioned_sheet("300", "300");
+        let label = Text::with_value("Sheet".to_string(), Vector3::new(475.0, 650.0, 0.0));
+        doc.add_entity(EntityType::Text(label.with_height(14.0))).unwrap();
+        let mut ins = inspect_doc_rs(
+            "tables.dxf",
+            &doc,
+            crate::ProbeInfo::default(),
+            "auto",
+            false,
+        )
+        .unwrap();
+        assert_eq!(ins.raw_layout, "Model");
+        let outside = [400.0, 30.0, 460.0, 90.0];
+        let native = NativeTableItem {
+            source: "native",
+            layer: "0".into(),
+            table_title: Some("model native".into()),
+            bbox: outside,
+            row_count: 2,
+            col_count: 2,
+            cell_count: 4,
+            rows: vec![],
+            grid: vec![],
+            cells: vec![],
+            handle: None,
+            space: None,
+        };
+        let grid = GridTableItem {
+            source: "grid",
+            table_title: Some("model grid".into()),
+            bbox: outside,
+            row_count: 2,
+            col_count: 2,
+            cell_count: 4,
+            rows: vec![],
+            grid: vec![],
+            cells: vec![],
+            handle: None,
+            space: Some("Model".into()),
+            angle_deg: None,
+            table_style: None,
+        };
+        // Paper tables overlap both Model details by coordinates alone.
+        ins.native_tables = vec![
+            native.clone(),
+            NativeTableItem {
+                bbox: [50.0, 220.0, 350.0, 560.0],
+                table_title: Some("paper native".into()),
+                space: Some("PaperA".into()),
+                ..native
+            },
+        ];
+        ins.grid_tables = vec![
+            grid.clone(),
+            GridTableItem {
+                bbox: [600.0, 220.0, 900.0, 560.0],
+                table_title: Some("paper grid".into()),
+                space: Some("PaperA".into()),
+                ..grid
+            },
+        ];
+        let detect = |ins: &InspectOutput| {
+            detect_frames_from_loaded("tables.dxf", &doc, ins, "auto", false).unwrap()
+        };
+        let out = detect(&ins);
+        assert_eq!(out.frames.len(), 1);
+        assert_ne!(out.frames[0].source, "smart_bbox_fallback");
+        assert_eq!(out.sub_views.len(), 2);
+        for frame in [
+            &out.frames[0],
+            &build_smart_bbox_fallback_frame(&ins).unwrap().0,
+        ] {
+            assert_eq!(frame.table_indices, [0, 2]);
+            assert_eq!(frame.table_count, 2);
+            assert_eq!(frame.table_titles, ["model grid", "model native"]);
+            assert_eq!(frame.sub_views.len(), 2);
+        }
+        // Moving the same tables into Model must still suppress those details.
+        ins.native_tables[1].space = None;
+        ins.grid_tables[1].space = None;
+        let out = detect(&ins);
+        assert_eq!(out.frames[0].table_indices, [0, 1, 2, 3]);
+        assert!(out.sub_views.is_empty());
+        let fallback = build_smart_bbox_fallback_frame(&ins).unwrap().0;
+        assert!(fallback.sub_views.is_empty());
+
+        // Viewport projections already have paper coordinates.
+        ins.raw_layout = "PaperA".into();
+        ins.active_layout = "PaperA".into();
+        ins.native_tables[1].space = Some("PaperA:VP2".into());
+        ins.grid_tables[0].space = None;
+        ins.grid_tables[1].space = Some("PaperA:VP2".into());
+        let paper = build_smart_bbox_fallback_frame(&ins).unwrap().0;
+        assert_eq!(paper.table_indices, [0, 1, 2, 3]);
+        assert!(paper.sub_views.is_empty());
+    }
+
+    #[test]
+    fn test_design_notes_use_only_the_frame_space() {
+        use acadrust::entities::Text;
+
+        let mut doc = dimensioned_sheet("300", "300");
+        let label = Text::with_value("Sheet".to_string(), Vector3::new(475.0, 650.0, 0.0));
+        doc.add_entity(EntityType::Text(label.with_height(14.0))).unwrap();
+        let mut ins = inspect_doc_rs(
+            "notes.dxf",
+            &doc,
+            crate::ProbeInfo::default(),
+            "auto",
+            false,
+        )
+        .unwrap();
+        assert_eq!(ins.raw_layout, "Model");
+        let note = |header: &str, bbox: [f64; 4], space: Option<&str>| DesignNoteBlock {
+            header: header.into(),
+            bbox,
+            line_count: 1,
+            lines: vec![format!("{header} 1")],
+            text: format!("{header} 1"),
+            space: space.map(Into::into),
+        };
+        // The paper note overlaps the Model sheet by coordinates alone; the explicit
+        // "Model" and upper-case "PAPERA" spellings pin the case-insensitive match.
+        ins.design_notes = vec![
+            note("model", [400.0, 30.0, 460.0, 90.0], None),
+            note("paper", [420.0, 40.0, 480.0, 100.0], Some("PAPERA")),
+            note("model named", [500.0, 30.0, 560.0, 90.0], Some("model")),
+        ];
+        let detect = |ins: &InspectOutput| {
+            detect_frames_from_loaded("notes.dxf", &doc, ins, "auto", false).unwrap()
+        };
+        let out = detect(&ins);
+        assert_eq!(out.frames.len(), 1);
+        assert_ne!(out.frames[0].source, "smart_bbox_fallback");
+        let frame = &out.frames[0];
+        assert_eq!(frame.design_note_indices, [0, 2]);
+        assert_eq!(frame.design_note_counts.design_note_indices_total, 2);
+        assert_eq!(
+            frame.design_note_counts.design_notes_total,
+            frame.design_notes.len()
+        );
+
+        let fallback = build_smart_bbox_fallback_frame(&ins).unwrap().0;
+        assert_eq!(fallback.design_note_indices, [0, 2]);
+        let headers: Vec<&str> = fallback.design_notes.iter().map(|n| n.header.as_str()).collect();
+        assert_eq!(headers, ["model", "model named"]);
+        assert_eq!(fallback.design_note_counts.design_notes_total, 2);
+        assert_eq!(fallback.design_note_counts.design_note_indices_total, 2);
+
+        // The same note drawn in Model belongs to the sheet again.
+        ins.design_notes[1].space = None;
+        assert_eq!(detect(&ins).frames[0].design_note_indices, [0, 1, 2]);
+        assert_eq!(build_smart_bbox_fallback_frame(&ins).unwrap().0.design_notes.len(), 3);
+
+        // A paper layout keeps its own and viewport notes, already in paper coordinates.
+        ins.raw_layout = "PaperA".into();
+        ins.active_layout = "PaperA".into();
+        ins.design_notes[1].space = Some("PaperA:VP2".into());
+        let paper = build_smart_bbox_fallback_frame(&ins).unwrap().0;
+        assert_eq!(paper.design_note_indices, [0, 1, 2]);
+        assert_eq!(paper.design_notes.len(), 3);
+
+        // No notes at all: empty lists and zero totals, in both paths.
+        ins.raw_layout = "Model".into();
+        ins.active_layout = "Model".into();
+        ins.design_notes.clear();
+        assert!(detect(&ins).frames[0].design_note_indices.is_empty());
+        let empty = build_smart_bbox_fallback_frame(&ins).unwrap().0;
+        assert!(empty.design_note_indices.is_empty() && empty.design_notes.is_empty());
+        assert_eq!(empty.design_note_counts.design_notes_total, 0);
     }
 
     #[test]

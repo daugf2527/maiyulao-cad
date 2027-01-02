@@ -1109,6 +1109,7 @@ fn cached_shx_registry_store(cache_key: String, reg: Arc<ShxFontRegistry>) -> Ar
 
 /// Return a process-cached [`ShxFontRegistry`] keyed by `(configured SHX dirs, extra_dir)`.
 pub fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<ShxFontRegistry> {
+    let extra_dir = extra_dir.map(|p| p.components().as_path());
     let env_key = configured_shx_dir_key();
     let extra_key = extra_dir
         .map(|p| p.to_string_lossy().into_owned())
@@ -1233,6 +1234,7 @@ fn cached_shx_registry_for_doc_dir(
     extra_dir: Option<&Path>,
     doc_dir: Option<&Path>,
 ) -> Arc<ShxFontRegistry> {
+    let extra_dir = extra_dir.map(|p| p.components().as_path());
     let local_dirs = cached_doc_dir_shx_dirs(doc_dir);
     if local_dirs.is_empty() {
         return cached_shx_registry(extra_dir);

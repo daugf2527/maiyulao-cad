@@ -63,6 +63,8 @@ export function useEditing({ edits, settling, notify }: Options) {
     canUndo: running.length > 0 || (edits.canUndo && !job.isPending),
     canRedo: edits.canRedo && !job.isPending,
     pending,
+    /** A change is still on its way to the CLI. */
+    changing: running.length > 0,
     /** `entities` are the selected objects. A change that names its own objects does not need them. */
     change: (edit: PendingEdit['edit'], entities: Entity[]) => {
       const chosen = ('targets' in edit && edit.targets) || entities
@@ -71,6 +73,11 @@ export function useEditing({ edits, settling, notify }: Options) {
       if (!settling) setFinished([])
       setRunning((all) => [...all, next])
       edits.expect(job.mutateAsync(next))
+    },
+    /** What the AI drew becomes a version of its own, so one undo takes all of it back. */
+    adopt: (...version: Parameters<Edits['adopt']>) => {
+      setFinished([])
+      return edits.adopt(...version)
     },
     undo,
     redo: () => void travel(edits.redo),

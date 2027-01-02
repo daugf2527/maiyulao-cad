@@ -15,16 +15,17 @@ let refused: string[]
 /** What the drawing below the box was told. */
 let pressed: number
 let earlier: boolean
+let waits: boolean
 
 function Box() {
-  const { box } = useTyping<HTMLTextAreaElement>({ earlier, onFinish: (text) => finished.push(text), onRefused: (why) => refused.push(why) })
+  const { box } = useTyping<HTMLTextAreaElement>({ earlier, onFinish: (text) => (finished.push(text), !waits), onRefused: (why) => refused.push(why) })
   return createElement('div', { id: 'drawing', onPointerDown: () => (pressed += 1) }, createElement('textarea', box))
 }
 const find = <T extends HTMLElement>(selector: string) => page.window.document.querySelector<T>(selector)!
 const box = () => find<HTMLTextAreaElement>('textarea')
 
 beforeEach(() => {
-  ;[finished, refused, pressed, earlier] = [[], [], 0, false]
+  ;[finished, refused, pressed, earlier, waits] = [[], [], 0, false, false]
   root = createRoot(find('#root'))
   act(() => root.render(createElement(Box, { key: String(earlier) })))
   act(() => box().focus())
@@ -162,4 +163,14 @@ test('a letter too many never gets in, so undo in the box still works', () => {
   // It takes the place of what is selected.
   box().setSelectionRange(0, 1)
   assert.equal(type('c'), false)
+})
+
+test('a text that has to wait can be finished again, and only once more', () => {
+  waits = true
+  insert('Room')
+  send('#line', 'pointerdown')
+  waits = false
+  send('#line', 'pointerdown')
+  send('#line', 'pointerdown')
+  assert.deepEqual(finished, ['Room', 'Room'])
 })

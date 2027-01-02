@@ -406,6 +406,43 @@ fn diff_pairs_equal_frames_first_in_any_order() {
     }
 }
 
+/// `fitted` with the second frame corner at `frame_x`, the whole polyline moved right by `dx`.
+fn fitted_at(frame_x: f64, dx: f64, x0: f64) -> EntityType {
+    let mut frame = FRAME;
+    frame[1].0 = frame_x;
+    let shift = |pts: &[(f64, f64)]| -> Vec<(f64, f64)> {
+        pts.iter().map(|&(x, y)| (x + x0 + dx, y)).collect()
+    };
+    fitted(&shift(&frame), &shift(&FIT), false)
+}
+
+/// Moved by less than `--tol` but more than the signature grid, a pair is matched by tolerance
+/// (Tier 2), not by signature. A hidden frame that differs is still named there (#987, #1239).
+#[test]
+fn diff_names_a_frame_change_of_a_pair_matched_within_tolerance() {
+    let tmp = hermetic_tempdir();
+    let a = || many([fitted_at(30., 0., 0.), fitted_at(30., 0., 300.)]);
+    let same = many([fitted_at(30., 0.5, 0.), fitted_at(30., 0.5, 300.)]);
+    let moved = many([fitted_at(30., 0.5, 0.), fitted_at(40., 0.5, 300.)]);
+    assert_eq!(diff_counts(tmp.path(), a(), same, "dxf", &["--tol", "1"]), [2, 0, 0]);
+    assert_eq!(diff_counts(tmp.path(), a(), moved, "dxf", &["--tol", "1"]), [2, 0, 1]);
+}
+
+/// Within tolerance, the pair that hides the same frame goes first whatever the order of the
+/// objects, as for pairs matched by signature.
+#[test]
+fn diff_pairs_equal_frames_first_within_tolerance_in_any_order() {
+    let tmp = hermetic_tempdir();
+    let (y, z) = (fitted_at(30., 0., 0.), fitted_at(40., 0., 0.));
+    let (x, z_moved) = (fitted_at(20., 0.5, 0.), fitted_at(40., 0.5, 0.));
+    for a in [[y.clone(), z.clone()], [z.clone(), y.clone()]] {
+        for b in [[x.clone(), z_moved.clone()], [z_moved.clone(), x.clone()]] {
+            let counts = diff_counts(tmp.path(), many(a.clone()), many(b), "dxf", &["--tol", "1"]);
+            assert_eq!(counts, [2, 0, 1]);
+        }
+    }
+}
+
 #[test]
 fn a_file_with_a_corrupt_frame_is_the_same_as_itself() {
     let tmp = hermetic_tempdir();

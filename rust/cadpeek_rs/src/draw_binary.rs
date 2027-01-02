@@ -578,8 +578,8 @@ impl<'a> DrawEncoder<'a> {
     fn emit_text_prim(&mut self, e: TextEmit<'_>) {
         let p = e.placement;
         if p.text.is_empty() { return; }
-        let px_h = p.height_world.abs() * self.prep.vp.scale * crate::rich_ir::text_layout::EM_PER_HEIGHT;
-        if (e.etype == "LINETYPE" && px_h < 1.5) || (px_h < 0.35 && (self.mega_guard || self.subpixel_cull)) || px_h <= 0.0 || !px_h.is_finite() {
+        let px_h = crate::rich_ir::text_layout::screen_em_px(p.height_world, self.prep.vp.scale);
+        if crate::rich_ir::text_layout::text_run_culled(e.etype, px_h, self.mega_guard || self.subpixel_cull) {
             return;
         }
         let (bx, by) = self.prep.vp.to_px_f64(p.anchor_world[0], p.anchor_world[1]);

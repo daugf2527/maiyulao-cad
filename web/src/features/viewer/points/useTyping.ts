@@ -2,7 +2,12 @@ import { useEffect, useEffectEvent, useRef, useState, type ChangeEvent, type Com
 import { DOUBLE_CLICK_MS } from '../canvas/useGestures.ts'
 import { clean, limitOf, type Kind, type Refusal } from './typed.ts'
 
-type Options = Kind & { earlier?: boolean; onFinish: (text: string) => void; onRefused: (why: Refusal) => void }
+type Options = Kind & {
+  earlier?: boolean
+  /** Returns false when the text has to wait. The box then stays open and can be finished again. */
+  onFinish: (text: string) => boolean
+  onRefused: (why: Refusal) => void
+}
 type Box = HTMLInputElement | HTMLTextAreaElement
 
 /** What both text boxes on the drawing share: what may be typed, and when it is finished. */
@@ -25,7 +30,7 @@ export function useTyping<T extends Box>({ earlier, onFinish, onRefused, ...kind
   const finish = (last: string) => {
     if (done.current) return
     done.current = true
-    onFinish(clean(last, kind).text)
+    done.current = onFinish(clean(last, kind).text)
   }
   /** True once something was pressed after the box opened. */
   const pressed = useRef(false)

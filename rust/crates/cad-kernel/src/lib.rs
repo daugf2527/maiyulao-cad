@@ -10,6 +10,7 @@ pub mod attribs;
 pub mod canonical_scene;
 pub mod curves;
 pub mod degradation;
+mod dynamic_blocks;
 pub mod entity_geom;
 pub mod expander;
 pub mod format_units;
@@ -39,15 +40,20 @@ pub use canonical_scene::{
 pub use attribs::{fold_insert_attribs, AttribEntry, FoldedAttribs, DUPLICATE_ATTRIB_TAGS_REASON};
 pub use curves::ArcStepPolicy;
 pub use degradation::DegradationMeta;
+pub use dynamic_blocks::{
+    block_record_dynamic_definition, dynamic_evaluation_graph, owner_extension_dictionary, resolve_dynamic_definition,
+    resolve_dynamic_insert, DynamicBlockIndex, DynamicInsert,
+};
 pub use geom2d::{
     bbox_from_points, boxes_intersect, contour_signed_area, coord_is_valid, normalize_bbox,
     orient2d, point_in_or_on_polygon, point_in_polygon, polyline_perimeter, ring_edge_crosses,
     round_sig12, signed_walk_area, union_box, xyz_is_valid, MAX_SAFE_COORD,
 };
 pub use layer_table::{
-    build_normalized_layer_table, build_vp_frozen_set, get_ascii_ci, normalize_vp_frozen_names,
-    reported_aci, resolve_effective_layer, resolve_effective_layer_at_depth, ExcludedNonplotLayer, LayerTable,
-    NormalizedLayerState, PlottableEntity,
+    build_normalized_layer_table, build_vp_frozen_set, get_ascii_ci, is_dynamic_constraint_layer,
+    is_never_plotted_layer, normalize_vp_frozen_names, reported_aci, resolve_effective_layer,
+    resolve_effective_layer_at_depth, ExcludedNonplotLayer, LayerTable, NormalizedLayerState,
+    PlottableEntity,
 };
 pub use mat2d::{
     effective_bulge, effective_text_rotation_rad, effective_text_rotation_wcs_rad, ocs_xy,

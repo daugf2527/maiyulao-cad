@@ -4346,9 +4346,34 @@ fn shared_viewport_snapshots_count_reference_diagnostics_once_per_viewport() {
         for reason in ["unresolved_block_refs(2)", "block_cycle_refs(2)", "missing_xrefs(2)"] {
             assert!(reasons.iter().any(|r| r == reason), "{case}: {reasons:?}");
         }
+        // Only what drops a host placement: XREFs and geometry errors never do.
+        assert_eq!(
+            scene.placement_expansion_reasons(),
+            ["unresolved_block_refs(2)", "block_cycle_refs(2)"],
+            "{case}"
+        );
         // Both viewports still show the valid geometry.
         assert_eq!(scene.entities.iter().filter(|e| e.etype == "LINE").count(), 2, "{case}");
     }
+}
+
+#[test]
+fn placement_expansion_reasons_report_unresolved_blocks_without_truncation() {
+    let mut doc = CadDocument::new();
+    doc.add_entity(EntityType::Insert(Insert::new("MISSING", Vector3::new(2., 2., 0.))))
+        .unwrap();
+    doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.)))
+        .unwrap();
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    // The dropped placement never sets `truncated`, yet any placement count is a lower bound.
+    assert!(!scene.truncated);
+    assert_eq!(scene.placement_expansion_reasons(), ["unresolved_block_refs(1)"]);
+    let mut clean = CadDocument::new();
+    clean
+        .add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.)))
+        .unwrap();
+    let scene = build_normalized_scene(&clean, "Model", &[]).unwrap();
+    assert!(scene.placement_expansion_reasons().is_empty());
 }
 
 #[test]
@@ -4443,4 +4468,390 @@ fn invalid_coords_are_not_double_reported_as_skipped_scene_inputs() {
         scene.degraded_reasons(),
         ["skipped_scene_inputs(1)", "invalid_coordinates(1)"]
     );
+}
+
+/// Resolve every instance placed as `raw` to `name`, the way a dynamic block representation
+/// (`*U..`) resolves to its own block name. Everything else on the shared definition is carried
+/// over unchanged, in particular the INSERT's full ATTRIB list (`attrib_entries`, #1360).
+fn resolve_dynamic_block_name(scene: &mut NormalizedScene, raw: &str, name: &str) {
+    for row in &mut scene.block_instances {
+        if row.raw_block_name == raw {
+            let d = std::sync::Arc::clone(&row.definition);
+            row.definition = std::sync::Arc::new(InsertFields {
+                handle: d.handle,
+                handle_hex: d.handle_hex.clone(),
+                block_name: name.into(),
+                canonical_block: Some(name.into()),
+                raw_block_name: d.raw_block_name.clone(),
+                is_dynamic_block: true,
+                layer: d.layer.clone(),
+                space: d.space.clone(),
+                attrib_entries: std::sync::Arc::clone(&d.attrib_entries),
+            });
+        }
+    }
+}
+
+/// #1325 x #1360: a dynamic block matched through its resolved name by entity `--block` keeps
+/// every repeated ATTRIB on its instance row (positive), while a sibling dynamic block with
+/// distinct tags neither matches that name nor grows `attrib_entries` (negative).
+#[test]
+fn dynamic_block_filter_keeps_repeated_attrib_entries_and_rejects_other_blocks() {
+    let repeated = [("TAG", "D-01"), ("TAG", "D-02")];
+    let distinct = [("TAG", "W-01"), ("REV", "A")];
+    let mut doc = CadDocument::new();
+    insert_with_attribs(&mut doc, "*U9", &repeated);
+    insert_with_attribs(&mut doc, "*U8", &distinct);
+    let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert_eq!(scene.block_instances.len(), 2);
+    resolve_dynamic_block_name(&mut scene, "*U9", "Door");
+    resolve_dynamic_block_name(&mut scene, "*U8", "Window");
+
+    let lines = ["LINE".to_string()];
+    let entity_rows = |pattern: &str| {
+        let filter = SceneQueryFilter {
+            etypes: &lines,
+            block_name: Some(pattern),
+            ..SceneQueryFilter::default()
+        };
+        let page = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+        let paths: Vec<Vec<String>> =
+            page.entities.iter().map(|row| row.entity.block_path.to_vec()).collect();
+        (page.total, paths)
+    };
+    // Positive: the resolved name, its case fold, its glob and the raw `*U9` reach only the
+    // LINE inside the `*U9` placement.
+    for pattern in ["Door", "DOOR", "Do?r", "D*", "*U9"] {
+        let (total, paths) = entity_rows(pattern);
+        assert_eq!(total, 1, "{pattern}");
+        assert!(paths.iter().all(|p| p.iter().any(|b| b == "*U9")), "{pattern}: {paths:?}");
+    }
+    // Negative: no substring widening, no cross-match onto the sibling, nothing for empty.
+    for pattern in ["Doo", "oor", "Doors", "*U", "", "*U10"] {
+        assert_eq!(entity_rows(pattern).0, 0, "{pattern}");
+    }
+
+    let door = list_block_instances_in_scene(&scene, Some("Door"), None, None, 0);
+    assert_eq!(door.instances.len(), 1);
+    assert!(door.degraded_reasons.iter().any(|r| r == "duplicate_attrib_tags(1)"), "{:?}", door.degraded_reasons);
+    let wire = serde_json::to_value(&door).unwrap();
+    let inst = &wire["instances"][0];
+    assert_eq!(inst["block_name"], "Door");
+    assert_eq!(inst["is_dynamic_block"], true);
+    let values: Vec<_> = inst["attrib_entries"]
+        .as_array()
+        .expect("resolved dynamic block keeps attrib_entries")
+        .iter()
+        .map(|e| e["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(values, ["D-01", "D-02"]);
+
+    let window = list_block_instances_in_scene(&scene, Some("Window"), None, None, 0);
+    assert_eq!(window.instances.len(), 1);
+    assert!(!window.degraded_reasons.iter().any(|r| r.starts_with("duplicate_attrib_tags")));
+    let wire = serde_json::to_value(&window).unwrap();
+    assert!(wire["instances"][0].get("attrib_entries").is_none());
+    assert_eq!(wire["instances"][0]["attribs"], serde_json::json!({"TAG": "W-01", "REV": "A"}));
+}
+
+/// Issue #1325: entity-mode `--block` resolves dynamic block names via `BlockInstanceRow`
+/// placements (including nested children) with exact ASCII case-insensitive matching by default
+/// (anonymous names like `*U7` always stay literal) and explicit `*`/`?` globbing; empty patterns
+/// match nothing. Instance mode (`--instances`) preserves substring matching. Both modes fold
+/// ASCII case only, like the raw INSERT listings (`block_name_filter_matches`).
+#[test]
+fn entity_block_filter_matches_dynamic_names_without_silent_substring_widening() {
+    let mut doc = CadDocument::new();
+    let mut owners = Vec::new();
+    for name in ["*U7", "CHAIR", "Window2", "Window_Frame", "tür", "MY_U7"] {
+        let mut br = BlockRecord::new(name);
+        let h = doc.allocate_handle();
+        br.handle = h;
+        doc.block_records.add(br).unwrap();
+        owners.push(h);
+    }
+    let line = |x: f64| {
+        let mut ln = Line::default();
+        ln.start = Vector3::new(x, 0.0, 0.0);
+        ln.end = Vector3::new(x + 1.0, 1.0, 0.0);
+        ln
+    };
+    for &owner in &owners {
+        let mut ln = line(0.0);
+        ln.common.owner_handle = owner;
+        doc.add_entity(EntityType::Line(ln)).unwrap();
+    }
+    let mut nested = Insert::new("CHAIR", Vector3::new(5.0, 0.0, 0.0));
+    nested.common.owner_handle = owners[0];
+    doc.add_entity(EntityType::Insert(nested)).unwrap();
+    for x in [0.0, 100.0] {
+        doc.add_entity(EntityType::Insert(Insert::new("*U7", Vector3::new(x, 0.0, 0.0))))
+            .unwrap();
+    }
+    for (name, x) in [
+        ("CHAIR", 0.0),
+        ("Window2", 200.0),
+        ("Window_Frame", 300.0),
+        ("tür", 400.0),
+        ("MY_U7", 500.0),
+    ] {
+        let y = if name == "CHAIR" { 50.0 } else { 0.0 };
+        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(x, y, 0.0))))
+            .unwrap();
+    }
+    doc.add_entity(EntityType::Line(line(600.0))).unwrap();
+
+    let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    // 2 `*U7`, 2 nested `CHAIR`, 1 top-level `CHAIR`, `Window2`, `Window_Frame`, `tür`, `MY_U7`.
+    assert_eq!(scene.block_instances.len(), 9);
+    resolve_dynamic_block_name(&mut scene, "*U7", "Window");
+    assert!(scene.entities.iter().all(|e| !e.block_path.iter().any(|p| p == "Window")));
+
+    let lines = ["LINE".to_string()];
+    let all_instances = block_instance_view(&scene, None, None, &[], 0, 0);
+    for (pattern, inst_total, ent_total) in [
+        ("Window", 4, 4),
+        ("WINDOW", 4, 4),
+        ("Window*", 0, 6),
+        ("Win?ow", 0, 4),
+        ("wind", 4, 0),
+        ("*u7", 2, 4),
+        // AutoCAD WCMATCH semantics: with no block literally named `*U*`, the leading `*` is a
+        // wildcard, so `*U*` means "contains u" and matches the 4 rows under the two `*U7`
+        // placements plus the one LINE inside `MY_U7` (`Window`/`tür` contain no ASCII `u`).
+        ("*U*", 0, 5),
+        ("MY_U7", 1, 1),
+        ("CHAIR", 3, 3),
+        ("chai", 3, 0),
+        // ASCII-only folding in both modes (same as `inserts`/`rawEntities`): `Ü` is not `ü`.
+        ("TÜR", 0, 0),
+        ("TüR", 1, 1),
+        ("tür", 1, 1),
+        ("", 9, 0),
+        ("Door", 0, 0),
+        ("Window2", 1, 1),
+        ("Window_Frame", 1, 1),
+    ] {
+        let listed = block_instance_view(&scene, Some(pattern), None, &[], 0, 0);
+        assert_eq!(listed.total, inst_total, "{pattern}: instances");
+        let filter = SceneQueryFilter {
+            etypes: &lines,
+            block_name: Some(pattern),
+            ..SceneQueryFilter::default()
+        };
+        let page = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+        assert_eq!(page.total, ent_total, "{pattern}: entities");
+        for row in &page.entities {
+            let path = &*row.entity.insert_handle_path;
+            assert!(
+                all_instances
+                    .instances
+                    .iter()
+                    .any(|inst| path.starts_with(&inst.insert_handle_path)),
+                "{pattern}: row outside every block instance"
+            );
+            if pattern == "Window" {
+                assert!(
+                    !row.entity
+                        .block_path
+                        .iter()
+                        .any(|b| b == "Window2" || b == "Window_Frame"),
+                    "exact Window must not match Window2 or Window_Frame"
+                );
+            }
+            if pattern == "*U*" {
+                assert!(
+                    row.entity.block_path.iter().any(|b| b == "*U7" || b == "MY_U7"),
+                    "*U* glob must only match rows under a name containing u"
+                );
+            }
+            if pattern.eq_ignore_ascii_case("*u7") {
+                assert!(
+                    !row.entity.block_path.iter().any(|b| b == "MY_U7"),
+                    "literal *U7 must not glob-match MY_U7"
+                );
+            }
+        }
+    }
+    // `*U*` globbing reaches `MY_U7` exactly once, through its own placement.
+    let filter = SceneQueryFilter {
+        etypes: &lines,
+        block_name: Some("*U*"),
+        ..SceneQueryFilter::default()
+    };
+    let page = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+    let my_u7 = page
+        .entities
+        .iter()
+        .filter(|row| row.entity.block_path.iter().any(|b| b == "MY_U7"))
+        .count();
+    assert_eq!(my_u7, 1, "*U* glob must reach MY_U7 exactly once");
+    // The model-space LINE never matches a block filter.
+    let filter = SceneQueryFilter { etypes: &lines, ..SceneQueryFilter::default() };
+    let all = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+    assert_eq!(all.total, 10);
+}
+
+/// #1328 review: an anonymous-shaped `--block` (`*U4`, `*D12`, ...) that no block in this scene
+/// carries stays literal and matches nothing, instead of globbing its leading `*` onto unrelated
+/// names like `LU4`; any other `*`/`?` pattern keeps WCMATCH globbing.
+#[test]
+fn entity_block_filter_keeps_absent_anonymous_refs_literal() {
+    let mut doc = CadDocument::new();
+    for (name, x) in [("LU4", 0.0), ("XD12", 100.0)] {
+        let mut br = BlockRecord::new(name);
+        let h = doc.allocate_handle();
+        br.handle = h;
+        doc.block_records.add(br).unwrap();
+        let mut ln = Line::default();
+        ln.end = Vector3::new(1.0, 1.0, 0.0);
+        ln.common.owner_handle = h;
+        doc.add_entity(EntityType::Line(ln)).unwrap();
+        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(x, 0.0, 0.0))))
+            .unwrap();
+    }
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert_eq!(scene.block_instances.len(), 2);
+
+    let lines = ["LINE".to_string()];
+    for (pattern, inst_total, ent_total) in [
+        ("*U4", 0, 0),
+        ("*u4", 0, 0),
+        ("*D12", 0, 0),
+        ("*LU4", 0, 1),
+        ("*U4*", 0, 1),
+        ("*4", 0, 1),
+        ("*d1?", 0, 1),
+        ("lu4", 1, 1),
+        ("U4", 1, 0),
+    ] {
+        let listed = block_instance_view(&scene, Some(pattern), None, &[], 0, 0);
+        assert_eq!(listed.total, inst_total, "{pattern}: instances");
+        let filter = SceneQueryFilter {
+            etypes: &lines,
+            block_name: Some(pattern),
+            ..SceneQueryFilter::default()
+        };
+        let page = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+        assert_eq!(page.total, ent_total, "{pattern}: entities");
+    }
+}
+
+/// #1328 review: anonymous-block boundaries of entity-mode `--block` next to instance mode.
+/// `*U7` stays literal (never `*U70`), `*7`/`*`/`*U?`/`*U7?` glob WCMATCH-style, an absent
+/// anonymous `*U4` matches nothing even though `*U40`-like names exist, and `""` matches no
+/// entity while instance mode keeps listing every placement (substring contract).
+#[test]
+fn entity_block_filter_anonymous_boundaries_match_review() {
+    let mut doc = CadDocument::new();
+    for (name, x) in [("*U7", 0.0), ("*U70", 100.0), ("MY_U7", 200.0), ("*U40", 300.0)] {
+        let mut br = BlockRecord::new(name);
+        let h = doc.allocate_handle();
+        br.handle = h;
+        doc.block_records.add(br).unwrap();
+        let mut ln = Line::default();
+        ln.end = Vector3::new(1.0, 1.0, 0.0);
+        ln.common.owner_handle = h;
+        doc.add_entity(EntityType::Line(ln)).unwrap();
+        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(x, 0.0, 0.0))))
+            .unwrap();
+    }
+    let mut loose = Line::default();
+    loose.start = Vector3::new(900.0, 0.0, 0.0);
+    loose.end = Vector3::new(901.0, 1.0, 0.0);
+    doc.add_entity(EntityType::Line(loose)).unwrap();
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert_eq!(scene.block_instances.len(), 4);
+
+    let lines = ["LINE".to_string()];
+    for (pattern, inst_total, ent_total) in [
+        ("*U7", 2, 1),
+        ("*u70", 1, 1),
+        ("*U4", 1, 0),
+        ("*7", 0, 2),
+        ("*", 3, 4),
+        ("*U?", 0, 2),
+        ("*U7?", 0, 1),
+        ("", 4, 0),
+    ] {
+        let listed = block_instance_view(&scene, Some(pattern), None, &[], 0, 0);
+        assert_eq!(listed.total, inst_total, "{pattern:?}: instances");
+        let filter = SceneQueryFilter {
+            etypes: &lines,
+            block_name: Some(pattern),
+            ..SceneQueryFilter::default()
+        };
+        let page = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+        assert_eq!(page.total, ent_total, "{pattern:?}: entities");
+        for row in &page.entities {
+            assert!(!row.entity.block_path.is_empty(), "{pattern:?}: loose LINE matched");
+            if pattern == "*U7" {
+                assert_eq!(row.entity.block_path.last().map(String::as_str), Some("*U7"));
+            }
+        }
+    }
+}
+
+/// #1328 review: when an enclosing XCLIP drops an insert cell from `scene.block_instances`
+/// (`model_vp_cache.rs`, `on_insert_cell_leave`) while some of its entities are still present,
+/// those orphaned rows have no placement to resolve a dynamic name through. Entity-mode
+/// `--block` then only reaches them through their raw `block_path` names (`*U5`), never through
+/// the dynamic block name (`Window`), in literal and glob mode alike. Pins the documented
+/// fallback so a change to it is deliberate.
+#[test]
+fn entity_block_filter_orphaned_by_xclip_falls_back_to_raw_block_path_only() {
+    let mut doc = CadDocument::new();
+    let mut br = BlockRecord::new("*U5");
+    let h = doc.allocate_handle();
+    br.handle = h;
+    doc.block_records.add(br).unwrap();
+    let mut ln = Line::default();
+    ln.end = Vector3::new(1.0, 1.0, 0.0);
+    ln.common.owner_handle = h;
+    doc.add_entity(EntityType::Line(ln)).unwrap();
+    for x in [0.0, 100.0] {
+        doc.add_entity(EntityType::Insert(Insert::new("*U5", Vector3::new(x, 0.0, 0.0))))
+            .unwrap();
+    }
+    let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert_eq!(scene.block_instances.len(), 2);
+    resolve_dynamic_block_name(&mut scene, "*U5", "Window");
+    // Model the XCLIP drop of the second placement: its row goes, its LINE stays.
+    let dropped = scene
+        .block_instances
+        .iter()
+        .position(|row| row.x > 50.0)
+        .expect("second placement");
+    let dropped_path = scene.block_instances.remove(dropped).insert_handle_path;
+    let orphan = |row: &SceneEntity| row.insert_handle_path.starts_with(&dropped_path);
+    assert_eq!(scene.entities.iter().filter(|&e| orphan(e)).count(), 1);
+
+    let lines = ["LINE".to_string()];
+    for (pattern, inst_total, ent_total, reaches_orphan) in [
+        // Dynamic name: only the placement that still has an instance row.
+        ("Window", 1, 1, false),
+        ("WINDOW", 1, 1, false),
+        ("Win*", 0, 1, false),
+        ("W?ndow", 0, 1, false),
+        // Raw anonymous name (literal) and its glob: the placement plus the orphan's block_path.
+        ("*U5", 1, 2, true),
+        ("*u5", 1, 2, true),
+        ("*U?", 0, 2, true),
+        ("", 1, 0, false),
+    ] {
+        let listed = block_instance_view(&scene, Some(pattern), None, &[], 0, 0);
+        assert_eq!(listed.total, inst_total, "{pattern:?}: instances");
+        let filter = SceneQueryFilter {
+            etypes: &lines,
+            block_name: Some(pattern),
+            ..SceneQueryFilter::default()
+        };
+        let page = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+        assert_eq!(page.total, ent_total, "{pattern:?}: entities");
+        assert_eq!(
+            page.entities.iter().any(|row| orphan(row.entity)),
+            reaches_orphan,
+            "{pattern:?}: orphaned row"
+        );
+    }
 }

@@ -1074,15 +1074,22 @@ fn try_auto_reconnect_ops(ops: &[Value]) -> Option<Vec<Value>> {
     None
 }
 
-/// A `set` of looks or hatch fill only. It never needs a link detached, even when another
-/// operation of the edit does.
+/// A `set` of looks, hatch fill, or what moves no point of a curve. It never needs a link
+/// detached, even when another operation of the edit does.
 fn keeps_geometry(op: &Value) -> bool {
     const LOOKS: [&str; 9] = [
         "op", "handle_hex", "id", "layer", "lineweight", "color", "linetype", "transparency",
         "linetype_scale",
     ];
-    let kept = |k: &str| LOOKS.contains(&k) || super::derive::FILL_FIELDS.contains(&k);
-    op["op"] == "set" && op.as_object().is_some_and(|o| o.keys().all(|k| kept(k)))
+    // Widths and linetype generation leave the curve in place.
+    const SHAPE_KEPT: [&str; 2] = ["constant_width", "plinegen"];
+    let kept = |k: &str, v: &Value| {
+        LOOKS.contains(&k)
+            || SHAPE_KEPT.contains(&k)
+            || super::derive::FILL_FIELDS.contains(&k)
+            || k == "vertex_edits" && super::derive::pedit::only_widths(v)
+    };
+    op["op"] == "set" && op.as_object().is_some_and(|o| o.iter().all(|(k, v)| kept(k, v)))
 }
 
 fn collect_op_target_handles(ops: &[Value]) -> BTreeSet<Handle> {

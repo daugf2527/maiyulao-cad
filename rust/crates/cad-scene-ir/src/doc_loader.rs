@@ -2377,11 +2377,13 @@ pub fn request_cached_inspect_any<T: Send + Sync + 'static>(
 }
 
 /// Record a computed typed inspect payload in the active `with_request_snapshot` scope under
-/// both the requested layout string and its resolved `active_layout` name.
+/// both the requested layout string and `resolved_layout`, the exact (raw DXF) name of the tab
+/// it resolved to. Passing a decoded display name here would let a request for a literal tab
+/// reuse the result of another tab that merely decodes to the same text.
 pub fn record_request_inspect_any<T: Send + Sync + 'static>(
     path_str: &str,
     key: RequestInspectKey<'_>,
-    active_layout: &str,
+    resolved_layout: &str,
     inspect: &Arc<T>,
 ) {
     let req_key = (
@@ -2390,16 +2392,23 @@ pub fn record_request_inspect_any<T: Send + Sync + 'static>(
         key.include_occluded,
     );
     let active_key = (
-        normalize_request_layout_key(active_layout),
+        normalize_request_layout_key(resolved_layout),
         key.auto_rotate,
         key.include_occluded,
     );
+    // Same guard as `record_request_scene`: a literal tab named `"auto"`/`""` must not
+    // poison the selector `"auto"` (#1551).
+    let active_collides = active_key.0 == "auto";
     let erased: Arc<dyn std::any::Any + Send + Sync> =
         Arc::clone(inspect) as Arc<dyn std::any::Any + Send + Sync>;
     REQUEST_SNAPSHOT.with_mut(|slot| {
         if let Some(snapshot) = slot.filter(|s| s.path == path_str) {
-            snapshot.inspect_cache.insert(req_key, Arc::clone(&erased));
-            snapshot.inspect_cache.insert(active_key, erased);
+            if !(active_collides && req_key.0 == "auto") {
+                snapshot.inspect_cache.insert(req_key, Arc::clone(&erased));
+            }
+            if !active_collides {
+                snapshot.inspect_cache.insert(active_key, erased);
+            }
         }
     });
 }
@@ -2915,6 +2924,36 @@ mod tests {
         assert_eq!(derive(), first);
         assert_eq!(derive(), first);
         assert_eq!(stats.get(IdentityCounter::IdentityComputes), 2);
+    }
+
+    #[test]
+    fn request_inspect_alias_uses_the_resolved_raw_tab_and_spares_the_auto_selector() {
+        let key = |layout: &'static str| RequestInspectKey {
+            layout,
+            auto_rotate: false,
+            include_occluded: false,
+        };
+        let get = |layout: &'static str| {
+            request_cached_inspect_any::<&'static str>("a.dxf", key(layout))
+        };
+        let got = with_request_snapshot("a.dxf", || {
+            // Raw `Tab%%065` decodes to `TabA`. Keyed by the raw name, it stays out of the way
+            // of a later `TabA` request, which `--layout` resolves to a literal `TabA` first.
+            record_request_inspect_any("a.dxf", key("Tab%%065"), "Tab%%065", &Arc::new("raw"));
+            let literal_tab = get("TabA");
+            // With no literal `TabA`, the request reaches the raw tab and aliases its name.
+            record_request_inspect_any("a.dxf", key("TabA"), "Tab%%065", &Arc::new("alias"));
+            let aliased = (get("TabA"), get("tab%%065"));
+            // A literal tab named `auto` never lands on the selector key.
+            record_request_inspect_any("a.dxf", key("Layout9"), "auto", &Arc::new("literal"));
+            record_request_inspect_any("a.dxf", key("auto"), " AUTO ", &Arc::new("literal"));
+            (literal_tab, aliased, get("auto"), get("layout9"))
+        });
+        let (literal_tab, aliased, auto, layout9) = got;
+        assert_eq!(literal_tab, None);
+        assert_eq!(aliased, (Some(Arc::new("alias")), Some(Arc::new("alias"))));
+        assert_eq!(auto, None);
+        assert_eq!(layout9, Some(Arc::new("literal")));
     }
 
     #[test]

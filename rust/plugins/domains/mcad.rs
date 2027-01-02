@@ -1400,8 +1400,8 @@ fn collect_mcad_space_from_scene(
                 continue;
             }
             // Skip AutoCAD parametric dynamic constraint dimensions (non-plotting expressions
-            // such as `BHtopLeft=BOLTHOLE` on `*LayerNameForDynamicConstraint`, #8.10).
-            if ent.layer.eq_ignore_ascii_case("*LayerNameForDynamicConstraint") {
+            // such as `BHtopLeft=BOLTHOLE` on `*LayerNameForDynamicConstraint`, #8.10, #1329).
+            if cad_kernel::is_dynamic_constraint_layer(&ent.layer) {
                 continue;
             }
             let cad_kernel::entity_geom::dimension::DimensionGeometry {

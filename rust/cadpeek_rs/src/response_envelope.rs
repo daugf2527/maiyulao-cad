@@ -651,6 +651,11 @@ pub struct MultiLayoutMeasureBody<L: Serialize = Value> {
     pub total_net_area_unavailable_reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_linear_length_unavailable_reason: Option<&'static str>,
+    /// Summary-level provenance reasons, such as a layout that set the saved unit aside.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub degraded_hints: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub units_source: Option<&'static str>,
     #[serde(flatten)]
@@ -1187,6 +1192,10 @@ pub struct MeasureRoomsBody {
     pub truncated: bool,
     pub rooms_count: usize,
     pub rooms_total_area_m2: Option<f64>,
+    /// Metres per CAD unit the room takeoff calibrated from drawing evidence (`None` when inferred
+    /// or overridden by `--unit`).
+    #[serde(skip)]
+    pub calibrated_m_per_unit: Option<f64>,
     pub rooms_meta: Value,
     pub rooms: Vec<Value>,
     /// `--limit` page of the window-selected door openings, paged independently of
@@ -1222,6 +1231,10 @@ pub struct MeasureSymbolsBody {
     pub total_field_instances: usize,
     pub total_legend_excluded: usize,
     pub symbols: Vec<crate::symbol_takeoff::ExplodedSymbolGroup>,
+    /// Metres per CAD unit the symbol takeoff calibrated from drawing evidence (`None` when
+    /// inferred or overridden by `--unit`).
+    #[serde(skip)]
+    pub calibrated_m_per_unit: Option<f64>,
     pub degraded: bool,
     pub degraded_reasons: Vec<String>,
     pub degraded_hints: Vec<Value>,
@@ -2560,11 +2573,16 @@ mod tests {
             layouts_data: vec![],
             total_net_area_unavailable_reason: Some("mixed_layout_coordinate_systems"),
             total_linear_length_unavailable_reason: Some("not_computed_in_loops_mode"),
+            degraded_reasons: vec![],
+            degraded_hints: vec![],
             units_source: None,
             native: None,
         };
         let env = ResponseEnvelope::new(Some("doc-42".to_string()), body);
         let mut val = serde_json::to_value(&env).expect("serialize measure body");
+        // Without a summary-level reason the multi-layout body keeps its old shape.
+        assert!(val.get("degraded_reasons").is_none(), "{val}");
+        assert!(val.get("degraded_hints").is_none(), "{val}");
         let before = serde_json::to_string(&val).unwrap();
         crate::doc_identity::attach_agent_fields(&mut val, Some("doc-42"));
         let after = serde_json::to_string(&val).unwrap();

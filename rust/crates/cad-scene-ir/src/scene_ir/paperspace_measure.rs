@@ -867,21 +867,26 @@ fn resolve_model_scene_for_ps(
     if let Some(sc) = try_cached_model_scene(doc, scene_ps, &model) {
         return Ok(sc);
     }
-    let parent_path_opt = (!scene_ps.path.is_empty()).then(|| Path::new(scene_ps.path.as_str()));
-    let model_xrefs = parent_path_opt
-        .map(|pp| crate::fidelity_ext::resolve_xrefs_rs(doc, pp, crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH))
-        .unwrap_or_default();
-    Ok(Arc::new(
-        build_scene_with_references(
-            doc,
-            parent_path_opt,
-            &model,
-            false,
-            &[],
-            &model_xrefs,
-        )
-        .map_err(|e| CadError::from_message(&e))?,
-    ))
+    // Carry the resolver's per-reference failure reasons into the shared
+    // model too, otherwise a cycle becomes an unclassified missing XREF.
+    if scene_ps.path.is_empty() {
+        return build_normalized_scene_with_opts(doc, None, &model, false, &[])
+            .map(Arc::new)
+            .map_err(|e| CadError::from_message(&e));
+    }
+    let host = Path::new(&scene_ps.path);
+    build_normalized_scene_exact_tracked(
+        doc,
+        TrackedSceneOpts {
+            host,
+            raw_layout: &model,
+            auto_rotate: false,
+            shx_dirs: &[],
+            policy: &crate::fidelity_ext::current_xref_sandbox_policy(host),
+        },
+        &mut crate::fidelity_ext::XrefDependencies::default(),
+    )
+    .map(Arc::new)
 }
 
 fn try_cached_model_scene(
@@ -967,7 +972,6 @@ fn precompute_vp_clips_and_candidates(
         .filter(|(_, ent)| {
             ent.area_candidate()
                 && ent.bbox.iter().all(|v| v.is_finite())
-                && (include_occluded || !ent.occluded_by_wipeout)
                 && (include_nonplot_layers
                     || (!ent.nonplot_in_source && model_scene.layers.is_plottable(&ent.layer)))
         })
@@ -984,11 +988,32 @@ fn precompute_vp_clips_and_candidates(
             (idx, bb, ent.layer.to_ascii_lowercase())
         })
         .collect();
+    // Keep hidden bridges out of the partition for unrelated layer freezes.
+    // Nested masks may be hidden by an ancestor or a qualified XREF layer.
+    let mut mask_layers = HashSet::new();
+    let mut nested_mask = false;
+    if !include_occluded && model_scene.occluded_entities_count != 0 {
+        for mask in model_scene.entities.iter().filter(|e| e.etype == "WIPEOUT") {
+            if !mask.insert_handle_path.is_empty() || mask.source_document_id != 0 {
+                nested_mask = true;
+                break;
+            }
+            mask_layers.insert(mask.layer.to_ascii_lowercase());
+        }
+    }
     let mut candidates_by_key = HashMap::with_capacity(clips_by_key.len());
     for (key, (frozen_set, clip_bbs)) in clips_by_key {
+        let may_reveal = !frozen_set.is_empty() && (nested_mask || !frozen_set.is_disjoint(&mask_layers));
         let vis_rows: Vec<(usize, [f64; 4])> = base_rows
             .iter()
-            .filter(|(_, _, layer_lower)| !frozen_set.contains(layer_lower))
+            // An external layer is addressed by its qualified host name. Keep
+            // it for the path-aware check when collecting the actual contours.
+            .filter(|(idx, _, layer_lower)| {
+                let ent = &model_scene.entities[*idx];
+                // A frozen mask can reveal a row hidden in the shared ModelSpace scene.
+                (include_occluded || !ent.occluded_by_wipeout || may_reveal)
+                    && (ent.source_document_id != 0 || !frozen_set.contains(layer_lower))
+            })
             .map(|(idx, bb, _)| (*idx, *bb))
             .collect();
         let comps = partition_by_bounds(vis_rows.len(), 1e-4, |i| vis_rows[i].1);
@@ -1958,7 +1983,7 @@ mod tests {
     use acadrust::entities::{LwPolyline, LwVertex};
     use acadrust::tables::Layer;
 
-    fn add_rect(doc: &mut CadDocument, layer: &str, x0: f64, y0: f64, w: f64, h: f64) {
+    fn add_rect(doc: &mut CadDocument, layer: &str, x0: f64, y0: f64, w: f64, h: f64) -> acadrust::Handle {
         let mut p = LwPolyline::new();
         p.common.layer = layer.to_string();
         p.is_closed = true;
@@ -1968,7 +1993,7 @@ mod tests {
             LwVertex::from_coords(x0 + w, y0 + h),
             LwVertex::from_coords(x0, y0 + h),
         ];
-        doc.add_entity(EntityType::LwPolyline(p)).unwrap();
+        doc.add_entity(EntityType::LwPolyline(p)).unwrap()
     }
 
     #[test]
@@ -2091,8 +2116,11 @@ mod tests {
         /// A missing block definition inserted on explicit layer DOORS inside block OUTER, whose
         /// INSERT sits on GHOST: freezing GHOST skips OUTER and everything in it.
         NestedMissing,
-        /// An unresolved XREF inserted on GHOST.
+        /// An unresolved XREF inserted on GHOST, directly or through a block.
         Xref,
+        NestedXref,
+        /// A chain reaching the walker's depth guard before its final lookup.
+        Depth,
     }
 
     /// A 10x10 square on layer 0 plus a dangling reference reached through layer GHOST, seen
@@ -2102,35 +2130,54 @@ mod tests {
         frozen: [bool; 2],
         kind: GhostRef,
     ) -> (CadDocument, NormalizedScene, PaperSpaceMeasureBreakdown) {
+        let doc = ghost_document(frozen, kind);
+        let paper = build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap();
+        let (bd, _) =
+            paperspace_measure_with_opts(&doc, "Layout1", &paper, &Default::default()).unwrap();
+        (doc, paper, bd)
+    }
+
+    fn ghost_document(frozen: [bool; 2], kind: GhostRef) -> CadDocument {
         let mut doc = CadDocument::new();
         let ghost = ensure_layer(&mut doc, "GHOST");
         add_rect(&mut doc, "0", 0., 0., 10., 10.);
-        if kind == GhostRef::Xref {
+        if matches!(kind, GhostRef::Xref | GhostRef::NestedXref) {
             let mut xr = acadrust::tables::BlockRecord::new("XR");
             xr.handle = doc.allocate_handle();
             xr.flags.is_xref = true;
             doc.block_records.add(xr).unwrap();
         }
-        if kind == GhostRef::NestedMissing {
+        let mut name = match kind {
+            GhostRef::Xref | GhostRef::NestedXref => "XR".to_owned(),
+            _ => "MISSING".to_owned(),
+        };
+        let levels = match kind {
+            GhostRef::NestedMissing | GhostRef::NestedXref => 1,
+            GhostRef::Depth => MAX_BLOCK_DEPTH,
+            _ => 0,
+        };
+        if levels > 0 {
             ensure_layer(&mut doc, "DOORS");
-            let mut inner = acadrust::entities::Insert::new("MISSING", acadrust::Vector3::ZERO);
+        }
+        for i in 0..levels {
+            let mut inner = acadrust::entities::Insert::new(&name, acadrust::Vector3::ZERO);
             inner.common.layer = "Doors".into();
             let h = doc.add_entity(EntityType::Insert(Box::new(inner))).unwrap();
-            // Move the nested INSERT from *Model_Space into OUTER.
+            // A sibling on a different layer must not inflate the recovered
+            // area from 100 to 104 when the enclosing INSERT is frozen.
+            let sibling = (kind == GhostRef::NestedXref)
+                .then(|| add_rect(&mut doc, "DOORS", 7., 0., 2., 2.));
             if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
-                ms.entity_handles.retain(|e| *e != h);
+                ms.entity_handles.retain(|e| *e != h && Some(*e) != sibling);
             }
-            let mut outer = acadrust::tables::BlockRecord::new("OUTER");
+            name = format!("OUTER{i}");
+            let mut outer = acadrust::tables::BlockRecord::new(&name);
             outer.handle = doc.allocate_handle();
             outer.entity_handles.push(h);
+            outer.entity_handles.extend(sibling);
             doc.block_records.add(outer).unwrap();
         }
-        let name = match kind {
-            GhostRef::Missing => "MISSING",
-            GhostRef::NestedMissing => "OUTER",
-            GhostRef::Xref => "XR",
-        };
-        let mut ins = acadrust::entities::Insert::new(name, acadrust::Vector3::new(5., 5., 0.));
+        let mut ins = acadrust::entities::Insert::new(&name, acadrust::Vector3::new(5., 5., 0.));
         // The INSERT names the layer in another case than the layer table does.
         ins.common.layer = "Ghost".into();
         doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
@@ -2147,10 +2194,7 @@ mod tests {
             }
             doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1").unwrap();
         }
-        let paper = build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap();
-        let (bd, _) =
-            paperspace_measure_with_opts(&doc, "Layout1", &paper, &Default::default()).unwrap();
-        (doc, paper, bd)
+        doc
     }
 
     fn reasons_of_kind(reasons: &[String], kind: &str) -> Vec<String> {
@@ -2247,19 +2291,134 @@ mod tests {
     }
 
     #[test]
-    fn viewport_only_missing_xrefs_keep_the_single_model_walk_count() {
-        // The paper walk never reaches the XREF, so only the viewports report it. They repeat
-        // the one ModelSpace walk, so the layout publishes that count once, never twice.
-        let (doc, paper, bd) = ghost_reference_case([true, true], GhostRef::Xref);
-        assert_eq!(paper.missing_xrefs_count, 0);
-        let model = resolve_model_scene_for_ps(&doc, &paper).unwrap();
-        assert!(model.missing_xrefs_count > 0);
-        let expected = [format!("missing_xrefs({})", model.missing_xrefs_count)];
-        for vp in &bd.viewports {
-            let xrefs = reasons_of_kind(&vp.degraded_reasons, "missing_xrefs");
-            assert_eq!(xrefs, expected, "vp {}", vp.id);
+    fn missing_xrefs_follow_viewport_freezes_including_ancestor_inserts() {
+        for kind in [GhostRef::Xref, GhostRef::NestedXref] {
+            for frozen in [[true, true], [true, false], [false, true], [false, false]] {
+                let (doc, paper, bd) = ghost_reference_case(frozen, kind);
+                let model = resolve_model_scene_for_ps(&doc, &paper).unwrap();
+                assert_eq!(model.missing_xrefs_count, 1);
+                let visible = frozen.iter().filter(|&&v| !v).count();
+                assert_eq!(paper.missing_xrefs_count, visible);
+                assert_eq!(bd.viewports.len(), 2);
+                for (vp, hidden) in bd.viewports.iter().zip(frozen) {
+                    let reasons = reasons_of_kind(&vp.degraded_reasons, "missing_xrefs");
+                    if hidden {
+                        assert!(reasons.is_empty(), "{kind:?} vp {}: {reasons:?}", vp.id);
+                        assert_eq!(vp.model.total_net_area, Some(100.0));
+                    } else {
+                        assert_eq!(reasons, ["missing_xrefs(1)"]);
+                        assert_eq!(vp.model.total_net_area, None);
+                    }
+                }
+                let reasons = reasons_of_kind(&bd.paper_degraded_reasons, "missing_xrefs");
+                if visible == 0 {
+                    assert!(reasons.is_empty());
+                    assert_eq!(bd.model_visible_union.total_net_area, Some(100.0));
+                } else {
+                    assert_eq!(reasons, [format!("missing_xrefs({visible})")]);
+                }
+            }
         }
-        assert_eq!(reasons_of_kind(&bd.paper_degraded_reasons, "missing_xrefs"), expected);
+    }
+
+    #[test]
+    fn restoring_viewport_area_respects_frozen_and_remaining_wipeouts() {
+        for (missing, second_mask, expected) in [
+            (true, false, [Some(100.0), None]),
+            (true, true, [Some(0.0), None]),
+            (false, false, [Some(100.0), Some(0.0)]),
+        ] {
+            let mut doc = ghost_document([true, false], GhostRef::Xref);
+            if !missing {
+                doc.block_records.get_mut("XR").unwrap().flags.is_xref = false;
+            }
+            let cover = [[-1., -1.], [11., -1.], [11., 11.], [-1., 11.]]
+                .map(|[x, y]| acadrust::types::Vector2::new(x, y));
+            let mut mask = acadrust::entities::Wipeout::polygonal(&cover, 0.);
+            mask.common.layer = "GHOST".into();
+            doc.add_entity(EntityType::Wipeout(mask)).unwrap();
+            if second_mask {
+                let visible = acadrust::entities::Wipeout::polygonal(&cover, 0.);
+                doc.add_entity(EntityType::Wipeout(visible)).unwrap();
+            }
+            let paper = build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap();
+            let (bd, _) = paperspace_measure_with_opts(&doc, "Layout1", &paper, &Default::default()).unwrap();
+            let net: Vec<_> = bd.viewports.iter().map(|v| v.model.total_net_area).collect();
+            assert_eq!(net, expected, "missing={missing}, second_mask={second_mask}");
+        }
+    }
+
+    #[test]
+    fn xref_cycle_counts_are_scoped_before_aggregation_by_name() {
+        let mut doc = ghost_document([true, false], GhostRef::NestedXref);
+        // The same cyclic reference also occurs on a path that neither viewport freezes.
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().join("host.dxf");
+        std::fs::write(&host, []).unwrap();
+        doc.block_records.get_mut("XR").unwrap().xref_path = "host.dxf".into();
+        let visible = acadrust::entities::Insert::new("XR", acadrust::Vector3::ZERO);
+        doc.add_entity(EntityType::Insert(visible)).unwrap();
+        let mut paper = build_normalized_scene_tracked(
+            &doc,
+            &host,
+            "Layout1",
+            false,
+            &[],
+            &crate::fidelity_ext::XrefSandboxPolicy::StrictDir(dir.path().to_owned()),
+            &mut Default::default(),
+        )
+        .unwrap();
+        // File-backed scenes get the host path when the cache publishes them.
+        paper.path = host.to_string_lossy().into_owned();
+        assert_eq!(paper.xref_cycle_count(), 3);
+        let model = resolve_model_scene_for_ps(&doc, &paper).unwrap();
+        assert_eq!(model.xref_cycle_count(), 2);
+        let (bd, _) = paperspace_measure_with_opts(&doc, "Layout1", &paper, &Default::default()).unwrap();
+        assert_eq!(bd.viewports.len(), 2);
+        for kind in ["missing_xrefs", "xref_cycle_truncated"] {
+            for (vp, n) in bd.viewports.iter().zip([1, 2]) {
+                assert_eq!(
+                    reasons_of_kind(&vp.degraded_reasons, kind),
+                    [format!("{kind}({n})")]
+                );
+                assert_eq!(vp.model.total_net_area, None);
+            }
+            assert_eq!(
+                reasons_of_kind(&bd.paper_degraded_reasons, kind),
+                [format!("{kind}(3)")]
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_depth_limit_keeps_area_but_does_not_mask_other_truncation() {
+        // Exercise the actual recursion guard with room for debug walker frames.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let (doc, paper, bd) = ghost_reference_case([true, false], GhostRef::Depth);
+                assert_eq!(bd.viewports.len(), 2);
+                assert_eq!(bd.viewports[0].model.total_net_area, Some(100.0));
+                assert_eq!(bd.viewports[1].model.total_net_area, None);
+                let kind = "block_depth_truncated";
+                assert_eq!(
+                    reasons_of_kind(&bd.viewports[1].degraded_reasons, kind),
+                    ["block_depth_truncated(1)"]
+                );
+                let mut model = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+                assert_eq!(model.depth_truncated_count, 1);
+                assert_eq!(paper.depth_truncated_count, 1);
+                let frozen = HashSet::from(["ghost".to_owned()]);
+                assert!(collect_view_input_degradations(&model, &frozen).is_empty());
+                model.view_inputs.budget_truncated = true;
+                assert_eq!(
+                    collect_view_input_degradations(&model, &frozen),
+                    ["scene_entity_limit_truncated"]
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

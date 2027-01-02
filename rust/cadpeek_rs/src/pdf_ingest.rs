@@ -50,7 +50,7 @@ use crate::pdf_curves::{
     fit_circle_or_arc_exact, fit_ellipse_exact, FittedCurve, PdfCurveMode,
     BIARC_MAX_ERROR_PAPER_MM,
 };
-use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleResolution, PdfScaleText};
+use crate::scale_consensus::{resolve_pdf_paper_scale_on_sheet, PdfScaleResolution, PdfScaleText};
 
 pub(crate) const DIMENSION_TAG: &[u8] = b"MaiyulaoDimensionV1";
 // OCG keys start with `OCG_KEY_PREFIX` (see `extract_ocg_name`), so this
@@ -2543,7 +2543,11 @@ fn resolve_pdf_page_vp_scale(
 
 /// A viewport conflict cannot be resolved by sampling dimensions from just one detail.
 pub(crate) fn allows_dimension_scale(source: &str) -> bool {
-    !matches!(source, "frame_viewport_uncalibrated" | "multi_viewport_uncalibrated" | "anisotropic_vp_uncalibrated")
+    !matches!(
+        source,
+        "frame_viewport_uncalibrated" | "multi_viewport_uncalibrated"
+            | "anisotropic_vp_uncalibrated" | "multi_scale_pdf_uncalibrated"
+    )
 }
 
 /// Compact, thread-transferable decoded payload for one PDF page.
@@ -2720,7 +2724,8 @@ fn decode_single_pdf_page(
             height_mm: t.height_mm,
         })
         .collect();
-    let text_scale = resolve_pdf_paper_scale(&scale_inputs);
+    // The page size picks among sheet-bound alternatives (`SCALE 1:100 @ A1 / 1:200 @ A3`).
+    let text_scale = resolve_pdf_paper_scale_on_sheet(&scale_inputs, Some((w_mm, h_mm)));
     let scale = resolve_pdf_page_vp_scale(page, user_unit, (w_pt as f64, h_pt as f64), text_scale);
 
     Ok(DecodedPdfPage {
@@ -4183,7 +4188,7 @@ pub(crate) mod tests {
             mm_to_pt(20.0)
         ));
 
-        let pdf_bytes = build_minimal_pdf(mm_to_pt(300.0), mm_to_pt(200.0), 0, &s, None, false);
+        let pdf_bytes = build_minimal_pdf(mm_to_pt(841.0), mm_to_pt(594.0), 0, &s, None, false);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("metric_room.pdf");
         std::fs::write(&path, pdf_bytes).unwrap();
@@ -4193,6 +4198,14 @@ pub(crate) mod tests {
         assert_eq!(out.scale_ratio, Some(100.0));
         assert_eq!(out.scale_source, "printed_scale");
         assert_eq!(out.doc.header.insertion_units, 4);
+
+        // Negative control: the exact same `SCALE 1:100 @ A1` text on a 300x200 mm page abstains.
+        let wrong_sheet = build_minimal_pdf(mm_to_pt(300.0), mm_to_pt(200.0), 0, &s, None, false);
+        let wrong_path = dir.path().join("metric_room_wrong_sheet.pdf");
+        std::fs::write(&wrong_path, wrong_sheet).unwrap();
+        let wrong_out = load_pdf_as_cad_document(&wrong_path).expect("load mismatched-sheet PDF");
+        assert_eq!(wrong_out.scale_ratio, None);
+        assert_eq!(wrong_out.scale_source, "uncalibrated");
 
         #[cfg(feature = "domain-packs")]
         {
