@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use acadrust::{CadDocument, DwgWriter, EntityType, Line};
+use acadrust::entities::{LwPolyline, LwVertex, Text};
+use acadrust::{CadDocument, DwgWriter, EntityType, Line, Vector2, Vector3};
 use serde_json::Value;
 
 fn bin() -> &'static str {
@@ -92,6 +93,44 @@ fn pdf_roundtrip_clips_offpage_rays_and_preserves_exploded_hatch_sheet_bbox() {
         ymin >= -1.0 && ymax <= 300.0,
         "off-page PDF construction rays outside CropBox/MediaBox must be clipped (got ymin={ymin}, ymax={ymax})"
     );
+}
+
+#[test]
+fn pdf_roundtrip_keeps_default_layer_0_without_a_ghost_0_2_layer_1712() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+    let src = dir.join("src.dwg");
+    let mut doc = CadDocument::new();
+    let mut outline = LwPolyline::new();
+    for (x, y) in [(0.0, 0.0), (1000.0, 0.0), (1000.0, 500.0), (0.0, 500.0)] {
+        outline.vertices.push(LwVertex::new(Vector2::new(x, y)));
+    }
+    outline.is_closed = true;
+    doc.add_entity(EntityType::LwPolyline(outline)).unwrap();
+    doc.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 1000.0, 500.0, 0.0)))
+        .unwrap();
+    let label = Text::with_value("ROOM 101", Vector3::new(200.0, 200.0, 0.0)).with_height(50.0);
+    doc.add_entity(EntityType::Text(Box::new(label))).unwrap();
+    assert!(doc.entities().all(|e| e.common().layer == "0"));
+    DwgWriter::write_to_file(&src, &doc).expect("write dwg");
+
+    let pdf = dir.join("out.pdf");
+    let back = dir.join("back.dxf");
+    let (src_s, pdf_s, back_s) = (src.to_str().unwrap(), pdf.to_str().unwrap(), back.to_str().unwrap());
+    run_json(&["render", src_s, "--layout", "Model", "-o", pdf_s, "--json"]);
+    run_json(&["import-pdf", pdf_s, "-o", back_s, "--json"]);
+
+    // Layer 0 travels as the OCG `0`; with nothing unlayered on the page it
+    // comes back as layer 0, not as a ghost `0_2`.
+    for path in [pdf_s, back_s] {
+        let on_0 = run_json(&["query", path, "--layer", "0", "--json"]);
+        let on_0_2 = run_json(&["query", path, "--layer", "0_2", "--json"]);
+        assert!(on_0["total"].as_u64().unwrap() >= 3, "{path}: {on_0}");
+        assert_eq!(on_0_2["total"], serde_json::json!(0), "{path}: {on_0_2}");
+    }
+    let imported =
+        acadrust::DxfReader::from_file(&back).expect("open back.dxf").read().expect("read back.dxf");
+    assert!(imported.layers.iter().all(|l| l.name != "0_2"));
 }
 
 #[test]
