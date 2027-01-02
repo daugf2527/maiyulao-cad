@@ -2562,7 +2562,9 @@ pub fn execute_raster_render(req: &RasterRenderRequest<'_>) -> Result<RasterRend
             let manifest = serde_json::to_string_pretty(&res).map_err(|e| {
                 CadError::runtime(format!("Failed serializing split-frames manifest: {e}"))
             })?;
-            std::fs::write(&res.frames_json_path, &manifest).map_err(|e| {
+            // Atomic: `publish` already retired superseded outputs on the strength of this file.
+            let out_manifest = Path::new(&res.frames_json_path);
+            crate::batch_frames::write_json_atomic(out_manifest, &manifest).map_err(|e| {
                 CadError::runtime(format!(
                     "Failed updating split-frames manifest '{}': {e}",
                     res.frames_json_path
@@ -2579,7 +2581,7 @@ pub fn execute_raster_render(req: &RasterRenderRequest<'_>) -> Result<RasterRend
                 _ => Path::new(&res.frames_json_path) != cad_manifest.as_path(),
             };
             if write_cad_manifest {
-                std::fs::write(&cad_manifest, &manifest).map_err(|e| {
+                crate::batch_frames::write_json_atomic(&cad_manifest, &manifest).map_err(|e| {
                     CadError::runtime(format!(
                         "Failed writing CAD split-frames manifest '{}': {e}",
                         cad_manifest.display()

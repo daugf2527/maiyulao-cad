@@ -893,7 +893,7 @@ fn lwpolyline_filled_vertex_width(lp: &LwPolyline) -> Option<f64> {
 /// vertex keeps its own `[start, end]` width, or the polyline's default widths
 /// (groups 40/41 on the `POLYLINE`) when it sets none. `None` for a thin
 /// polyline, which keeps the plain stroke path.
-fn polyline2d_wide_view(p: &acadrust::entities::Polyline2D) -> Option<LwPolyline> {
+pub(crate) fn polyline2d_wide_view(p: &acadrust::entities::Polyline2D) -> Option<LwPolyline> {
     let mut lp = LwPolyline::new();
     // `None` for a corrupt hidden frame too: the plain path then skips the polyline.
     for v in cad_kernel::entity_geom::polyline::checked_polyline2d_curve(p)?.iter() {
@@ -2392,8 +2392,11 @@ impl<'a> RichBuildCtx<'a> {
                             height_world: txt.height,
                             width_factor: 0.85,
                             rotation_rad: txt.rotation_rad,
-                            align_x: 0.5,
-                            align_y: 0.5,
+                            // AutoCAD lays linetype text out from its baseline start (or, once
+                            // `U=` turns it, from the opposite corner); centring would push it
+                            // back over the dash and below the line.
+                            align_x: txt.align_x,
+                            align_y: txt.align_y,
                             underlined: false,
                             primary_font: String::new(),
                             big_font: String::new(),

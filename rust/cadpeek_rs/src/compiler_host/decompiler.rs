@@ -278,17 +278,14 @@ impl EmitCtx {
         fmt_lineweight_opt(c.line_weight) + linetype.as_str()
     }
 
-    /// `width` / `widths` option of a wide LWPOLYLINE; empty for anything
-    /// else. Widths that cannot be written as stored are left out and counted
-    /// as `POLYLINE_WIDTH`.
-    fn polyline_width_opt(&mut self, e: &EntityType) -> String {
-        let EntityType::LwPolyline(lp) = e else {
-            return String::new();
-        };
-        super::decompiler_ext::lwpolyline_width_opt(lp).unwrap_or_else(|()| {
+    /// Count a polyline width that `polyline_width_opt` could not write, once
+    /// its curve is written. A refused curve is counted once, under its own
+    /// reason (`Polyline2D(tilted_ocs)`, `Polyline2D(corrupt_frame)`, ...), like a refused text in
+    /// `emit_text_js`.
+    fn count_polyline_width(&mut self, width: &Result<String, ()>) {
+        if width.is_err() {
             self.skip("POLYLINE_WIDTH");
-            String::new()
-        })
+        }
     }
 
     /// `width_factor`, `oblique_deg`, `backward` and `upside_down` options for a
@@ -753,7 +750,13 @@ pub(super) fn emit_curve_js(
         EntityType::Polyline2D(p2) => {
             let mirrored = ocs_mirrored(p2.normal).ok_or("Polyline2D(tilted_ocs)")?;
             let sign = if mirrored { -1.0 } else { 1.0 };
-            let (pts, bulges) = polyline2d_pts_bulges(p2, sign);
+            // The renderer skips a polyline whose hidden spline frame breaks
+            // `polyline2d_is_valid` (`extract_polyline2d_plane`), thin or wide
+            // alike, so it is refused here rather than replayed from the
+            // unchecked visible curve.
+            let curve = cad_kernel::entity_geom::polyline::checked_polyline2d_curve(p2)
+                .ok_or("Polyline2D(corrupt_frame)")?;
+            let (pts, bulges) = vertex2d_pts_bulges(&curve, sign);
             let style = PolylineJsStyle { target, layer, color_opt: &color_opt };
             emit_planar_polyline_js(&pts, &bulges, p2.flags.is_closed(), &style, code)
                 .ok_or("Polyline2D(degenerate)")?;
@@ -763,11 +766,31 @@ pub(super) fn emit_curve_js(
     }
 }
 
+/// `width` / `widths` option of a wide LWPOLYLINE or 2D POLYLINE; empty for
+/// anything else and for a thin polyline. `Err` for widths that cannot be
+/// written as stored: they are left out, and the caller counts
+/// `POLYLINE_WIDTH` only when the curve itself is written
+/// (`EmitCtx::count_polyline_width`).
+fn polyline_width_opt(e: &EntityType) -> Result<String, ()> {
+    match e {
+        EntityType::LwPolyline(lp) => super::decompiler_ext::lwpolyline_width_opt(lp),
+        EntityType::Polyline2D(p2) => super::decompiler_ext::polyline2d_width_opt(p2),
+        _ => Ok(String::new()),
+    }
+}
+
+/// Visible curve of a 2D `POLYLINE` for its `entities` record, as stored
+/// (unchecked: the record describes the source even where `emit_curve_js`
+/// refuses it).
 fn polyline2d_pts_bulges(
     p2: &acadrust::entities::Polyline2D,
     sign: f64,
 ) -> (Vec<[f64; 2]>, Vec<f64>) {
-    cad_kernel::entity_geom::polyline::polyline2d_curve(p2)
+    vertex2d_pts_bulges(&cad_kernel::entity_geom::polyline::polyline2d_curve(p2), sign)
+}
+
+fn vertex2d_pts_bulges(curve: &[acadrust::entities::Vertex2D], sign: f64) -> (Vec<[f64; 2]>, Vec<f64>) {
+    curve
         .iter()
         .map(|v| ([sign * v.location.x, v.location.y], sign * v.bulge))
         .unzip()
@@ -1812,8 +1835,13 @@ fn emit_block_member(
     let layer = ctx.safe_layer(&ec.layer);
     let lt = ctx.entity_linetype_opt(doc, ec);
     let mut refused: Option<&'static str> = None;
-    let curve_extra = lt.clone() + ctx.polyline_width_opt(ent).as_str();
-    let mut emitted = match emit_curve_js(ent, "b", &layer, &curve_extra, body) {
+    let width = polyline_width_opt(ent);
+    let curve_extra = lt.clone() + width.as_deref().unwrap_or("");
+    let curve = emit_curve_js(ent, "b", &layer, &curve_extra, body);
+    if matches!(curve, Ok(true)) {
+        ctx.count_polyline_width(&width);
+    }
+    let mut emitted = match curve {
         Ok(done) => done,
         Err(reason) => {
             refused = Some(reason);
@@ -1981,9 +2009,13 @@ fn emit_single_entity(
         if let Some(list) = entities_json.as_mut() {
             list.push(j);
         }
-        let lt = ctx.entity_linetype_opt(doc, c) + ctx.polyline_width_opt(e).as_str();
+        let width = polyline_width_opt(e);
+        let lt = ctx.entity_linetype_opt(doc, c) + width.as_deref().unwrap_or("");
         match emit_curve_js(e, "d", &safe_layer, &lt, code) {
-            Ok(true) => ctx.emitted_count += 1,
+            Ok(true) => {
+                ctx.emitted_count += 1;
+                ctx.count_polyline_width(&width);
+            }
             Ok(false) => ctx.skip(&entity_type_label(e)),
             Err(reason) => ctx.skip(reason),
         }

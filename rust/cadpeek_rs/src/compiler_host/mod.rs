@@ -127,6 +127,7 @@ const NATIVE_METHODS: &[&str] = &[
     "help",
     "sourceLine",
     "checkHatch",
+    "readsOtherObjects",
     "checkLineweight",
 ];
 
@@ -648,7 +649,7 @@ impl CadCompilerHost {
                 ))))
             }
             "sourceLine" => Ok(HostReturn::Json(json!(self.user_line))),
-            "checkHatch" | "checkLineweight" => {
+            "checkHatch" | "checkLineweight" | "readsOtherObjects" => {
                 Self::check_drawing_argument(method, args).map_err(String::from)
             }
             _ => match dispatch_geometry_kernel(method, args) {
@@ -662,6 +663,11 @@ impl CadCompilerHost {
 
     fn check_drawing_argument(method: &str, args: &[Value]) -> Result<HostReturn, crate::CadError> {
         let raw = args.first().ok_or_else(|| crate::CadError::invalid_args("missing drawing argument"))?;
+        if method == "readsOtherObjects" {
+            return Ok(HostReturn::Json(Value::Bool(
+                crate::drawing::session::reads_other_objects_raw(raw),
+            )));
+        }
         if method == "checkHatch" {
             crate::drawing::check_hatch_boundary(raw)?;
         } else {
@@ -1002,7 +1008,10 @@ impl CadVmHost for CadCompilerHost {
             ),
             Err(e) => (None, None, Some(e.as_str())),
         };
-        if !matches!(method, "drawingCreate" | "drawingUsage" | "sourceLine" | "checkHatch" | "checkLineweight") {
+        if !matches!(
+            method,
+            "drawingCreate" | "drawingUsage" | "sourceLine" | "checkHatch" | "checkLineweight" | "readsOtherObjects"
+        ) {
             let step = build_module_trace(method, &args, json_out, open_summary, err_str);
             self.checkpoints.record_step(step);
         }
@@ -2436,8 +2445,9 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
             }
             lp
         };
-        // A repeated vertex is merged by `polyline`, which would shift the widths.
-        assert_eq!(decompiler_ext::lwpolyline_width_opt(&wide(&[[0.0, 0.0], [0.0, 0.0], [10.0, 0.0]], 2.0)), Err(()));
+        // Consecutive duplicate vertices collapse like `normalize_polyline` (keeping the last
+        // vertex's outgoing widths); non-finite widths are still refused.
+        assert_eq!(decompiler_ext::lwpolyline_width_opt(&wide(&[[0.0, 0.0], [0.0, 0.0], [10.0, 0.0]], 2.0)).as_deref(), Ok(", widths: [[2, 2], [2, 2]]"));
         assert_eq!(decompiler_ext::lwpolyline_width_opt(&wide(&[[0.0, 0.0], [10.0, 0.0]], f64::INFINITY)), Err(()));
         // Drawn by absolute value, like the renderer.
         assert_eq!(decompiler_ext::lwpolyline_width_opt(&wide(&[[0.0, 0.0], [10.0, 0.0]], -2.0)).as_deref(), Ok(", widths: [[2, 2], [2, 2]]"));
@@ -2445,6 +2455,167 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         constant.constant_width = 1.5;
         assert_eq!(decompiler_ext::lwpolyline_width_opt(&constant).as_deref(), Ok(", width: 1.5"), "constant width wins, as in the render");
         assert_eq!(decompiler_ext::lwpolyline_width_opt(&wide(&[[0.0, 0.0], [10.0, 0.0]], 0.0)).as_deref(), Ok(""));
+
+        // The `entities` record reads the same width as the code option: nothing where
+        // the code writes nothing (a non-finite width), never `null`.
+        let record = |lp: LwPolyline| {
+            let mut rec = json!({});
+            decompiler_ext::record_stroke(&acadrust::EntityType::LwPolyline(lp), &mut rec);
+            rec
+        };
+        assert_eq!(record(wide(&[[0.0, 0.0], [0.0, 0.0], [10.0, 0.0]], 2.0)), json!({"widths": [[2.0, 2.0], [2.0, 2.0]]}));
+        assert_eq!(record(wide(&[[0.0, 0.0], [10.0, 0.0]], f64::NAN)), json!({}));
+        assert_eq!(record(wide(&[[0.0, 0.0], [10.0, 0.0]], -2.0)), json!({"widths": [[2.0, 2.0], [2.0, 2.0]]}));
+        assert_eq!(record(constant), json!({"width": 1.5}));
+    }
+
+    #[test]
+    fn decompiler_refuses_polyline2d_with_corrupt_frame_and_keeps_open_tail_width() {
+        use acadrust::entities::polyline::Vertex2D;
+        use acadrust::entities::{Polyline2D, PolylineFlags, VertexFlags};
+        use acadrust::types::Vector3;
+        let classic = |closed: bool, vertices: &[([f64; 3], f64, Option<VertexFlags>)]| {
+            let mut p = Polyline2D::new();
+            if closed {
+                p.flags = PolylineFlags::CLOSED;
+            }
+            for &([x, y, z], w, flags) in vertices {
+                let mut v = Vertex2D::new(Vector3::new(x, y, z));
+                if let Some(flags) = flags {
+                    v.flags = flags;
+                }
+                (v.start_width, v.end_width) = (w, w);
+                p.vertices.push(v);
+            }
+            p
+        };
+        let record = |p: Polyline2D| {
+            let mut rec = json!({});
+            decompiler_ext::record_stroke(&acadrust::EntityType::Polyline2D(Box::new(p)), &mut rec);
+            rec
+        };
+        let (frame, fit, plain) = (Some(VertexFlags::SPLINE_CONTROL), Some(VertexFlags::SPLINE_VERTEX), None);
+        let emit = |p: Polyline2D| {
+            let mut code = String::new();
+            let done = decompiler::emit_curve_js(&acadrust::EntityType::Polyline2D(Box::new(p)), "d", "0", "", &mut code);
+            (done, code)
+        };
+
+        // A hidden spline frame vertex with an undefined Z: the renderer skips the
+        // polyline (`extract_polyline2d_plane` -> `checked_polyline2d_curve`), so the
+        // curve itself is refused, thin or wide, instead of replayed from the
+        // unchecked visible curve.
+        let framed = |z: f64, w: f64| {
+            classic(false, &[
+                ([0.0, 0.0, z], 0.0, frame),
+                ([50.0, 80.0, 0.0], 0.0, frame),
+                ([0.0, 0.0, 0.0], w, fit),
+                ([50.0, 40.0, 0.0], w, fit),
+                ([100.0, 0.0, 0.0], w, fit),
+            ])
+        };
+        let corrupt = |w: f64| framed(f64::NAN, w);
+        assert!(cad_kernel::entity_geom::polyline::checked_polyline2d_curve(&corrupt(5.0)).is_none());
+        let mut inherited = corrupt(0.0);
+        (inherited.start_width, inherited.end_width) = (4.0, 4.0);
+        for (p, why) in [(corrupt(5.0), "wide"), (corrupt(0.0), "thin"), (inherited, "default 40/41 inherited")] {
+            assert_eq!(emit(p.clone()), (Err("Polyline2D(corrupt_frame)"), String::new()), "{why}");
+            // No width is counted on top of the refusal, and the record writes none.
+            assert_eq!(decompiler_ext::polyline2d_width_opt(&p).as_deref(), Ok(""), "{why}");
+            assert_eq!(record(p), json!({}), "{why}");
+        }
+        // The same polyline with a defined frame is written from its fitted vertices.
+        let (done, code) = emit(framed(0.0, 5.0));
+        assert_eq!(done, Ok(true), "{code}");
+        assert!(code.contains("d.polyline("), "{code}");
+        assert_eq!(decompiler_ext::polyline2d_width_opt(&framed(0.0, 5.0)).as_deref(), Ok(", width: 5"));
+
+        // The last vertex counts toward a uniform width, open or closed, so a 2D
+        // POLYLINE writes the same pairs as an LWPOLYLINE with the same vertex widths.
+        let tail = |closed: bool| {
+            classic(closed, &[([0.0, 0.0, 0.0], 5.0, plain), ([40.0, 0.0, 0.0], 5.0, plain), ([40.0, 30.0, 0.0], 9.0, plain)])
+        };
+        let pairs = ", widths: [[5, 5], [5, 5], [9, 9]]";
+        for closed in [false, true] {
+            assert_eq!(decompiler_ext::polyline2d_width_opt(&tail(closed)).as_deref(), Ok(pairs), "closed={closed}");
+            let mut lw = acadrust::entities::LwPolyline::new();
+            lw.is_closed = closed;
+            for (x, y, w) in [(0.0, 0.0, 5.0), (40.0, 0.0, 5.0), (40.0, 30.0, 9.0)] {
+                let mut v = acadrust::entities::LwVertex::new(acadrust::types::Vector2::new(x, y));
+                (v.start_width, v.end_width) = (w, w);
+                lw.vertices.push(v);
+            }
+            assert_eq!(decompiler_ext::lwpolyline_width_opt(&lw).as_deref(), Ok(pairs), "closed={closed}");
+        }
+        assert_eq!(record(tail(false)), json!({"widths": [[5.0, 5.0], [5.0, 5.0], [9.0, 9.0]]}));
+        // Duplicate consecutive vertices collapse with `normalize_polyline`, preserving the
+        // outgoing segment's effective width instead of returning Err and dropping width (#1693).
+        let dup_open = classic(
+            false,
+            &[([0.0, 0.0, 0.0], 5.0, plain), ([0.0, 0.0, 0.0], 5.0, plain), ([10.0, 0.0, 0.0], 9.0, plain)],
+        );
+        assert_eq!(
+            decompiler_ext::polyline2d_width_opt(&dup_open).as_deref(),
+            Ok(", widths: [[5, 5], [9, 9]]")
+        );
+        assert_eq!(record(dup_open), json!({"widths": [[5.0, 5.0], [9.0, 9.0]]}));
+        let dup_override = classic(
+            false,
+            &[([0.0, 0.0, 0.0], 3.0, plain), ([0.0, 0.0, 0.0], 7.0, plain), ([10.0, 0.0, 0.0], 9.0, plain)],
+        );
+        assert_eq!(
+            decompiler_ext::polyline2d_width_opt(&dup_override).as_deref(),
+            Ok(", widths: [[7, 7], [9, 9]]")
+        );
+        // Non-finite vertex width is genuinely unrepresentable and still reports Err (`POLYLINE_WIDTH`).
+        let bad_width = classic(
+            false,
+            &[([0.0, 0.0, 0.0], f64::NAN, plain), ([10.0, 0.0, 0.0], 5.0, plain)],
+        );
+        assert!(decompiler_ext::polyline2d_width_opt(&bad_width).is_err());
+        // Closed duplicate closing vertex is dropped with its width to match `normalize_polyline`.
+        let closed_dup = classic(
+            true,
+            &[
+                ([0.0, 0.0, 0.0], 5.0, plain),
+                ([40.0, 0.0, 0.0], 5.0, plain),
+                ([40.0, 30.0, 0.0], 9.0, plain),
+                ([0.0, 0.0, 0.0], 12.0, plain),
+            ],
+        );
+        assert_eq!(
+            decompiler_ext::polyline2d_width_opt(&closed_dup).as_deref(),
+            Ok(", widths: [[5, 5], [5, 5], [9, 9]]")
+        );
+        // Triple consecutive duplicates and negative widths collapse/abs cleanly.
+        let triple_neg = classic(
+            false,
+            &[
+                ([0.0, 0.0, 0.0], 1.0, plain),
+                ([0.0, 0.0, 0.0], 2.0, plain),
+                ([0.0, 0.0, 0.0], -7.0, plain),
+                ([10.0, 0.0, 0.0], -9.0, plain),
+            ],
+        );
+        assert_eq!(
+            decompiler_ext::polyline2d_width_opt(&triple_neg).as_deref(),
+            Ok(", widths: [[7, 7], [9, 9]]")
+        );
+        // Real decompile loss-accounting path counts `POLYLINE_WIDTH: 1` for a drawable polyline
+        // whose vertex width is non-finite.
+        let mut doc = acadrust::CadDocument::new();
+        doc.add_entity(acadrust::EntityType::Polyline2D(Box::new(bad_width))).unwrap();
+        let scene = crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+            .expect("scene");
+        let out = super::decompiler::decompile_document_with_opts(
+            &doc,
+            &scene,
+            "v1",
+            super::decompiler::DecompileOpts::default(),
+        );
+        assert_eq!(out["loss_report"]["lossy"], json!(true), "{out}");
+        assert_eq!(out["loss_report"]["skipped_by_type"], json!({ "POLYLINE_WIDTH": 1 }), "{out}");
+        assert_eq!(out["loss_report"]["skipped_count"], json!(1), "{out}");
     }
 
     #[test]

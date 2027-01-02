@@ -64,6 +64,8 @@ pub(crate) fn init_created_doc(
 
 pub(super) fn build(mut d: Drawing) -> Result<(CadDocument, Batch), String> {
     d.entities.iter_mut().for_each(super::field_aliases::normalize);
+    // `add` operations are objects too; the default dimension height reads their raw fields.
+    d.operations.iter_mut().for_each(super::field_aliases::normalize);
     let mut doc = settings::new_document(
         d.version.as_deref(),
         &d.units,
@@ -84,8 +86,16 @@ pub(super) fn build(mut d: Drawing) -> Result<(CadDocument, Batch), String> {
     {
         return Err("maximum 128 dimension/text styles, 64 layouts and 256 viewports".into());
     }
+    // An `add` operation is an object and counts with the entities below; only edits count
+    // toward the 1024 operations. `Drawing.toSpec()` lists an object written after an edit as an
+    // `add` operation (#1349).
+    let edits = d
+        .operations
+        .iter()
+        .filter(|op| op.get("op").and_then(serde_json::Value::as_str) != Some("add"))
+        .count();
     if (d.entities.is_empty() && d.operations.is_empty())
-        || d.operations.len() > 1024
+        || edits > 1024
         || d.blocks.len() > 1024
         || d.layers.len() > 1024
         || d.entities.len()
@@ -98,7 +108,9 @@ pub(super) fn build(mut d: Drawing) -> Result<(CadDocument, Batch), String> {
             super::MAX_DRAWING_ENTITIES
         ));
     }
-    let height = d.dimension_height.unwrap_or_else(|| settings::infer_dimension_height(&d.entities));
+    let height = d.dimension_height.unwrap_or_else(|| {
+        settings::infer_dimension_height(d.entities.iter().chain(settings::add_operations(&d.operations)))
+    });
     settings::set_dimension_height(&mut doc, height).map_err(|e| e.message().to_owned())?;
     settings::apply_text_styles(
         &mut doc,
