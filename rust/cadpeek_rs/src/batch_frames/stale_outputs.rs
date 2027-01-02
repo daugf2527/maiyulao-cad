@@ -23,8 +23,6 @@ const OUTPUT_EXTS: [&str; 3] = ["jpg", "png", "pdf"];
 /// Every name one export can own: one file per format for each kept frame, plus the combined PDF.
 /// [`previous`] rejects a manifest that carries more, so [`reconcile_entries`] never writes more.
 const MAX_RETAINED: usize = MAX_KEPT_FRAMES * OUTPUT_EXTS.len() + 1;
-/// Symlink hops [`write_json_atomic`] follows before giving up, like the kernel's SYMLOOP_MAX.
-const MAX_SYMLINK_HOPS: usize = 40;
 
 #[derive(Clone, Deserialize)]
 struct Previous {
@@ -265,11 +263,11 @@ fn write_manifest(outcome: &SplitFramesOutcome) -> Result<(), crate::CadError> {
 /// the next export could only report as `unverified`. Every rewrite of a split-frame manifest
 /// after [`publish`] (CAD export sync, MCP twin) goes through here.
 ///
-/// Like the `fs::write` it replaced, it writes through a symlinked `target` (the rename lands on
-/// the link's final target, so the link survives) and, on Unix, keeps an existing file's mode.
+/// Never follows a symlinked `target`: `persist` atomically replaces the link itself so an entry
+/// inside `out_dir` cannot overwrite or create files outside it, matching [`previous`]'s
+/// `symlink_metadata` check. On Unix, an existing regular manifest keeps its mode.
 pub(crate) fn write_json_atomic(target: &Path, json_text: &str) -> io::Result<()> {
     use std::io::Write;
-    let target = resolve_symlinks(target)?;
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -283,11 +281,11 @@ pub(crate) fn write_json_atomic(target: &Path, json_text: &str) -> io::Result<()
         builder.permissions(fs::Permissions::from_mode(0o666));
     }
     let mut tmp = builder.tempfile_in(parent)?;
-    // An existing manifest keeps its own mode, as the in-place `fs::write` left it.
+    // An existing regular manifest keeps its own mode; never stat through a symlink.
     #[cfg(unix)]
-    if let Some(mode) = fs::metadata(&target)
+    if let Some(mode) = fs::symlink_metadata(target)
         .ok()
-        .filter(|meta| meta.is_file())
+        .filter(|meta| meta.file_type().is_file())
         .map(|meta| meta.permissions())
     {
         tmp.as_file().set_permissions(mode)?;
@@ -295,29 +293,8 @@ pub(crate) fn write_json_atomic(target: &Path, json_text: &str) -> io::Result<()
     tmp.write_all(json_text.as_bytes())?;
     tmp.flush()?;
     tmp.as_file().sync_all()?;
-    tmp.persist(&target).map_err(|e| e.error)?;
+    tmp.persist(target).map_err(|e| e.error)?;
     Ok(())
-}
-
-/// Follow `path` through any chain of symlinks to the file a write through it would reach. A
-/// dangling link resolves to its missing target, which the write then creates, as `fs::write` does.
-fn resolve_symlinks(path: &Path) -> io::Result<PathBuf> {
-    let mut path = path.to_path_buf();
-    for _ in 0..MAX_SYMLINK_HOPS {
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let link = fs::read_link(&path)?;
-                // `join` keeps an absolute link target as is.
-                path = match path.parent() {
-                    Some(dir) => dir.join(link),
-                    None => link,
-                };
-            }
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => return Ok(path),
-        }
-    }
-    Err(io::Error::other("too many levels of symbolic links"))
 }
 
 #[cfg(test)]
@@ -539,39 +516,45 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn atomic_manifest_write_goes_through_a_symlink_and_keeps_existing_permissions() {
+    fn atomic_manifest_write_replaces_symlinks_without_touching_target() {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store");
         let out = dir.path().join("out");
         fs::create_dir(&store).unwrap();
         fs::create_dir(&out).unwrap();
+        let regular = out.join("regular.json");
+        fs::write(&regular, b"{}").unwrap();
+        fs::set_permissions(&regular, fs::Permissions::from_mode(0o640)).unwrap();
+        write_json_atomic(&regular, "{\"ok\":true}").unwrap();
+        assert_eq!(fs::read(&regular).unwrap(), b"{\"ok\":true}");
+        assert_eq!(fs::metadata(&regular).unwrap().permissions().mode() & 0o777, 0o640);
+
         let real = store.join("frames.json");
         fs::write(&real, b"{}").unwrap();
         fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
-        // out/frames.json -> out/hop.json -> ../store/frames.json (relative hops).
+        // out/frames.json -> out/hop.json -> ../store/frames.json: must replace the link, not `real`.
         symlink("hop.json", out.join("frames.json")).unwrap();
         symlink("../store/frames.json", out.join("hop.json")).unwrap();
-
         let link = out.join("frames.json");
         write_json_atomic(&link, "{\"a\":1}").unwrap();
-        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_file());
+        assert_eq!(fs::read(&link).unwrap(), b"{\"a\":1}");
         assert!(fs::symlink_metadata(out.join("hop.json")).unwrap().file_type().is_symlink());
-        assert_eq!(fs::read(&real).unwrap(), b"{\"a\":1}");
-        assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(fs::read(&real).unwrap(), b"{}");
 
-        // A dangling link creates its target, as `fs::write` did.
+        // A dangling link is replaced without creating its external target.
         let dangling = out.join("dangling.json");
         symlink("../store/new.json", &dangling).unwrap();
         write_json_atomic(&dangling, "{}").unwrap();
-        assert!(fs::symlink_metadata(&dangling).unwrap().file_type().is_symlink());
-        assert_eq!(fs::read(store.join("new.json")).unwrap(), b"{}");
+        assert!(fs::symlink_metadata(&dangling).unwrap().file_type().is_file());
+        assert!(!store.join("new.json").exists());
 
-        // A link loop is an error, not a hang or a replaced link.
+        // A link loop is safely replaced instead of hanging.
         let looped = out.join("loop.json");
         symlink("loop.json", &looped).unwrap();
-        assert!(write_json_atomic(&looped, "{}").is_err());
-        assert!(fs::symlink_metadata(&looped).unwrap().file_type().is_symlink());
+        write_json_atomic(&looped, "{}").unwrap();
+        assert!(fs::symlink_metadata(&looped).unwrap().file_type().is_file());
     }
 
     #[test]
