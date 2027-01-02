@@ -136,3 +136,53 @@ fn decompiled_ellipses_keep_their_closure_area_and_exact_span() {
         }
     }
 }
+
+/// A source DXF can carry a wrapped or empty interval that Drawing cannot create.
+fn decompile_interval(ws: &Path, start: f64, nz: f64) -> Value {
+    use acadrust::{entities::Ellipse, types::Vector3, CadDocument, DxfWriter};
+
+    let mut doc = CadDocument::new();
+    let mut el = Ellipse::from_center_axes(Vector3::ZERO, Vector3::new(20.0, 0.0, 0.0), 0.5);
+    el.start_parameter = start;
+    el.end_parameter = 1.0;
+    el.normal = Vector3::new(0.0, 0.0, nz);
+    doc.add_entity(EntityType::Ellipse(Box::new(el))).expect("add ellipse");
+    DxfWriter::new(&doc).write_to_file(ws.join("source.dxf")).expect("write ellipse");
+    eval(ws, "return cad.open('source.dxf', {layout:'Model'}).decompile({include_code:true});")
+}
+
+#[test]
+fn wrapped_ellipse_replays_the_same_arc_on_both_normals() {
+    for nz in [1.0, -1.0] {
+        let dir = hermetic_tempdir();
+        let ws = dir.path();
+        let out = decompile_interval(ws, 4.0, nz);
+        assert_eq!(out["loss_report"]["replayable"], true, "{out}");
+        assert_eq!(out["loss_report"]["lossy"], false, "{out}");
+        let code = out["code"].as_str().expect("decompiled drawing");
+        eval(ws, &format!("{code}\nd.save('rebuilt.dxf'); return true;"));
+        let arcs = params(&ws.join("rebuilt.dxf"));
+        assert_eq!(arcs.len(), 1, "{code}");
+        let (start, end, ratio) = arcs[0];
+        let sweep = TAU - 3.0;
+        assert!((end - start - sweep).abs() < 1e-12, "{code}");
+        for k in [0.0, 0.5, 1.0] {
+            let t = 4.0 + k * sweep;
+            let u = start + (if nz > 0.0 { k } else { 1.0 - k }) * (end - start);
+            assert!((t.cos() - u.cos()).abs() < 1e-12, "{code}");
+            assert!((nz * 0.5 * t.sin() - ratio * u.sin()).abs() < 1e-12, "{code}");
+        }
+    }
+}
+
+#[test]
+fn zero_sweep_ellipse_is_reported_and_skipped() {
+    let dir = hermetic_tempdir();
+    let out = decompile_interval(dir.path(), 1.0, 1.0);
+    let report = &out["loss_report"];
+    assert_eq!(report["lossy"], true, "{out}");
+    assert_eq!(report["replayable"], false, "{out}");
+    assert_eq!(report["emitted_entity_count"], 0, "{out}");
+    assert_eq!(report["skipped_by_type"]["Ellipse(invalid)"], 1, "{out}");
+    assert!(!out["code"].as_str().unwrap().contains(".ellipse("), "{out}");
+}
