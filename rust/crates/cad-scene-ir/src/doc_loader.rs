@@ -593,9 +593,51 @@ impl<'a> ExpansionEstimator<'a> {
     }
 }
 
+/// Amplification-check cost of a top-level single-cell `INSERT` whose block holds no nested
+/// `INSERT`/`MINSERT` (depth-1, non-nested), or `None` when `e` is not such an insert.
+///
+/// Expanding such an insert costs one block-definition copy per `INSERT` record, so its output
+/// grows linearly with the records actually stored in the file (the block definition once plus
+/// one record per insert), not multiplicatively like a nested-block bomb. It is charged as
+/// `1 + attributes` for the insert record, plus the block definition's stored entity count the
+/// first time that block is seen (`flat_blocks` caches the leaf-only verdict per block), so
+/// compact encodings (DWG: ~50 B per `INSERT`) are no longer compared 1:1 against the full
+/// expansion. The full expansion stays charged to `DEFAULT_MAX_EXPANDED_ENTITIES` and the
+/// memory admission; `MINSERT` grids (`rows * cols > 1`) and nested blocks keep their full cost.
+fn flat_linear_insert_amplification(
+    doc: &CadDocument,
+    e: &EntityType,
+    flat_blocks: &mut HashMap<String, bool>,
+) -> Option<u64> {
+    let ins = cad_kernel::as_insert(e)?;
+    if cad_kernel::minsert_raw_cell_count(ins) != 1 {
+        return None;
+    }
+    let target = cad_kernel::resolve_insert_block(doc, ins)?;
+    let key = target.name.to_ascii_lowercase();
+    let mut cost = 1u64.saturating_add(ins.attributes.len() as u64);
+    match flat_blocks.get(&key) {
+        Some(false) => return None,
+        Some(true) => {}
+        None => {
+            let leaf_only = !target
+                .entity_handles
+                .iter()
+                .any(|&h| doc.get_entity(h).is_some_and(cad_kernel::is_insert));
+            flat_blocks.insert(key, leaf_only);
+            if !leaf_only {
+                return None;
+            }
+            cost = cost.saturating_add(target.entity_handles.len() as u64);
+        }
+    }
+    Some(cost)
+}
+
 /// Same as [`estimate_expanded_entities_with_clamped`], plus an amplification-check count that
 /// excludes flat top-level single-leaf `INSERT`/`MINSERT` arrays (already bounded by
-/// `MAX_MINSERT_DIM` per insert and by `DEFAULT_MAX_EXPANDED_ENTITIES` overall).
+/// `MAX_MINSERT_DIM` per insert and by `DEFAULT_MAX_EXPANDED_ENTITIES` overall) and charges
+/// depth-1 non-nested single-cell `INSERT`s linearly (see [`flat_linear_insert_amplification`]).
 fn estimate_expanded_entities_breakdown(doc: &CadDocument) -> (u64, u64, usize, u64) {
     let mut est = ExpansionEstimator::new(doc);
     let mut total: u64 = 0;
@@ -605,6 +647,7 @@ fn estimate_expanded_entities_breakdown(doc: &CadDocument) -> (u64, u64, usize, 
     let mut clamped_total: usize = 0;
     let mut amplification_total: u64 = 0;
     let mut exempt_flat_grid: u64 = 0;
+    let mut flat_blocks: HashMap<String, bool> = HashMap::new();
     for br in doc.block_records.iter() {
         let up = br.name.to_ascii_uppercase();
         let is_model = up.starts_with("*MODEL_SPACE");
@@ -625,6 +668,10 @@ fn estimate_expanded_entities_breakdown(doc: &CadDocument) -> (u64, u64, usize, 
                 {
                     exempt_flat_grid = exempt_flat_grid.saturating_add(c);
                     amplification_total = amplification_total.saturating_add(1);
+                } else if let Some(linear) =
+                    flat_linear_insert_amplification(doc, e, &mut flat_blocks)
+                {
+                    amplification_total = amplification_total.saturating_add(linear.min(c));
                 } else {
                     amplification_total = amplification_total.saturating_add(c);
                 }
@@ -3523,6 +3570,88 @@ mod tests {
         sdoc.block_records.add(br).unwrap();
         let ih = sdoc.add_entity(EntityType::Insert(Box::new(acadrust::entities::Insert::new("SP", acadrust::types::Vector3::ZERO)))).unwrap();
         assert!(!is_lightweight_single_leaf_insert(&sdoc, sdoc.get_entity(ih).unwrap()));
+    }
+
+    fn heavy_block_dxf(top_level: &str, extra_blocks: &str) -> String {
+        // `CAR`: 100 LINEs, the depth-1 vehicle block of the #1829 parking-lot repro.
+        let mut car = String::from("0\nBLOCK\n8\n0\n2\nCAR\n70\n0\n10\n0\n20\n0\n");
+        for i in 0..100usize {
+            car.push_str(&format!("0\nLINE\n8\n0\n10\n0\n20\n{i}\n11\n1\n21\n{i}\n"));
+        }
+        car.push_str("0\nENDBLK\n");
+        format!(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1018\n0\nENDSEC\n\
+             0\nSECTION\n2\nBLOCKS\n{car}{extra_blocks}0\nENDSEC\n\
+             0\nSECTION\n2\nENTITIES\n{top_level}0\nENDSEC\n0\nEOF\n"
+        )
+    }
+
+    #[test]
+    fn flat_depth1_inserts_are_charged_linearly_but_nested_and_minsert_grids_stay_amplified() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // #1829: 900 single-level INSERTs of a 100-entity block. ~90.9k expanded entities from a
+        // compact (~36 KB) file must open: the expansion grows linearly with stored records.
+        let mut lot = String::new();
+        for i in 0..900usize {
+            lot.push_str(&format!("0\nINSERT\n8\n0\n2\nCAR\n10\n{}\n20\n{}\n", i % 30, i / 30));
+        }
+        let p = dir.path().join("lot.dxf");
+        fs::write(&p, heavy_block_dxf(&lot, "")).unwrap();
+        let size = fs::metadata(&p).unwrap().len();
+        let doc = acadrust::DxfReader::from_file(&p).unwrap().read().unwrap();
+        let (total, _, _, amp) = estimate_expanded_entities_breakdown(&doc);
+        assert_eq!(total, 900 * 101);
+        assert!(
+            total > MIN_AMPLIFICATION_CHECK_ENTITIES && total > size,
+            "fixture must exceed the old 1:1 ratio: total={total} size={size}"
+        );
+        assert_eq!(amp, 900 + 100, "block definition once + one per INSERT record");
+        assert_eq!(check_expansion_budget_with_amplification(total, amp, Some(size)).unwrap(), total);
+        load_cad_doc(&p).expect("flat depth-1 INSERT drawing must open");
+        // Same drawing at a DWG-like ~55 KB encoding (the #1829 repro's on-disk size).
+        assert!(check_expansion_budget_with_amplification(total, amp, Some(54_791)).is_ok());
+        // The absolute ceiling still backs the linear charge.
+        assert!(check_expansion_budget_with_amplification(
+            DEFAULT_MAX_EXPANDED_ENTITIES + 1,
+            amp,
+            Some(size)
+        )
+        .is_err());
+
+        // Nested: 30 top-level INSERTs of ROW, each ROW holding 30 INSERTs of CAR. The product
+        // is multiplicative, so the full expansion stays charged and the load is refused.
+        let mut row = String::from("0\nBLOCK\n8\n0\n2\nROW\n70\n0\n10\n0\n20\n0\n");
+        for i in 0..30usize {
+            row.push_str(&format!("0\nINSERT\n8\n0\n2\nCAR\n10\n{i}\n20\n0\n"));
+        }
+        row.push_str("0\nENDBLK\n");
+        let mut rows = String::new();
+        for i in 0..30usize {
+            rows.push_str(&format!("0\nINSERT\n8\n0\n2\nROW\n10\n0\n20\n{i}\n"));
+        }
+        let p = dir.path().join("nested.dxf");
+        fs::write(&p, heavy_block_dxf(&rows, &row)).unwrap();
+        let doc = acadrust::DxfReader::from_file(&p).unwrap().read().unwrap();
+        let (total, _, _, amp) = estimate_expanded_entities_breakdown(&doc);
+        assert_eq!(total, 30 * (1 + 30 * 101));
+        assert_eq!(amp, total, "nested INSERT trees keep their full amplification");
+        let err = load_cad_doc(&p).err().expect("nested heavy block must stay refused");
+        assert!(
+            err.contains("ExpansionBudgetExceeded") && err.contains("amplification"),
+            "unexpected error: {err}"
+        );
+
+        // MINSERT grid of the heavy block: one record, 900 copies, still amplified in full.
+        let p = dir.path().join("minsert_heavy.dxf");
+        let grid = "0\nINSERT\n8\n0\n2\nCAR\n10\n0\n20\n0\n70\n30\n71\n30\n44\n1\n45\n1\n";
+        fs::write(&p, heavy_block_dxf(grid, "")).unwrap();
+        let doc = acadrust::DxfReader::from_file(&p).unwrap().read().unwrap();
+        let (total, _, _, amp) = estimate_expanded_entities_breakdown(&doc);
+        assert_eq!(total, 1 + 900 * 100);
+        assert_eq!(amp, total, "MINSERT grids keep their full amplification");
+        let err = load_cad_doc(&p).err().expect("heavy-block MINSERT grid must stay refused");
+        assert!(err.contains("ExpansionBudgetExceeded"), "unexpected error: {err}");
     }
 
     #[test]
