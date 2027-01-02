@@ -444,8 +444,18 @@ pub(crate) fn image_rect_intersection_area(
     img_h: f64,
     clip_rect: Rect,
 ) -> f64 {
-    if !img_w.is_finite() || !img_h.is_finite() || img_w <= 0.0 || img_h <= 0.0 {
+    let Some(quad) = image_quad(aff, img_w, img_h) else {
         return 0.0;
+    };
+    let clipped = clip_polygon_rect(&quad, clip_rect);
+    cad_kernel::contour_signed_area(&clipped).abs()
+}
+
+/// Page-space corners of the image pixel rectangle `[0, img_w] x [0, img_h]` (see
+/// [`image_rect_intersection_area`]); `None` for an empty or non-finite placement.
+pub(crate) fn image_quad(aff: Affine, img_w: f64, img_h: f64) -> Option<[[f64; 2]; 4]> {
+    if !img_w.is_finite() || !img_h.is_finite() || img_w <= 0.0 || img_h <= 0.0 {
+        return None;
     }
     let quad: [[f64; 2]; 4] = [
         Point::new(0.0, 0.0),
@@ -457,11 +467,7 @@ pub(crate) fn image_rect_intersection_area(
         let t = aff * p;
         [t.x, t.y]
     });
-    if quad.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
-        return 0.0;
-    }
-    let clipped = clip_polygon_rect(&quad, clip_rect);
-    cad_kernel::contour_signed_area(&clipped).abs()
+    quad.iter().all(|p| p[0].is_finite() && p[1].is_finite()).then_some(quad)
 }
 
 /// True when an RGB ink color is near-black paper plotting ink (safe to remap to ACI 7 for

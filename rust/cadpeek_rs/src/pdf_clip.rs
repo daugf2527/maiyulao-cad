@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use geo::algorithm::bool_ops::{FillRule, OpType};
 use geo::kernels::{Kernel, Orientation, RobustKernel};
-use geo::{BooleanOps, BoundingRect, Coord, Intersects, LineString, MultiPolygon, Point, Polygon};
+use geo::{Area, BooleanOps, BoundingRect, Coord, Intersects, LineString, MultiPolygon, Point, Polygon};
 use hayro_interpret::kurbo::{self, BezPath, PathEl, Rect};
 
 /// Clip boundaries with more vertices than this keep the bounding box only and are reported.
@@ -145,6 +145,8 @@ impl ClipRegion {
         in_box && self.shape.as_deref().is_none_or(|s| shape_contains(s, p))
     }
 
+    /// `Crossing` only when a boundary edge really meets the box (boundary inclusive); a box that
+    /// merely lies inside an oblique edge's bounding box is `Inside` or `Outside` (#1720).
     pub(crate) fn rect_relation(&self, r: Rect) -> RectRelation {
         if !self.bbox.overlaps(r) {
             return RectRelation::Outside;
@@ -152,8 +154,16 @@ impl ClipRegion {
         let Some(shape) = self.shape.as_deref() else {
             return if self.bbox.contains_rect(r) { RectRelation::Inside } else { RectRelation::Crossing };
         };
-        let crosses = shape_edges(shape).iter().any(|&(a, b)| {
-            a[0].min(b[0]) <= r.x1 && a[0].max(b[0]) >= r.x0 && a[1].min(b[1]) <= r.y1 && a[1].max(b[1]) >= r.y0
+        let probe = geo::Rect::new(coord([r.x0, r.y0]), coord([r.x1, r.y1]));
+        // Walk the edges in place: this runs once per glyph and per image under a W/W* clip,
+        // and collecting up to MAX_EXACT_CLIP_VERTICES edges into a Vec each time dominated
+        // large pages (golden:giant_latency, #1720 review).
+        let crosses = shape_edge_iter(shape).any(|(a, b)| {
+            a[0].min(b[0]) <= r.x1
+                && a[0].max(b[0]) >= r.x0
+                && a[1].min(b[1]) <= r.y1
+                && a[1].max(b[1]) >= r.y0
+                && geo::Line::new(coord(a), coord(b)).intersects(&probe)
         });
         if crosses {
             RectRelation::Crossing
@@ -162,6 +172,56 @@ impl ClipRegion {
         } else {
             RectRelation::Outside
         }
+    }
+
+    /// Whether any part of a simple closed ring (e.g. a rotated glyph box) is visible, boundary
+    /// inclusive. Tests the ring itself rather than its bounding box, so a glyph beside an
+    /// oblique clip edge is not kept just because its box reaches across that edge (#1720).
+    pub(crate) fn ring_visible(&self, ring: &[[f64; 2]]) -> bool {
+        let Some(bb) = points_bbox(ring) else {
+            return false;
+        };
+        match self.rect_relation(bb) {
+            RectRelation::Outside => false,
+            RectRelation::Inside => true,
+            RectRelation::Crossing => self
+                .shape
+                .as_deref()
+                .is_none_or(|s| ring.len() < 3 || s.intersects(&ring_polygon(ring))),
+        }
+    }
+
+    /// Area of a simple closed ring (e.g. a placed image rectangle) inside the exact region.
+    /// `None` when the region is a plain rectangle (callers keep their rectangle clip) or, for a
+    /// non-convex ring only, the exact intersection exceeds [`MAX_EXACT_CLIP_VERTICES`] (callers
+    /// fall back and report).
+    ///
+    /// A ring wholly inside the region is its own area, and a convex ring (every placed image is
+    /// a parallelogram) clips each boundary ring of the region in one linear pass instead of a
+    /// full boolean sweep over the whole region per image; a page of thousands of image tiles
+    /// under one detailed W/W* clip otherwise blew the large-drawing latency budget
+    /// (golden:giant_latency, #1720 review).
+    pub(crate) fn ring_visible_area(&self, ring: &[[f64; 2]]) -> Option<f64> {
+        let shape = self.shape.as_deref()?;
+        let Some(bb) = points_bbox(ring).filter(|_| ring.len() >= 3) else {
+            return Some(0.0);
+        };
+        let own = ring_signed_area(ring).abs();
+        if own.is_nan() || own <= 0.0 {
+            return Some(0.0);
+        }
+        match self.rect_relation(bb) {
+            RectRelation::Outside => return Some(0.0),
+            RectRelation::Inside => return Some(own),
+            RectRelation::Crossing => {}
+        }
+        if let Some(window) = ConvexWindow::new(ring) {
+            return Some(convex_window_area(shape, &window, bb));
+        }
+        if ring.len() + shape_vertex_count(shape) > MAX_EXACT_CLIP_VERTICES {
+            return None;
+        }
+        Some(shape.intersection(&ring_polygon(ring)).unsigned_area())
     }
 
     /// Split a stroked polyline at every crossing with the exact boundary and keep the visible
@@ -409,15 +469,143 @@ fn shape_contains(shape: &MultiPolygon<f64>, p: [f64; 2]) -> bool {
 }
 
 fn shape_edges(shape: &MultiPolygon<f64>) -> Vec<([f64; 2], [f64; 2])> {
-    let mut edges = Vec::new();
+    shape_edge_iter(shape).collect()
+}
+
+/// Every boundary edge of the region (exteriors and holes), without allocating.
+fn shape_edge_iter(shape: &MultiPolygon<f64>) -> impl Iterator<Item = ([f64; 2], [f64; 2])> + '_ {
+    shape
+        .0
+        .iter()
+        .flat_map(|poly| std::iter::once(poly.exterior()).chain(poly.interiors()))
+        .flat_map(|ring| ring.lines())
+        .map(|line| ([line.start.x, line.start.y], [line.end.x, line.end.y]))
+}
+
+/// Shoelace signed area of an implicitly closed ring (positive = counter-clockwise).
+fn ring_signed_area(ring: &[[f64; 2]]) -> f64 {
+    let n = ring.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut twice = 0.0;
+    for i in 0..n {
+        let (p, q) = (ring[i], ring[(i + 1) % n]);
+        twice += p[0] * q[1] - q[0] * p[1];
+    }
+    0.5 * twice
+}
+
+fn cross(o: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+}
+
+/// Vertex count up to which a ring is checked for strict convexity (placed images have 4).
+const MAX_CONVEX_WINDOW_VERTICES: usize = 8;
+
+/// A small strictly convex window in counter-clockwise order, the clipper of
+/// [`convex_window_area`].
+struct ConvexWindow {
+    pts: Vec<[f64; 2]>,
+}
+
+impl ConvexWindow {
+    /// `None` unless `ring` is a convex polygon of non-zero area with at most
+    /// [`MAX_CONVEX_WINDOW_VERTICES`] vertices (self-intersecting rings are rejected).
+    fn new(ring: &[[f64; 2]]) -> Option<Self> {
+        if ring.len() < 3 || ring.len() > MAX_CONVEX_WINDOW_VERTICES {
+            return None;
+        }
+        let area = ring_signed_area(ring);
+        if !area.is_finite() || area == 0.0 {
+            return None;
+        }
+        let mut pts = ring.to_vec();
+        if area < 0.0 {
+            pts.reverse();
+        }
+        let n = pts.len();
+        // Every vertex on the inner (left) side of every edge: convex and simple.
+        let convex = (0..n).all(|i| {
+            let (p, q) = (pts[i], pts[(i + 1) % n]);
+            pts.iter().all(|&v| cross(p, q, v) >= 0.0)
+        });
+        convex.then_some(Self { pts })
+    }
+}
+
+/// Exact area of `shape ∩ window` in one linear pass per boundary ring (Sutherland–Hodgman
+/// against the convex window). For a simple ring the clipped chain's signed area is ± the
+/// area of `ring ∩ window` even when the ring is concave, so a valid multipolygon's visible
+/// area is Σ (|exterior ∩ window| − Σ |hole ∩ window|).
+fn convex_window_area(shape: &MultiPolygon<f64>, window: &ConvexWindow, window_bb: Rect) -> f64 {
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    let mut total = 0.0;
     for poly in &shape.0 {
-        for ring in std::iter::once(poly.exterior()).chain(poly.interiors()) {
-            for line in ring.lines() {
-                edges.push(([line.start.x, line.start.y], [line.end.x, line.end.y]));
+        let outer = ring_area_in_window(poly.exterior(), window, window_bb, &mut a, &mut b);
+        if outer <= 0.0 {
+            // Holes lie inside their exterior, so none of them is visible either.
+            continue;
+        }
+        let holes: f64 = poly
+            .interiors()
+            .iter()
+            .map(|h| ring_area_in_window(h, window, window_bb, &mut a, &mut b))
+            .sum();
+        total += (outer - holes).max(0.0);
+    }
+    total
+}
+
+fn ring_area_in_window(
+    ring: &LineString<f64>,
+    window: &ConvexWindow,
+    window_bb: Rect,
+    a: &mut Vec<[f64; 2]>,
+    b: &mut Vec<[f64; 2]>,
+) -> f64 {
+    a.clear();
+    a.extend(ring.coords().map(|c| [c.x, c.y]));
+    if a.len() > 1 && a.first() == a.last() {
+        a.pop();
+    }
+    match points_bbox(a) {
+        Some(rb) if a.len() >= 3 && rb.overlaps(window_bb) => {}
+        _ => return 0.0,
+    }
+    let n = window.pts.len();
+    for i in 0..n {
+        let (p, q) = (window.pts[i], window.pts[(i + 1) % n]);
+        b.clear();
+        let Some(&last) = a.last() else {
+            return 0.0;
+        };
+        let mut s = last;
+        let mut cs = cross(p, q, s);
+        for &e in a.iter() {
+            let ce = cross(p, q, e);
+            if ce >= 0.0 {
+                if cs < 0.0 {
+                    b.push(edge_cut(s, e, cs, ce));
+                }
+                b.push(e);
+            } else if cs >= 0.0 {
+                b.push(edge_cut(s, e, cs, ce));
             }
+            (s, cs) = (e, ce);
+        }
+        std::mem::swap(a, b);
+        if a.len() < 3 {
+            return 0.0;
         }
     }
-    edges
+    ring_signed_area(a).abs()
+}
+
+/// Point where segment `s -> e` crosses the window edge line (`cs`, `ce` of opposite sides).
+fn edge_cut(s: [f64; 2], e: [f64; 2], cs: f64, ce: f64) -> [f64; 2] {
+    let t = cs / (cs - ce);
+    [s[0] + (e[0] - s[0]) * t, s[1] + (e[1] - s[1]) * t]
 }
 
 fn shape_vertex_count(shape: &MultiPolygon<f64>) -> usize {
@@ -455,7 +643,15 @@ fn empty_rect(anchor: Rect) -> Rect {
 }
 
 fn rings_bbox(rings: &[&Vec<[f64; 2]>]) -> Option<Rect> {
-    let mut it = rings.iter().flat_map(|r| r.iter());
+    bbox_of(rings.iter().flat_map(|r| r.iter()))
+}
+
+/// Bounding box of one ring straight from the slice, without a per-glyph `Vec` allocation.
+fn points_bbox(ring: &[[f64; 2]]) -> Option<Rect> {
+    bbox_of(ring.iter())
+}
+
+fn bbox_of<'a>(mut it: impl Iterator<Item = &'a [f64; 2]>) -> Option<Rect> {
     let first = it.next()?;
     let mut bb = Rect::new(first[0], first[1], first[0], first[1]);
     for p in it {
@@ -469,7 +665,7 @@ fn axis_aligned_rect(ring: &[[f64; 2]]) -> Option<Rect> {
     if ring.len() != 4 {
         return None;
     }
-    let bb = rings_bbox(&[&ring.to_vec()])?;
+    let bb = points_bbox(ring)?;
     let tol = AXIS_RECT_REL_TOL * bb.width().hypot(bb.height());
     let side = |v: f64, lo: f64, hi: f64| {
         if (v - lo).abs() <= tol {
@@ -625,6 +821,161 @@ mod tests {
         let (d, exact) = page().intersect_path(&[star], ClipRule::NonZero);
         assert!(!exact && d.exact().is_none());
         assert!((d.bbox().x0 - 94.0).abs() < 1e-6 && (d.bbox().x1 - 194.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn oblique_edge_bbox_does_not_make_outside_boxes_cross_1720() {
+        // Only y <= x is visible; the hypotenuse's bounding box spans the whole page.
+        let tri = [vec![[0.0, 0.0], [300.0, 0.0], [300.0, 300.0]]];
+        let (t, exact) = ClipRegion::from_rect(Rect::new(0.0, 0.0, 300.0, 300.0)).intersect_path(&tri, ClipRule::NonZero);
+        assert!(exact && t.exact().is_some());
+        assert_eq!(t.rect_relation(Rect::new(20.0, 240.0, 110.0, 252.0)), RectRelation::Outside);
+        assert_eq!(t.rect_relation(Rect::new(200.0, 60.0, 260.0, 72.0)), RectRelation::Inside);
+        assert_eq!(t.rect_relation(Rect::new(100.0, 90.0, 120.0, 110.0)), RectRelation::Crossing);
+        assert_eq!(t.rect_relation(Rect::new(140.0, 150.0, 150.0, 160.0)), RectRelation::Crossing, "corner on edge");
+
+        // A rotated box along the hypotenuse: its bounds cross the edge, the box itself does not.
+        let beside = [[0.0, 10.0], [50.0, 60.0], [45.0, 65.0], [-5.0, 15.0]];
+        assert_eq!(t.rect_relation(Rect::new(-5.0, 10.0, 50.0, 65.0)), RectRelation::Crossing);
+        assert!(!t.ring_visible(&beside));
+        let straddling = [[0.0, -5.0], [50.0, 45.0], [45.0, 50.0], [-5.0, 0.0]];
+        assert!(t.ring_visible(&straddling));
+        assert!(t.ring_visible(&[[200.0, 60.0], [260.0, 60.0], [260.0, 72.0], [200.0, 72.0]]));
+        assert!(!t.ring_visible(&[[20.0, 240.0], [110.0, 240.0], [110.0, 252.0], [20.0, 252.0]]));
+    }
+
+    #[test]
+    fn points_bbox_matches_rings_bbox_without_allocating() {
+        let ring = vec![[3.0, -2.0], [-1.0, 5.0], [7.5, 4.0]];
+        assert_eq!(points_bbox(&ring), rings_bbox(&[&ring]));
+        assert_eq!(points_bbox(&ring), Some(Rect::new(-1.0, -2.0, 7.5, 5.0)));
+        assert_eq!(points_bbox(&[]), None);
+        assert_eq!(points_bbox(&[[2.0, 3.0]]), Some(Rect::new(2.0, 3.0, 2.0, 3.0)));
+    }
+
+    #[test]
+    fn ring_visible_area_is_the_exact_area_inside_the_clip_1720() {
+        let page = ClipRegion::from_rect(Rect::new(0.0, 0.0, 300.0, 300.0));
+        assert_eq!(page.ring_visible_area(&rect_ring(0.0, 0.0, 10.0, 10.0)), None, "plain rectangle");
+        let (r, _) = page.intersect_path(&[rect_ring(0.0, 0.0, 300.0, 300.0), rect_ring(30.0, 30.0, 270.0, 270.0)], ClipRule::EvenOdd);
+        assert_eq!(r.ring_visible_area(&rect_ring(40.0, 40.0, 260.0, 260.0)), Some(0.0), "inside the hole");
+        let mut flipped = rect_ring(40.0, 40.0, 260.0, 260.0);
+        flipped.reverse();
+        assert_eq!(r.ring_visible_area(&flipped), Some(0.0));
+        let full = r.ring_visible_area(&rect_ring(0.0, 0.0, 300.0, 300.0)).unwrap();
+        assert!((full - (300.0 * 300.0 - 240.0 * 240.0)).abs() < 1e-6, "{full}");
+        let corner = r.ring_visible_area(&rect_ring(10.0, 10.0, 50.0, 50.0)).unwrap();
+        assert!((corner - (40.0 * 40.0 - 20.0 * 20.0)).abs() < 1e-6, "{corner}");
+    }
+
+    fn wavy_ring(n: usize, c: [f64; 2], r: f64, amp: f64, waves: f64) -> Vec<[f64; 2]> {
+        (0..n)
+            .map(|i| {
+                let a = std::f64::consts::TAU * (i as f64) / (n as f64);
+                let rr = r + amp * (waves * a).sin();
+                [c[0] + rr * a.cos(), c[1] + rr * a.sin()]
+            })
+            .collect()
+    }
+
+    fn boolean_area(region: &ClipRegion, ring: &[[f64; 2]]) -> f64 {
+        region.shape.as_deref().unwrap().intersection(&ring_polygon(ring)).unsigned_area()
+    }
+
+    fn rotated_square(c: [f64; 2], half: f64, angle: f64) -> Vec<[f64; 2]> {
+        (0..4)
+            .map(|k| {
+                let a = angle + std::f64::consts::FRAC_PI_2 * (k as f64);
+                [c[0] + half * std::f64::consts::SQRT_2 * a.cos(), c[1] + half * std::f64::consts::SQRT_2 * a.sin()]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn convex_window_area_matches_the_boolean_intersection_1720_review() {
+        let big = ClipRegion::from_rect(Rect::new(0.0, 0.0, 300.0, 300.0));
+        let frame = big.intersect_path(&[rect_ring(0.0, 0.0, 300.0, 300.0), rect_ring(30.0, 30.0, 270.0, 270.0)], ClipRule::EvenOdd).0;
+        let tri = big.intersect_path(&[vec![[0.0, 0.0], [300.0, 0.0], [300.0, 300.0]]], ClipRule::NonZero).0;
+        let windows = big.intersect_path(&[rect_ring(20.0, 20.0, 120.0, 280.0), rect_ring(180.0, 20.0, 280.0, 280.0)], ClipRule::NonZero).0;
+        let ell = big
+            .intersect_path(&[vec![[10.0, 10.0], [290.0, 10.0], [290.0, 100.0], [100.0, 100.0], [100.0, 290.0], [10.0, 290.0]]], ClipRule::NonZero)
+            .0;
+        let wavy = big
+            .intersect_path(&[wavy_ring(2_000, [150.0, 150.0], 120.0, 9.0, 37.0), rect_ring(120.0, 120.0, 180.0, 180.0)], ClipRule::EvenOdd)
+            .0;
+        let mut probes = vec![
+            rect_ring(10.0, 10.0, 50.0, 50.0),
+            rect_ring(-20.0, 140.0, 320.0, 160.0),
+            rotated_square([150.0, 150.0], 90.0, 0.3),
+            rotated_square([100.0, 110.0], 40.0, 1.1),
+            rotated_square([270.0, 30.0], 60.0, 0.7),
+            vec![[0.0, 0.0], [200.0, 40.0], [260.0, 240.0], [60.0, 200.0]],
+        ];
+        let flipped: Vec<Vec<[f64; 2]>> = probes.iter().map(|p| p.iter().rev().copied().collect()).collect();
+        probes.extend(flipped);
+        for region in [&frame, &tri, &windows, &ell, &wavy] {
+            assert!(region.exact().is_some());
+            for p in &probes {
+                let got = region.ring_visible_area(p).unwrap();
+                let want = boolean_area(region, p);
+                assert!((got - want).abs() <= 1e-7 * want.max(1.0), "{got} vs {want} for {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn image_tiles_under_a_detailed_clip_stay_exact_without_fallback_1720_review() {
+        // golden:giant_latency: thousands of tiles under one detailed W* clip. Every tile must
+        // take the linear convex-window path (no per-tile boolean sweep, no bbox fallback) and the
+        // tiles together must cover exactly the visible area.
+        let page = ClipRegion::from_rect(Rect::new(0.0, 0.0, 600.0, 600.0));
+        let rings = [wavy_ring(20_000, [300.0, 300.0], 280.0, 8.0, 40.0), rect_ring(150.0, 150.0, 450.0, 450.0)];
+        let (clip, exact) = page.intersect_path(&rings, ClipRule::EvenOdd);
+        assert!(exact && clip.exact().is_some());
+        let side = 600.0 / 30.0;
+        let mut total = 0.0;
+        for i in 0..30_i32 {
+            for j in 0..30_i32 {
+                let (x, y) = (f64::from(i) * side, f64::from(j) * side);
+                let tile = rect_ring(x, y, x + side, y + side);
+                assert!(ConvexWindow::new(&tile).is_some());
+                total += clip.ring_visible_area(&tile).expect("convex tiles never fall back");
+            }
+        }
+        let want = clip.shape.as_deref().unwrap().unsigned_area();
+        assert!((total - want).abs() <= 1e-6 * want, "{total} vs {want}");
+        // A tile wholly inside the frame is its own area; one inside the hole is hidden.
+        assert_eq!(clip.ring_visible_area(&rect_ring(40.0, 280.0, 60.0, 300.0)), Some(400.0));
+        assert_eq!(clip.ring_visible_area(&rect_ring(250.0, 250.0, 350.0, 350.0)), Some(0.0));
+    }
+
+    #[test]
+    fn non_convex_or_degenerate_rings_keep_the_exact_fallbacks_1720_review() {
+        let big = ClipRegion::from_rect(Rect::new(0.0, 0.0, 300.0, 300.0));
+        let frame = big.intersect_path(&[rect_ring(0.0, 0.0, 300.0, 300.0), rect_ring(30.0, 30.0, 270.0, 270.0)], ClipRule::EvenOdd).0;
+        // Self-intersecting bow tie and concave arrow: not convex windows, boolean path still exact.
+        let bowtie = [[0.0, 0.0], [60.0, 60.0], [60.0, 0.0], [0.0, 60.0]];
+        assert!(ConvexWindow::new(&bowtie).is_none());
+        let arrow = vec![[10.0, 10.0], [100.0, 50.0], [10.0, 90.0], [40.0, 50.0]];
+        assert!(ConvexWindow::new(&arrow).is_none());
+        let got = frame.ring_visible_area(&arrow).unwrap();
+        assert!((got - boolean_area(&frame, &arrow)).abs() < 1e-9, "{got}");
+        assert!(ConvexWindow::new(&wavy_ring(16, [0.0, 0.0], 10.0, 0.0, 1.0)).is_none(), "too many vertices");
+        // Zero-area placements see nothing.
+        assert_eq!(frame.ring_visible_area(&[[10.0, 10.0], [20.0, 20.0], [30.0, 30.0], [15.0, 15.0]]), Some(0.0));
+        // A non-convex ring over the vertex budget still reports the fallback.
+        let n = MAX_EXACT_CLIP_VERTICES;
+        let mut comb: Vec<[f64; 2]> = (0..n).map(|i| [300.0 * (i as f64) / (n as f64), if i % 2 == 0 { 0.0 } else { 20.0 }]).collect();
+        comb.extend([[300.0, 40.0], [0.0, 40.0]]);
+        assert_eq!(frame.ring_visible_area(&comb), None);
+    }
+
+    #[test]
+    fn rect_relation_edges_are_walked_without_collecting_1720_review() {
+        let (r, _) = page().intersect_path(&[rect_ring(36.0, 36.0, 252.0, 144.0), rect_ring(108.0, 54.0, 180.0, 126.0)], ClipRule::EvenOdd);
+        let shape = r.shape.as_deref().unwrap();
+        assert_eq!(shape_edge_iter(shape).collect::<Vec<_>>(), shape_edges(shape));
+        assert_eq!(shape_edge_iter(shape).count(), 8);
     }
 
     #[test]
