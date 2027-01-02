@@ -1102,6 +1102,12 @@ fn is_valid_lonlat(lon: f64, lat: f64) -> bool {
     lon.is_finite() && lat.is_finite() && lon.abs() <= 180.0 + EPS && lat.abs() <= 90.0 + EPS
 }
 
+/// Union of two `(xmin, ymin, xmax, ymax)` boxes; an empty `(inf, inf, -inf, -inf)` side is a no-op.
+#[inline]
+fn bbox_union(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+    (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+}
+
 fn wgs84_proj() -> Option<&'static proj4rs::Proj> {
     static WGS84: std::sync::OnceLock<Option<proj4rs::Proj>> = std::sync::OnceLock::new();
     WGS84
@@ -1692,7 +1698,13 @@ impl CadGeoMapper {
                     // point must already be in the override's family: a geographic --epsg cannot
                     // reinterpret projected metres as degrees (or vice versa) (#1773).
                     let [rx, ry, _] = gd.reference_point;
-                    if is_geo_deg && !is_valid_lonlat(rx, ry) {
+                    // The reference value alone cannot tell a small projected local grid value
+                    // such as (100, 50) from degrees, so also trust the CRS the drawing declares.
+                    let declared_latlong = gd
+                        .epsg
+                        .and_then(|e| CrsProjector::from_epsg(e, Some(rx)))
+                        .map(|p| p.is_latlong);
+                    if is_geo_deg && (!is_valid_lonlat(rx, ry) || declared_latlong == Some(false)) {
                         return Err(format!(
                             "InvalidArgs: --epsg {ep} is geographic (degrees) but the drawing's \
                              AcDbGeoData reference point ({rx}, {ry}) is in projected units{}; \
@@ -1700,7 +1712,7 @@ impl CadGeoMapper {
                             gd.epsg.map(|e| format!(" (EPSG:{e})")).unwrap_or_default()
                         ));
                     }
-                    if !is_geo_deg && gd.is_geographic_deg {
+                    if !is_geo_deg && (gd.is_geographic_deg || declared_latlong == Some(true)) {
                         return Err(format!(
                             "InvalidArgs: --epsg {ep} is projected but the drawing's AcDbGeoData \
                              reference point ({rx}, {ry}) is in geographic degrees; omit --epsg or \
@@ -1815,6 +1827,104 @@ impl CadGeoMapper {
         self.try_cad_to_wgs84(wx, wy)
             .filter(|&(lon, lat)| is_valid_lonlat(lon, lat))
             .unwrap_or((f64::NAN, f64::NAN))
+    }
+
+    /// [`Self::cad_to_wgs84`] for published extents: a finite position just past the WGS84
+    /// domain (the padded bbox of a world-wide, polar or antimeridian drawing in a degree CRS or
+    /// a degree ENU frame) is clamped onto `[-180, 180] x [-90, 90]` instead of dropped.
+    /// Unprojectable points still come back as NaN, never as raw metres (#1773).
+    fn cad_to_wgs84_clamped(&self, wx: f64, wy: f64) -> (f64, f64) {
+        let raw = match &self.mode {
+            // proj4rs returns latlong input unchanged (no `adjlon`), and `to_wgs84` rejects it
+            // outside the domain, so clamp the degree input itself.
+            GeoMappingMode::DirectCrs { projector } if projector.is_latlong => {
+                projector.to_wgs84(wx.clamp(-180.0, 180.0), wy.clamp(-90.0, 90.0))
+            }
+            _ => self.try_cad_to_wgs84(wx, wy),
+        };
+        match raw {
+            Some((lon, lat)) if lon.is_finite() && lat.is_finite() => {
+                (lon.clamp(-180.0, 180.0), lat.clamp(-90.0, 90.0))
+            }
+            _ => (f64::NAN, f64::NAN),
+        }
+    }
+
+    /// Published WGS84 bounds of the padded extent `padded`, clamped to the WGS84 domain and
+    /// always covering the validated unpadded extent `unpadded`, even where padding samples
+    /// cannot be projected.
+    fn publish_bbox_wgs84(
+        &self,
+        padded: (f64, f64, f64, f64),
+        unpadded: (f64, f64, f64, f64),
+    ) -> (f64, f64, f64, f64) {
+        let project = |x: f64, y: f64| self.cad_to_wgs84_clamped(x, y);
+        bbox_union(Self::project_bbox(padded, project), Self::project_bbox(unpadded, project))
+    }
+
+    /// Web Mercator counterpart of [`Self::publish_bbox_wgs84`].
+    fn publish_bbox_mercator(
+        &self,
+        padded: (f64, f64, f64, f64),
+        unpadded: (f64, f64, f64, f64),
+    ) -> (f64, f64, f64, f64) {
+        if let GeoMappingMode::GcpMercator { .. } = self.mode {
+            return bbox_union(
+                self.bbox_cad_to_mercator(padded),
+                self.bbox_cad_to_mercator(unpadded),
+            );
+        }
+        let project = |x: f64, y: f64| {
+            let (lon, lat) = self.cad_to_wgs84_clamped(x, y);
+            lonlat_to_mercator(lon, lat)
+        };
+        bbox_union(Self::project_bbox(padded, project), Self::project_bbox(unpadded, project))
+    }
+
+    /// CAD pixel scale and rotation of a Mercator tile, linearised at the tile centre. At low
+    /// zooms the centre can fall outside the CRS's domain, where `mercator_to_cad` is NaN and
+    /// `f64::max` would silently make the scale 1e-9 and the rotation NaN (line widths, LOD,
+    /// text angles). The centre is therefore clamped into the drawing's extent first: `extent`
+    /// is the validated CAD extent and `extent_merc` its published Mercator bounds.
+    fn tile_linearisation(
+        &self,
+        tile: (f64, f64, f64, f64),
+        m_scale: f64,
+        extent: (f64, f64, f64, f64),
+        extent_merc: (f64, f64, f64, f64),
+    ) -> (f64, f64) {
+        let clamp = |v: f64, a: f64, b: f64| {
+            if a.is_finite() && b.is_finite() { v.clamp(a.min(b), a.max(b)) } else { v }
+        };
+        let cmx = clamp(0.5 * (tile.0 + tile.2), extent_merc.0, extent_merc.2);
+        let cmy = clamp(0.5 * (tile.1 + tile.3), extent_merc.1, extent_merc.3);
+        let (x0, y0) = self.mercator_to_cad(cmx, cmy);
+        let (cx, cy) = if x0.is_finite() && y0.is_finite() {
+            (clamp(x0, extent.0, extent.2), clamp(y0, extent.1, extent.3))
+        } else {
+            (0.5 * (extent.0 + extent.2), 0.5 * (extent.1 + extent.3))
+        };
+        let m_span = (tile.2 - tile.0).abs().max(1e-6);
+        let eps = (m_span / 100.0).min(10.0).max(1e-6);
+        // Step inward at the extent's east edge so the probe stays projectable.
+        let step = if cx + eps <= extent.0.max(extent.2) { eps } else { -eps };
+        let (mxc, myc) = self.cad_to_mercator(cx, cy);
+        let (mxx, myx) = self.cad_to_mercator(cx + step, cy);
+        let dmx = (mxx - mxc) / step;
+        let dmy = (myx - myc) / step;
+        let gain = dmx.hypot(dmy);
+        if gain.is_finite() && gain > 0.0 {
+            return ((gain * m_scale).max(1e-9), dmy.atan2(dmx));
+        }
+        // Last resort: the extent's mean Mercator-per-CAD scale, unrotated.
+        let cad_w = (extent.2 - extent.0).abs();
+        let merc_w = (extent_merc.2 - extent_merc.0).abs();
+        let gain = if cad_w > 0.0 && merc_w.is_finite() && merc_w > 0.0 {
+            merc_w / cad_w
+        } else {
+            1.0
+        };
+        ((gain * m_scale).max(1e-9), 0.0)
     }
 
     #[inline]
@@ -3278,9 +3388,13 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     } else {
         raw_cad_bbox
     };
-    if let Some(err) = mapper.as_ref().and_then(|m| m.extent_projection_error(cad_box)) {
+    // Validate the drawing's own extent, not the display padding: padding a world-wide, polar or
+    // antimeridian drawing in a degree CRS pushes it past +/-180/90 by construction. The padded
+    // box is only published, clamped to the WGS84 domain (#1773 review).
+    if let Some(err) = mapper.as_ref().and_then(|m| m.extent_projection_error(unpadded_cad_bbox)) {
         return Err(err);
     }
+    let publish_mbox = mapper.as_ref().map(|m| m.publish_bbox_mercator(cad_box, unpadded_cad_bbox));
     let cad_span_max = (cad_box.2 - cad_box.0)
         .abs()
         .max((cad_box.3 - cad_box.1).abs())
@@ -3337,9 +3451,10 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         let (bounds_out, wgs84_out, mercator_out) = if let Some(ref m) = mapper {
             // GeoJSON uses WGS84 coordinates directly, including latitudes
             // beyond the Web Mercator tile grid's approximately ±85° limit.
-            let (lon_min, lat_min, lon_max, lat_max) = m.bbox_cad_to_wgs84(cad_box);
+            let (lon_min, lat_min, lon_max, lat_max) =
+                m.publish_bbox_wgs84(cad_box, unpadded_cad_bbox);
             let wgs84 = [lon_min, lat_min, lon_max, lat_max];
-            let mbox = m.bbox_cad_to_mercator(cad_box);
+            let mbox = publish_mbox.unwrap_or_else(|| m.bbox_cad_to_mercator(cad_box));
             (wgs84, Some(wgs84), Some([mbox.0, mbox.1, mbox.2, mbox.3]))
         } else {
             ([cad_box.0, cad_box.1, cad_box.2, cad_box.3], None, None)
@@ -3524,7 +3639,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let mut max_candidate_zoom: Option<u32> = None;
     let (mode_str, bounds_out, tile_grid_bbox, wgs84_out, mercator_out, candidates) =
         if let Some(ref m) = mapper {
-            let mbox = m.bbox_cad_to_mercator(cad_box);
+            let mbox = publish_mbox.unwrap_or_else(|| m.bbox_cad_to_mercator(cad_box));
             let (lon_min, lat_min) = mercator_to_lonlat(mbox.0, mbox.1);
             let (lon_max, lat_max) = mercator_to_lonlat(mbox.2, mbox.3);
             let mut cands = Vec::new();
@@ -3663,14 +3778,10 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                     let (mx0, my0, mx1, my1) = job.bounds;
                     let m_span = (mx1 - mx0).abs().max(1e-6);
                     let m_scale = (tile_size as f64) / m_span;
-                    let (cwx, cwy) = m.mercator_to_cad(0.5 * (mx0 + mx1), 0.5 * (my0 + my1));
-                    let eps = (m_span / 100.0).min(10.0).max(1e-6);
-                    let (mxc, myc) = m.cad_to_mercator(cwx, cwy);
-                    let (mxx, myx) = m.cad_to_mercator(cwx + eps, cwy);
-                    let dmx = (mxx - mxc) / eps;
-                    let dmy = (myx - myc) / eps;
-                    let px_per_unit = (dmx.hypot(dmy) * m_scale).max(1e-9);
-                    let geo_rot_rad = dmy.atan2(dmx);
+                    let extent_merc =
+                        publish_mbox.unwrap_or_else(|| m.bbox_cad_to_mercator(cad_box));
+                    let (px_per_unit, geo_rot_rad) =
+                        m.tile_linearisation(job.bounds, m_scale, unpadded_cad_bbox, extent_merc);
 
                     TileProj::GeoMercator {
                         mapper: m,
@@ -4757,5 +4868,75 @@ mod tests {
         assert_eq!(m.extent_projection_error(bbox), None);
         let (lon, lat) = m.cad_to_wgs84(0.0, 0.0);
         assert!((lon - 114.0).abs() < 1e-6 && (22.0..23.0).contains(&lat), "({lon}, {lat})");
+    }
+
+    /// #1773 review: a projected reference point with small values (a local grid such as
+    /// (100, 50)) looks like degrees, so the declared CRS decides the family too.
+    #[test]
+    fn epsg_override_family_uses_declared_geodata_crs() {
+        let bbox = (0.0, 0.0, 100.0, 100.0);
+        let local_grid = geodata_at(Some(4547), [100.0, 50.0], false);
+        let err = override_mapper(4326, bbox, Some(&local_grid)).unwrap_err();
+        assert!(err.starts_with("InvalidArgs:") && err.contains("--epsg 4326"), "{err}");
+        let declared_deg = geodata_at(Some(4490), [114.0, 22.6], false);
+        let err = override_mapper(4547, bbox, Some(&declared_deg)).unwrap_err();
+        assert!(err.starts_with("InvalidArgs:") && err.contains("--epsg 4547"), "{err}");
+        // A declared geographic CRS with degree values still takes a geographic override.
+        let ok = geodata_at(Some(4490), [114.0, 22.6], true);
+        assert!(override_mapper(4326, bbox, Some(&ok)).unwrap().is_some());
+    }
+
+    fn pad_like_tiles(b: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+        let (bw, bh) = ((b.2 - b.0).abs(), (b.3 - b.1).abs());
+        let max_d = bw.max(bh).max(1e-9);
+        let (px, py) = ((bw * 0.02).max(max_d * 0.005), (bh * 0.02).max(max_d * 0.005));
+        (b.0 - px, b.1 - py, b.2 + px, b.3 + py)
+    }
+
+    /// #1773 review: world-wide, polar and antimeridian drawings under a degree --epsg are
+    /// validated on their own extent; the display padding is published clamped to the domain.
+    #[test]
+    fn world_extent_in_degree_crs_validates_unpadded_and_clamps_published_bounds() {
+        // (epsg, extent, whether the west/south padding also crosses the domain edge)
+        for (epsg, extent, sw_clamped) in [
+            (4326, (-180.0, -90.0, 180.0, 90.0), true),
+            (4490, (-180.0, -90.0, 180.0, 90.0), true),
+            (4326, (170.0, 80.0, 180.0, 90.0), false),
+        ] {
+            let m = override_mapper(epsg, extent, None).unwrap().expect("degree mapper");
+            let padded = pad_like_tiles(extent);
+            assert_eq!(m.extent_projection_error(extent), None, "{epsg} {extent:?}");
+            assert!(m.extent_projection_error(padded).is_some(), "padding must leave the domain");
+            let b = m.publish_bbox_wgs84(padded, extent);
+            assert!((b.2 - 180.0).abs() < 1e-9 && (b.3 - 90.0).abs() < 1e-9, "{b:?}");
+            if sw_clamped {
+                assert!((b.0 + 180.0).abs() < 1e-9 && (b.1 + 90.0).abs() < 1e-9, "{b:?}");
+            } else {
+                assert!(b.0 < extent.0 && b.1 < extent.1, "west/south padding kept: {b:?}");
+            }
+            let mb = m.publish_bbox_mercator(padded, extent);
+            assert!([mb.0, mb.1, mb.2, mb.3].iter().all(|v| v.is_finite()), "{mb:?}");
+            assert!(mb.2 <= EARTH_RADIUS_M * PI + 1e-6, "{mb:?}");
+        }
+    }
+
+    /// #1773 review: a low-zoom tile whose centre lies far outside the CRS's domain still gets a
+    /// finite scale/rotation taken at the drawing, not 1e-9 / NaN.
+    #[test]
+    fn tile_linearisation_clamps_out_of_domain_tile_centre_into_extent() {
+        let site = (440_000.0, 4_420_000.0, 440_100.0, 4_420_100.0);
+        let m = override_mapper(32650, site, None).unwrap().expect("EPSG:32650 mapper");
+        let merc = m.publish_bbox_mercator(pad_like_tiles(site), site);
+        let world = tile_bounds_mercator(0, 0, 0);
+        let m_scale = 256.0 / (world.2 - world.0).abs();
+        let (ppu, rot) = m.tile_linearisation(world, m_scale, site, merc);
+        assert!(ppu.is_finite() && ppu > 1e-9 && rot.is_finite(), "({ppu}, {rot})");
+        let (ppu_site, rot_site) = m.tile_linearisation(merc, m_scale, site, merc);
+        assert!((ppu / ppu_site - 1.0).abs() < 1e-2, "{ppu} vs {ppu_site}");
+        assert!((rot - rot_site).abs() < 1e-2, "{rot} vs {rot_site}");
+        // A centre on the far side of the globe: mercator_to_cad alone is unusable there.
+        let far = (-1.0e6, -1.0e6, 1.0e6, 1.0e6);
+        let (ppu_far, rot_far) = m.tile_linearisation(far, m_scale, site, merc);
+        assert!((ppu_far / ppu_site - 1.0).abs() < 1e-2 && rot_far.is_finite());
     }
 }

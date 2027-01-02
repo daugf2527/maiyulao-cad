@@ -6,6 +6,7 @@ and `degraded: false`. It now fails closed with INVALID_ARGS, and stray geometry
 the zone prefix from a site (a line at the origin) nor impose one on it (a line far to the east).
 """
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -100,6 +101,43 @@ def test_out_of_domain_metres_fail_closed(workdir):
     doc.saveas(workdir / "utm_ood.dxf")
     proc, result, out_dir = _render(workdir, workdir / "utm_ood.dxf", "32650", "ood")
     _assert_invalid_args(proc, result, out_dir)
+
+
+@pytest.mark.parametrize(
+    "extent",
+    [
+        (-180, -90, 180, 90),  # whole world
+        (170, 80, 180, 90),  # touches the antimeridian and the north pole
+    ],
+)
+def test_world_extent_under_degree_epsg_still_renders(workdir, extent):
+    # The tile padding pushes these past +/-180/90; only the drawing itself is validated, and the
+    # published bounds are clamped to the WGS84 domain (#1773 review).
+    x0, y0, x1, y1 = extent
+    doc = ezdxf.new("R2010")
+    doc.modelspace().add_lwpolyline([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], close=True)
+    doc.saveas(workdir / "world.dxf")
+    proc, result, out_dir = _render(workdir, workdir / "world.dxf", "4326", "world")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    lon_min, lat_min, lon_max, lat_max = result["wgs84_bbox"]
+    assert -180 <= lon_min <= x0 and x1 <= lon_max <= 180, result["wgs84_bbox"]
+    assert -90 <= lat_min <= y0 and y1 <= lat_max <= 90, result["wgs84_bbox"]
+    assert lon_max == pytest.approx(180) and lat_max == pytest.approx(90)
+    features = json.loads((out_dir / "features.geojson").read_text())
+    ring = features["features"][0]["geometry"]["coordinates"][0]
+    assert all(-180 <= lon <= 180 and -90 <= lat <= 90 for lon, lat in ring), ring
+
+    png_dir = workdir / "world_png"
+    proc = subprocess.run(
+        [_binary(), "render", str(workdir / "world.dxf"), "--layout", "Model", "--no-rotate",
+         "--tiles", "--epsg", "4326", "--max-zoom", "1", "--format", "png",
+         "-o", str(png_dir), "--json"],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    tiles = json.loads(proc.stdout)
+    assert tiles["mode"] == "geo_xyz" and tiles["tile_count"] >= 1, tiles
+    assert all(math.isfinite(v) for v in tiles["mercator_bbox"]), tiles["mercator_bbox"]
 
 
 def test_geographic_epsg_cannot_reinterpret_projected_geodata(workdir):
