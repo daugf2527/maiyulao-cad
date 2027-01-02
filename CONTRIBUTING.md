@@ -48,3 +48,13 @@ Push your branch and open a Pull Request so GitHub Actions asynchronously runs t
 - Do not widen P2 ratchet ceilings without maintainer approval and a linked tracking issue.
 - Ensure all required GitHub Actions CI checks pass before merge.
 - Reviewer, maintainer and releaser roles, promotion criteria, and the CODEOWNERS roster are defined in **[GOVERNANCE.md](GOVERNANCE.md)**（角色梯队、审查分流与发版备份见 GOVERNANCE.md）.
+
+## Triage & SLA / 分流与响应时限
+
+Enforced daily by `.github/workflows/triage.yml` (`scripts/ci/triage_sla.py`); the script only labels and comments, it never closes, merges or deletes anything.（由 `.github/workflows/triage.yml` 每日执行，只打标签与留言，从不自动关闭/合并/删除。）
+
+- **Issue within 48 hours / 新 Issue 48 小时内**: every open issue must carry exactly one priority label (`P0-critical` / `P1-high` / `P2-debt` / `P3-later`), at least one type label (`bug` / `enhancement` / `documentation` / `rfc` / `question` / `accessibility` / `dependencies`), and a claim status (an assignee, or `help wanted` / `good first issue` when it is open for claiming). Otherwise it gets `needs-triage` plus one reminder; the label is removed automatically once the gaps are filled.
+- **Duplicates & dispositions / 重复与已处置**: mark with `duplicate` (link the original), `invalid` or `wontfix`, then close. Open issues still carrying these labels are listed in the report for the weekly triage to close.
+- **PRs idle for 14 days / PR 挂起 14 天**: a PR with no activity for 14 days gets a nudge comment (at most once per 14 idle days). The author updates it, or a maintainer decides: merge, convert to draft, or close with a `Carries #…` / superseded note. Draft PRs are not nudged: converting to draft parks the PR until it is marked ready for review.（草稿 PR 视为已搁置，不催办。）
+- **Weekly triage / 每周 triage**: once a week, work through the latest "Triage SLA" run summary: clear `needs-triage`, close dispositioned issues, keep `P0`/`P1` countable, and keep 5–10 `good first issue` items stocked.
+- **Backlog ceiling / 积压上限**: set the repository variable `TRIAGE_BACKLOG_CEILING` to the target number of open issues + PRs; the report flags when the backlog exceeds it.
