@@ -185,7 +185,7 @@ pub(super) fn resolve(
     edges: &[Line],
     stationary: bool,
 ) -> Result<Coverage, CadError> {
-    if !path.is_polyline() || edges.len() < path.boundary_handles.len() {
+    if edges.len() < path.boundary_handles.len() {
         return Err(invalid());
     }
     identity::unique(path)?;

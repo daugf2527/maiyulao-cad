@@ -230,10 +230,10 @@ fn a_repeated_block_child_requires_a_specific_source_ref() {
     doc.block_records.add(block).unwrap();
     doc.add_entity(EntityType::Line(line)).unwrap();
     for x in [0., 100.] {
-        doc.add_entity(EntityType::Insert(Insert::new(
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new(
             "PART",
             Vector3::new(x, 0., 0.),
-        )))
+        ))))
         .unwrap();
     }
     DxfWriter::new(&doc)
@@ -277,12 +277,12 @@ fn trace_nested_placement_from_model_through_pdf_and_replay_without_writing() {
     doc.block_records.add(part).unwrap();
     doc.block_records.add(holder).unwrap();
     doc.add_entity(EntityType::Line(line)).unwrap();
-    doc.add_entity(EntityType::Insert(child)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(child))).unwrap();
     for x in [0., 100.] {
-        doc.add_entity(EntityType::Insert(Insert::new(
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new(
             "HOLDER",
             Vector3::new(x, 0., 0.),
-        )))
+        ))))
         .unwrap();
     }
     DwgWriter::write_to_file(dir.join("in.dwg"), &doc).unwrap();
@@ -548,7 +548,7 @@ fn source_identity_inserts_keep_the_layer_their_members_were_painted_on() {
     for x in [1000., 4000., 7000., 10000.] {
         let mut insert = Insert::new("DOOR-900", Vector3::new(x, 0., 0.));
         insert.common.layer = "A-DOOR".to_owned();
-        doc.add_entity(EntityType::Insert(insert)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     }
     DxfWriter::new(&doc)
         .write_to_file(dir.join("a.dxf"))
@@ -595,11 +595,11 @@ fn recover_uses_page_bound_placements_for_each_nested_array_cell() {
     doc.block_records.add(part).unwrap();
     doc.block_records.add(holder).unwrap();
     doc.add_entity(EntityType::Line(line)).unwrap();
-    doc.add_entity(EntityType::Insert(child)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(child))).unwrap();
     let mut array = Insert::new("HOLDER", Vector3::ZERO);
     array.column_count = 2;
     array.column_spacing = 40.;
-    doc.add_entity(EntityType::Insert(array)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(array))).unwrap();
     doc.add_entity(EntityType::Line(Line::from_coords(
         5., 30., 0., 75., 30., 0.,
     )))

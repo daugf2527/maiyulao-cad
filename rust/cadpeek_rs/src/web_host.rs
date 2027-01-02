@@ -98,6 +98,7 @@ pub struct NativeWebBackend {
     sheet_cache: Mutex<VecDeque<CachedSheetEntry>>,
     sheet_locks: cad_scene_ir::cache_version::KeyLocks,
     active_doc: Mutex<Option<PinnedWebDoc>>,
+    allow_external_xrefs: bool,
 }
 
 fn evict_idle_web_backends() {
@@ -126,12 +127,18 @@ fn evict_idle_web_backends() {
 }
 
 impl NativeWebBackend {
-    fn new() -> Self {
+    fn new(allow_external_xrefs: bool) -> Self {
         Self {
             sheet_cache: Mutex::new(VecDeque::with_capacity(MAX_WEB_SHEET_CACHE)),
             sheet_locks: cad_scene_ir::cache_version::KeyLocks::new(),
             active_doc: Mutex::new(None),
+            allow_external_xrefs,
         }
+    }
+
+    fn with_xref_scope<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _xrefs = crate::fidelity_ext::enter_allow_external_xrefs(self.allow_external_xrefs);
+        f()
     }
 
     fn evict_doc(&self, doc_path: &Path) {
@@ -151,7 +158,11 @@ impl NativeWebBackend {
     }
 
     pub fn new_shared() -> Arc<Self> {
-        let backend = Arc::new(Self::new());
+        Self::with_allow_external_xrefs(false)
+    }
+
+    pub fn with_allow_external_xrefs(allow_external_xrefs: bool) -> Arc<Self> {
+        let backend = Arc::new(Self::new(allow_external_xrefs));
         let reg = WEB_BACKENDS.get_or_init(|| {
             cad_runtime::memory_budget::register_cache_eviction_hook(evict_idle_web_backends);
             Mutex::new(Vec::new())
@@ -258,11 +269,13 @@ fn path_str(path: &Path) -> Result<&str, CadError> {
         .ok_or_else(|| CadError::invalid_args("path is not valid UTF-8"))
 }
 
-#[derive(Default, Clone)]
+#[derive(Default)]
 struct FastEntityStats {
     visible: usize,
     solid_3d: usize,
     ole2frame: usize,
+    /// Every direct TEXT/MTEXT with a usable height, including those past the height sample.
+    texts_total: usize,
     heights: Vec<f64>,
 }
 
@@ -277,74 +290,58 @@ fn push_fast_leaf_stats(e: &acadrust::EntityType, out: &mut FastEntityStats) {
         acadrust::EntityType::Ole2Frame(_) => out.ole2frame = out.ole2frame.saturating_add(1),
         _ => {}
     }
-    if out.heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
-        let ht = match e {
-            acadrust::EntityType::Text(t) => Some(t.height),
-            acadrust::EntityType::MText(m) => Some(m.height),
-            _ => None,
-        };
-        if let Some(v) = ht.filter(|v| v.is_finite() && *v > 0.0) {
+    let ht = match e {
+        acadrust::EntityType::Text(t) => Some(t.height),
+        acadrust::EntityType::MText(m) => Some(m.height),
+        _ => None,
+    };
+    if let Some(v) = ht.filter(|v| v.is_finite() && *v > 0.0) {
+        out.texts_total = out.texts_total.saturating_add(1);
+        if out.heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
             out.heights.push(v);
         }
     }
 }
 
-fn block_visible_stats(
-    cached: &doc_loader::CachedCadDoc,
-    block_name: &str,
-    memo: &mut rustc_hash::FxHashMap<String, FastEntityStats>,
-    stack: &mut Vec<String>,
-) -> (FastEntityStats, bool) {
-    if let Some(hit) = memo.get(block_name) {
-        return (hit.clone(), false);
+/// Completeness diagnostics every opening summary carries, whichever path built it: how many
+/// texts the sheet has against the capped sample sent, and how many block references the
+/// nesting-depth and cycle guards cut off. Same counters and caps as the shared inspect walker.
+fn opening_limits(
+    summary: &mut Value,
+    texts_total: usize,
+    depth_truncated_count: usize,
+    cycle_refs_count: usize,
+) {
+    if let Some(obj) = summary.as_object_mut() {
+        obj.insert("texts_total".into(), json!(texts_total));
+        obj.insert("texts_truncated".into(), json!(texts_total > DEFAULT_INSPECT_MAX_TEXTS));
+        obj.insert("depth_truncated_count".into(), json!(depth_truncated_count));
+        obj.insert("cycle_refs_count".into(), json!(cycle_refs_count));
     }
-    if stack.len() >= cad_kernel::expander::MAX_BLOCK_DEPTH
-        || stack.iter().any(|s| s.eq_ignore_ascii_case(block_name))
-    {
-        return (FastEntityStats::default(), true);
-    }
-    let Some(br) = cached.doc.block_records.get(block_name) else {
-        return (FastEntityStats::default(), false);
-    };
-    stack.push(block_name.to_owned());
-    let mut stats = FastEntityStats::default();
-    let mut incomplete = false;
-    for &h in &br.entity_handles {
-        let Some(e) = cached.doc.get_entity(h) else { continue };
-        if !doc_loader::entity_is_visible(e, cached.layer_states()) {
-            continue;
-        }
-        if let Some(ins) = cad_kernel::as_insert(e) {
-            let (sub, sub_inc) = block_visible_stats(cached, &ins.block_name, memo, stack);
-            incomplete |= sub_inc;
-            stats.visible = stats.visible.saturating_add(sub.visible);
-            stats.solid_3d = stats.solid_3d.saturating_add(sub.solid_3d);
-            stats.ole2frame = stats.ole2frame.saturating_add(sub.ole2frame);
-            for ht in sub.heights {
-                if stats.heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
-                    stats.heights.push(ht);
-                }
-            }
-        } else {
-            push_fast_leaf_stats(e, &mut stats);
-        }
-    }
-    stack.pop();
-    if !incomplete {
-        memo.insert(block_name.to_owned(), stats.clone());
-    }
-    (stats, incomplete)
 }
 
-/// Fast Web opening summary reading strictly from `CachedCadDoc` (zero `NormalizedScene`,
-/// zero PaperSpace PSLG table/titleblock passes). Preserves exact `v2:` XREF `doc_id`.
+/// `expansion_deferred_reason` for a walker error the opening may degrade on, or `None` when
+/// the error must still fail the opening. Only `ResourceLimit` refusals qualify; the working-set
+/// (memory budget) admission is reported apart from the other hard caps (expansion budget,
+/// entity/step limits) so the client can tell "this process is short on memory right now" from
+/// "this drawing exceeds a fixed limit".
+fn budget_refusal_reason(err: &CadError) -> Option<&'static str> {
+    match err {
+        CadError::ResourceLimit { memory_budget: true, .. } => Some("memory_budget"),
+        CadError::ResourceLimit { memory_budget: false, .. } => Some("resource_limit"),
+        _ => None,
+    }
+}
+
+/// Preflight array expansion before requesting the normal inspect walker. The initial
+/// view of a large drawing must still open without building its expanded scene (#991).
 fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
     ensure_not_cancelled()?;
     let file = path_str(doc_path)?;
     let (cached, _, version) = doc_loader::load_versioned_doc_for_layout(file, layout, None)?;
     backend.pin_active_doc(doc_path, version, &cached);
     let doc_id = crate::cache_version::verify_request_snapshot_version_typed(doc_path, None)?;
-    let (raw_layout, _br_h, ents, layouts, _reason) =
+    let (raw_layout, layout_block, ents, layouts, _) =
         cad_scene_ir::geometry_core::resolve_active_layout_with_reason(
             &cached.doc,
             layout,
@@ -359,34 +356,63 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
             json!({
                 "name": l.name,
                 "entities": l.entities,
-                "texts": l.annotations,
+                "texts": l.direct_texts,
                 "direct_native_tables": l.direct_native_tables,
                 "drawing_title": Value::Null,
                 "hint": format!("Switch sheet to \"{}\"", l.name),
             })
         })
         .collect();
-    let mut totals = FastEntityStats::default();
-    let mut block_memo = rustc_hash::FxHashMap::default();
-    let mut stack = Vec::new();
-    for e in &ents {
-        if !doc_loader::entity_is_visible(e, cached.layer_states()) {
-            continue;
-        }
-        if let Some(ins) = cad_kernel::as_insert(e) {
-            let (sub, _) = block_visible_stats(&cached, &ins.block_name, &mut block_memo, &mut stack);
-            totals.visible = totals.visible.saturating_add(sub.visible);
-            totals.solid_3d = totals.solid_3d.saturating_add(sub.solid_3d);
-            totals.ole2frame = totals.ole2frame.saturating_add(sub.ole2frame);
-            for ht in sub.heights {
-                if totals.heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
-                    totals.heights.push(ht);
-                }
+    // Scoped to what this sheet's walk reaches: Model alone, or a paper sheet plus the Model
+    // Space its viewports show. A clamped array on another paper sheet must not degrade it.
+    let (expanded, clamped) = doc_loader::estimate_expanded_entities_for_layout(&cached.doc, layout_block);
+    ensure_not_cancelled()?;
+    let mut deferred_reason = if clamped > 0 {
+        Some("clamped_array")
+    } else if expanded > MAX_PINNED_SCENE_ENTITIES as u64 || ents.len() > MAX_PINNED_SCENE_ENTITIES {
+        Some("entity_budget")
+    } else {
+        None
+    };
+    let mut deferred_detail: Option<String> = None;
+    if deferred_reason.is_none() {
+        // Use the resolved tab rather than "auto": do not scan other paper layouts for
+        // title blocks. Field projection skips frames, row retention and table extraction.
+        match crate::inspect_engine::inspect_for_output(
+            file, &cached, &raw_layout, PAGE_AUTO_ROTATE, false,
+            Some("visible_entities,bbox,texts,needs_oda_fallback,oda_fallback_reason"), false,
+        ) {
+            Ok((info, _)) => {
+                ensure_not_cancelled()?;
+                return Ok(expanded_opening(doc_id, info, other_layouts, &cached));
             }
-        } else {
+            Err(raw) => {
+                // The entity count above is only a cheap pre-filter. Whether the walker fits is
+                // decided by its own working-set admission (per expanded entity, plus the
+                // inspection reservation) against the budget left in this process. A budget
+                // refusal degrades to the deferred summary; every other error still fails.
+                let err = CadError::from(raw);
+                let Some(reason) = budget_refusal_reason(&err) else {
+                    return Err(err);
+                };
+                deferred_reason = Some(reason);
+                deferred_detail = Some(err.to_string());
+            }
+        }
+        ensure_not_cancelled()?;
+    }
+    // Never interpret definition-space coordinates as placed geometry. For a deferred
+    // sheet only top-level visible objects and their direct text samples are available.
+    let mut totals = FastEntityStats::default();
+    for e in &ents {
+        if doc_loader::entity_is_visible(e, cached.layer_states()) {
             push_fast_leaf_stats(e, &mut totals);
         }
     }
+    // Walks block definitions once each (memoized, step-bounded); no placement is expanded.
+    let (depth_truncated_count, cycle_refs_count) =
+        crate::inspect_engine::count_block_limits(&cached.doc, &ents, cached.layer_states());
+    let texts_total = totals.texts_total;
     let text_heights: Vec<Value> = totals.heights.into_iter().map(|ht| json!({ "height": ht })).collect();
     let xrefs: Vec<String> = cached
         .doc
@@ -410,26 +436,62 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
             proxy_banners: 0,
         },
     );
-    Ok(json!({
+    let mut summary = json!({
         "doc_id": doc_id,
-        "snapshot_version": doc_id,
-        "inspect": {
-            "doc_id": doc_id,
-            "active_layout": active_layout,
-            "layouts": layouts,
-            "other_layouts": other_layouts,
-            "visible_entities": totals.visible,
-            "mega_sheet_entities": MAX_PINNED_SCENE_ENTITIES,
-            "probe": cached.probe,
-            "texts": text_heights,
-            "missing_shx_fonts": [],
-            "missing_shx_fonts_deferred": true,
-            "xrefs": xrefs,
-            "needs_oda_fallback": needs_oda_fallback,
-            "oda_fallback_reason": oda_fallback_reason,
-            "oda_fallback_provisional": true,
-        }
-    }))
+        "active_layout": active_layout,
+        "layouts": layouts,
+        "other_layouts": other_layouts,
+        "visible_entities": totals.visible,
+        "expansion_deferred": true,
+        "expansion_deferred_reason": deferred_reason,
+        "mega_sheet_entities": MAX_PINNED_SCENE_ENTITIES,
+        "probe": cached.probe,
+        "texts": text_heights,
+        "missing_shx_fonts": [],
+        "missing_shx_fonts_deferred": true,
+        "xrefs": xrefs,
+        "needs_oda_fallback": needs_oda_fallback,
+        "oda_fallback_reason": oda_fallback_reason,
+        "oda_fallback_provisional": true,
+    });
+    if let (Some(detail), Some(obj)) = (deferred_detail, summary.as_object_mut()) {
+        obj.insert("expansion_deferred_detail".into(), json!(detail));
+    }
+    opening_limits(&mut summary, texts_total, depth_truncated_count, cycle_refs_count);
+    Ok(json!({ "doc_id": doc_id, "snapshot_version": doc_id, "inspect": summary }))
+}
+
+/// Opening summary from the shared inspect walker, the same placement the detail view reads.
+fn expanded_opening(
+    doc_id: String,
+    mut info: crate::InspectOutput,
+    other_layouts: Vec<Value>,
+    cached: &doc_loader::CachedCadDoc,
+) -> Value {
+    let texts_total = info.texts.len();
+    info.texts.truncate(DEFAULT_INSPECT_MAX_TEXTS);
+    let mut summary = json!({
+        "doc_id": doc_id,
+        "active_layout": info.active_layout,
+        "layouts": info.layouts,
+        "other_layouts": other_layouts,
+        "visible_entities": info.visible_entities,
+        "mega_sheet_entities": MAX_PINNED_SCENE_ENTITIES,
+        "probe": cached.probe,
+        "bbox": info.bbox,
+        "extents_bbox": info.extents_bbox,
+        "texts": info.texts,
+        "missing_shx_fonts": [],
+        "missing_shx_fonts_deferred": true,
+        "xrefs": info.xrefs,
+        "needs_oda_fallback": info.needs_oda_fallback,
+        "oda_fallback_reason": info.oda_fallback_reason,
+        "oda_fallback_provisional": true,
+        "expansion_deferred": false,
+        "expansion_deferred_reason": Value::Null,
+    });
+    opening_limits(&mut summary, texts_total, info.depth_truncated_count, info.cycle_refs_count);
+    json!({ "doc_id": doc_id, "snapshot_version": doc_id, "inspect": summary })
 }
 
 fn inspect_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
@@ -456,6 +518,7 @@ fn inspect_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> 
         recursive: false,
         max_files: None,
         preview: None,
+        max_kb: None,
         ctx: ContextOpts::default(),
     };
     if layout.eq_ignore_ascii_case("all") {
@@ -590,12 +653,14 @@ fn measure_in_request(
             gap_tol: None,
             include_occluded: false,
             unit_from_context,
+            scale_from_context: eff_scale.is_some(),
             skip_closed_loops: fast,
         },
         finalize: MeasureFinalizeOpts {
             file,
             active_layout: Some("all"),
             unit_name: None,
+            calibrated_m_per_unit: None,
             region_bbox: None,
             skip_block_enrichments: true,
             unit_from_context,
@@ -937,27 +1002,31 @@ impl WebCadBackend for NativeWebBackend {
         full_info: bool,
     ) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || {
-            if !full_info && !layout.eq_ignore_ascii_case("all") {
-                inspect_web_fast(self, doc_path, layout)
-            } else {
-                inspect_in_request(doc_path, layout)
-            }
+        self.with_xref_scope(|| {
+            with_request_layout_snapshot(file, layout, || {
+                if !full_info && !layout.eq_ignore_ascii_case("all") {
+                    inspect_web_fast(self, doc_path, layout)
+                } else {
+                    inspect_in_request(doc_path, layout)
+                }
+            })
         })
     }
 
     fn layers(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || {
-            let (resolved, _) = self.resolve_layout_version(doc_path, layout)?;
-            layers_in_request(doc_path, &resolved)
+        self.with_xref_scope(|| {
+            with_request_layout_snapshot(file, layout, || {
+                let (resolved, _) = self.resolve_layout_version(doc_path, layout)?;
+                layers_in_request(doc_path, &resolved)
+            })
         })
     }
 
     fn layer_table(&self, doc_path: &Path, _layout: &str) -> Result<Value, CadError> {
         ensure_not_cancelled()?;
         let file = path_str(doc_path)?;
-        let cached = doc_loader::load_cad_doc_cached_typed(file)?;
+        let cached = self.with_xref_scope(|| doc_loader::load_cad_doc_cached_typed(file))?;
         serde_json::to_value(extract_web_layer_table(&cached))
             .map_err(|e| CadError::runtime(format!("Failed serializing layer table: {e}")))
     }
@@ -974,7 +1043,8 @@ impl WebCadBackend for NativeWebBackend {
     ) -> Result<Value, CadError> {
         ensure_not_cancelled()?;
         let file = path_str(doc_path)?;
-        let (cached, _, _) = doc_loader::load_versioned_doc_for_layout(file, layout, None)?;
+        let (cached, _, _) =
+            self.with_xref_scope(|| doc_loader::load_versioned_doc_for_layout(file, layout, None))?;
         serde_json::to_value(extract_web_sheet_properties_filtered(&cached, layout, handles)?)
             .map_err(|e| CadError::runtime(format!("Failed serializing properties: {e}")))
     }
@@ -990,15 +1060,19 @@ impl WebCadBackend for NativeWebBackend {
         fast: bool,
     ) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || {
-            measure_in_request(doc_path, layout, WebMeasureMode::Stats { fast })
+        self.with_xref_scope(|| {
+            with_request_layout_snapshot(file, layout, || {
+                measure_in_request(doc_path, layout, WebMeasureMode::Stats { fast })
+            })
         })
     }
 
     fn rooms(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || {
-            measure_in_request(doc_path, layout, WebMeasureMode::Rooms)
+        self.with_xref_scope(|| {
+            with_request_layout_snapshot(file, layout, || {
+                measure_in_request(doc_path, layout, WebMeasureMode::Rooms)
+            })
         })
     }
 
@@ -1013,13 +1087,17 @@ impl WebCadBackend for NativeWebBackend {
 
     fn audit_with_spec(&self, doc_path: &Path, layout: &str, spec: bool) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || audit_in_request(doc_path, layout, spec))
+        self.with_xref_scope(|| {
+            with_request_layout_snapshot(file, layout, || audit_in_request(doc_path, layout, spec))
+        })
     }
 
     fn instances(&self, doc_path: &Path, layout: &str, block: &str) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || {
-            measure_in_request(doc_path, layout, WebMeasureMode::Instances(block))
+        self.with_xref_scope(|| {
+            with_request_layout_snapshot(file, layout, || {
+                measure_in_request(doc_path, layout, WebMeasureMode::Instances(block))
+            })
         })
     }
 
@@ -1035,7 +1113,9 @@ impl WebCadBackend for NativeWebBackend {
 
     fn search(&self, doc_path: &Path, layout: &str, text: &str) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || search_in_request(doc_path, layout, text))
+        self.with_xref_scope(|| {
+            with_request_layout_snapshot(file, layout, || search_in_request(doc_path, layout, text))
+        })
     }
 
     fn pick_at(
@@ -1053,7 +1133,7 @@ impl WebCadBackend for NativeWebBackend {
         doc_path: &Path,
         query: cad_web::WebPickQuery<'_>,
     ) -> Result<Value, CadError> {
-        let index = self.sheet_index(doc_path, query.layout)?;
+        let index = self.with_xref_scope(|| self.sheet_index(doc_path, query.layout))?;
         let res = index.query_at_with_mode(query.bbox, query.limit, query.inside_only)?;
         serde_json::to_value(res)
             .map_err(|e| CadError::runtime(format!("Failed serializing picked entities: {e}")))
@@ -1065,25 +1145,25 @@ impl WebCadBackend for NativeWebBackend {
         layout: &str,
         handles: &[String],
     ) -> Result<Value, CadError> {
-        let index = self.sheet_index(doc_path, layout)?;
+        let index = self.with_xref_scope(|| self.sheet_index(doc_path, layout))?;
         let res = index.query_handles(handles)?;
         serde_json::to_value(res)
             .map_err(|e| CadError::runtime(format!("Failed serializing handle entities: {e}")))
     }
 
     fn pick_binary(&self, doc_path: &Path, layout: &str) -> Result<Option<cad_web::SharedBytes>, CadError> {
-        let index = self.sheet_index(doc_path, layout)?;
+        let index = self.with_xref_scope(|| self.sheet_index(doc_path, layout))?;
         Ok(Some(index.pick_binary_shared()?))
     }
 
     fn snap_json(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
-        let index = self.sheet_index(doc_path, layout)?;
+        let index = self.with_xref_scope(|| self.sheet_index(doc_path, layout))?;
         serde_json::to_value(index.to_snap_json()?)
             .map_err(|e| CadError::runtime(format!("Failed serializing snap geometry: {e}")))
     }
 
     fn snap_binary(&self, doc_path: &Path, layout: &str) -> Result<cad_web::SharedBytes, CadError> {
-        let index = self.sheet_index(doc_path, layout)?;
+        let index = self.with_xref_scope(|| self.sheet_index(doc_path, layout))?;
         Ok(index.snap_binary_shared())
     }
 
@@ -1095,17 +1175,19 @@ impl WebCadBackend for NativeWebBackend {
     ) -> Result<WebDrawingSvg, CadError> {
         ensure_not_cancelled()?;
         let file = path_str(doc_path)?;
-        match export_svg_to_vec(&SvgExportMemOpts {
-            path: file,
-            layout,
-            auto_rotate: PAGE_AUTO_ROTATE,
-            theme,
-            bbox_override: None,
-            max_px: DEFAULT_SVG_MAX_PX,
-            ctb_path: None,
-            layers: None,
-            font_path: None,
-            shx_dir: None,
+        match self.with_xref_scope(|| {
+            export_svg_to_vec(&SvgExportMemOpts {
+                path: file,
+                layout,
+                auto_rotate: PAGE_AUTO_ROTATE,
+                theme,
+                bbox_override: None,
+                max_px: DEFAULT_SVG_MAX_PX,
+                ctb_path: None,
+                layers: None,
+                font_path: None,
+                shx_dir: None,
+            })
         }) {
             Ok((outcome, svg_bytes)) => Ok(WebDrawingSvg {
                 layout: outcome.layout,
@@ -1130,17 +1212,19 @@ impl WebCadBackend for NativeWebBackend {
     ) -> Result<Option<WebDrawingSvg>, CadError> {
         ensure_not_cancelled()?;
         let file = path_str(doc_path)?;
-        match crate::draw_binary::export_draw_binary_to_vec(&SvgExportMemOpts {
-            path: file,
-            layout,
-            auto_rotate: PAGE_AUTO_ROTATE,
-            theme,
-            bbox_override: None,
-            max_px: DEFAULT_SVG_MAX_PX,
-            ctb_path: None,
-            layers: None,
-            font_path: None,
-            shx_dir: None,
+        match self.with_xref_scope(|| {
+            crate::draw_binary::export_draw_binary_to_vec(&SvgExportMemOpts {
+                path: file,
+                layout,
+                auto_rotate: PAGE_AUTO_ROTATE,
+                theme,
+                bbox_override: None,
+                max_px: DEFAULT_SVG_MAX_PX,
+                ctb_path: None,
+                layers: None,
+                font_path: None,
+                shx_dir: None,
+            })
         }) {
             Ok(Some((outcome, bytes))) => Ok(Some(WebDrawingSvg {
                 layout: outcome.layout,
@@ -1165,26 +1249,30 @@ impl WebCadBackend for NativeWebBackend {
         ensure_not_cancelled()?;
         let before_str = path_str(before)?;
         let after_str = path_str(after)?;
-        let (_res, val) = command_dispatch::execute_diff(DiffRequest {
-            file_a: before_str,
-            file_b: after_str,
-            layout,
-            auto_rotate: PAGE_AUTO_ROTATE,
-            tol: None,
-            auto_align: false,
-            with_axes: false,
-            out: None,
-            pdf: None,
-            jpg: None,
-            theme: "color",
-            ctx: ContextOpts::default(),
+        let (_res, val) = self.with_xref_scope(|| {
+            command_dispatch::execute_diff(DiffRequest {
+                file_a: before_str,
+                file_b: after_str,
+                layout,
+                auto_rotate: PAGE_AUTO_ROTATE,
+                tol: None,
+                auto_align: false,
+                with_axes: false,
+                out: None,
+                pdf: None,
+                jpg: None,
+                theme: "color",
+                ctx: ContextOpts::default(),
+            })
         })?;
         Ok(val)
     }
 
     fn export(&self, doc_path: &Path, req: &WebExportRequest) -> Result<WebBinaryFile, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, &req.layout, || export_binary_file(doc_path, req))
+        self.with_xref_scope(|| {
+            with_request_layout_snapshot(file, &req.layout, || export_binary_file(doc_path, req))
+        })
     }
 
     fn export_redline_pdf(
@@ -1202,20 +1290,22 @@ impl WebCadBackend for NativeWebBackend {
             .map_err(|e| CadError::runtime(format!("Failed creating redline tempdir: {e}")))?;
         let pdf_path = tmp_dir.path().join("redline.pdf");
         let pdf_str = path_str(&pdf_path)?;
-        with_request_layout_snapshot(after_str, layout, || -> Result<(), CadError> {
-            topology::diff_impl_opts_with_theme(
-                before_str,
-                after_str,
-                layout,
-                true,
-                None,
-                Some(pdf_str),
-                None,
-                false,
-                "color",
-            )
-            .map_err(CadError::from)?;
-            Ok(())
+        self.with_xref_scope(|| {
+            with_request_layout_snapshot(after_str, layout, || -> Result<(), CadError> {
+                topology::diff_impl_opts_with_theme(
+                    before_str,
+                    after_str,
+                    layout,
+                    true,
+                    None,
+                    Some(pdf_str),
+                    None,
+                    false,
+                    "color",
+                )
+                .map_err(CadError::from)?;
+                Ok(())
+            })
         })?;
         let data = fs::read(&pdf_path)
             .map_err(|e| CadError::io(format!("Failed reading redline PDF: {e}"), &e))?;
@@ -1328,6 +1418,7 @@ pub struct WebCliOptions {
     pub samples_dir: Option<String>,
     pub dev_proxy: bool,
     pub json: bool,
+    pub allow_external_xrefs: bool,
 }
 
 fn resolve_bind_addr(opts: &WebCliOptions, runtime: &RuntimeConfig) -> Result<SocketAddr, CadError> {
@@ -1594,13 +1685,45 @@ fn emit_startup_banner(handle: &WebServerHandle, ui_source: &str, opts: &WebCliO
 /// `SIGTERM`, `SIGHUP` (the launcher terminal window closed) or a Windows console close /
 /// logoff / shutdown, so a desktop launcher that keeps the viewer in a visible terminal leaves
 /// nothing running or on disk once that window is closed.
-pub fn run_web_cli(opts: WebCliOptions) -> Result<(), CadError> {
+///
+/// `prepare` is the process setup the server needs first (the CLI's worker pool); it runs inside
+/// the startup span, so its records and failure belong to that startup.
+pub fn run_web_cli(
+    opts: WebCliOptions,
+    prepare: impl FnOnce() -> Result<(), CadError>,
+) -> Result<(), CadError> {
     STOP_REQUESTED.store(false, Ordering::Release);
     SHUTDOWN_COMPLETE.store(false, Ordering::Release);
     install_stop_signal_handlers();
 
+    // The server outlives its requests, so startup is its own span and closes before serving:
+    // a bad host, a taken port or a failed preload ends it as failed with its error code.
+    let handle = {
+        let _startup = crate::cad_trace::IdentityTrace::begin("web", "startup");
+        let started = prepare().and_then(|()| start_web_server(&opts));
+        if let Err(err) = &started {
+            crate::cad_trace::mark_outcome(false, err.code().as_str());
+        }
+        started?
+    };
+
+    if opts.open && !opts.no_open && !opts.json {
+        open_url_in_browser(&handle.launch_url());
+    }
+
+    let watch_done = handle.shutdown_trigger().map(spawn_signal_watcher);
+    handle.wait();
+    SHUTDOWN_COMPLETE.store(true, Ordering::Release);
+    if let Some(done) = watch_done {
+        done.store(true, Ordering::Release);
+    }
+    Ok(())
+}
+
+/// Bind, preload and announce the server: everything `web` does before it serves.
+fn start_web_server(opts: &WebCliOptions) -> Result<WebServerHandle, CadError> {
     let runtime = RuntimeConfig::from_env();
-    let bind_addr = resolve_bind_addr(&opts, &runtime)?;
+    let bind_addr = resolve_bind_addr(opts, &runtime)?;
     let mut config = WebServerConfig::from_runtime_config(bind_addr, &runtime);
     if let Some(ref ui_dir) = opts.ui_dir {
         config.ui_dir = Some(PathBuf::from(ui_dir));
@@ -1623,19 +1746,40 @@ pub fn run_web_cli(opts: WebCliOptions) -> Result<(), CadError> {
         "none"
     };
 
-    let backend = NativeWebBackend::new_shared();
+    let backend = NativeWebBackend::with_allow_external_xrefs(opts.allow_external_xrefs);
     let handle = start_server(config, backend)?;
-    emit_startup_banner(&handle, ui_source, &opts)?;
+    emit_startup_banner(&handle, ui_source, opts)?;
+    Ok(handle)
+}
 
-    if opts.open && !opts.no_open && !opts.json {
-        open_url_in_browser(&handle.launch_url());
+#[cfg(test)]
+mod budget_refusal_tests {
+    use super::budget_refusal_reason;
+    use crate::CadError;
+
+    #[test]
+    fn working_set_refusal_is_reported_as_memory_budget() {
+        let err = CadError::resource_memory_limit("inspect working set 22119168 bytes");
+        assert_eq!(budget_refusal_reason(&err), Some("memory_budget"));
+        // The parsed form the walker actually returns keeps the same classification.
+        let parsed = CadError::from_message("ResourceLimitExceeded: working set exceeds available budget");
+        assert_eq!(budget_refusal_reason(&parsed), Some("memory_budget"));
     }
 
-    let watch_done = handle.shutdown_trigger().map(spawn_signal_watcher);
-    handle.wait();
-    SHUTDOWN_COMPLETE.store(true, Ordering::Release);
-    if let Some(done) = watch_done {
-        done.store(true, Ordering::Release);
+    #[test]
+    fn other_hard_caps_keep_the_generic_reason() {
+        for err in [
+            CadError::expansion_budget_exceeded("too many expanded entities"),
+            CadError::resource_limit("nested blocks"),
+        ] {
+            assert_eq!(budget_refusal_reason(&err), Some("resource_limit"), "{err:?}");
+        }
     }
-    Ok(())
+
+    #[test]
+    fn non_budget_errors_are_not_degradable() {
+        for err in [CadError::runtime("boom"), CadError::parse_error("bad header")] {
+            assert_eq!(budget_refusal_reason(&err), None, "{err:?}");
+        }
+    }
 }

@@ -53,7 +53,6 @@ pub const MAX_JOURNAL_BYTES: u64 = 1024 * 1024 * 1024;
 pub const JOURNAL_VERSION: u32 = 1;
 static ACTIVE_FLOW_SCOPES: AtomicUsize = AtomicUsize::new(0);
 static FLOW_BY_STATS: OnceLock<Mutex<BTreeMap<usize, Weak<Mutex<FlowTracker>>>>> = OnceLock::new();
-static ACTIVE_FLOW: OnceLock<Mutex<Option<Weak<Mutex<FlowTracker>>>>> = OnceLock::new();
 static GLOBAL_NODE_EMITS: OnceLock<Mutex<GlobalNodeWindow>> = OnceLock::new();
 static ENTITY_LIMIT: OnceLock<Option<u64>> = OnceLock::new();
 
@@ -126,9 +125,26 @@ fn active_flow_tracker() -> Option<Arc<Mutex<FlowTracker>>> {
             return Some(flow);
         }
     }
-    let mtx = ACTIVE_FLOW.get_or_init(|| Mutex::new(None));
-    let guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref().and_then(Weak::upgrade)
+    let map = FLOW_BY_STATS.get()?;
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    // Work on a thread without a request scope belongs to a request only when exactly one live
+    // scope exists in the registry. Pruning dead entries keeps out-of-order drops (A, B, C open;
+    // B then C drop) attributing unscoped work to the sole survivor A.
+    let mut sole: Option<Arc<Mutex<FlowTracker>>> = None;
+    let mut live_count = 0usize;
+    guard.retain(|_, weak| match weak.upgrade() {
+        Some(flow) => {
+            live_count += 1;
+            if live_count == 1 {
+                sole = Some(flow);
+            } else {
+                sole = None;
+            }
+            true
+        }
+        None => false,
+    });
+    (live_count == 1).then_some(sole).flatten()
 }
 
 fn clear_global_node_emits() {
@@ -480,7 +496,7 @@ struct FlowTracker {
     entity_emits_by_stage: BTreeMap<String, u64>,
     suppressed_entities_by_stage: BTreeMap<String, u64>,
     entity_limit: Option<u64>,
-    ok: bool,
+    ok: Option<bool>,
     outcome_note: Option<String>,
 }
 
@@ -509,14 +525,14 @@ impl Default for FlowTracker {
             entity_emits_by_stage: BTreeMap::new(),
             suppressed_entities_by_stage: BTreeMap::new(),
             entity_limit: configured_entity_limit(),
-            ok: true,
+            ok: Some(true),
             outcome_note: None,
         }
     }
 }
 
 struct FlowSnapshot {
-    ok: bool,
+    ok: Option<bool>,
     outcome_note: Option<String>,
     steps_total: u64,
     steps_omitted: u64,
@@ -599,7 +615,15 @@ impl FlowTracker {
     }
 
     fn mark_outcome(&mut self, ok: bool, note: &str) {
-        self.ok = ok;
+        self.ok = Some(ok);
+        let trimmed = note.trim();
+        if !trimmed.is_empty() {
+            self.outcome_note = Some(truncate_chars(&sanitize_single_line(trimmed), 64));
+        }
+    }
+
+    fn mark_outcome_unset(&mut self, note: &str) {
+        self.ok = None;
         let trimmed = note.trim();
         if !trimmed.is_empty() {
             self.outcome_note = Some(truncate_chars(&sanitize_single_line(trimmed), 64));
@@ -672,6 +696,20 @@ pub fn mark_outcome(ok: bool, note: &str) {
     }
 }
 
+/// Mark an active span outcome as OpenTelemetry `Unset` (`ok: null`) with an optional note,
+/// e.g. for HTTP 4xx client errors that are neither server success nor server failure.
+pub fn mark_outcome_unset(note: &str) {
+    if ACTIVE_FLOW_SCOPES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if let Some(stats) = identity_stats_scope() {
+        if let Some(flow_mtx) = flow_for_stats(&stats) {
+            let mut flow = flow_mtx.lock().unwrap_or_else(|e| e.into_inner());
+            flow.mark_outcome_unset(note);
+        }
+    }
+}
+
 /// One `identity.summary` + one `flow.trajectory` record per CLI command, MCP `tools/call`,
 /// or PyO3 call, emitted on drop.
 pub struct IdentityTrace {
@@ -681,7 +719,6 @@ pub struct IdentityTrace {
     started: Instant,
     verb: String,
     transport: &'static str,
-    prev_active: Option<Weak<Mutex<FlowTracker>>>,
     _scope: IdentityStatsGuard,
 }
 
@@ -698,18 +735,17 @@ impl IdentityTrace {
         let stats = Arc::new(IdentityStats::default());
         let flow = Arc::new(Mutex::new(FlowTracker::default()));
         let stats_key = Arc::as_ptr(&stats) as usize;
-        {
+        let is_first = {
             let map = FLOW_BY_STATS.get_or_init(|| Mutex::new(BTreeMap::new()));
             let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(stats_key, Arc::downgrade(&flow));
-        }
-        let prev_active = {
-            let mtx = ACTIVE_FLOW.get_or_init(|| Mutex::new(None));
-            let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
-            guard.replace(Arc::downgrade(&flow))
+            ACTIVE_FLOW_SCOPES.fetch_add(1, Ordering::Relaxed) == 0
         };
-        ACTIVE_FLOW_SCOPES.fetch_add(1, Ordering::Relaxed);
-        clear_global_node_emits();
+        // A fresh process-wide window only for the first live request: resetting it for an
+        // overlapping one would lift the limits another request is still counting against.
+        if is_first {
+            clear_global_node_emits();
+        }
         let scope = enter_identity_stats(Some(Arc::clone(&stats)));
         let entity_limit = flow.lock().unwrap_or_else(|e| e.into_inner()).entity_limit;
         emit(
@@ -726,7 +762,6 @@ impl IdentityTrace {
             started: Instant::now(),
             verb: verb.to_owned(),
             transport,
-            prev_active,
             _scope: scope,
         }
     }
@@ -769,7 +804,11 @@ impl Drop for IdentityTrace {
         let mut traj = Map::new();
         traj.insert("verb".into(), Value::String(self.verb.clone()));
         traj.insert("transport".into(), Value::String(self.transport.to_owned()));
-        traj.insert("ok".into(), Value::Bool(snap.ok));
+        let ok_value = match snap.ok {
+            Some(v) => Value::Bool(v),
+            None => Value::Null,
+        };
+        traj.insert("ok".into(), ok_value);
         let code = snap
             .outcome_note
             .as_deref()
@@ -800,10 +839,15 @@ impl Drop for IdentityTrace {
         traj.insert("steps".into(), serde_json::json!(snap.steps));
         emit("flow.trajectory", Value::Object(traj));
         let mut end_data = Map::new();
-        end_data.insert(
-            "ok".into(),
-            Value::Bool(snap.ok && !std::thread::panicking()),
-        );
+        let end_ok = if std::thread::panicking() {
+            Value::Bool(false)
+        } else {
+            match snap.ok {
+                Some(v) => Value::Bool(v),
+                None => Value::Null,
+            }
+        };
+        end_data.insert("ok".into(), end_ok);
         end_data.insert("total_us".into(), serde_json::json!(total_us));
         end_data.insert("error_code".into(), serde_json::json!(code));
         // Always present, so a reader never mistakes an absent field for a complete record.
@@ -819,15 +863,10 @@ impl Drop for IdentityTrace {
         if let Some(map) = FLOW_BY_STATS.get() {
             let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
             guard.remove(&self.stats_key);
+            ACTIVE_FLOW_SCOPES.fetch_sub(1, Ordering::Relaxed);
+        } else {
+            ACTIVE_FLOW_SCOPES.fetch_sub(1, Ordering::Relaxed);
         }
-        if let Some(mtx) = ACTIVE_FLOW.get() {
-            let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
-            let self_weak = Arc::downgrade(&self.flow);
-            if guard.as_ref().is_some_and(|w| w.ptr_eq(&self_weak)) {
-                *guard = self.prev_active.take().filter(|w| w.strong_count() > 0);
-            }
-        }
-        ACTIVE_FLOW_SCOPES.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -835,6 +874,9 @@ impl Drop for IdentityTrace {
 mod tests {
     use super::*;
     use crate::runtime_config::DEFAULT_TRACE_ENTITY_LIMIT;
+
+    /// Tests that open request scopes share the process-wide active flow and node window.
+    static SCOPE_TESTS: Mutex<()> = Mutex::new(());
 
     #[test]
     fn trace_destination_rejects_partial_lines_and_non_logs() -> io::Result<()> {
@@ -984,7 +1026,7 @@ mod tests {
         }
         tracker.mark_outcome(false, "RUNTIME_ERROR");
         let snap = tracker.snapshot();
-        assert!(!snap.ok);
+        assert_eq!(snap.ok, Some(false));
         assert_eq!(snap.suppressed_events, 46);
         assert!(snap.steps.len() <= MAX_FLOW_HEAD_STEPS + MAX_FLOW_TAIL_STEPS + 1);
         assert!(snap
@@ -998,6 +1040,7 @@ mod tests {
 
     #[test]
     fn two_tier_limits_and_cross_thread_active_request_attribution() {
+        let _serial = SCOPE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(node_emit_limit("render.visit"), MAX_HOT_NODE_EMITS);
         assert_eq!(node_emit_limit("text.decode"), MAX_HOT_NODE_EMITS);
         assert_eq!(node_emit_limit("topo.spline_fallback"), MAX_HOT_NODE_EMITS);
@@ -1060,5 +1103,69 @@ mod tests {
         let snap2 = trace2.snapshot_flow();
         assert_eq!(snap2.suppressed_by_node.get("render.visit"), Some(&2));
         drop(trace2);
+    }
+
+    /// Overlapping requests (concurrent Web calls) never adopt work from a thread without a
+    /// scope, and a later request never resets the shared window an earlier one counts against.
+    #[test]
+    fn overlapping_requests_leave_unscoped_work_unattributed() {
+        use std::sync::mpsc;
+        let _serial = SCOPE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let first = IdentityTrace::begin_scoped("test", "first");
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let second = std::thread::spawn(move || {
+            let trace = IdentityTrace::begin_scoped("test", "second");
+            // This request's own thread still records into its own scope.
+            record_step("second.own", "in", "out");
+            ready_tx.send(()).expect("main thread waits");
+            go_rx.recv().expect("main thread releases");
+            trace.snapshot_flow()
+        });
+        ready_rx.recv().expect("second request opened");
+
+        let stray = std::thread::spawn(|| {
+            record_step("stray.stage", "in", "out");
+            (0..10).filter(|_| allow_or_suppress_node("render.visit")).count() as u64
+        });
+        let stray_allowed = stray.join().expect("unscoped worker");
+        // Limited by the shared window, never by (and never counted in) a request.
+        assert_eq!(stray_allowed, MAX_HOT_NODE_EMITS);
+
+        let window_started = || {
+            GLOBAL_NODE_EMITS
+                .get()
+                .map(|w| w.lock().unwrap_or_else(|e| e.into_inner()).started)
+        };
+        let before = window_started();
+        let third = IdentityTrace::begin_scoped("test", "third");
+        assert!(before.is_some());
+        assert_eq!(window_started(), before, "an overlapping request reset the shared window");
+        drop(third);
+
+        go_tx.send(()).expect("second request waits");
+        let snap2 = second.join().expect("second request thread");
+        let snap1 = first.snapshot_flow();
+        drop(first);
+        for snap in [&snap1, &snap2] {
+            assert!(!snap.steps.iter().any(|s| s.contains("stray.stage")), "{:?}", snap.steps);
+            assert_eq!(snap.suppressed_by_node.get("render.visit"), None);
+        }
+        assert!(snap2.steps.iter().any(|s| s.contains("second.own")));
+        assert!(!snap1.steps.iter().any(|s| s.contains("second.own")));
+    }
+
+    #[test]
+    fn out_of_order_drops_keep_sole_surviving_scope_active() {
+        let _serial = SCOPE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let a = IdentityTrace::begin_scoped("test", "a");
+        let b = IdentityTrace::begin_scoped("test", "b");
+        let c = IdentityTrace::begin_scoped("test", "c");
+        drop(b);
+        drop(c);
+        // On a thread without an explicit scope, A is the sole live scope even though B closed before C.
+        let survivor = std::thread::spawn(active_flow_tracker).join().expect("thread");
+        assert!(survivor.is_some_and(|f| Arc::ptr_eq(&f, &a.flow)));
+        drop(a);
     }
 }

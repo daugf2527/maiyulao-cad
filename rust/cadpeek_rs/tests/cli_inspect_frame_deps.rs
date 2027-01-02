@@ -58,7 +58,7 @@ fn write_sub_view_dxf(path: &Path) {
         .unwrap();
     let mut label = Text::with_value("SHEET", Vector3::new(100.0, 7800.0, 0.0));
     label.height = 30.0;
-    doc.add_entity(EntityType::Text(label)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(label))).unwrap();
     DxfWriter::new(&doc).write_to_file(path).unwrap();
 }
 
@@ -78,7 +78,7 @@ fn write_grid_table_frame_dxf(path: &Path) {
         let y = 136.0 - 15.0 * (i / 3) as f64;
         let mut t = Text::with_value(&format!("T{i}"), Vector3::new(x, y, 0.0));
         t.height = 3.0;
-        doc.add_entity(EntityType::Text(t)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
     }
     DxfWriter::new(&doc).write_to_file(path).unwrap();
 }

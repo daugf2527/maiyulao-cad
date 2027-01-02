@@ -2370,7 +2370,7 @@ mod tests {
             let mut t = Text::with_value(lbl.to_string(), Vector3::new(wx, oy - 1400.0 * scale, 0.0))
                 .with_height(300.0 * scale);
             t.common.layer = "AXIS".to_string();
-            doc.add_entity(EntityType::Text(t)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
         }
         // Horizontal axes A, B, C at y = 0, 4000, 8000 (scaled)
         for (lbl, y) in [("A", 0.0), ("B", 4000.0), ("C", 8000.0)] {
@@ -2384,7 +2384,7 @@ mod tests {
             let mut t = Text::with_value(lbl.to_string(), Vector3::new(ox - 1400.0 * scale, wy, 0.0))
                 .with_height(300.0 * scale);
             t.common.layer = "AXIS".to_string();
-            doc.add_entity(EntityType::Text(t)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
         }
     }
 
@@ -2437,7 +2437,7 @@ mod tests {
             ("FM1221", 9000.0, 6000.0),
         ] {
             arch.add_entity(EntityType::Text(
-                Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(250.0),
+                Box::new(Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(250.0)),
             ))
             .unwrap();
         }
@@ -2633,11 +2633,11 @@ mod tests {
         c1.radius = 400.0;
         doc.add_entity(EntityType::Circle(c1)).unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value(
+            Box::new(Text::with_value(
                 "1".to_string(),
                 Vector3::new(-400.0 * c, -400.0 * s, 0.0),
             )
-            .with_height(300.0),
+            .with_height(300.0)),
         ))
         .unwrap();
 
@@ -2650,11 +2650,11 @@ mod tests {
         c2_bub.radius = 400.0;
         doc.add_entity(EntityType::Circle(c2_bub)).unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value(
+            Box::new(Text::with_value(
                 "A".to_string(),
                 Vector3::new(-400.0 * c2, -400.0 * s2, 0.0),
             )
-            .with_height(300.0),
+            .with_height(300.0)),
         ))
         .unwrap();
 
@@ -2670,7 +2670,7 @@ mod tests {
         ca.radius = 400.0;
         doc.add_entity(EntityType::Circle(ca)).unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("R1".to_string(), Vector3::new(9000.0, -400.0, 0.0)).with_height(300.0),
+            Box::new(Text::with_value("R1".to_string(), Vector3::new(9000.0, -400.0, 0.0)).with_height(300.0)),
         ))
         .unwrap();
 

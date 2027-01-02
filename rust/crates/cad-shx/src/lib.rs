@@ -118,6 +118,63 @@ impl ShxTextFonts<'_> {
         }
         self.glyph(ch, height, width_factor).map(|g| g.advance)
     }
+
+    /// Ink-tight horizontal stroke span `(min_x, max_x)` of `text` laid out left-to-right at
+    /// `height` and `width_factor`, matching CAD `textbox` / justification bounds without the
+    /// final character's trailing inter-character advance gap.
+    ///
+    /// Returns `None` for invalid inputs, control separators (`\t`, `\r`, `\n`), or any missing
+    /// non-space glyph. Space-only text returns `(0.0, total_space_advance)`.
+    pub fn text_box_x_span(&self, text: &str, height: f64, width_factor: f64) -> Option<(f64, f64)> {
+        if !height.is_finite() || height <= 0.0 || text.is_empty() {
+            return None;
+        }
+        let wf = shx_width_factor(width_factor);
+        let mut pen_x = 0.0_f64;
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        for ch in text.chars() {
+            if matches!(ch, '\t' | '\r' | '\n') {
+                return None;
+            }
+            if ch == ' ' {
+                let space_adv = self.space_advance(height, wf);
+                if !space_adv.is_finite() {
+                    return None;
+                }
+                pen_x += space_adv;
+                if !pen_x.is_finite() {
+                    return None;
+                }
+                continue;
+            }
+            let glyph = self.glyph(ch, height, wf)?;
+            if !glyph.advance.is_finite() {
+                return None;
+            }
+            for poly in &glyph.polylines {
+                for &(x, _y) in poly {
+                    let wx = pen_x + x;
+                    if !x.is_finite() || !wx.is_finite() {
+                        return None;
+                    }
+                    min_x = min_x.min(wx);
+                    max_x = max_x.max(wx);
+                }
+            }
+            pen_x += glyph.advance;
+            if !pen_x.is_finite() {
+                return None;
+            }
+        }
+        if min_x.is_finite() && max_x.is_finite() {
+            Some((min_x, max_x))
+        } else if pen_x.is_finite() {
+            Some((0.0, pen_x))
+        } else {
+            None
+        }
+    }
 }
 
 /// Width factor SHX glyphs are scaled by: unset or tiny factors draw at 1.
@@ -1109,6 +1166,7 @@ fn cached_shx_registry_store(cache_key: String, reg: Arc<ShxFontRegistry>) -> Ar
 
 /// Return a process-cached [`ShxFontRegistry`] keyed by `(configured SHX dirs, extra_dir)`.
 pub fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<ShxFontRegistry> {
+    let extra_dir = extra_dir.map(|p| p.components().as_path());
     let env_key = configured_shx_dir_key();
     let extra_key = extra_dir
         .map(|p| p.to_string_lossy().into_owned())
@@ -1233,6 +1291,7 @@ fn cached_shx_registry_for_doc_dir(
     extra_dir: Option<&Path>,
     doc_dir: Option<&Path>,
 ) -> Arc<ShxFontRegistry> {
+    let extra_dir = extra_dir.map(|p| p.components().as_path());
     let local_dirs = cached_doc_dir_shx_dirs(doc_dir);
     if local_dirs.is_empty() {
         return cached_shx_registry(extra_dir);
@@ -2231,7 +2290,7 @@ mod tests {
 
         let mut text = Text::default();
         text.style = "used".into();
-        doc.add_entity(EntityType::Text(text)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
         assert_eq!(find_missing_render_shx_fonts_with_registry(&doc, &reg), ["missing_used.shx"]);
     }
 
@@ -2262,7 +2321,7 @@ mod tests {
         let mut dimension = DimensionLinear::new(Vector3::ZERO, Vector3::ZERO);
         dimension.base.style_name = "D1".into();
         for entity in [
-            EntityType::Text(text),
+            EntityType::Text(Box::new(text)),
             EntityType::Dimension(Box::new(Dimension::Linear(dimension))),
         ] {
             assert_eq!(missing_with(Some(entity.clone())), ["absent_bare"], "{entity:?}");
@@ -2392,12 +2451,12 @@ mod tests {
         doc.dim_styles.add(leader_child).unwrap();
         let mut leader = Leader::new();
         leader.dimension_style = "OK_DIM".into();
-        assert_eq!(add_and_check(&mut doc, EntityType::Leader(leader)), ["absent_bare"]);
+        assert_eq!(add_and_check(&mut doc, EntityType::Leader(Box::new(leader))), ["absent_bare"]);
 
         let (mut doc, _, _) = make_doc();
         let mut leader = Leader::new();
         leader.dimension_style = "OK_DIM".into();
-        assert!(add_and_check(&mut doc, EntityType::Leader(leader)).is_empty());
+        assert!(add_and_check(&mut doc, EntityType::Leader(Box::new(leader))).is_empty());
 
         // 5. MultiLeader via text_style_handle, context.text_style_handle, and MultiLeaderStyle.
         for (apply_missing, expected) in [

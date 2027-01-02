@@ -53,7 +53,7 @@ fn area_scale_preserves_unit_conflicts_in_summary_and_loops() {
     square.close();
     doc.add_entity(EntityType::LwPolyline(square)).unwrap();
     let note = Text::with_value("ALL DIMENSIONS ARE IN MM", Vector3::new(0., 1200., 0.));
-    doc.add_entity(EntityType::Text(note.with_height(10.))).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(note.with_height(10.)))).unwrap();
     DxfWriter::new(&doc).write_to_file(&path).unwrap();
 
     for mode in [&[][..], &["--loops"][..]] {
@@ -204,22 +204,31 @@ fn lengths_only_shares_the_manual_scale_rule_with_full_measure() {
     assert_eq!(explicit["meters_per_scaled_unit"], 1.0);
     assert_eq!(explicit["scale_source"], "explicit_override");
 
-    // Without dimensions an unscaled lengths report stays uncalibrated, but a manual
-    // factor multiplies the declared metre header exactly as full measure does.
+    // Without dimensions an unscaled lengths report stays uncalibrated. An identity
+    // factor (`--scale 1`) adds no unit evidence, so it matches the unscaled result;
+    // a non-identity factor scales against the declared header while keeping
+    // confidence `header_declared_unverified` (not `explicit_override` / `verified`).
     let plain = write("plain.dxf", None);
     let unscaled = lengths(&plain, &[]);
     assert!(unscaled["meters_per_scaled_unit"].is_null());
     assert_eq!(unscaled["length_unit_unavailable_reason"], "no_calibrating_dimensions");
-    for (factor, length) in [("1", 10.0), ("2", 20.0)] {
-        let (narrow, full) = (lengths(&plain, &["--scale", factor]), run(&plain, &["--scale", factor]));
-        assert_eq!(narrow["total_linear_length"], length);
-        assert_eq!(narrow["meters_per_scaled_unit"], 1.0, "{narrow}");
-        assert_eq!(narrow["scale_source"], "explicit_override");
-        assert!(narrow.get("length_unit_unavailable_reason").is_none(), "{narrow}");
-        assert_eq!(narrow["degraded"], json!(false));
-        assert_eq!(narrow["meters_per_scaled_unit"], full["meters_per_scaled_unit"]);
-        assert_eq!(narrow["scale_source"], full["scale_source"]);
-    }
+    let unscaled_full = run(&plain, &[]);
+    let (id_narrow, id_full) = (lengths(&plain, &["--scale", "1"]), run(&plain, &["--scale", "1"]));
+    assert_eq!(id_narrow["total_linear_length"], 10.0);
+    assert!(id_narrow["meters_per_scaled_unit"].is_null(), "{id_narrow}");
+    assert_eq!(id_narrow["scale_source"], "uncalibrated");
+    assert_eq!(id_narrow["length_unit_unavailable_reason"], "no_calibrating_dimensions");
+    assert_eq!(id_full["scale_source"], "uncalibrated");
+    assert_eq!(id_full["area_m2_confidence"], unscaled_full["area_m2_confidence"]);
+    let (narrow, full) = (lengths(&plain, &["--scale", "2"]), run(&plain, &["--scale", "2"]));
+    assert_eq!(narrow["total_linear_length"], 20.0);
+    assert_eq!(narrow["meters_per_scaled_unit"], 1.0, "{narrow}");
+    assert_eq!(narrow["scale_source"], "manual_scale_header_unverified");
+    assert!(narrow.get("length_unit_unavailable_reason").is_none(), "{narrow}");
+    assert_eq!(narrow["degraded"], json!(false));
+    assert_eq!(narrow["meters_per_scaled_unit"], full["meters_per_scaled_unit"]);
+    assert_eq!(narrow["scale_source"], full["scale_source"]);
+    assert_eq!(full["area_m2_confidence"], "header_declared_unverified");
 }
 
 #[test]
@@ -243,7 +252,7 @@ fn measure_lengths_distinguishes_display_units_from_physical_units() {
         let line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
         doc.add_entity(EntityType::Line(line)).unwrap();
         let text = Text::with_value("ALL DIMENSIONS ARE IN MM", Vector3::new(0.0, 5.0, 0.0));
-        doc.add_entity(EntityType::Text(text)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
         let mut dim = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(10.0, 0.0, 0.0));
         dim.definition_point = Vector3::new(10.0, 2.0, 0.0);
         dim.base.text_middle_point = Vector3::new(5.0, 2.0, 0.0);
@@ -311,7 +320,7 @@ fn xref_dimensions_remain_queryable_without_calibrating_the_host() {
     block.xref_path = "child.dxf".into();
     host.block_records.add(block).unwrap();
     let insert = Insert::new("CHILD", Vector3::new(20., 20., 0.));
-    host.add_entity(EntityType::Insert(insert)).unwrap();
+    host.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
 
     for calibrated in [false, true] {
         if calibrated {
@@ -443,7 +452,7 @@ fn an_attached_unit_note_cannot_rescale_host_geometry() {
     child.header.insertion_units = 4;
     let note = "ALL DIMENSIONS ARE IN MM";
     let text = Text::with_value(note.to_owned(), Vector3::ZERO).with_height(1.);
-    child.add_entity(EntityType::Text(text)).unwrap();
+    child.add_entity(EntityType::Text(Box::new(text))).unwrap();
     DxfWriter::new(&child)
         .write_to_file(tmp.path().join("child.dxf"))
         .unwrap();
@@ -452,7 +461,7 @@ fn an_attached_unit_note_cannot_rescale_host_geometry() {
     block.xref_path = "child.dxf".into();
     host.block_records.add(block).unwrap();
     let insert = Insert::new("NOTE", Vector3::new(20., 20., 0.));
-    host.add_entity(EntityType::Insert(insert)).unwrap();
+    host.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     let attached = tmp.path().join("attached.dxf");
     DxfWriter::new(&host).write_to_file(&attached).unwrap();
     let run = |verb: &str, flags: &[&str]| {

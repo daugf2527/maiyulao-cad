@@ -59,7 +59,7 @@ fn xref_limit_does_not_silently_drop_the_entire_attachment() {
     for runs in [8192, 8193] {
         let mut child = CadDocument::new();
         let label = Text::with_value("XREF_OK", Vector3::new(0., 10., 0.)).with_height(1.);
-        child.add_entity(EntityType::Text(label)).unwrap();
+        child.add_entity(EntityType::Text(Box::new(label))).unwrap();
         child.add_entity(EntityType::MText(Box::new(styled_label(runs)))).unwrap();
         let name = format!("child-{runs}.dxf");
         DxfWriter::new(&child).write_to_file(ws.path().join(&name)).unwrap();
@@ -70,7 +70,7 @@ fn xref_limit_does_not_silently_drop_the_entire_attachment() {
         block.xref_path = name;
         host.block_records.add(block).unwrap();
         let insert = Insert::new("CHILD", Vector3::new(20., 0., 0.));
-        host.add_entity(EntityType::Insert(insert)).unwrap();
+        host.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
         let path = ws.path().join(format!("host-{runs}.dxf"));
         DxfWriter::new(&host).write_to_file(&path).unwrap();
 
@@ -221,7 +221,7 @@ fn split_cad_rejects_an_unmeasurable_insert_but_not_an_unused_definition() {
         .unwrap();
         if attached {
             let ins = Insert::new("LABEL", Vector3::new(100., 130., 0.));
-            doc.add_entity(EntityType::Insert(ins)).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         }
         let path = ws.path().join("source.dxf");
         DxfWriter::new(&doc).write_to_file(&path).unwrap();

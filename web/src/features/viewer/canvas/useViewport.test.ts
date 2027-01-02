@@ -68,3 +68,15 @@ test('a place that comes before the sheet has a size is where it starts', () => 
   act(() => resize(800, 600))
   assert.deepEqual(middle(), [80, 20])
 })
+
+test('a place is in view only when the bars at the bottom do not cover it', () => {
+  assert.equal(port.shareOf(place), null, 'before the page has a size')
+  act(() => resize(800, 600))
+  act(() => port.follow(place))
+  assert.ok(port.shareOf(place)! > 0)
+  assert.equal(port.shareOf([0, 0, 10, 10]), null)
+  const { view, screen } = port
+  // A place that ends just above the lower edge of the screen.
+  const low = 100 - (view!.y + (screen.height - 30) / view!.k)
+  assert.equal(port.shareOf([75, low, 80, low + 5]), null)
+})
