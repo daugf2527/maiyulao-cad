@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import bisect
 import hashlib
+import io
 import math
 import os
 import shutil
@@ -462,51 +463,103 @@ def _is_handle_code(code: int) -> bool:
     return code in {5, 105, 1005} or 320 <= code <= 369 or 390 <= code <= 399 or 480 <= code <= 481
 
 
-def _content_signature(grp: Any) -> str:
-    return repr(tuple((t.code, str(t.value)) for t in grp if not _is_handle_code(t.code) and t.code != 102))
+# Bounded read limit for ODA-exported DXFs passed to the tag auditor.
+MAX_ODA_DXF_BYTES = 256 * 1024 * 1024
+_NOD_HANDLE = "C"
+_LINEAGE_KEY = "MAIYULAO_LINEAGE_V1"
 
 
-def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> dict[str, Any]:
+def _dict_entries(grp: Any) -> dict[str, tuple[int, str]]:
+    entries: dict[str, tuple[int, str]] = {}
+    pending_key: str | None = None
+    for t in grp:
+        if t.code == 3:
+            pending_key = str(t.value)
+        elif pending_key is not None and t.code in {350, 360}:
+            entries[pending_key] = (t.code, str(t.value).upper())
+            pending_key = None
+    return entries
+
+
+def _content_signature(grp: Any, *, drop_lineage_key: bool = False) -> str:
+    tags = []
+    skip_next_soft = False
+    for t in grp:
+        if _is_handle_code(t.code) or t.code == 102:
+            if t.code == 350 and skip_next_soft:
+                skip_next_soft = False
+            continue
+        if drop_lineage_key and t.code == 3 and str(t.value) == _LINEAGE_KEY:
+            skip_next_soft = True
+            continue
+        skip_next_soft = False
+        tags.append((t.code, str(t.value)))
+    return repr(tuple(tags))
+
+
+def _snapshot_dxf_tags(
+    dxf_path: Path,
+    first_new_handle: int | None = None,
+    *,
+    max_bytes: int = MAX_ODA_DXF_BYTES,
+) -> dict[str, Any]:
     layers: list[tuple[str | None, str | None]] = []
     seqends: Counter[tuple[str | None, str | None]] = Counter()
     per_handle: dict[str, dict[str, Any]] = {}
     owners: dict[str, str] = {}
+    types: dict[str, str] = {}
     round_trip: dict[str, str] = {}
     contents: dict[str, str] = {}
+    raw_contents: dict[str, str] = {}
+    dict_entries: dict[str, dict[str, tuple[int, str]]] = {}
     last = None
-    with dxf_path.open(encoding="utf-8", errors="surrogateescape") as stream:
-        for grp in group_tags(ascii_tags_loader(stream)):
-            last = grp[0].value
-            handle = str(grp.get_first_value(5, "") or "").upper()
-            if last == "LAYER":
-                layers.append((handle, str(grp.get_first_value(2, ""))))
-            elif last == "SEQEND":
-                seqends[(handle, str(grp.get_first_value(330, "")).upper())] += 1
-            if handle and last not in {"SECTION", "ENDSEC", "EOF", "TABLE", "ENDTAB"}:
-                lw_370 = tuple(t.value for t in grp if t.code == 370)
-                dict_360 = tuple(str(t.value).upper() for t in grp if t.code == 360)
-                xdata_apps = tuple(str(t.value).upper() for t in grp if t.code == 1001)
-                # The owner is the last 330 before the first subclass; reactors come before it.
-                for t in grp:
-                    if t.code == 100:
-                        break
-                    if t.code == 330:
-                        owners[handle] = str(t.value).upper()
-                keys = sorted(str(t.value) for t in grp if t.code == 3)
-                contents[handle] = _content_signature(grp)
-                if last == "DICTIONARY" and "ACAD_XREC_ROUNDTRIP" in keys:
+    with dxf_path.open("rb") as raw_stream:
+        data = raw_stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"ODA DXF export exceeds {max_bytes} bytes: {dxf_path}")
+    stream = io.StringIO(data.decode("utf-8", errors="surrogateescape"))
+    for grp in group_tags(ascii_tags_loader(stream)):
+        last = grp[0].value
+        handle = str(grp.get_first_value(5, "") or "").upper()
+        if last == "LAYER":
+            layers.append((handle, str(grp.get_first_value(2, ""))))
+        elif last == "SEQEND":
+            seqends[(handle, str(grp.get_first_value(330, "")).upper())] += 1
+        if handle and last not in {"SECTION", "ENDSEC", "EOF", "TABLE", "ENDTAB"}:
+            types[handle] = str(last)
+            lw_370 = tuple(t.value for t in grp if t.code == 370)
+            dict_360 = tuple(str(t.value).upper() for t in grp if t.code == 360)
+            xdata_apps = tuple(str(t.value).upper() for t in grp if t.code == 1001)
+            # The owner is the last 330 before the first subclass; reactors come before it.
+            for t in grp:
+                if t.code == 100:
+                    break
+                if t.code == 330:
+                    owners[handle] = str(t.value).upper()
+            keys = sorted(str(t.value) for t in grp if t.code == 3)
+            raw_contents[handle] = _content_signature(grp)
+            contents[handle] = _content_signature(
+                grp,
+                drop_lineage_key=(last == "DICTIONARY" and handle == _NOD_HANDLE),
+            )
+            if last == "DICTIONARY":
+                dict_entries[handle] = _dict_entries(grp)
+                if "ACAD_XREC_ROUNDTRIP" in keys:
                     round_trip[handle] = "+".join(keys)
-                has_dstyle = "ACAD" in xdata_apps and any(str(t.value) == "DSTYLE" for t in grp if t.code == 1000)
-                per_handle[handle] = {
-                    "type": last,
-                    "layer": grp.get_first_value(8, None),
-                    "lw_370": lw_370,
-                    "dict_360": dict_360,
-                    "xdata_1001": xdata_apps,
-                    "has_dstyle": has_dstyle,
-                }
+            has_dstyle = "ACAD" in xdata_apps and any(str(t.value) == "DSTYLE" for t in grp if t.code == 1000)
+            per_handle[handle] = {
+                "type": last,
+                "layer": grp.get_first_value(8, None),
+                "lw_370": lw_370,
+                "dict_360": dict_360,
+                "xdata_1001": xdata_apps,
+                "has_dstyle": has_dstyle,
+                "content": contents[handle],
+            }
     if last != "EOF" or not layers:
         raise ValueError(f"Incomplete ODA DXF export: {dxf_path}")
+    nod_entry = dict_entries.get(_NOD_HANDLE, {}).get(_LINEAGE_KEY)
+    nod_lineage_targets = {nod_entry[1]} if nod_entry and nod_entry[0] == 350 else set()
     # The export writes objects the DWG lacks, such as the round-trip data of tables, view styles and
     # attributes. It numbers them with the next free handles, so they move with every object an edit
     # adds and an added entity can take the handle one of them had before. No handle from the first
@@ -519,7 +572,7 @@ def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> d
     def reference(handle: str) -> str:
         if handle in round_trip:
             return round_trip[handle]
-        return f"exported:{contents.get(handle, '?')}" if made_by_export(handle) else handle
+        return f"exported:{raw_contents.get(handle, '?')}" if made_by_export(handle) else handle
 
     for handle, row in list(per_handle.items()):
         at, seen = handle, set()
@@ -530,51 +583,75 @@ def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> d
             del per_handle[handle]
         else:
             row["dict_360"] = tuple(reference(h) for h in row["dict_360"])
-    return {"layers": layers, "seqends": seqends, "handles": per_handle, "owners": owners, "contents": contents}
+    return {
+        "layers": layers,
+        "seqends": seqends,
+        "handles": per_handle,
+        "owners": owners,
+        "types": types,
+        "contents": raw_contents,
+        "round_trip": round_trip,
+        "nod_present": _NOD_HANDLE in dict_entries,
+        "nod_lineage_targets": nod_lineage_targets,
+    }
 
 
-def _export_objects_left_in_place(s0: dict[str, Any], s1: dict[str, Any], first_new: int, added: set[str]) -> int:
-    """How many objects past `first_new` do not behave as objects the export made.
+def _reconcile_export_objects(
+    s0: dict[str, Any],
+    s1: dict[str, Any],
+    first_new: int,
+    added: set[str],
+) -> tuple[int, int]:
+    """Verify objects past `first_new` moved cleanly and validate any unmatched `after` objects.
 
-    Leaving them out rests on the edit allocating past every handle of the source DWG. Check it on
-    the exports themselves rather than on the allocator: an object the export made moves up with the
-    handles the edit took, while one from the source DWG keeps its handle. Every object the before
-    export holds from `first_new` up must therefore come back in the after export, in the same order,
-    holding the same, at a higher handle.
-
-    The after export may hold objects past `first_new` that match none of them: the export's data for
-    an added entity (owned by it), and objects the edit allocates besides the entities its receipt
-    lists, such as the `MAIYULAO_LINEAGE_V1` XRECORD the first edit of an AC1021+ DWG adds to the named
-    objects dictionary. They are new, so they are skipped rather than paired by position, which would
-    shift every later pair. Matching is greedy, which finds every object whenever they all come back
-    in order; the count past zero is only a lower bound.
+    Returns `(left_in_place, unexpected_after_objects)`:
+    - `left_in_place`: how many `s0` objects from `first_new` up failed to reappear in `s1` in order
+      at a strictly higher handle with identical content.
+    - `unexpected_after_objects`: how many unmatched `s1` objects from `first_new` up lack valid
+      structural provenance (owned by an added entity, owned by an `ACAD_XREC_ROUNDTRIP` dictionary,
+      or a soft-pointed `MAIYULAO_LINEAGE_V1` XRECORD under the Named Objects Dictionary `C`).
     """
 
     def past(snapshot: dict[str, Any]) -> list[tuple[int, str]]:
         rows = ((_handle_value(h), h) for h in snapshot["contents"])
         return sorted((v, h) for v, h in rows if v is not None and v >= first_new)
 
-    def owned_by_added(handle: str) -> bool:
+    def has_ancestor(handle: str, roots: set[str], owners: dict[str, str]) -> bool:
         at, seen = handle, set()
-        while at not in added and at in s1["owners"] and at not in seen:
+        while at not in roots and at in owners and at not in seen:
             seen.add(at)
-            at = s1["owners"][at]
-        return at in added
+            at = owners[at]
+        return at in roots
 
-    after = [(v, h) for v, h in past(s1) if not owned_by_added(h)]
+    round_trip_roots = set(s1["round_trip"])
+    after = [(v, h) for v, h in past(s1) if not has_ancestor(h, added, s1["owners"])]
     values = [v for v, _ in after]
     by_content: dict[str, list[int]] = {}
     for i, (_, h) in enumerate(after):
         by_content.setdefault(s1["contents"][h], []).append(i)
     misplaced, at = 0, 0
+    matched_after: set[str] = set()
     for v0, h0 in past(s0):
         slots = by_content.get(s0["contents"][h0], [])
         k = bisect.bisect_left(slots, max(at, bisect.bisect_right(values, v0)))
         if k == len(slots):
             misplaced += 1
         else:
-            at = slots[k] + 1
-    return misplaced
+            slot = slots[k]
+            matched_after.add(after[slot][1])
+            at = slot + 1
+    unexpected = 0
+    for _, h in after:
+        if h in matched_after:
+            continue
+        if has_ancestor(h, round_trip_roots, s1["owners"]):
+            continue
+        is_lineage = s1["types"].get(h) == "XRECORD" and s1["owners"].get(h) == _NOD_HANDLE and (
+            h in s1["nod_lineage_targets"] if s1["nod_present"] else True
+        )
+        if not is_lineage:
+            unexpected += 1
+    return misplaced, unexpected
 
 
 def oda_batch_convert_to_dxf(oda_bin: str, dwg_map: dict[str, Path], timeout: int = 90) -> dict[str, Path]:
@@ -604,28 +681,26 @@ def oda_strict_compare_pair(
     `added_handles` are the handles the edit allocated (`added_handles_from_receipt`). An edit
     allocates past every handle of the source DWG, so the first of them also bounds which handles
     in either export belong to objects the export made itself. `export_objects_left_in_place`
-    counts the objects past it that kept their handle or changed, which that bound cannot explain.
-
-    Pass only handles an `add` allocated, never the handle of an object the edit modified, moved or
-    deleted. Such a handle was in the source DWG and lies below the ones the edit allocated, so
-    `min()` would pull the bound down over untouched source objects: they would be taken for the
-    export's own and reported as left in place (false failures, never a false pass). Nothing in the
-    two exports tells a modified object from an added one, so this is the caller's contract; read the
-    handles with `added_handles_from_receipt`, which keeps `add` changes only. An empty set, or
-    handles that are not hex, bound nothing, and the audit compares every shared handle.
+    counts the objects past it that kept their handle or changed, and `unexpected_after_objects`
+    counts extra `after` objects that lack verified structural provenance.
     """
     excl = {h.upper() for h in added_handles}
     values = [v for v in map(_handle_value, excl) if v is not None]
     first_new = min(values) if values else None
     s0 = _snapshot_dxf_tags(before_dxf, first_new)
     s1 = _snapshot_dxf_tags(after_dxf, first_new)
-    shared = (set(s0["handles"]) & set(s1["handles"])) - excl
+    before_handles = set(s0["handles"]) - excl
+    after_handles = set(s1["handles"]) - excl
+    shared = before_handles & after_handles
+    deleted_handles = len(before_handles - after_handles)
+    lineage_handles = s0["nod_lineage_targets"] & s1["nod_lineage_targets"]
 
     lw_370_drift = 0
     dict_360_drift = 0
     xdata_drift = 0
     dstyle_lost = 0
     retyped_or_layer = 0
+    geometry_drift = 0
     for h in shared:
         a, b = s0["handles"][h], s1["handles"][h]
         if a["type"] != b["type"] or a["layer"] != b["layer"]:
@@ -638,31 +713,41 @@ def oda_strict_compare_pair(
             xdata_drift += 1
         if a["has_dstyle"] and not b["has_dstyle"]:
             dstyle_lost += 1
+        if h not in lineage_handles and a["content"] != b["content"]:
+            geometry_drift += 1
 
     # Allow strictly newly added layers at the tail, but existing layer order/names must stay intact
     n0 = len(s0["layers"])
     layers_preserved = s1["layers"][:n0] == s0["layers"]
     lost_seqends = sum((s0["seqends"] - s1["seqends"]).values())
-    left_in_place = _export_objects_left_in_place(s0, s1, first_new, excl) if first_new is not None else 0
+    left_in_place, unexpected_after = (
+        _reconcile_export_objects(s0, s1, first_new, excl) if first_new is not None else (0, 0)
+    )
     clean = (
         layers_preserved
         and lost_seqends == 0
+        and deleted_handles == 0
         and left_in_place == 0
+        and unexpected_after == 0
         and retyped_or_layer == 0
         and lw_370_drift == 0
         and dict_360_drift == 0
         and xdata_drift == 0
         and dstyle_lost == 0
+        and geometry_drift == 0
     )
     return {
         "strict_clean": clean,
         "layers_preserved": layers_preserved,
         "lost_seqends": lost_seqends,
+        "deleted_handles": deleted_handles,
         "untouched_retyped_or_layer_drift": retyped_or_layer,
+        "untouched_geometry_drift": geometry_drift,
         "code_370_lineweight_drift": lw_370_drift,
         "code_360_dict_drift": dict_360_drift,
         "xdata_1001_drift": xdata_drift,
         "dim_dstyle_lost": dstyle_lost,
         "export_objects_left_in_place": left_in_place,
+        "unexpected_after_objects": unexpected_after,
         "shared_handles_checked": len(shared),
     }

@@ -423,10 +423,12 @@ class TestReforgedFourDimGate(unittest.TestCase):
             journaled = oda_strict_compare_pair(before, first_journal, {"100", "101"})
             self.assertTrue(journaled["strict_clean"], journaled)
             self.assertEqual((journaled["shared_handles_checked"], journaled["export_objects_left_in_place"]), (4, 0))
-            # A later edit rewrites the journal in place, below the handles it allocates.
+            # Without NOD identifying the journal key, an XRECORD rewritten in place is flagged as drift
+            # instead of silently ignored; the `nod=True` case below proves real lineage updates pass.
             kept_journal = export(root / "kept_journal.dxf", 0x100, lineage="62", journal="j1")
             next_journal = export(root / "next_journal.dxf", 0x102, added=True, lineage="62", journal="j2")
-            self.assertTrue(oda_strict_compare_pair(kept_journal, next_journal, {"100", "101"})["strict_clean"])
+            unlabeled = oda_strict_compare_pair(kept_journal, next_journal, {"100", "101"})
+            self.assertEqual((unlabeled["strict_clean"], unlabeled["untouched_geometry_drift"]), (False, 1), unlabeled)
             # Skipping the journal does not hide an object of the source DWG that kept its handle, nor one of
             # the export that no longer holds the same.
             stray_journal = export(root / "stray_journal.dxf", 0x103, added=True, stray=True, lineage="102", journal="j1")
@@ -453,6 +455,52 @@ class TestReforgedFourDimGate(unittest.TestCase):
             nod_hard = export(root / "nod_hard.dxf", 0x103, added=True, nod=True, lineage="102", journal="j1", lineage_code=360)
             hard = oda_strict_compare_pair(nod_before, nod_hard, {"100", "101"})
             self.assertEqual((hard["strict_clean"], hard["code_360_dict_drift"]), (False, 1), hard)
+
+            # An unmatched UNKNOWN record inserted among moved export objects (A,UNKNOWN,B) fails (#1434/#1310).
+            unknown = export(root / "unknown.dxf", 0x103, added=True)
+            utext = unknown.read_text(encoding="utf-8").replace(
+                "0\nENDSEC\n0\nEOF\n",
+                pairs(0, "UNKNOWN", 5, "102", 330, "C", 1, "bad") + "0\nENDSEC\n0\nEOF\n",
+            )
+            unknown.write_text(utext, encoding="utf-8")
+            bad_unknown = oda_strict_compare_pair(before, unknown, {"100", "101"})
+            self.assertEqual((bad_unknown["strict_clean"], bad_unknown["unexpected_after_objects"]), (False, 1), bad_unknown)
+
+            # With NOD present, an unreferenced XRECORD owned by C is also rejected as unexpected.
+            stray_xrec = export(root / "stray_xrec.dxf", 0x103, added=True, nod=True)
+            stext = stray_xrec.read_text(encoding="utf-8").replace(
+                "0\nENDSEC\n0\nEOF\n",
+                pairs(0, "XRECORD", 5, "102", 330, "C", 100, "AcDbXrecord", 1, "rogue") + "0\nENDSEC\n0\nEOF\n",
+            )
+            stray_xrec.write_text(stext, encoding="utf-8")
+            bad_xrec = oda_strict_compare_pair(nod_before, stray_xrec, {"100", "101"})
+            self.assertEqual((bad_xrec["strict_clean"], bad_xrec["unexpected_after_objects"]), (False, 1), bad_xrec)
+
+            # Deleting a surviving pre-existing entity fails even when shared handles match (#1310).
+            deleted = export(root / "deleted.dxf", 0x102, added=True)
+            dtext = deleted.read_text(encoding="utf-8").replace(
+                pairs(0, "XRECORD", 5, "61", 330, "60", 100, "AcDbXrecord", 1, "own"),
+                "",
+            )
+            deleted.write_text(dtext, encoding="utf-8")
+            bad_del = oda_strict_compare_pair(before, deleted, {"100", "101"})
+            self.assertEqual((bad_del["strict_clean"], bad_del["deleted_handles"]), (False, 1), bad_del)
+
+            # Geometry edit on a surviving pre-existing entity fails (#1310).
+            geom = export(root / "geom.dxf", 0x102, added=True)
+            gtext = geom.read_text(encoding="utf-8").replace(
+                pairs(0, "LINE", 5, "50", 102, "{ACAD_XDICTIONARY"),
+                pairs(0, "LINE", 5, "50", 10, "99.0", 102, "{ACAD_XDICTIONARY"),
+            )
+            geom.write_text(gtext, encoding="utf-8")
+            bad_geom = oda_strict_compare_pair(before, geom, {"100", "101"})
+            self.assertEqual((bad_geom["strict_clean"], bad_geom["untouched_geometry_drift"]), (False, 1), bad_geom)
+
+            # Bounded DXF stream read rejects oversized inputs before parsing (#1310).
+            from four_dim_metrics import _snapshot_dxf_tags
+
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                _snapshot_dxf_tags(before, None, max_bytes=16)
             # Nor does the dictionary hide a record of the source DWG that kept its handle past the added ones.
             nod_stray_before = export(root / "nod_stray_before.dxf", 0x100, nod=True, stray=True)
             nod_stray = export(root / "nod_stray.dxf", 0x103, added=True, nod=True, stray=True, lineage="102", journal="j1")
