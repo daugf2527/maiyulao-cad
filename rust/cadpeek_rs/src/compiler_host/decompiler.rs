@@ -1349,14 +1349,19 @@ fn linetype_def_js(doc: &CadDocument, name: &str) -> Option<String> {
     Some(format!("d.linetype({}, [{}]{desc});", js_str(&lt.name), pattern.join(", ")))
 }
 
+fn custom_linetype(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && !["continuous", "bylayer", "byblock"].iter().any(|s| name.eq_ignore_ascii_case(s))
+}
+
 /// Layer linetype option for `d.layer(...)`. Continuous (the default) needs no
 /// option; a custom linetype is defined once in `defs`. A linetype that cannot
 /// be rebuilt is left out and counted in `lost`.
 pub(super) fn layer_linetype_opt(doc: &CadDocument, name: &str, defs: &mut Vec<(String, String)>, lost: &mut usize) -> String {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || ["continuous", "bylayer", "byblock"].iter().any(|s| trimmed.eq_ignore_ascii_case(s)) {
+    if !custom_linetype(name) {
         return String::new();
     }
+    let trimmed = name.trim();
     let key = trimmed.to_ascii_uppercase();
     if let Some((_, def)) = defs.iter().find(|(k, _)| *k == key) {
         return if def.is_empty() { lost_linetype(lost) } else { linetype_ref(doc, trimmed) };
@@ -1445,7 +1450,13 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
         }
         layers_json.push(entry);
         // A layer mapped to "0" by the cap must never redefine layer zero.
-        let custom_zero = ly.name == "0" && (rgb.is_some() || color != 7 || !tr.is_opaque());
+        if safe == "0" && ly.name != "0" {
+            continue;
+        }
+        let custom_zero = ly.name == "0"
+            && (rgb.is_some() || color != 7 || !tr.is_opaque()
+                || matches!(ly.line_weight, acadrust::types::LineWeight::Value(_))
+                || custom_linetype(&ly.line_type) || !ly.is_plottable);
         if include_code && (safe != "0" || custom_zero) {
             let weight = match ly.line_weight {
                 acadrust::types::LineWeight::Value(n) => format!(", lineweight: {n}"),
@@ -1463,6 +1474,9 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
                 }
             }
             let _ = writeln!(layer_code, "d.layer({}, {{ {appearance}{weight}{linetype}{plot} }});", js_str(&safe));
+        } else if !include_code {
+            // Count each layer that cannot be replayed even in a report-only request.
+            let _ = layer_linetype_opt(doc, &ly.line_type, &mut linetype_defs, &mut lost_linetypes);
         }
     }
     // Linetypes that objects set for themselves. A loss is counted per object
@@ -1471,11 +1485,13 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
     for name in entity_linetypes {
         let _ = layer_linetype_opt(doc, name, &mut linetype_defs, &mut unused);
     }
-    // Linetypes must exist before the layers that use them.
-    for (_, def) in linetype_defs.iter().filter(|(_, def)| !def.is_empty()) {
-        let _ = writeln!(code, "{def}");
+    if include_code {
+        // Linetypes must exist before the layers that use them.
+        for (_, def) in linetype_defs.iter().filter(|(_, def)| !def.is_empty()) {
+            let _ = writeln!(code, "{def}");
+        }
+        code.push_str(&layer_code);
     }
-    code.push_str(&layer_code);
     EmittedLayers { json: layers_json, map: layer_map, lost_linetypes, lost_transparency, linetype_defs }
 }
 
