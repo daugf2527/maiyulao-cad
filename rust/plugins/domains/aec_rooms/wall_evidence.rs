@@ -18,8 +18,8 @@
 
 use super::{room_label_score, LabelUse, ObstacleSegment, RoomText, VirtualRoom, PARALLEL_POCKET_FACTOR};
 use crate::domains::aec_rooms_bridges::{
-    dist_pt_seg, sl_bridge_crosses_wall, sl_ends_face, sl_free_ends, sl_ray_hit, sl_seg_tree, RawSeg,
-    SL_DOOR_GAP_MIN_FACTOR,
+    dist_pt_seg, single_line_free_ends, single_line_seg_tree, sl_bridge_crosses_wall, sl_ends_face,
+    sl_ray_hit, RawSeg, SL_DOOR_GAP_MIN_FACTOR,
 };
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
@@ -447,8 +447,8 @@ struct PierTests<'a> {
 impl<'a> PierTests<'a> {
     fn new(segs: &'a [RawSeg], sl: &[usize], door: Doorway) -> Self {
         let snap = door.snap.max(1e-9);
-        let sl_tree = sl_seg_tree(segs, sl);
-        let free_ends = sl_free_ends(segs, sl, &sl_tree, snap);
+        let sl_tree = single_line_seg_tree(segs, sl);
+        let free_ends = single_line_free_ends(segs, sl, &sl_tree, snap);
         let end_tree =
             RTree::bulk_load(free_ends.iter().enumerate().map(|(e, &(_, p, _))| GeomWithData::new(p, e)).collect());
         Self { segs, door, snap, g_lo: door.g_min * SL_DOOR_GAP_MIN_FACTOR, sl_tree, free_ends, end_tree }

@@ -8,6 +8,7 @@
 use crate::scene_ir::point_in_polygon;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
+use std::collections::{HashMap, HashSet};
 
 /// Normalized wall-candidate segment carrying entity provenance for evidence traceability.
 #[derive(Clone)]
@@ -574,6 +575,36 @@ pub(crate) fn detect_geometric_opening_hints(
     out
 }
 
+/// Whether `os` is another stroke of the same line as `s`: both endpoints of `os` lie within
+/// `tol` of the carrier line through `s`, and the two spans overlap along it by more than `tol`.
+///
+/// A gridline copied in place (or reversed, or drawn twice with slightly different lengths) is
+/// one line, so the copy is not a junction at either end of `s` (#1433). Collinear strokes that
+/// only meet end to end (overlap `<= tol`), transverse strokes, and strokes too short to carry a
+/// direction (`<= 2 * tol`) are not exempt and still count as a junction.
+fn is_collinear_overlap(s: &RawSeg, os: &RawSeg, tol: f64) -> bool {
+    let dx = s.b[0] - s.a[0];
+    let dy = s.b[1] - s.a[1];
+    let len = dx.hypot(dy);
+    if len <= tol * 2.0 {
+        return false;
+    }
+    let (ux, uy) = (dx / len, dy / len);
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for q in [os.a, os.b] {
+        let rx = q[0] - s.a[0];
+        let ry = q[1] - s.a[1];
+        if (rx * uy - ry * ux).abs() > tol {
+            return false;
+        }
+        let along = rx * ux + ry * uy;
+        lo = lo.min(along);
+        hi = hi.max(along);
+    }
+    hi - lo > tol * 2.0 && hi.min(len) - lo.max(0.0) > tol
+}
+
 /// Pure geometric structural-gridline overhang filter (works with ZERO layer names / ZERO lexicons):
 ///
 /// A structural axis/gridline drawn across a single-line plan cuts transversely through >= 2
@@ -615,7 +646,8 @@ pub(crate) fn filter_overhanging_gridlines(
             kept.push(si);
             continue;
         }
-        // Check whether BOTH endpoints are free (not touching any other segment within snap_tol)
+        // Check whether BOTH endpoints are free (not touching any other segment within snap_tol).
+        // Another stroke of the same line (an in-place copy) is not a junction (#1433).
         let endpoint_free = |pt: [f64; 2]| -> bool {
             let env = AABB::from_corners(
                 [pt[0] - snap_tol, pt[1] - snap_tol],
@@ -623,7 +655,10 @@ pub(crate) fn filter_overhanging_gridlines(
             );
             !sl_tree.locate_in_envelope_intersecting(env).any(|nb| {
                 let oi = nb.data;
-                oi != si && dist_pt_seg(pt, cand_segs[oi].a, cand_segs[oi].b) <= snap_tol
+                let os = &cand_segs[oi];
+                oi != si
+                    && dist_pt_seg(pt, os.a, os.b) <= snap_tol
+                    && !is_collinear_overlap(s, os, snap_tol)
             })
         };
         if !endpoint_free(s.a) || !endpoint_free(s.b) {
@@ -635,7 +670,7 @@ pub(crate) fn filter_overhanging_gridlines(
             [s.a[0].min(s.b[0]) - snap_tol, s.a[1].min(s.b[1]) - snap_tol],
             [s.a[0].max(s.b[0]) + snap_tol, s.a[1].max(s.b[1]) + snap_tol],
         );
-        let mut t_hits: Vec<f64> = Vec::new();
+        let mut hits: Vec<(f64, usize, f64, [f64; 2], [f64; 2])> = Vec::new();
         for nb in sl_tree.locate_in_envelope_intersecting(env) {
             let oi = nb.data;
             if oi == si {
@@ -661,7 +696,36 @@ pub(crate) fn filter_overhanging_gridlines(
             let t = (qpx * oy - qpy * ox) / denom;
             let u = (qpx * dy - qpy * dx) / denom;
             if t > 0.01 && t < 0.99 && (-0.01..=1.01).contains(&u) {
+                let (p0, p1) = if (os.a[0], os.a[1]) <= (os.b[0], os.b[1]) {
+                    (os.a, os.b)
+                } else {
+                    (os.b, os.a)
+                };
+                hits.push((t, oi, olen, p0, p1));
+            }
+        }
+        // Sort longest crossing stroke first (ties: canonical endpoints) so a bridge segment
+        // overlapping two shorter collinear pieces always becomes the representative regardless
+        // of R-tree or entity order.
+        hits.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| a.3[0].total_cmp(&b.3[0]))
+                .then_with(|| a.3[1].total_cmp(&b.3[1]))
+                .then_with(|| a.4[0].total_cmp(&b.4[0]))
+                .then_with(|| a.4[1].total_cmp(&b.4[1]))
+        });
+        let mut t_hits: Vec<f64> = Vec::new();
+        let mut hit_lines: Vec<usize> = Vec::new();
+        for (t, oi, _, _, _) in hits {
+            let os = &cand_segs[oi];
+            // Several strokes of one transverse line (a wall or mark drawn twice in place,
+            // `is_collinear_overlap`) are one crossing, not several.
+            if !hit_lines.iter().any(|&hj| {
+                let hs = &cand_segs[hj];
+                is_collinear_overlap(hs, os, snap_tol) || is_collinear_overlap(os, hs, snap_tol)
+            }) {
                 t_hits.push(t);
+                hit_lines.push(oi);
             }
         }
         if t_hits.len() >= 2 {
@@ -689,7 +753,130 @@ pub(crate) const SL_RAY_MAX_COS_PAR: f64 = 0.7;
 /// R-tree over the bounding boxes of single-line wall candidates, keyed by segment index.
 pub(crate) type SlSegTree = RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>;
 
-pub(crate) fn sl_seg_tree(cand_segs: &[RawSeg], sl_indices: &[usize]) -> SlSegTree {
+/// Whether both endpoints of `os` lie within `tol` of the infinite carrier line through
+/// `(pt, out_dir)` (covering both overlapping copies and end-to-end collinear continuations).
+fn is_same_carrier_line(pt: [f64; 2], out_dir: [f64; 2], os: &RawSeg, tol: f64) -> bool {
+    if (os.b[0] - os.a[0]).hypot(os.b[1] - os.a[1]) <= tol * 2.0 {
+        return false;
+    }
+    [os.a, os.b].iter().all(|q| {
+        let rx = q[0] - pt[0];
+        let ry = q[1] - pt[1];
+        (rx * out_dir[1] - ry * out_dir[0]).abs() <= tol
+    })
+}
+
+/// Whether `os` is a collinear backing stroke of the wall end at `pt` (outward unit direction
+/// `out_dir`): both of its endpoints lie on that wall's carrier line and none runs past `pt`.
+///
+/// Such a stroke is the same wall drawn twice (an un-OVERKILLed copy, a PDF double stroke) and
+/// adds no junction at `pt`. A stroke that continues past `pt`, meets it at an angle, or is too
+/// short to carry a direction (`<= 2 * tol`) is a real junction and is not exempt.
+fn is_collinear_backing(pt: [f64; 2], out_dir: [f64; 2], os: &RawSeg, tol: f64) -> bool {
+    if (os.b[0] - os.a[0]).hypot(os.b[1] - os.a[1]) <= tol * 2.0 {
+        return false;
+    }
+    [os.a, os.b].iter().all(|q| {
+        let rx = q[0] - pt[0];
+        let ry = q[1] - pt[1];
+        let along = rx * out_dir[0] + ry * out_dir[1];
+        let across = (rx * out_dir[1] - ry * out_dir[0]).abs();
+        across <= tol && along <= tol
+    })
+}
+
+/// Degree-1 free end record used internally by `single_line_door_bridges`.
+/// `anchored` is `true` only when the segment touches a non-collinear wall segment at either end
+/// (or any member collapsed into the same group does), distinguishing real wall jambs from floating
+/// symbol strokes drawn on a wall layer.
+#[derive(Clone, Copy, Debug)]
+struct FreeEnd {
+    seg: usize,
+    pt: [f64; 2],
+    dir: [f64; 2],
+    anchored: bool,
+}
+
+fn direct_backing_pair(cand_segs: &[RawSeg], a: &FreeEnd, b: &FreeEnd, tol: f64) -> bool {
+    if a.seg == b.seg {
+        return false;
+    }
+    let dx = b.pt[0] - a.pt[0];
+    let dy = b.pt[1] - a.pt[1];
+    if dx.hypot(dy) > tol {
+        return false;
+    }
+    is_collinear_backing(a.pt, a.dir, &cand_segs[b.seg], tol)
+        || is_collinear_backing(b.pt, b.dir, &cand_segs[a.seg], tol)
+}
+
+/// Collapse the free ends that the copies of one doubled wall all report at that wall's end, so a
+/// jamb yields one free end and an extra copy cannot pair or ray-cast a second bridge (#1374).
+///
+/// Grouping is strictly non-transitive: every dropped end must directly satisfy
+/// `direct_backing_pair` with a surviving keeper (never chained through a dropped intermediate).
+/// Ends that are not strictly beaten along their outward direction by a direct neighbor are
+/// processed first so the outermost drawn end wins; keepers inherit `anchored` from any member
+/// they absorb.
+fn dedup_backed_free_ends(cand_segs: &[RawSeg], free_ends: &mut Vec<FreeEnd>, tol: f64) {
+    let n = free_ends.len();
+    if n < 2 {
+        return;
+    }
+    let fe_tree = RTree::bulk_load(
+        free_ends
+            .iter()
+            .enumerate()
+            .map(|(k, fe)| GeomWithData::new(fe.pt, k))
+            .collect::<Vec<_>>(),
+    );
+    let mut neighbors: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for k in 0..n {
+        let pk = free_ends[k].pt;
+        let env = AABB::from_corners([pk[0] - tol, pk[1] - tol], [pk[0] + tol, pk[1] + tol]);
+        for nb in fe_tree.locate_in_envelope_intersecting(env) {
+            let j = nb.data;
+            if j > k && direct_backing_pair(cand_segs, &free_ends[k], &free_ends[j], tol) {
+                neighbors[k].push(j);
+                neighbors[j].push(k);
+            }
+        }
+    }
+    for list in &mut neighbors {
+        list.sort_unstable();
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&k| {
+        let fe = free_ends[k];
+        let beaten = neighbors[k].iter().any(|&j| {
+            let pj = free_ends[j].pt;
+            (pj[0] - fe.pt[0]) * fe.dir[0] + (pj[1] - fe.pt[1]) * fe.dir[1] > 0.0
+        });
+        (beaten, k)
+    });
+    let mut keep_flag = vec![false; n];
+    for k in order {
+        let mut absorbed = false;
+        for &r in &neighbors[k] {
+            if keep_flag[r] {
+                free_ends[r].anchored |= free_ends[k].anchored;
+                absorbed = true;
+            }
+        }
+        if !absorbed {
+            keep_flag[k] = true;
+        }
+    }
+    let mut k = 0;
+    free_ends.retain(|_| {
+        let keep = keep_flag[k];
+        k += 1;
+        keep
+    });
+}
+
+/// R-tree of the single-line wall segments' bounding boxes, keyed by index into `cand_segs`.
+pub(crate) fn single_line_seg_tree(cand_segs: &[RawSeg], sl_indices: &[usize]) -> SlSegTree {
     RTree::bulk_load(
         sl_indices
             .iter()
@@ -707,15 +894,22 @@ pub(crate) fn sl_seg_tree(cand_segs: &[RawSeg], sl_indices: &[usize]) -> SlSegTr
     )
 }
 
-/// Degree-1 free endpoints of single-line walls (touching no other candidate in `sl_tree`
-/// within `sl_snap`), each with its outward direction.
-pub(crate) fn sl_free_ends(
+/// Degree-1 free endpoints `(segment, point, outward unit direction)` of the single-line walls
+/// `sl_indices`: ends not touching any other wall segment within `sl_snap`, sorted canonically by
+/// coordinates, with the ends reported by the copies of one doubled wall collapsed to one
+/// (`dedup_backed_free_ends`).
+///
+/// Overlapping collinear copies of the same wall (`is_collinear_backing`) are one stroke, not a
+/// junction, so a doorway jamb drawn twice keeps its free end (#1374).
+fn single_line_free_ends_with_anchor(
     cand_segs: &[RawSeg],
     sl_indices: &[usize],
     sl_tree: &SlSegTree,
     sl_snap: f64,
-) -> Vec<(usize, [f64; 2], [f64; 2])> {
-    let mut free_ends = Vec::new();
+) -> Vec<FreeEnd> {
+    let mut free_ends: Vec<FreeEnd> = Vec::new();
+    let mut direct_anchored: HashSet<usize> = HashSet::new();
+    let mut carrier_adj: HashMap<usize, Vec<usize>> = HashMap::new();
     for &si in sl_indices {
         let s = &cand_segs[si];
         let dx = s.b[0] - s.a[0];
@@ -731,20 +925,79 @@ pub(crate) fn sl_free_ends(
                 [pt[0] - sl_snap, pt[1] - sl_snap],
                 [pt[0] + sl_snap, pt[1] + sl_snap],
             );
-            let touches_other = sl_tree.locate_in_envelope_intersecting(env).any(|nb| {
+            let mut touches_other = false;
+            // Inspect every contact within `sl_snap` (no early break) so a collinear continuation
+            // can never mask a transverse wall contact depending on R-tree order.
+            for nb in sl_tree.locate_in_envelope_intersecting(env) {
                 let oi = nb.data;
                 if oi == si {
-                    return false;
+                    continue;
                 }
                 let os = &cand_segs[oi];
-                dist_pt_seg(pt, os.a, os.b) <= sl_snap
-            });
+                if dist_pt_seg(pt, os.a, os.b) > sl_snap {
+                    continue;
+                }
+                if is_same_carrier_line(pt, out_dir, os, sl_snap) {
+                    carrier_adj.entry(si).or_default().push(oi);
+                    carrier_adj.entry(oi).or_default().push(si);
+                    if is_collinear_backing(pt, out_dir, os, sl_snap) {
+                        continue;
+                    }
+                    touches_other = true;
+                } else {
+                    direct_anchored.insert(si);
+                    touches_other = true;
+                }
+            }
             if !touches_other {
-                free_ends.push((si, pt, out_dir));
+                free_ends.push(FreeEnd { seg: si, pt, dir: out_dir, anchored: false });
             }
         }
     }
+    // Propagate transverse anchoring along connected collinear-carrier chains (e.g. a wall copy
+    // that runs past an anchored jamb into an opening), while leaving unanchored collinear chains
+    // floating.
+    let mut anchored_segs = direct_anchored.clone();
+    let mut stack: Vec<usize> = direct_anchored.into_iter().collect();
+    while let Some(cur) = stack.pop() {
+        if let Some(adj) = carrier_adj.get(&cur) {
+            for &nxt in adj {
+                if anchored_segs.insert(nxt) {
+                    stack.push(nxt);
+                }
+            }
+        }
+    }
+    for fe in &mut free_ends {
+        if anchored_segs.contains(&fe.seg) {
+            fe.anchored = true;
+        }
+    }
+    free_ends.sort_by(|a, b| {
+        a.pt[0]
+            .total_cmp(&b.pt[0])
+            .then_with(|| a.pt[1].total_cmp(&b.pt[1]))
+            .then_with(|| a.dir[0].total_cmp(&b.dir[0]))
+            .then_with(|| a.dir[1].total_cmp(&b.dir[1]))
+    });
+    dedup_backed_free_ends(cand_segs, &mut free_ends, sl_snap);
     free_ends
+}
+
+/// `single_line_free_ends_with_anchor` without the anchoring flag: the free ends
+/// `single_line_door_bridges` bridges from, as `(segment, point, outward unit direction)`.
+/// Shared with the doorway-pier test of the plan-level wall evidence (#1316), so both read
+/// the same ends, doubled-jamb copies collapsed (#1374).
+pub(crate) fn single_line_free_ends(
+    cand_segs: &[RawSeg],
+    sl_indices: &[usize],
+    sl_tree: &SlSegTree,
+    sl_snap: f64,
+) -> Vec<(usize, [f64; 2], [f64; 2])> {
+    single_line_free_ends_with_anchor(cand_segs, sl_indices, sl_tree, sl_snap)
+        .into_iter()
+        .map(|fe| (fe.seg, fe.pt, fe.dir))
+        .collect()
 }
 
 /// Whether the bridge `p0 -> p1` crosses the interior of a candidate wall other than the
@@ -843,27 +1096,17 @@ pub(crate) fn single_line_door_bridges(
     cos_face: f64,
     out_bridges: &mut Vec<([f64; 2], [f64; 2])>,
 ) {
-    if sl_indices.len() < 2 {
+    if sl_indices.len() < 2 || !snap_tol.is_finite() || snap_tol <= 0.0 {
         return;
     }
-    let sl_snap = snap_tol.max(1e-9);
-    let sl_tree = sl_seg_tree(cand_segs, sl_indices);
-
-    // Collect degree-1 free endpoints (not touching any other wall segment within `sl_snap`).
-    let mut free_ends = sl_free_ends(cand_segs, sl_indices, &sl_tree, sl_snap);
+    let sl_snap = snap_tol;
+    // Narrowest gap ever bridged: facing pairs and corner rays both accept `[sl_g_min, g_max]`.
+    let sl_g_min = g_min * SL_DOOR_GAP_MIN_FACTOR;
+    let sl_tree = single_line_seg_tree(cand_segs, sl_indices);
+    let free_ends = single_line_free_ends_with_anchor(cand_segs, sl_indices, &sl_tree, sl_snap);
     if free_ends.is_empty() {
         return;
     }
-
-    free_ends.sort_by(|a, b| {
-        a.1[0]
-            .total_cmp(&b.1[0])
-            .then_with(|| a.1[1].total_cmp(&b.1[1]))
-            .then_with(|| a.2[0].total_cmp(&b.2[0]))
-            .then_with(|| a.2[1].total_cmp(&b.2[1]))
-    });
-
-    let sl_g_min = g_min * SL_DOOR_GAP_MIN_FACTOR;
 
     let seg_crosses_open_interior = |p0: [f64; 2], p1: [f64; 2], skip_a: usize, skip_b: usize| -> bool {
         sl_bridge_crosses_wall(cand_segs, &sl_tree, sl_snap, p0, p1, |oi| oi == skip_a || oi == skip_b)
@@ -875,8 +1118,8 @@ pub(crate) fn single_line_door_bridges(
     const FREE_END_RTREE_THRESHOLD: usize = 64;
     let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
     let mut try_pair = |i: usize, j: usize| {
-        let (sa, pa, da) = free_ends[i];
-        let (sb, pb, db) = free_ends[j];
+        let FreeEnd { seg: sa, pt: pa, dir: da, .. } = free_ends[i];
+        let FreeEnd { seg: sb, pt: pb, dir: db, .. } = free_ends[j];
         if sa == sb {
             return;
         }
@@ -897,10 +1140,11 @@ pub(crate) fn single_line_door_bridges(
             free_ends
                 .iter()
                 .enumerate()
-                .map(|(idx, &(_, pt, _))| GeomWithData::new(pt, idx))
+                .map(|(idx, fe)| GeomWithData::new(fe.pt, idx))
                 .collect(),
         );
-        for (i, &(_, pa, _)) in free_ends.iter().enumerate() {
+        for (i, fe) in free_ends.iter().enumerate() {
+            let pa = fe.pt;
             let env = AABB::from_corners(
                 [pa[0] - g_max, pa[1] - g_max],
                 [pa[0] + g_max, pa[1] + g_max],
@@ -926,12 +1170,14 @@ pub(crate) fn single_line_door_bridges(
         }
         used[i] = true;
         used[j] = true;
-        out_bridges.push((free_ends[i].1, free_ends[j].1));
+        out_bridges.push((free_ends[i].pt, free_ends[j].pt));
     }
 
-    // Pass 2: Corner doorway ray-cast from remaining unused free wall ends into another wall
-    for (idx, &(sa, pa, da)) in free_ends.iter().enumerate() {
-        if used[idx] {
+    // Pass 2: Corner doorway ray-cast from remaining unused anchored free wall ends into another
+    // wall. Floating strokes (both ends free of non-collinear contacts) never cast corner bridges,
+    // independent of length or copy count.
+    for (idx, &FreeEnd { seg: sa, pt: pa, dir: da, anchored }) in free_ends.iter().enumerate() {
+        if used[idx] || !anchored {
             continue;
         }
         let r1 = [pa[0] + da[0] * g_max, pa[1] + da[1] * g_max];
@@ -957,6 +1203,452 @@ pub(crate) fn single_line_door_bridges(
                 used[idx] = true;
                 out_bridges.push((pa, hit));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SNAP: f64 = 10.0;
+    const G_MIN: f64 = 500.0;
+    const G_MAX: f64 = 2000.0;
+    const COS_FACE: f64 = 0.98;
+
+    fn seg(a: [f64; 2], b: [f64; 2]) -> RawSeg {
+        RawSeg {
+            scene_row: None,
+            a,
+            b,
+            layer: "WALL".into(),
+            handle_hex: "L".into(),
+            lineweight_mm: None,
+            in_small_repeated_block: false,
+            is_wall_layer: true,
+            from_line: true,
+            curved_wall: false,
+        }
+    }
+
+    /// Rigid motion: rotate by `deg` about the origin, then move far from it.
+    fn rigid(deg: f64, off: [f64; 2]) -> impl Fn([f64; 2]) -> [f64; 2] {
+        let (s, c) = deg.to_radians().sin_cos();
+        move |p: [f64; 2]| [p[0] * c - p[1] * s + off[0], p[0] * s + p[1] * c + off[1]]
+    }
+
+    /// Absolute tolerance for coordinates and lengths read back from a plan moved by
+    /// `rigid(_, off)`: rounding grows with the largest coordinate magnitude (the ~1e4 mm plan
+    /// plus the offset), so allow a few thousand ulps of it (about 1e-8 at the origin, 1e-5 at
+    /// 1e7) rather than one fixed absolute bound.
+    fn coord_tol(off: [f64; 2]) -> f64 {
+        1e-12 * (1.0e4 + off[0].abs().max(off[1].abs()))
+    }
+
+    const MOTIONS: [(f64, [f64; 2]); 4] = [
+        (0.0, [0.0, 0.0]),
+        (33.3, [-2.5e6, 4.0e6]),
+        (137.0, [1.0e7, -1.0e7]),
+        (271.3, [3.0e6, 3.0e6]),
+    ];
+
+    type Line = ([f64; 2], [f64; 2]);
+
+    fn bridges(lines: &[Line], deg: f64, off: [f64; 2]) -> Vec<Line> {
+        let t = rigid(deg, off);
+        let segs: Vec<RawSeg> = lines.iter().map(|&(a, b)| seg(t(a), t(b))).collect();
+        let idx: Vec<usize> = (0..segs.len()).collect();
+        let mut out = Vec::new();
+        single_line_door_bridges(&segs, &idx, SNAP, G_MIN, G_MAX, COS_FACE, &mut out);
+        out
+    }
+
+    const HALL: [([f64; 2], [f64; 2]); 4] = [
+        ([0.0, 0.0], [10000.0, 0.0]),
+        ([10000.0, 0.0], [10000.0, 8000.0]),
+        ([10000.0, 8000.0], [0.0, 8000.0]),
+        ([0.0, 8000.0], [0.0, 0.0]),
+    ];
+
+    fn hall_with_cross(half: f64, copies: usize) -> Vec<([f64; 2], [f64; 2])> {
+        let mut lines = HALL.to_vec();
+        for _ in 0..copies {
+            lines.push(([2000.0 - half, 2000.0], [2000.0 + half, 2000.0]));
+            lines.push(([2000.0, 2000.0 - half], [2000.0, 2000.0 + half]));
+        }
+        lines
+    }
+
+    #[test]
+    fn repeated_floating_cross_shorter_than_a_doorway_casts_no_bridge() {
+        // A 300 mm symbol cross drawn 1, 2 or 3 times in place: neither end of any arm touches a
+        // non-collinear wall, so Pass 2 casts no corner bridge regardless of copy count or length.
+        for (deg, off) in MOTIONS {
+            for copies in [1, 2, 3] {
+                let out = bridges(&hall_with_cross(150.0, copies), deg, off);
+                assert!(out.is_empty(), "deg={deg} copies={copies} bridges={out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn repeating_a_doorway_long_free_stroke_changes_nothing() {
+        // Strokes at least a doorway long stay walls: two or three copies bridge exactly like one.
+        for (deg, off) in MOTIONS {
+            for half in [300.0, 1000.0] {
+                let single = bridges(&hall_with_cross(half, 1), deg, off).len();
+                for copies in [2, 3] {
+                    let n = bridges(&hall_with_cross(half, copies), deg, off).len();
+                    assert_eq!(n, single, "deg={deg} half={half} copies={copies}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_short_jamb_stub_tied_to_a_wall_keeps_its_doorway() {
+        // A 400 mm (< `g_min`) jamb stub hanging from a cross wall, drawn twice: one end is tied to
+        // the wall, so it is a real jamb and the 900 mm doorway below it is still bridged once.
+        for (deg, off) in MOTIONS {
+            let t = rigid(deg, off);
+            let base = vec![
+                ([0.0, 0.0], [0.0, 2000.0]),
+                ([-1000.0, 3300.0], [1000.0, 3300.0]),
+                ([0.0, 2900.0], [0.0, 3300.0]),
+            ];
+            for copies in [1, 2, 3] {
+                let mut lines = base.clone();
+                for _ in 1..copies {
+                    lines.push(([0.0, 3300.0], [0.0, 2900.0]));
+                }
+                let out = bridges(&lines, deg, off);
+                assert_eq!(out.len(), 1, "deg={deg} copies={copies} bridges={out:?}");
+                let (p, q) = out[0];
+                let (lo, hi) = (t([0.0, 2000.0]), t([0.0, 2900.0]));
+                let tol = coord_tol(off);
+                let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < tol;
+                assert!(
+                    (near(p, lo) && near(q, hi)) || (near(p, hi) && near(q, lo)),
+                    "deg={deg} copies={copies} bridges={out:?}"
+                );
+            }
+        }
+    }
+
+    fn two_rooms(extra: &[([f64; 2], [f64; 2])]) -> Vec<([f64; 2], [f64; 2])> {
+        let mut lines = vec![
+            ([0.0, 0.0], [10000.0, 0.0]),
+            ([10000.0, 0.0], [10000.0, 5000.0]),
+            ([10000.0, 5000.0], [0.0, 5000.0]),
+            ([0.0, 5000.0], [0.0, 0.0]),
+            ([5000.0, 0.0], [5000.0, 2000.0]),
+            ([5000.0, 2900.0], [5000.0, 5000.0]),
+        ];
+        lines.extend_from_slice(extra);
+        lines
+    }
+
+    #[test]
+    fn repeated_jamb_copies_bridge_the_doorway_once_under_rigid_motion() {
+        let cases: [&[([f64; 2], [f64; 2])]; 6] = [
+            &[],
+            &[([5000.0, 2000.0], [5000.0, 1000.0])],
+            &[([5000.0, 0.0], [5000.0, 2000.0])],
+            // Short-and-full: a 50 mm copy at the jamb plus a full copy.
+            &[([5000.0, 1950.0], [5000.0, 2000.0]), ([5000.0, 0.0], [5000.0, 2000.0])],
+            &[([5000.0, 1000.0], [5000.0, 2000.0]), ([5000.0, 2900.0], [5000.0, 4000.0])],
+            // Many: both jambs, one of them copied twice in opposite directions.
+            &[
+                ([5000.0, 5000.0], [5000.0, 2900.0]),
+                ([5000.0, 0.0], [5000.0, 2000.0]),
+                ([5000.0, 2000.0], [5000.0, 0.0]),
+            ],
+        ];
+        for (deg, off) in MOTIONS {
+            for extra in cases {
+                let out = bridges(&two_rooms(extra), deg, off);
+                assert_eq!(out.len(), 1, "deg={deg} extra={extra:?} bridges={out:?}");
+                let (p, q) = out[0];
+                let w = (q[0] - p[0]).hypot(q[1] - p[1]);
+                assert!((w - 900.0).abs() < coord_tol(off), "deg={deg} extra={extra:?} width={w}");
+            }
+        }
+    }
+
+    #[test]
+    fn short_stroke_with_a_partial_copy_matches_single_stroke_ends() {
+        // Adding a partial collinear copy on top of a dangling stroke is idempotent: the copy's
+        // interior end is blocked, its outer tip collapses into the stroke's tip, and the same
+        // two ends survive as for the single stroke alone.
+        let stroke = ([0.0, 2900.0], [0.0, 3300.0]);
+        for (deg, off) in MOTIONS {
+            let t = rigid(deg, off);
+            let tol = coord_tol(off);
+            let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < tol;
+            let single_segs = vec![seg(t(stroke.0), t(stroke.1))];
+            let single_tree = single_line_seg_tree(&single_segs, &[0]);
+            let single_ends = single_line_free_ends(&single_segs, &[0], &single_tree, SNAP);
+            assert_eq!(single_ends.len(), 2);
+            for copy in [([0.0, 2900.0], [0.0, 3000.0]), ([0.0, 3300.0], [0.0, 3200.0])] {
+                for order in [[stroke, copy], [copy, stroke]] {
+                    let segs: Vec<RawSeg> = order.iter().map(|&(a, b)| seg(t(a), t(b))).collect();
+                    let idx: Vec<usize> = (0..segs.len()).collect();
+                    let tree = single_line_seg_tree(&segs, &idx);
+                    let ends = single_line_free_ends(&segs, &idx, &tree, SNAP);
+                    assert_eq!(ends.len(), 2, "deg={deg} order={order:?} ends={ends:?}");
+                    for want in &single_ends {
+                        assert!(
+                            ends.iter().any(|got| {
+                                near(got.1, want.1)
+                                    && (got.2[0] - want.2[0]).hypot(got.2[1] - want.2[1]) < 1e-9
+                            }),
+                            "deg={deg} order={order:?} want={want:?} ends={ends:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let copy = ([0.0, 2900.0], [0.0, 3000.0]);
+        for (deg, off) in MOTIONS {
+            let t = rigid(deg, off);
+            let tol = coord_tol(off);
+            let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < tol;
+            let out = bridges(&[([0.0, 0.0], [0.0, 2000.0]), stroke, copy], deg, off);
+            assert_eq!(out.len(), 1, "deg={deg} bridges={out:?}");
+            let (p, q) = out[0];
+            let (lo, hi) = (t([0.0, 2000.0]), t([0.0, 2900.0]));
+            assert!(
+                (near(p, lo) && near(q, hi)) || (near(p, hi) && near(q, lo)),
+                "deg={deg} bridges={out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_transitive_backing_chain_keeps_distant_ends_apart() {
+        // Three parallel wall ends shifted laterally by 0.8 * SNAP each: A-B and B-C satisfy
+        // direct backing, but A-C are 1.6 * SNAP (> SNAP) apart. Non-transitive dedup keeps two
+        // distinct ends in both forward and reverse entity orders.
+        let a = ([0.0, 0.0], [1000.0, 0.0]);
+        let b = ([0.0, 8.0], [1000.0, 8.0]);
+        let c = ([0.0, 16.0], [1000.0, 16.0]);
+        for lines in [[a, b, c], [c, b, a], [b, a, c]] {
+            let segs: Vec<RawSeg> = lines.iter().map(|&(p, q)| seg(p, q)).collect();
+            let idx = [0, 1, 2];
+            let tree = single_line_seg_tree(&segs, &idx);
+            let ends = single_line_free_ends(&segs, &idx, &tree, SNAP);
+            let right_ends: Vec<[f64; 2]> =
+                ends.iter().filter(|e| e.2[0] > 0.5).map(|e| e.1).collect();
+            assert_eq!(right_ends.len(), 2, "lines={lines:?} ends={ends:?}");
+            assert!(
+                (right_ends[0][1] - right_ends[1][1]).abs() > SNAP,
+                "lines={lines:?} right_ends={right_ends:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn end_to_end_collinear_floating_segments_stay_unanchored() {
+        // Two collinear segments meeting end-to-end inside a hall have no transverse contact, so
+        // their outer tips remain unanchored and cast no corner bridges.
+        let mut lines = HALL.to_vec();
+        lines.push(([1000.0, 2000.0], [2000.0, 2000.0]));
+        lines.push(([2000.0, 2000.0], [3000.0, 2000.0]));
+        for (deg, off) in MOTIONS {
+            assert!(bridges(&lines, deg, off).is_empty(), "deg={deg}");
+        }
+    }
+
+    #[test]
+    fn collinear_extension_never_masks_transverse_anchor_or_order() {
+        // A jamb touching the bottom wall AND overlapped by a collinear extension running past its
+        // doorway end keeps both segments anchored regardless of entity order.
+        let bottom = ([0.0, 0.0], [10000.0, 0.0]);
+        let jamb = ([5000.0, 0.0], [5000.0, 2000.0]);
+        let ext = ([5000.0, 1000.0], [5000.0, 2500.0]);
+        for order in [[bottom, jamb, ext], [ext, jamb, bottom], [jamb, ext, bottom]] {
+            let segs: Vec<RawSeg> = order.iter().map(|&(p, q)| seg(p, q)).collect();
+            let idx = [0, 1, 2];
+            let tree = single_line_seg_tree(&segs, &idx);
+            let ends = single_line_free_ends_with_anchor(&segs, &idx, &tree, SNAP);
+            let tip = ends.iter().find(|fe| (fe.pt[1] - 2500.0).abs() < 1e-6).unwrap();
+            assert!(tip.anchored, "order={order:?} tip={tip:?}");
+        }
+    }
+
+    #[test]
+    fn filter_overhanging_gridlines_is_order_independent_for_overlapping_chain() {
+        // Three collinear crossing pieces A=[-0.1,30], B=[-30,30], C=[-30,-0.1] over a free axis
+        // with SNAP=10: A-B and B-C overlap, A-C do not. Sorting longest-first keeps the count at
+        // 1 crossing for every permutation so the axis is never dropped as a gridline.
+        let axis = ([0.0, 0.0], [2000.0, 0.0]);
+        let a = ([1000.0, -0.1], [1000.0, 30.0]);
+        let b = ([1000.0, -30.0], [1000.0, 30.0]);
+        let c = ([1000.0, -30.0], [1000.0, -0.1]);
+        for perms in [
+            [a, b, c],
+            [a, c, b],
+            [b, a, c],
+            [b, c, a],
+            [c, a, b],
+            [c, b, a],
+        ] {
+            let mut segs = vec![seg(axis.0, axis.1)];
+            segs.extend(perms.iter().map(|&(p, q)| seg(p, q)));
+            let idx = [0, 1, 2, 3];
+            let kept = filter_overhanging_gridlines(&segs, &idx, SNAP, 300.0);
+            assert!(kept.contains(&0), "perms={perms:?} kept={kept:?}");
+        }
+    }
+
+    #[test]
+    fn zero_or_non_finite_snap_tol_returns_no_bridges() {
+        let lines = two_rooms(&[]);
+        let segs: Vec<RawSeg> = lines.iter().map(|&(a, b)| seg(a, b)).collect();
+        let idx: Vec<usize> = (0..segs.len()).collect();
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut out = Vec::new();
+            single_line_door_bridges(&segs, &idx, bad, G_MIN, G_MAX, COS_FACE, &mut out);
+            assert!(out.is_empty(), "snap_tol={bad} out={out:?}");
+        }
+    }
+
+    #[test]
+    fn a_stroke_that_is_not_a_backing_copy_still_closes_or_blocks_the_jamb() {
+        for (deg, off) in MOTIONS {
+            // Closing the doorway, running past the jamb, or branching off it down to the outer
+            // wall: each is a real junction at the jamb, so no doorway is left to bridge.
+            for extra in [
+                ([5000.0, 2000.0], [5000.0, 2900.0]),
+                ([5000.0, 1000.0], [5000.0, 2500.0]),
+                ([5000.0, 2000.0], [4000.0, 0.0]),
+            ] {
+                let out = bridges(&two_rooms(&[extra]), deg, off);
+                assert!(out.is_empty(), "deg={deg} extra={extra:?} bridges={out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn collinear_backing_is_rigid_motion_invariant_far_from_the_origin() {
+        for (deg, off) in MOTIONS {
+            let t = rigid(deg, off);
+            let (foot, jamb) = (t([5000.0, 0.0]), t([5000.0, 2000.0]));
+            let (dx, dy) = (jamb[0] - foot[0], jamb[1] - foot[1]);
+            let len = dx.hypot(dy);
+            let out = [dx / len, dy / len];
+            let backs =
+                |a: [f64; 2], b: [f64; 2]| is_collinear_backing(jamb, out, &seg(t(a), t(b)), SNAP);
+            assert!(backs([5000.0, 1000.0], [5000.0, 2000.0]), "{deg}");
+            assert!(backs([5000.0, 2000.0], [5000.0, 0.0]), "{deg}");
+            assert!(backs([5000.0, -500.0], [5000.0, 1950.0]), "{deg}");
+            assert!(!backs([5000.0, 2000.0], [5000.0, 2900.0]), "{deg}");
+            assert!(!backs([5000.0, 1000.0], [5000.0, 2500.0]), "{deg}");
+            assert!(!backs([5000.0, 2000.0], [4000.0, 2000.0]), "{deg}");
+            assert!(!backs([5000.0, 2000.0], [4500.0, 1000.0]), "{deg}");
+        }
+    }
+
+    #[test]
+    fn doubled_jamb_keeps_the_outermost_end_whatever_the_entity_order() {
+        // The copy stops 8 mm (< SNAP) past or short of the jamb at y=2000. The bridge must start
+        // where the drawn wall really ends, the outermost of the two, in either entity order.
+        let jamb = ([5000.0, 0.0], [5000.0, 2000.0]);
+        for (copy, start_y) in [
+            (([5000.0, 500.0], [5000.0, 2008.0]), 2008.0),
+            (([5000.0, 1992.0], [5000.0, 800.0]), 2000.0),
+        ] {
+            for (deg, off) in MOTIONS {
+                let t = rigid(deg, off);
+                let (lo, hi) = (t([5000.0, start_y]), t([5000.0, 2900.0]));
+                let tol = coord_tol(off);
+                let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < tol;
+                for order in [[jamb, copy], [copy, jamb]] {
+                    let mut lines = two_rooms(&[]);
+                    let _jamb = lines.remove(4);
+                    lines.insert(0, order[0]);
+                    lines.push(order[1]);
+                    let out = bridges(&lines, deg, off);
+                    assert_eq!(out.len(), 1, "deg={deg} order={order:?} bridges={out:?}");
+                    let (p, q) = out[0];
+                    assert!(
+                        (near(p, lo) && near(q, hi)) || (near(p, hi) && near(q, lo)),
+                        "deg={deg} order={order:?} bridges={out:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn gridline_kept(extra: &[Line], deg: f64, off: [f64; 2]) -> Vec<usize> {
+        let t = rigid(deg, off);
+        let mut lines = HALL.to_vec();
+        lines.extend_from_slice(extra);
+        let segs: Vec<RawSeg> = lines.iter().map(|&(a, b)| seg(t(a), t(b))).collect();
+        let idx: Vec<usize> = (0..segs.len()).collect();
+        let mut kept = filter_overhanging_gridlines(&segs, &idx, SNAP, 300.0);
+        kept.sort_unstable();
+        kept
+    }
+
+    #[test]
+    fn a_gridline_drawn_twice_is_still_filtered_as_a_gridline() {
+        // A vertical axis crossing the hall and overhanging 1 m past both walls. Its copies (full,
+        // reversed, or off by less than SNAP at both ends) must not shield each other's ends.
+        let axis = ([4000.0, -1000.0], [4000.0, 9000.0]);
+        for (deg, off) in MOTIONS {
+            for extra in [
+                vec![axis],
+                vec![axis, axis],
+                vec![axis, (axis.1, axis.0)],
+                vec![axis, ([4000.0, -1005.0], [4000.0, 8995.0])],
+                vec![axis, axis, (axis.1, axis.0)],
+            ] {
+                let kept = gridline_kept(&extra, deg, off);
+                assert_eq!(kept, vec![0, 1, 2, 3], "deg={deg} extra={extra:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_doubled_crossing_stroke_counts_as_one_gridline_crossing() {
+        // A 2 m cross of free wall strokes drawn 1-3 times in place: each arm is crossed only by
+        // the other arm (and its copies), i.e. by one line, so it is never a gridline and every
+        // copy stays in the wall set, as the single cross does.
+        for (deg, off) in MOTIONS {
+            for copies in 1..=3usize {
+                let mut extra = Vec::new();
+                for _ in 0..copies {
+                    extra.push(([1000.0, 2000.0], [3000.0, 2000.0]));
+                    extra.push(([2000.0, 1000.0], [2000.0, 3000.0]));
+                }
+                let kept = gridline_kept(&extra, deg, off);
+                let all: Vec<usize> = (0..4 + extra.len()).collect();
+                assert_eq!(kept, all, "deg={deg} copies={copies}");
+            }
+            // A free stub crossing only the bottom wall, which is drawn twice: still one crossing.
+            let stub = ([4000.0, -1000.0], [4000.0, 1000.0]);
+            let kept = gridline_kept(&[([0.0, 0.0], [10000.0, 0.0]), stub], deg, off);
+            assert_eq!(kept, vec![0, 1, 2, 3, 4, 5], "deg={deg}");
+            // A real axis crossing both the doubled bottom wall and the top wall is still dropped.
+            let axis = ([4000.0, -1000.0], [4000.0, 9000.0]);
+            let kept = gridline_kept(&[([0.0, 0.0], [10000.0, 0.0]), axis], deg, off);
+            assert_eq!(kept, vec![0, 1, 2, 3, 4], "deg={deg}");
+        }
+    }
+
+    #[test]
+    fn a_doubled_partition_ending_on_walls_is_not_a_gridline() {
+        // Negative: a partition wall drawn twice that ends on the perimeter walls, and a doubled
+        // axis with one end tied to a short transverse wall, stay walls.
+        for (deg, off) in MOTIONS {
+            let part = ([4000.0, 0.0], [4000.0, 8000.0]);
+            let kept = gridline_kept(&[part, part], deg, off);
+            assert_eq!(kept, vec![0, 1, 2, 3, 4, 5], "deg={deg}");
+            let axis = ([4000.0, -1000.0], [4000.0, 9000.0]);
+            let tie = ([3700.0, 9000.0], [4300.0, 9000.0]);
+            let kept = gridline_kept(&[axis, axis, tie], deg, off);
+            assert_eq!(kept, vec![0, 1, 2, 3, 4, 5, 6], "deg={deg}");
         }
     }
 }

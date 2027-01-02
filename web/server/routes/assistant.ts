@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono'
 import {
   IMAGE_TYPES, MAX_FILE_BYTES, MAX_FILE_TEXT, MAX_FILES, MAX_KEPT, MAX_QUESTION, MAX_SELECTED, PERMISSIONS, SIGN_INS, type ChatFile, type Question, type Reply, type SettingsChange,
 } from '../../shared/chat.ts'
-import { aiStatus, askChat, endChat, replyTo, restChat, signIn } from '../assistant/chats.ts'
+import { aiStatus, askChat, decide, endChat, replyTo, restChat, signIn } from '../assistant/chats.ts'
 import { eventStream } from '../assistant/eventStream.ts'
 import { gather } from '../assistant/gather.ts'
 import { changeSettings, readSettings } from '../assistant/settings.ts'
@@ -52,12 +52,12 @@ function parseReply({ permission, answers }: Json): Reply {
 
 const isId = (value: unknown): value is string => typeof value === 'string' && ID.test(value)
 
-function parseQuestion({ chat, turn, after, question, layout, selected, service, model, effort, search, files }: Json): Question {
+function parseQuestion({ chat, turn, after, question, layout, selected, service, model, effort, search, draws, files }: Json): Question {
   if (!isId(chat) || !isId(turn) || !Array.isArray(after) || !after.every(isId) || typeof question !== 'string' || !question.trim() || !Array.isArray(selected) || typeof service !== 'string' || !service || !isOption(model) || !isOption(effort)) {
     throw badRequest()
   }
   if (question.length > MAX_QUESTION || after.length > MAX_KEPT || selected.length > MAX_SELECTED) throw tooBig()
-  return { chat, turn, after, service, files: parseFiles(files), model, effort, search: search === true, question: question.trim(), layout: nameOf(layout), selected: selected.filter((handle) => typeof handle === 'string' && HANDLE.test(handle)) }
+  return { chat, turn, after, service, files: parseFiles(files), model, effort, search: search === true, draws: draws === true, question: question.trim(), layout: nameOf(layout), selected: selected.filter((handle) => typeof handle === 'string' && HANDLE.test(handle)) }
 }
 
 function parseChange({ agree, search, model, effort }: Json): SettingsChange {
@@ -76,7 +76,7 @@ function chatOf(c: Context): string {
 const streamed = (work: Parameters<typeof eventStream>[0]) =>
   new Response(eventStream(work, ALIVE_MS), { headers: { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' } })
 
-/** The chat with an AI about the open drawing. Nothing here can change a drawing. */
+/** The chat with an AI about the open drawing. What the AI draws is a draft, and only the person can keep it. */
 export const assistantRoutes = new Hono()
   .get('/assistant', async (c) => c.json(await aiStatus()))
   /** Ends when the person is signed in, which can take minutes. The page stops it by leaving. */
@@ -97,6 +97,13 @@ export const assistantRoutes = new Hono()
     await replyTo(chatOf(c), c.req.param('request'), parseReply(await bodyOf(c)))
     return c.json({ ok: true })
   })
+  /** Keep. `doc` is the version that the person sees and `last` the newest step. The answer is the version with the draft in it. */
+  .post('/chats/:chat/drafts/:draft', async (c) => {
+    const { doc, last } = await bodyOf(c)
+    if (typeof doc !== 'string' || !Number.isInteger(last)) throw badRequest()
+    return c.json(await decide(chatOf(c), c.req.param('draft'), { doc, last: last as number }))
+  })
+  .delete('/chats/:chat/drafts/:draft', async (c) => c.json(await decide(chatOf(c), c.req.param('draft'))))
   .post('/chats/:chat/rest', async (c) => {
     await restChat(chatOf(c))
     return c.json({ ok: true })

@@ -1,6 +1,7 @@
 use crate::pdf_curves::PdfCurveMode;
 use crate::pdf_ingest::{load_single_pdf_page_for_export, PdfScaleMode};
 use acadrust::entities::{Circle, Line, LwPolyline, Text, Viewport};
+use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, DxfWriter, EntityType, Vector2, Vector3};
 
 fn sheets() -> CadDocument {
@@ -15,8 +16,8 @@ fn sheets() -> CadDocument {
     )))
     .unwrap();
     doc.add_entity(EntityType::Text(
-        Text::with_value("MODEL-ONLY".to_string(), Vector3::new(12000., 16500., 0.))
-            .with_height(500.),
+        Box::new(Text::with_value("MODEL-ONLY".to_string(), Vector3::new(12000., 16500., 0.))
+            .with_height(500.)),
     ))
     .unwrap();
     for (id, x, label) in [(2, 0., "SHEET-A"), (3, 1000., "SHEET-B")] {
@@ -36,7 +37,7 @@ fn sheets() -> CadDocument {
         for (y, value) in [(20., "1:100"), (45., label), (70., "PLAN")] {
             let text =
                 Text::with_value(value.to_string(), Vector3::new(x + 620., y, 0.)).with_height(10.);
-            doc.add_entity_to_layout(EntityType::Text(text), "Layout1")
+            doc.add_entity_to_layout(EntityType::Text(Box::new(text)), "Layout1")
                 .unwrap();
         }
     }
@@ -140,13 +141,129 @@ fn assert_detail_extents(pdf: &std::path::Path) {
             .as_dict()
             .unwrap();
         let k = unit.get(b"C").unwrap().as_float_f64().unwrap();
-        spans.push((width * k, height * k));
+        // ISO 32000-1/2 §12.9 Table 262: /D is relative to /X[0] and /A to /X[0]^2.
+        let dist = measure.get(b"D").unwrap().as_array().unwrap()[0]
+            .as_dict()
+            .unwrap();
+        let area = measure.get(b"A").unwrap().as_array().unwrap()[0]
+            .as_dict()
+            .unwrap();
+        assert_eq!(dist.get(b"U").unwrap().as_str().unwrap(), b"mm");
+        assert_eq!(area.get(b"U").unwrap().as_str().unwrap(), b"sq mm");
+        let c_d = dist.get(b"C").unwrap().as_float_f64().unwrap();
+        let c_a = area.get(b"C").unwrap().as_float_f64().unwrap();
+        assert!((c_d - 1.0).abs() < 1e-12, "expected /D C=1, got {c_d}");
+        assert!((c_a - 1.0).abs() < 1e-12, "expected /A C=1, got {c_a}");
+        spans.push((width * k * c_d, height * k * c_d));
     }
     spans.sort_by(|a, b| a.0.total_cmp(&b.0));
     for ((width, height), (w, h)) in spans.into_iter().zip([(48000., 40000.), (120000., 80000.)]) {
         assert!((width - w).abs() < 1., "{width}");
         assert!((height - h).abs() < 1., "{height}");
     }
+}
+
+#[test]
+fn sheet_scale_uses_the_millimetres_measure_reads_under_a_template_inch_header() {
+    let fixture = super::super::tests::fake_inch_fixture();
+    let (mut doc, _) = crate::doc_loader::load_cad_doc(&fixture).unwrap();
+    assert_eq!(doc.header.insertion_units, 1);
+    let mut vp = Viewport::with_size(Vector3::new(420., 300., 0.), 600., 400.);
+    vp.id = 2;
+    vp.view_center = Vector3::new(2500., 1500., 0.);
+    vp.view_height = 8000.;
+    doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("fake_inch_sheet.dxf");
+    let pdf = tmp.path().join("fake_inch_sheet.pdf");
+    DxfWriter::new(&doc).write_to_file(&src).unwrap();
+    super::super::export_pdf_frames(
+        src.to_str().unwrap(),
+        pdf.to_str().unwrap(),
+        "Layout1",
+        false,
+        "color",
+        &[("sheet".to_string(), (0., 0., 841., 594.))],
+        None,
+        None,
+    )
+    .unwrap();
+    let back =
+        load_single_pdf_page_for_export(&pdf, 1, PdfScaleMode::Auto, PdfCurveMode::Native).unwrap();
+    assert_eq!(back.scale_source, "pdf_vp_measure");
+    assert_eq!(back.doc.header.insertion_units, 4);
+    // The 5000 mm wall, not 127 000 mm as the inch header would make it.
+    let mut lengths = Vec::new();
+    for entity in back.doc.entities() {
+        match entity {
+            EntityType::Line(l) => lengths.push((l.end.x - l.start.x).hypot(l.end.y - l.start.y)),
+            EntityType::LwPolyline(p) => lengths.extend(p.vertices.windows(2).map(|w| {
+                (w[1].location.x - w[0].location.x).hypot(w[1].location.y - w[0].location.y)
+            })),
+            _ => {}
+        }
+    }
+    assert!(lengths.iter().any(|l| (l - 5000.).abs() < 1.), "{lengths:?}");
+    assert!(lengths.iter().all(|l| *l < 10000.), "{lengths:?}");
+}
+
+#[test]
+fn pdf_vp_measure_rejects_anisotropic_y_and_d_only_fallback() {
+    let build = |measure: &str| {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"%PDF-1.6\n");
+        let objs = [
+            "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".to_owned(),
+            "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n".to_owned(),
+            format!(
+                "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+                 /VP [<< /Type /Viewport /BBox [0 0 200 200] /Measure {measure} >>] >> endobj\n"
+            ),
+            "4 0 obj << /Length 14 >> stream\n0 0 m 10 0 l S\nendstream endobj\n".to_owned(),
+        ];
+        let mut offs = vec![0usize];
+        for o in &objs {
+            offs.push(buf.len());
+            buf.extend_from_slice(o.as_bytes());
+        }
+        let xref = buf.len();
+        buf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for off in &offs[1..] {
+            buf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        buf.extend_from_slice(
+            format!("trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1)
+                .as_bytes(),
+        );
+        buf
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let aniso = tmp.path().join("aniso_y.pdf");
+    std::fs::write(
+        &aniso,
+        build(
+            "<< /Type /Measure /Subtype /RL /R (1:1) \
+             /X [<< /Type /NumberFormat /U (mm) /C 1.0 >>] \
+             /Y [<< /Type /NumberFormat /U (mm) /C 2.0 >>] >>",
+        ),
+    )
+    .unwrap();
+    let imp_aniso = load_single_pdf_page_for_export(&aniso, 1, PdfScaleMode::Auto, PdfCurveMode::Native).unwrap();
+    assert_eq!(imp_aniso.scale_source, "anisotropic_vp_uncalibrated");
+    assert_eq!(imp_aniso.scale_ratio, None);
+
+    let d_only = tmp.path().join("d_only.pdf");
+    std::fs::write(
+        &d_only,
+        build(
+            "<< /Type /Measure /Subtype /RL /R (1:1) \
+             /D [<< /Type /NumberFormat /U (mm) /C 1.0 >>] >>",
+        ),
+    )
+    .unwrap();
+    let imp_d = load_single_pdf_page_for_export(&d_only, 1, PdfScaleMode::Auto, PdfCurveMode::Native).unwrap();
+    assert_ne!(imp_d.scale_source, "pdf_vp_measure");
 }
 
 #[test]
@@ -247,7 +364,7 @@ fn sheet_scale_split_pdf_ignores_neighbor_viewport_inside_padding() {
             .unwrap();
         let text =
             Text::with_value(label.to_string(), Vector3::new(x + 620., 45., 0.)).with_height(10.);
-        doc.add_entity_to_layout(EntityType::Text(text), "Layout1")
+        doc.add_entity_to_layout(EntityType::Text(Box::new(text)), "Layout1")
             .unwrap();
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -347,7 +464,7 @@ fn whole_sheet(units: i16, view_heights: &[f64]) -> CadDocument {
             .unwrap();
     }
     let text = Text::with_value("1:50".to_string(), Vector3::new(700., 20., 0.)).with_height(10.);
-    doc.add_entity_to_layout(EntityType::Text(text), "Layout1")
+    doc.add_entity_to_layout(EntityType::Text(Box::new(text)), "Layout1")
         .unwrap();
     doc
 }
@@ -461,6 +578,114 @@ fn whole_sheet_export_without_one_view_scale_drops_the_printed_scale() {
     }
 }
 
+/// Review of #1520: an unitless A1 sheet printing one drawing per plot size. The paper is A3
+/// plot media (a half-size plot), so only the frame in paper millimetres says the sheet is A1.
+fn sheet_bound_label(view_height: f64) -> CadDocument {
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 0;
+    doc.add_entity(EntityType::Line(Line::from_coords(
+        10000., 20000., 0., 30000., 20000., 0.,
+    )))
+    .unwrap();
+    let mut frame = LwPolyline::new();
+    frame.close();
+    for (x, y) in [(0., 0.), (841., 0.), (841., 594.), (0., 594.)] {
+        frame.add_point(Vector2::new(x, y));
+    }
+    doc.add_entity_to_layout(EntityType::LwPolyline(frame), "Layout1")
+        .unwrap();
+    let mut vp = Viewport::with_size(Vector3::new(210., 300., 0.), 380., 400.);
+    vp.id = 2;
+    vp.view_center = Vector3::new(20000., 20000., 0.);
+    vp.view_height = view_height;
+    doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+        .unwrap();
+    let label = "SCALE 1:100 @ A1 / 1:200 @ A3";
+    let text = Text::with_value(label.to_string(), Vector3::new(430., 20., 0.)).with_height(10.);
+    doc.add_entity_to_layout(EntityType::Text(Box::new(text)), "Layout1")
+        .unwrap();
+    let key = doc
+        .objects
+        .iter()
+        .find_map(|(k, o)| match o {
+            ObjectType::Layout(l) if l.name.eq_ignore_ascii_case("Layout1") => Some(*k),
+            _ => None,
+        })
+        .expect("Layout1");
+    let Some(ObjectType::Layout(layout)) = doc.objects.get_mut(&key) else {
+        unreachable!("Layout1 is a layout");
+    };
+    layout.plot_paper_units = 1;
+    layout.paper_width = 420.;
+    layout.paper_height = 297.;
+    doc
+}
+
+#[test]
+fn unitless_sheet_bound_label_picks_the_frames_sheet_like_import() {
+    let tmp = tempfile::tempdir().unwrap();
+    // A 1:100 view agrees with the A1 alternative: the page gets its /Measure, as import
+    // would read 1:100 from the same label on an A1 page.
+    let (pdf, page, info) = export_whole(&tmp, "a1", &sheet_bound_label(40000.), "Layout1");
+    assert!(!info.ambiguous_frame_scale);
+    assert!(info.model_mm_per_paper_mm.is_some());
+    let back =
+        load_single_pdf_page_for_export(&pdf, page, PdfScaleMode::Auto, PdfCurveMode::Native).unwrap();
+    assert_eq!(back.scale_source, "pdf_vp_measure");
+    assert_eq!(back.doc.header.insertion_units, 4);
+    let lines: Vec<_> = back
+        .doc
+        .entities()
+        .filter_map(|e| match e {
+            EntityType::Line(l) => Some((l.end.x - l.start.x).hypot(l.end.y - l.start.y)),
+            _ => None,
+        })
+        .collect();
+    assert!(lines.iter().any(|l| (l - 20000.).abs() < 1.), "{lines:?}");
+
+    // A 1:200 view matches only the A3 alternative, which is not this sheet (nor is the A3
+    // plot paper): no unit witness.
+    let (_, _, info) = export_whole(&tmp, "a3", &sheet_bound_label(80000.), "Layout1");
+    assert!(info.ambiguous_frame_scale);
+    assert_eq!(info.model_mm_per_paper_mm, None);
+
+    // A --bbox crop is no ISO sheet, so the alternatives abstain even if the crop happens to
+    // have exact ISO A1 dimensions (841 x 594).
+    let src = tmp.path().join("crop.dxf");
+    let crop = tmp.path().join("crop.pdf");
+    DxfWriter::new(&sheet_bound_label(40000.)).write_to_file(&src).unwrap();
+    let outcome = super::super::export_pdf_impl(
+        src.to_str().unwrap(),
+        crop.to_str().unwrap(),
+        "Layout1",
+        false,
+        "color",
+        Some((0., 0., 700., 594.)),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(outcome.pages[0].ambiguous_frame_scale);
+    assert_eq!(outcome.pages[0].model_mm_per_paper_mm, None);
+
+    let iso_crop = tmp.path().join("crop_a1_size.pdf");
+    let outcome = super::super::export_pdf_impl(
+        src.to_str().unwrap(),
+        iso_crop.to_str().unwrap(),
+        "Layout1",
+        false,
+        "color",
+        Some((0., 0., 841., 594.)),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(outcome.pages[0].ambiguous_frame_scale);
+    assert_eq!(outcome.pages[0].model_mm_per_paper_mm, None);
+}
+
 #[test]
 fn whole_sheet_export_without_views_is_left_as_it_was() {
     // Nothing on the sheet shows Model, so there is no view scale to write or to distrust.
@@ -540,3 +765,4 @@ fn model_page_ignores_a_viewport_stored_in_model() {
         assert_eq!(ratios[0], ratios[1], "bbox={bbox:?}");
     }
 }
+

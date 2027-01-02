@@ -588,7 +588,7 @@ mod tests {
     fn undecodable_region() -> EntityType {
         let mut sides = rect(0.0, 0.0, 4.0, 4.0);
         sides[1].curve = Curve::Unknown;
-        EntityType::Region(Region::from_sat(&body(&[vec![sides]]).to_sat_string()))
+        EntityType::Region(Box::new(Region::from_sat(&body(&[vec![sides]]).to_sat_string())))
     }
 
     fn on_layer(doc: &mut CadDocument, mut ent: EntityType, name: &str, plottable: bool) -> Handle {
@@ -631,10 +631,10 @@ mod tests {
         assert!(exact.degraded_reasons().is_empty());
 
         // One region without ACIS data, and one that cannot be decoded inserted three times.
-        doc.add_entity(EntityType::Region(Region::new())).unwrap();
+        doc.add_entity(EntityType::Region(Box::new(Region::new()))).unwrap();
         add_block(&mut doc, "PART", undecodable_region());
         for x in [100.0, 200.0, 300.0] {
-            doc.add_entity(EntityType::Insert(Insert::new("PART", Vector3::new(x, 0.0, 0.0)))).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(Insert::new("PART", Vector3::new(x, 0.0, 0.0))))).unwrap();
         }
         let reason = "acis_region_geometry_omitted(4)".to_string();
         let omitted = scene(&doc);
@@ -695,7 +695,7 @@ mod tests {
         let mut doc = base();
         doc.add_entity(undecodable_region()).unwrap();
         let cover = [[-5.0, -5.0], [9.0, -5.0], [9.0, 9.0], [-5.0, 9.0]].map(|[x, y]| Vector2::new(x, y));
-        doc.add_entity(EntityType::Wipeout(acadrust::entities::Wipeout::polygonal(&cover, 0.0))).unwrap();
+        doc.add_entity(EntityType::Wipeout(Box::new(acadrust::entities::Wipeout::polygonal(&cover, 0.0)))).unwrap();
         assert_eq!(selected(&doc, &[], None, false), exact);
         assert_eq!(selected(&doc, &[], None, true), withheld);
 
@@ -703,7 +703,7 @@ mod tests {
             let mut doc = base();
             add_block(&mut doc, "PART", undecodable_region());
             let part = Insert::new("PART", Vector3::new(0.0, 0.0, 0.0));
-            let handle = doc.add_entity(EntityType::Insert(part)).unwrap();
+            let handle = doc.add_entity(EntityType::Insert(Box::new(part))).unwrap();
             let window = vec![Vector2::new(-1.0, -1.0), Vector2::new(corner, 20.0)];
             super::super::tests::add_xclip_to_insert(&mut doc, handle, window, false);
             assert_eq!(&selected(&doc, &[], None, false), expected, "clip corner {corner}");
@@ -730,7 +730,7 @@ mod tests {
             assert_eq!(shown(undecodable_region(), left, left, true), exact);
             assert_eq!(shown(undecodable_region(), left, left + 500.0, false), exact);
             // Without any geometry the region could be in the window.
-            assert_eq!(shown(EntityType::Region(Region::new()), left, 0.0, false), withheld);
+            assert_eq!(shown(EntityType::Region(Box::new(Region::new())), left, 0.0, false), withheld);
         }
     }
 
@@ -742,19 +742,19 @@ mod tests {
             doc.add_entity(EntityType::Line(Line::from_coords(x0, y0, 0.0, x1, y1, 0.0))).unwrap();
         }
         assert_eq!(mixed_faces::compare(&scene(&doc)).err(), None);
-        doc.add_entity(EntityType::Region(Region::new())).unwrap();
+        doc.add_entity(EntityType::Region(Box::new(Region::new()))).unwrap();
         assert_eq!(mixed_faces::compare(&scene(&doc)).unwrap_err(), "partition_inputs");
     }
 
     fn region(faces: &[Vec<Vec<Side>>]) -> EntityType {
-        EntityType::Region(Region::from_sat(&body(faces).to_sat_string()))
+        EntityType::Region(Box::new(Region::from_sat(&body(faces).to_sat_string())))
     }
 
     fn insert_body(faces: &[Vec<Vec<Side>>], place: impl Fn(&mut acadrust::SatDocument)) -> CadDocument {
         let mut sat = body(faces);
         place(&mut sat);
         let mut doc = CadDocument::new();
-        doc.add_entity(EntityType::Region(Region::from_sat(&sat.to_sat_string()))).unwrap();
+        doc.add_entity(EntityType::Region(Box::new(Region::from_sat(&sat.to_sat_string())))).unwrap();
         doc
     }
 
@@ -877,7 +877,7 @@ mod tests {
         let mut array = Insert::new("PLATE", Vector3::new(0.0, 0.0, 0.0));
         (array.column_count, array.column_spacing) = (3, 20.0);
         array.set_x_scale(-1.0);
-        doc.add_entity(EntityType::Insert(array)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(array))).unwrap();
         let plate = 100.0 - 4.0 * std::f64::consts::PI;
         assert!((net(&doc, &[], None).unwrap() - 3.0 * plate).abs() < 1e-6 * plate);
     }
@@ -997,7 +997,7 @@ mod tests {
         }).collect()).collect();
         let mut sat = body(&[rings]);
         sat.set_placement([[cos, sin, 0.0], [-sin, cos, 0.0], [0.0, 0.0, 1.0]], [tx, ty, 0.0], 1.0);
-        EntityType::Region(Region::from_sat(&sat.to_sat_string()))
+        EntityType::Region(Box::new(Region::from_sat(&sat.to_sat_string())))
     }
 
     fn quad(s: f64) -> Vec<Side> {
@@ -1402,7 +1402,7 @@ mod tests {
             let mut doc = CadDocument::new();
             add_block(&mut doc, "PLATE", region(faces));
             let plate = Insert::new("PLATE", Vector3::new(0.0, 0.0, 0.0));
-            let handle = doc.add_entity(EntityType::Insert(plate)).unwrap();
+            let handle = doc.add_entity(EntityType::Insert(Box::new(plate))).unwrap();
             let window = vec![Vector2::new(-1.0, -1.0), Vector2::new(corner, 20.0)];
             super::super::tests::add_xclip_to_insert(&mut doc, handle, window, false);
             let clipped = scene(&doc);
@@ -1428,7 +1428,7 @@ mod tests {
         let mut binary = CadDocument::new();
         let mut region = Region::new();
         region.acis_data = AcisData::from_sab(acadrust::SabWriter::write(&body(&faces)));
-        binary.add_entity(EntityType::Region(region)).unwrap();
+        binary.add_entity(EntityType::Region(Box::new(region))).unwrap();
         for doc in [old, binary] {
             let (row, net, _, certainty) = totals(&doc);
             assert!((row - plate).abs() < 1e-9 && (net - plate).abs() < 1e-6 * plate);

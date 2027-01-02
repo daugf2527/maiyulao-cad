@@ -114,7 +114,7 @@ pub(super) fn unplaced_curves(region: &Region, sat: &SatDocument) -> Vec<EntityT
     let mut bare = Region::new();
     bare.common = region.common.clone();
     bare.acis_data = AcisData::from_sat_document(&sat);
-    EntityType::Region(bare).explode()
+    EntityType::Region(Box::new(bare)).explode()
 }
 
 /// Synthetic planar REGION bodies in the Z = 0 plane.
@@ -264,7 +264,7 @@ mod tests {
 
     fn plan_box(region: Region) -> [f64; 4] {
         let cam = OrthoCamera3D::top_down();
-        let points: Vec<_> = explode_acis_or_mline(&EntityType::Region(region))
+        let points: Vec<_> = explode_acis_or_mline(&EntityType::Region(Box::new(region)))
             .iter()
             .flat_map(|part| project_exploded_entity_2d(part, &cam))
             .flat_map(|(points, _)| points)

@@ -318,6 +318,12 @@ def propose_update(
     improve_ratio: float = DEFAULT_PERF_IMPROVE_RATIO,
 ) -> dict[str, Any]:
     """Compute a deterministic baseline & backlog proposal without mutating inputs."""
+    if report.get("partial") is True:
+        return {
+            "status": "partial",
+            "reason": "report is partial/incomplete; skipping ratchet proposal",
+            "changed": False,
+        }
     corpus_ok, perf_ok, env_note = _check_envelope_compat(report, baseline)
     if not corpus_ok:
         return {

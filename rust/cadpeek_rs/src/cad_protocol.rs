@@ -1,6 +1,6 @@
 //! Native CAD Protocol Schema Layer & Mathematical First-Principles Extractors (v3).
 //!
-//! Directly consumes `acadrust-0.6.9` official DWG/DXF protocol structures:
+//! Directly consumes `acadrust-0.7.0` official DWG/DXF protocol structures:
 //! 1. `doc.classes: DxfClassCollection` -> `ProxyBannerRegistry` (exact Zombie proxy banner filter)
 //! 2. `INSERT.attributes` JOIN `BlockRecord.ATTDEF(tag, prompt, default_value, flags.constant)`
 //!    + `ObjectType::Field` (`ACAD_FIELD`) + `doc.summary_info` (`DWGPROPS`)
@@ -586,12 +586,36 @@ pub fn is_valid_date_bnf(raw: &str) -> bool {
     false
 }
 
+/// The feet-inches value a dimension label opens with, in inches.
+///
+/// The displayed text may carry more after the measured value: a DIMALT
+/// conversion (`9'-0" [2743]`, `1-1/4"\P[33]`), a DIMPOST suffix
+/// (`9'-0" TYP [2743]`) or a note (`9'-0" [2743]\PTYP`, `9'-0" [2 PLACES]`).
+/// None of it changes the measured value, so the label is read by its longest
+/// leading run that ends at a foot or inch mark and that the shared imperial
+/// parser accepts whole. The trailing text is never classified, so a note is
+/// not mistaken for a conversion and a conversion need not look like a number;
+/// text that does not open with a feet-inches value (`2743 [9'-0"]`) is not
+/// read as one. The shared parser itself stays strict for its other callers.
+fn leading_imperial_inches(text: &str) -> Option<f64> {
+    let text = text.trim();
+    parse_imperial_feet_inches_to_inches(text).or_else(|| {
+        text.char_indices()
+            .filter(|&(_, c)| matches!(c, '\'' | '"' | '′' | '″'))
+            .map(|(i, c)| i + c.len_utf8())
+            .rev()
+            .find_map(|end| parse_imperial_feet_inches_to_inches(&text[..end]))
+    })
+}
+
 /// Parse an engineering dimension string into its physical numeric value in drawing units:
 /// 1. Equal-pitch product equation: `N x P = L_total` (e.g. `4x500=2000`, `4×500=2000`, `4@500=2000`),
 ///    verifying `|N * P - L_total| / L_total <= 0.02` and returning `L_total`.
 /// 2. Parametric constraint equation: `varName = expr` (e.g. `bldDEPTH=50'-0"`, `bldWALL=6"`),
 ///    recursively evaluating the RHS.
-/// 3. Imperial architectural feet-inches (`50'-0"` -> `600.0`, `12'-6 1/2"` -> `150.5`, `6"` -> `6.0`).
+/// 3. Imperial architectural feet-inches (`50'-0"` -> `600.0`, `12'-6 1/2"` -> `150.5`, `6"` -> `6.0`),
+///    read from the label's leading measurement so a DIMALT conversion, DIMPOST suffix or note
+///    after it (`9'-0" TYP [2743]` -> `108.0`) does not drop the label to its first digit.
 /// 4. Plain leading positive number (fallback).
 pub fn parse_dim_physical_value(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
@@ -604,7 +628,7 @@ pub fn parse_dim_physical_value(raw: &str) -> Option<f64> {
         let rhs_t = rhs.trim();
         // 1a. Equal-pitch product: `4x500=2000` / `4*500=2000` / `4×500=2000` / `4@500=2000`
         if let Some((n_val, p_val)) = parse_pitch_product(lhs_t) {
-            if let Some(total) = parse_imperial_feet_inches_to_inches(rhs_t)
+            if let Some(total) = leading_imperial_inches(rhs_t)
                 .or_else(|| parse_first_pos_number_simple(rhs_t))
             {
                 let expected = n_val * p_val;
@@ -619,7 +643,7 @@ pub fn parse_dim_physical_value(raw: &str) -> Option<f64> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' '))
         {
-            if let Some(v) = parse_imperial_feet_inches_to_inches(rhs_t)
+            if let Some(v) = leading_imperial_inches(rhs_t)
                 .or_else(|| parse_first_pos_number_simple(rhs_t))
             {
                 return Some(v);
@@ -627,7 +651,7 @@ pub fn parse_dim_physical_value(raw: &str) -> Option<f64> {
         }
     }
     // 2. Imperial feet-inches expression directly (e.g. `12'-6"`, `50'-0"`, `6"`)
-    if let Some(v) = parse_imperial_feet_inches_to_inches(trimmed) {
+    if let Some(v) = leading_imperial_inches(trimmed) {
         if v > 0.0 {
             return Some(v);
         }
@@ -936,12 +960,9 @@ pub fn extract_protocol_title_block(
             if val.is_empty() {
                 continue;
             }
-            let (ox, oy) = crate::transform::ocs_to_wcs_2d(
-                att.normal,
-                att.insertion_point.x,
-                att.insertion_point.y,
-                att.insertion_point.z,
-            );
+            // Same DXF 72/74 anchor scene geometry and inspect draw the ATTRIB at: group 11
+            // for Center/Middle/Right and Left with group 74 != Baseline, not stale group 10.
+            let (ox, oy) = crate::geometry_core::attrib_anchor_xy(att);
             let xy = if do_rot { rot_xy(ox, oy, cos_a, sin_a) } else { (ox, oy) };
             let slot = classify_attrib_slot(&tag, &prompt, field_code.as_deref());
             seen_tags_lower.insert(tag.to_ascii_uppercase());
@@ -983,12 +1004,10 @@ pub fn extract_protocol_title_block(
                 let prompt = decode_ctx.decode_text(&ad.prompt, font)
                     .trim()
                     .to_string();
-                let (wx, wy) = child_mat.apply_ocs_xy(
-                    ad.normal,
-                    ad.insertion_point.x,
-                    ad.insertion_point.y,
-                    ad.insertion_point.z,
-                );
+                // A constant ATTDEF draws at the justified anchor an ATTRIB of its
+                // justification uses, mapped with its elevation through the INSERT cell.
+                let anchor = crate::geometry_core::AttribPlacement::from(ad).anchor_ocs();
+                let (wx, wy) = child_mat.apply_ocs_xy(ad.normal, anchor.x, anchor.y, anchor.z);
                 let xy = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
                 let slot = classify_attrib_slot(&tag, &prompt, None);
                 joined.push(JoinedAttrib {
@@ -3606,6 +3625,89 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dimension_audit_uses_primary_value_before_alternate_units() {
+        for (shown, expected) in [
+            (r#"9'-0" [2743]"#, 108.0),
+            (r#"8'-8"[2642]"#, 104.0),
+            ("1-1/4\"\n[33]", 1.25),
+            (r#"1-1/4"\P[33]"#, 1.25),
+            (r#"1'-6 1/2"\X[470 mm]"#, 18.5),
+            ("2′-3″\r\n[686]", 27.0),
+            (r#"9'-0" []"#, 108.0),
+            (r#"8'-8"\X2642"#, 104.0),
+            (r#"1-1/4"\P33 mm"#, 1.25),
+            (r#"Depth=9'-0" [2743]"#, 108.0),
+            (r#"3@3'-0"=9'-0" [2743]"#, 108.0),
+            (r#"2743 [9'-0"]"#, 2743.0),
+            (r#"9'-0""#, 108.0),
+            (r#"9'-0" [2743 MM]"#, 108.0),
+            (r#"9'-0" [2743,0]"#, 108.0),
+            (r#"0'-6" [.15 m]"#, 6.0),
+            (r#"8'-8"\X+2642mm"#, 104.0),
+            // DIMALT conversion written with digit grouping.
+            (r#"100'-0" [30,480.0]"#, 1200.0),
+            (r#"100'-0" [30.480,0]"#, 1200.0),
+            (r#"100'-0"\P30,480"#, 1200.0),
+            // DIMDSEP `,` with the leading zero suppressed (DIMZIN).
+            (r#"0'-6" [,152]"#, 6.0),
+        ] {
+            assert_eq!(parse_dim_physical_value(shown), Some(expected), "{shown}");
+        }
+        // Whatever follows the leading feet-inches value is never classified, so
+        // a note, a DIMPOST suffix or a malformed conversion keeps the primary
+        // value instead of dropping the label to its first digit (9).
+        for note in [
+            r#"9'-0" [TYP]"#,
+            r#"9'-0"\PSEE PLAN"#,
+            r#"9'-0" [2 PLACES]"#,
+            r#"9'-0" [2026 REV]"#,
+            r#"9'-0"\P3 TYP"#,
+            r#"9'-0"\X2 EQ"#,
+            "9'-0\"\n4 SPACES",
+            r#"9'-0" [2743 mm TYP]"#,
+            r#"9'-0" [.]"#,
+            r#"9'-0" [-]"#,
+            r#"9'-0" [1/2]"#,
+            r#"9'-0" [1,2,3]"#,
+            r#"9'-0" [30,48.0]"#,
+            r#"9'-0" [30,480,0.5.1]"#,
+            r#"9'-0" [1e5]"#,
+            // DIMPOST suffix before the conversion, remark after it.
+            r#"9'-0" TYP [2743]"#,
+            r#"9'-0" [2743]\PTYP"#,
+            r#"9'-0" TYP"#,
+            r#"9' TYP"#,
+            r#"Depth=9'-0" TYP"#,
+            r#"3@3'-0"=9'-0" TYP [2743]"#,
+            // A DIMPOST suffix written without a space.
+            r#"9'-0"TYP"#,
+        ] {
+            assert_eq!(parse_dim_physical_value(note), Some(108.0), "{note}");
+        }
+        // The longest leading measurement wins, not the first foot or inch mark.
+        for (shown, expected) in [
+            (r#"12'-6 1/2" TYP"#, 150.5),
+            (r#"9' 6" TYP [2896]"#, 114.0),
+            (r#"9'-6" TYP 2""#, 114.0),
+        ] {
+            assert_eq!(parse_dim_physical_value(shown), Some(expected), "{shown}");
+        }
+        // Only a label that opens with a feet-inches value is read as one: an
+        // imperial conversion or a quoted note after a metric primary is not.
+        for (shown, expected) in [
+            ("2743 [108]", 2743.0),
+            (r#"2743 [9'-0" TYP]"#, 2743.0),
+            (r#"2743 [1e5]"#, 2743.0),
+            (r#""A" 2743"#, 2743.0),
+        ] {
+            assert_eq!(parse_dim_physical_value(shown), Some(expected), "{shown}");
+        }
+        for not_imperial in ["2743 [108]", r#"2743 [9'-0"]"#, r#""A" 2743"#, "2743"] {
+            assert_eq!(leading_imperial_inches(not_imperial), None, "{not_imperial}");
+        }
+    }
+
+    #[test]
     fn paper_scale_requires_a_physical_layout_unit() {
         use crate::scene_ir::resolve_space_units;
         let mut doc = CadDocument::new();
@@ -3803,7 +3905,7 @@ mod tests {
 
         ins.attributes.push(att_title);
         ins.attributes.push(att_no);
-        let ent = EntityType::Insert(ins);
+        let ent = EntityType::Insert(Box::new(ins));
 
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
         let layer_states = crate::build_layer_states(&doc);
@@ -3916,6 +4018,88 @@ mod tests {
         );
         assert_eq!(tb.drawing_no.as_deref(), Some("A-101"));
         assert_eq!(tb.scale.as_deref(), Some("1:100"));
+    }
+
+    #[test]
+    fn pslg_dangling_insert_is_not_reported_as_budget_cap() {
+        let mut doc = CadDocument::new();
+        let mut owned_ents: Vec<EntityType> = Vec::new();
+        for (x0, y0, x1, y1) in [
+            (0.0, 0.0, 841.0, 0.0),
+            (841.0, 0.0, 841.0, 594.0),
+            (841.0, 594.0, 0.0, 594.0),
+            (0.0, 594.0, 0.0, 0.0),
+            (641.0, 0.0, 841.0, 0.0),
+            (641.0, 30.0, 841.0, 30.0),
+            (641.0, 60.0, 841.0, 60.0),
+            (641.0, 0.0, 641.0, 60.0),
+            (711.0, 0.0, 711.0, 60.0),
+            (841.0, 0.0, 841.0, 60.0),
+        ] {
+            let mut ln = acadrust::entities::Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            ln.common.handle = doc.allocate_handle();
+            owned_ents.push(EntityType::Line(ln));
+        }
+        let mk_txt = |x: f64, y: f64, s: &str| TextItem {
+            x,
+            y,
+            cx: x,
+            cy: y,
+            text: s.to_string(),
+            etype: "TEXT".to_string(),
+            layer: "0".to_string(),
+            aci: 7,
+            rgb: None,
+            height: 3.5,
+            handle: None,
+            visual_bbox: None,
+        };
+        let texts = vec![
+            mk_txt(660.0, 45.0, "DWG NO"),
+            mk_txt(760.0, 45.0, "A-101"),
+            mk_txt(660.0, 15.0, "SCALE"),
+            mk_txt(760.0, 15.0, "1:100"),
+        ];
+        let bb = BBoxDict {
+            xmin: 0.0,
+            ymin: 0.0,
+            xmax: 841.0,
+            ymax: 594.0,
+            width: 841.0,
+            height: 594.0,
+        };
+        let layer_states = crate::build_layer_states(&doc);
+        // Without and with dangling title-block INSERTs placed on the frame corners:
+        // a missing definition is a source-data gap reported elsewhere, never a PSLG budget cap.
+        for dangling in [0usize, 4] {
+            for i in 0..dangling {
+                let mut ins = acadrust::entities::Insert::new(
+                    "MISSING_TB_BLOCK",
+                    acadrust::types::Vector3::new(if i % 2 == 0 { 0.0 } else { 841.0 }, 0.0, 0.0),
+                );
+                ins.common.handle = doc.allocate_handle();
+                owned_ents.push(EntityType::Insert(Box::new(ins)));
+            }
+            let ent_refs: Vec<&EntityType> = owned_ents.iter().collect();
+            let mut capped = false;
+            let tb = extract_pslg_title_block_with_aliases(
+                &PslgTitleBlockInput {
+                    doc: &doc,
+                    ents: &ent_refs,
+                    layer_states: &layer_states,
+                    texts: &texts,
+                    do_rot: false,
+                    cos_a: 1.0,
+                    sin_a: 0.0,
+                    sheet_bbox: Some(&bb),
+                },
+                None,
+                &mut capped,
+            )
+            .unwrap_or_else(|| panic!("title block must survive {dangling} dangling INSERTs"));
+            assert!(!capped, "{dangling} dangling INSERTs must not raise titleblock_pslg_budget_capped");
+            assert_eq!(tb.drawing_no.as_deref(), Some("A-101"));
+        }
     }
 
     #[test]

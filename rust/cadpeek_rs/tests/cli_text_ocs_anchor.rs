@@ -32,7 +32,7 @@ fn check_anchor(dir: &std::path::Path, x: f64, y: f64, window: &str) {
             text.horizontal_alignment = align;
             text.alignment_point = (align != Align::Left).then_some(anchor);
             let mut doc = CadDocument::new();
-            doc.add_entity(EntityType::Text(text)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
             DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
 
             let file = path_str(&dxf);

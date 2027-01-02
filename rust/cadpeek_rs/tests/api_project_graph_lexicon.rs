@@ -57,7 +57,7 @@ fn add_text(doc: &mut CadDocument, s: &str, x: f64, y: f64, height: f64, layer: 
     t.insertion_point = Vector3::new(x, y, 0.0);
     t.height = height;
     t.common.layer = layer.to_string();
-    doc.add_entity(EntityType::Text(t)).expect("add text");
+    doc.add_entity(EntityType::Text(Box::new(t))).expect("add text");
 }
 
 fn add_circle(doc: &mut CadDocument, cx: f64, cy: f64, r: f64, layer: &str) {
@@ -217,7 +217,7 @@ fn floor_plan_docs() -> (CadDocument, CadDocument) {
     ghost_door.value = "M1021".to_string();
     ghost_door.insertion_point = Vector3::new(0.0, 0.0, 0.0);
     ghost_door.height = 3.0;
-    add_entity_to_uninserted_block(&mut plan, "UNUSED_DOOR_TEMPLATE", EntityType::Text(ghost_door));
+    add_entity_to_uninserted_block(&mut plan, "UNUSED_DOOR_TEMPLATE", EntityType::Text(Box::new(ghost_door)));
     (sched, plan)
 }
 
