@@ -1157,8 +1157,10 @@ enum SvgClip {
 /// backend's `build_clip_mask_for` / `intersect_region` do:
 /// - a region with fewer than 3 points is skipped and inherits its parent's state;
 /// - an `Empty` parent makes every child `Empty`;
-/// - a region left without area after clipping to the viewport margin is `Empty` when
-///   non-inverted, and inherits its parent's state when inverted (the hole is off screen);
+/// - a region left without area after clipping to the viewport margin, or whose clipped
+///   bounding box lies wholly outside the canvas `[0,w]×[0,h]`, is `Empty` when non-inverted,
+///   and inherits its parent's state when inverted (the hole is off screen), matching the
+///   canvas test in `render.rs` `intersect_region` and `render_vello.rs` `sync_clip`;
 /// - otherwise it becomes a `<clipPath>` that references its parent's `<clipPath>`.
 ///
 /// Parents are resolved before children; a forward or missing parent link counts as none,
@@ -1184,7 +1186,7 @@ fn resolve_svg_clips(clips: &[crate::rich_ir::ClipRegion], vp: &SvgViewport) -> 
             .filter(|&(x, y)| x.is_finite() && y.is_finite())
             .collect();
         let clipped = crate::render::clip_polygon_f64(&raw_poly, vp.clip_rect());
-        if clipped.len() >= 3 {
+        if clipped.len() >= 3 && clipped_bbox_touches_canvas(&clipped, vp) {
             let _ = push_compact_svg_subpath(&mut d, &clipped, true);
         }
         if d.is_empty() {
@@ -1215,6 +1217,22 @@ fn resolve_svg_clips(clips: &[crate::rich_ir::ClipRegion], vp: &SvgViewport) -> 
         clip_ids.push(SvgClip::Path(cid));
     }
     (defs_buf, clip_ids)
+}
+
+/// Whether the bounding box of a margin-clipped clip polygon (canvas pixels) reaches the
+/// canvas `[0,w]×[0,h]`. A box that only touches an edge still counts, like the PNG and vello
+/// backends; one wholly off canvas clips everything away (#1715).
+fn clipped_bbox_touches_canvas(clipped: &[(f64, f64)], vp: &SvgViewport) -> bool {
+    let (pw, ph) = (vp.width as f64, vp.height as f64);
+    let (mut bx0, mut by0, mut bx1, mut by1) =
+        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &(x, y) in clipped {
+        bx0 = bx0.min(x);
+        by0 = by0.min(y);
+        bx1 = bx1.max(x);
+        by1 = by1.max(y);
+    }
+    !(bx1 < 0.0 || bx0 > pw || by1 < 0.0 || by0 > ph)
 }
 
 struct SvgEmitter<'a> {
@@ -2574,6 +2592,13 @@ mod tests {
             region(rect(2010.0, 10.0, 2020.0, 20.0), false, Some(0)),
             // 7: off-screen inverted XCLIP with no parent clips nothing.
             region(rect(0.0, 0.0, 100.0, 100.0), true, None),
+            // 8: off canvas (x -1000..-500 px) but inside the 4096 px margin: empty, like
+            //    PNG/vello's canvas bbox test, so no `<clipPath>` is written for it.
+            region(rect(1900.0, 0.0, 1950.0, 100.0), false, Some(0)),
+            // 9: the same region inverted keeps the viewport.
+            region(rect(1900.0, 0.0, 1950.0, 100.0), true, Some(0)),
+            // 10: on-screen child of the in-margin empty clip stays empty.
+            region(rect(2010.0, 10.0, 2020.0, 20.0), false, Some(8)),
         ];
         let (defs, ids) = resolve_svg_clips(&regions, &vp);
         let path = |s: &str| SvgClip::Path(s.to_owned());
@@ -2588,6 +2613,9 @@ mod tests {
                 SvgClip::Empty,
                 path("ir_clip_6"),
                 SvgClip::Unclipped,
+                SvgClip::Empty,
+                path("ir_clip_0"),
+                SvgClip::Empty,
             ]
         );
         assert_eq!(defs.matches("<clipPath ").count(), 2, "{defs}");
