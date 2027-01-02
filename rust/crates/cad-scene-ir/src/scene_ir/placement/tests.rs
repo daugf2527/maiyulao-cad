@@ -227,3 +227,220 @@ fn total_hole_budget_precedes_pairwise_validation() {
     let err = place_points(&region, &[], GRID).unwrap_err();
     assert!(err.to_string().contains("hole limit"));
 }
+
+#[test]
+fn boundary_keeps_clearance_and_spacing_after_translation() {
+    let opts = PlacementOptions {
+        mode: PlacementMode::Boundary,
+        margin: 1.0,
+        ..GRID
+    };
+    // Exercise mixed coordinate precision as well as equal shifts on both axes.
+    let shifts = [
+        0.0,
+        -5.0,
+        5.0,
+        0.125,
+        1e3,
+        1e4,
+        5e5,
+        4.5e6,
+        1e6,
+        1e7,
+        1e8,
+        1e9,
+        1e10,
+        -1e10,
+        1e11,
+        1e12 - 10.0,
+        -1e12,
+    ];
+    for x in shifts {
+        for y in shifts {
+            let mut diamond = OverlayPolygon {
+                exterior: vec![
+                    [x + 5.0, y],
+                    [x + 10.0, y + 5.0],
+                    [x + 5.0, y + 10.0],
+                    [x, y + 5.0],
+                ],
+                holes: vec![],
+            };
+            for _ in 0..2 {
+                let points = place_points(&diamond, &[], opts).unwrap();
+                assert_eq!(points.len(), 20, "{x} {y}: {points:?}");
+                for (i, &[a, b]) in points.iter().enumerate() {
+                    let radius = (a - x - 5.0).abs() + (b - y - 5.0).abs();
+                    assert!(
+                        radius <= 5.0 - std::f64::consts::SQRT_2,
+                        "{x} {y}: {a} {b} radius {radius}"
+                    );
+                    assert!(points[..i]
+                        .iter()
+                        .all(|&p| distance([a, b], p) >= opts.min_spacing));
+                }
+                diamond.exterior.reverse();
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_diagonal_steps_keep_every_lattice_point() {
+    for (k, margin, expected) in [(25.0, 0.0, 100), (3.0, 5.0, 4)] {
+        let region = OverlayPolygon {
+            exterior: vec![
+                [0.0, 0.0],
+                [3.0 * k, 4.0 * k],
+                [-k, 7.0 * k],
+                [-4.0 * k, 3.0 * k],
+            ],
+            holes: vec![],
+        };
+        let opts = PlacementOptions {
+            mode: PlacementMode::Boundary,
+            margin,
+            min_spacing: 5.0,
+            count: None,
+        };
+        let points = place_points(&region, &[], opts).unwrap();
+        assert_eq!(points.len(), expected, "margin {margin}");
+        for [x, y] in points {
+            assert_eq!([x, y], [x.round(), y.round()]);
+        }
+    }
+}
+
+#[test]
+fn nearby_diagonal_obstacle_uses_the_actual_world_clearance() {
+    let u = 1e12_f64.next_up() - 1e12;
+    let c = 1e12 - 10.0 + u;
+    let region = rect(c - 1.0, c - 1.0, c + 7.0, c + 7.0);
+    // The foot on the hypotenuse rounds away from c in both world coordinates.
+    let s = (std::f64::consts::SQRT_2 / u).floor() * u;
+    assert!(s < std::f64::consts::SQRT_2);
+    let obstacle = OverlayPolygon {
+        exterior: vec![[c + s, c], [c + 3.0, c + 3.0], [c, c + s]],
+        holes: vec![],
+    };
+    let opts = PlacementOptions {
+        mode: PlacementMode::Boundary,
+        min_spacing: 2.0,
+        margin: 1.0,
+        count: None,
+    };
+    let points = place_points(&region, &[obstacle], opts).unwrap();
+    assert!(!points.is_empty());
+    assert!(!points.contains(&[c, c]));
+}
+
+#[test]
+fn sub_ulp_spacing_cannot_extend_an_edge_into_a_concavity() {
+    let x = 1e12_f64 - 1.0;
+    let u = x.next_up() - x;
+    let region = OverlayPolygon {
+        exterior: [[0, 0], [8, 0], [8, -8], [32, -8], [32, 16], [0, 16]]
+            .map(|[a, b]| [x + f64::from(a) * u, f64::from(b) * u])
+            .to_vec(),
+        holes: vec![],
+    };
+    let opts = PlacementOptions {
+        mode: PlacementMode::Boundary,
+        min_spacing: u / 2.0,
+        ..GRID
+    };
+    let points = place_points(&region, &[], opts).unwrap();
+    assert!(points.contains(&[x, 0.0]));
+    assert!(points
+        .iter()
+        .all(|&[a, b]| b != 0.0 || a <= x + 8.0 * u || a == x + 32.0 * u));
+}
+
+#[test]
+fn inward_miters_keep_both_arms_of_a_concave_ring() {
+    for (s, margin) in [(1., 1e-9), (1e5, 0.001), (1e8, 1.), (1e5, 0.01)] {
+        let mut region = OverlayPolygon {
+            exterior: [
+                [0., 0.],
+                [10., 0.],
+                [10., 4.],
+                [4., 4.],
+                [4., 10.],
+                [0., 10.],
+            ]
+            .map(|[x, y]| [s * x, s * y])
+            .to_vec(),
+            holes: vec![],
+        };
+        let opts = PlacementOptions {
+            mode: PlacementMode::Boundary,
+            min_spacing: s,
+            margin,
+            count: None,
+        };
+        for _ in 0..2 {
+            let points = place_points(&region, &[], opts).unwrap();
+            assert!(points.len() >= 34, "{s} {margin}: {points:?}");
+            for &[x, y] in &points {
+                assert!(x.min(y) >= margin && 10. * s - x.max(y) >= margin);
+                assert!((4. * s - x).max(0.).hypot((4. * s - y).max(0.)) >= margin);
+            }
+            for axis in 0..2 {
+                let arm = points
+                    .iter()
+                    .filter(|p| p[axis] > 4. * s && p[1 - axis] > 3. * s)
+                    .count();
+                assert!(arm >= 5, "{s} {axis}: {points:?}");
+            }
+            region.exterior.reverse();
+        }
+    }
+}
+
+#[test]
+fn regular_hexagon_keeps_boundary_counts_under_translation() {
+    let shifts = [
+        (0., 0.),
+        (5., 5.),
+        (0., 5.),
+        (4.5e6, 5.),
+        (1e10, 1e10),
+        (5., 0.),
+        (-5., 0.),
+        (5., -5.),
+        (5., 0.125),
+        (-5., 0.125),
+    ];
+    for (margin, min_spacing, min_count) in [(0., 0.5, 54), (0.5, 0.3, 84), (1., 0.7, 30)] {
+        let opts = PlacementOptions {
+            mode: PlacementMode::Boundary,
+            min_spacing,
+            margin,
+            count: None,
+        };
+        let mut counts = Vec::new();
+        for (x, y) in shifts {
+            let mut region = OverlayPolygon {
+                exterior: (0..6)
+                    .map(|i| {
+                        let a = f64::from(i) * std::f64::consts::PI / 3.;
+                        [x + 5. * a.cos(), y + 5. * a.sin()]
+                    })
+                    .collect(),
+                holes: vec![],
+            };
+            for _ in 0..2 {
+                let points = place_points(&region, &[], opts).unwrap();
+                for (i, &p) in points.iter().enumerate() {
+                    assert!(points[..i].iter().all(|&q| distance(p, q) >= min_spacing));
+                }
+                counts.push(points.len());
+                region.exterior.reverse();
+            }
+        }
+        assert!(
+            counts[0] >= min_count && counts.iter().all(|c| *c == counts[0]),
+            "{margin}: {counts:?}"
+        );
+    }
+}
