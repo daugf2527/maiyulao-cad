@@ -68,19 +68,35 @@ fn without_translation(m: &[f64; 16]) -> [f64; 16] {
     m
 }
 
-/// Group 47 agrees with the placement when it is unset (all-zero), the identity, or has
-/// the same linear part (scale, rotation, normal) row- or column-major. Its translation is
-/// not compared: AutoCAD leaves it stale after the content moves (#1822), while group 15
-/// always holds the current location, so group 15 wins. A block base point only shifts the
-/// translation too, so matrices with or without `-base` are both accepted.
+/// Group 47 agrees with the placement when it is unset (all-zero), or when its linear part
+/// (scale, rotation, normal) is the identity or equals the one composed from groups
+/// 11/16/46. Its translation is never compared: AutoCAD leaves it stale after the content
+/// moves (#1822), while group 15 always holds the current location, so group 15 wins. A
+/// block base point only shifts the translation too, so matrices with or without `-base`
+/// are both accepted, and an identity linear part passes with any translation, exactly as
+/// the bare identity does.
+///
+/// The storage order is read from where the translation sits, and only that one reading
+/// is compared: a column-major matrix (the transpose) carries it in `tm[12..15]`, which a
+/// row-major affine matrix keeps zero. With nothing there the matrix is row-major, so a
+/// transposed linear part (the reverse rotation) is rejected whatever its translation.
 fn block_transform_matches_or_unset(tm: &[f64; 16], composed: &[f64; 16]) -> bool {
-    if tm.iter().all(|&v| v == 0.0) || matrix_approx_eq(tm, &crate::transform::Mat4::IDENTITY.0) {
+    if tm.iter().all(|&v| v == 0.0) {
         return true;
     }
-    let linear = without_translation(composed);
-    let transposed: [f64; 16] = std::array::from_fn(|i| tm[(i % 4) * 4 + i / 4]);
-    matrix_approx_eq(&without_translation(tm), &linear)
-        || matrix_approx_eq(&without_translation(&transposed), &linear)
+    // Same bound as `matrix_approx_eq` against 0; the caller has already refused
+    // non-finite entries.
+    let column_major = tm[12..15].iter().any(|&v| v.abs() > 64.0 * f64::EPSILON);
+    let row_major: [f64; 16] = if column_major {
+        std::array::from_fn(|i| tm[(i % 4) * 4 + i / 4])
+    } else {
+        *tm
+    };
+    // A bottom row still non-zero here means both translation slots were set: no affine
+    // reading exists, and both comparisons fail on those entries.
+    let linear = without_translation(&row_major);
+    matrix_approx_eq(&linear, &crate::transform::Mat4::IDENTITY.0)
+        || matrix_approx_eq(&linear, &without_translation(composed))
 }
 
 /// Placement of the leader's content block, before subtracting its definition base point.

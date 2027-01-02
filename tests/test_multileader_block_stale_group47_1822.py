@@ -8,8 +8,8 @@ values, and query/inspect framed only the leader and the bare content anchor.
 
 import json
 import os
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -72,17 +72,38 @@ def test_query_frames_the_bubble_not_the_bare_anchor(rows):
 
 def test_render_places_the_block_instead_of_skipping_it(rows, tmp_path):
     trace = tmp_path / "trace.jsonl"
+    labels_json = tmp_path / "labels.json"
     env = dict(os.environ, CADPEEK_TRACE_JSONL=str(trace))
-    _run("render", FIXTURE, "-o", tmp_path / "model.png", "--layout", "Model", "--max-px", "480",
-         "--json", env=env)
+    # Default size: at 480 px the detail number is too small to count as a drawn label.
+    _run("render", FIXTURE, "-o", tmp_path / "model.png", "--layout", "Model",
+         "--labels-json", labels_json, "--json", env=env)
+
+    # Positive: each block's _DetailCallout values (the detail number and "A-05") are
+    # drawn at its own group 15 anchor.
+    # The ATTRIB labels carry the block's ATTDEF handles, so they are matched by position;
+    # a skipped block draws none of them (the leader and its bare anchor have no text).
+    labels = [l for l in json.loads(labels_json.read_text())["labels"] if l["etype"] == "ATTRIB"]
+    for handle, name in STALE.items():
+        cx, cy = rows[handle]["multileader"]["content_at"]
+        _, y0, _, y1 = rows[handle]["bbox"]
+        texts = sorted(
+            l["text"]
+            for l in labels
+            if abs(l["world_xy"][0] - cx) <= 0.05 and y0 <= l["world_xy"][1] <= y1
+        )
+        assert "A-05" in texts and len(texts) == 2, (name, (cx, cy), texts)
+
+    # Negative: no block_skip for these handles, read from a trace that is really written.
     assert trace.is_file(), "trace not written"
-    skips = []
+    nodes, skips = set(), []
     for line in trace.read_text().splitlines():
         try:
             ev = json.loads(line)
         except ValueError:
             continue
+        nodes.add(ev.get("node"))
         if ev.get("node") == "render.block_skip":
             skips.append((ev["data"].get("handle"), ev["data"].get("reason")))
+    assert "render.summary" in nodes, sorted(n for n in nodes if n)
     stale = [s for s in skips if s[0] in STALE.values()]
     assert not stale, stale
