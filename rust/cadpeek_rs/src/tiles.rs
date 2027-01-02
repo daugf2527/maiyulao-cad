@@ -1417,8 +1417,9 @@ fn minor_principal_energy(xx: f64, yy: f64, xy: f64) -> f64 {
 /// Solve 4-parameter Helmert similarity transform from CAD `(x, y)` to Web Mercator `(mx, my)`:
 /// `mx = a * x - b * y + tx`, `my = b * x + a * y + ty`.
 ///
-/// Uses the 2D Procrustes / Umeyama cross-covariance determinant (`-4 det(P^T Q) >= den * q_minor`)
-/// to detect observable orientation-reversing reflections without a discontinuous collinearity cliff,
+/// Uses the 2D Procrustes / Umeyama cross-covariance determinant (`-4 det(P^T Q) >= max(den * q_minor,
+/// p_minor * spread_sq)`) for `gcps.len() >= 3` to detect observable orientation-reversing
+/// reflections without a discontinuous collinearity cliff or 1-ULP rank-1 roundoff false positives,
 /// and decomposes residuals along the Mercator principal axes (`ep_par` vs `q_major`, `ep_perp` vs
 /// `q_minor`) so narrow corridors and rotated slightly-bent streets stay accepted while bowties
 /// and swapped points fail closed as `InvalidGCP`.
@@ -1448,14 +1449,16 @@ fn fit_gcp_mercator(gcps: &[GcpPoint]) -> Result<(GeoMappingMode, GcpFitInfo), S
     qmy /= n;
     let cos_lat = (lat_sum / n).to_radians().cos().abs().max(0.01);
 
-    let (mut den, mut txx, mut tyy, mut txy) = (0.0, 0.0, 0.0, 0.0);
+    let (mut pxx, mut pyy, mut pxy, mut txx, mut tyy, mut txy) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     let (mut h00, mut h01, mut h10, mut h11) = (0.0, 0.0, 0.0, 0.0);
     for (g, &(mx, my)) in gcps.iter().zip(mercs.iter()) {
         let dpx = g.cad_x - pmx;
         let dpy = g.cad_y - pmy;
         let dqx = mx - qmx;
         let dqy = my - qmy;
-        den += dpx * dpx + dpy * dpy;
+        pxx += dpx * dpx;
+        pyy += dpy * dpy;
+        pxy += dpx * dpy;
         txx += dqx * dqx;
         tyy += dqy * dqy;
         txy += dqx * dqy;
@@ -1464,6 +1467,7 @@ fn fit_gcp_mercator(gcps: &[GcpPoint]) -> Result<(GeoMappingMode, GcpFitInfo), S
         h10 += dpy * dqx;
         h11 += dpy * dqy;
     }
+    let den = pxx + pyy;
     let spread_sq = txx + tyy;
     let num_a = h00 + h11;
     let num_b = h01 - h10;
@@ -1481,47 +1485,52 @@ fn fit_gcp_mercator(gcps: &[GcpPoint]) -> Result<(GeoMappingMode, GcpFitInfo), S
     } else {
         0.0
     };
-    let q_major = 0.5 * (spread_sq + (txx - tyy).hypot(2.0 * txy));
-    let q_minor = minor_principal_energy(txx, tyy, txy);
-    let det_h = h00 * h11 - h01 * h10;
-    // Observable reflection: reflection energy gain `E_+ - E_- = -4 det(P^T Q) / den >= q_minor`.
-    if spread_sq > 0.0 && q_minor > 0.0 && -4.0 * det_h >= den * q_minor {
-        return Err(format!(
-            "InvalidGCP: control points are mirrored against the CAD axes (only a reflection fits them; \
-             rotation+scale leaves residual rms {resid_rms_m:.3} m over a control-point spread of \
-             {spread_rms_m:.3} m). Check for a flipped CAD axis or swapped corner coordinates"
-        ));
-    }
-    let theta = 0.5 * (2.0 * txy).atan2(txx - tyy);
-    let (ux, uy) = (theta.cos(), theta.sin());
-    let (vx, vy) = (-uy, ux);
-    let (mut ep_par, mut ep_perp, mut pred_perp_sq) = (0.0, 0.0, 0.0);
-    for (g, &(mx, my)) in gcps.iter().zip(mercs.iter()) {
-        let dpx = g.cad_x - pmx;
-        let dpy = g.cad_y - pmy;
-        let dqx = mx - qmx;
-        let dqy = my - qmy;
-        let px = a * dpx - b * dpy;
-        let py = b * dpx + a * dpy;
-        let rx = px - dqx;
-        let ry = py - dqy;
-        ep_par += (rx * ux + ry * uy).powi(2);
-        ep_perp += (rx * vx + ry * vy).powi(2);
-        pred_perp_sq += (px * vx + py * vy).powi(2);
-    }
-    let fails_total = resid_sq >= explained_sq;
-    let fails_major = q_major > 0.0 && ep_par >= 0.5 * q_major;
-    let fails_minor = gcps.len() >= 3 && q_minor > 0.0 && pred_perp_sq >= 0.5 * q_minor && ep_perp > q_minor;
-    if spread_sq > 0.0 && (fails_total || fails_major || fails_minor) {
-        let pct_str = if resid_pct < 1.0 {
-            format!("{resid_pct:.2}%")
-        } else {
-            format!("{resid_pct:.0}%")
-        };
-        return Err(format!(
-            "InvalidGCP: control points are inconsistent (residual rms {resid_rms_m:.3} m is {pct_str} of \
-             the control-point spread {spread_rms_m:.3} m). Check each --gcp for typos or mismatched pairs"
-        ));
+    if gcps.len() >= 3 && spread_sq > 0.0 {
+        let p_minor = minor_principal_energy(pxx, pyy, pxy);
+        let q_major = 0.5 * (spread_sq + (txx - tyy).hypot(2.0 * txy));
+        let q_minor = minor_principal_energy(txx, tyy, txy);
+        let has_q_minor = q_minor > 64.0 * f64::EPSILON * spread_sq;
+        let det_h = h00 * h11 - h01 * h10;
+        // Observable reflection: `E_+ - E_- = -4 det(P^T Q) / den >= q_minor`, gated on `has_q_minor`
+        // and the symmetric CAD-side `p_minor * spread_sq` bound to avoid rank-1 ULP false positives.
+        if has_q_minor && -4.0 * det_h >= (den * q_minor).max(p_minor * spread_sq) {
+            return Err(format!(
+                "InvalidGCP: control points are mirrored against the CAD axes (only a reflection fits them; \
+                 rotation+scale leaves residual rms {resid_rms_m:.3} m over a control-point spread of \
+                 {spread_rms_m:.3} m). Check for a flipped CAD axis or swapped corner coordinates"
+            ));
+        }
+        let theta = 0.5 * (2.0 * txy).atan2(txx - tyy);
+        let (ux, uy) = (theta.cos(), theta.sin());
+        let (vx, vy) = (-uy, ux);
+        let (mut ep_par, mut ep_perp, mut pred_perp_sq) = (0.0, 0.0, 0.0);
+        for (g, &(mx, my)) in gcps.iter().zip(mercs.iter()) {
+            let dpx = g.cad_x - pmx;
+            let dpy = g.cad_y - pmy;
+            let dqx = mx - qmx;
+            let dqy = my - qmy;
+            let px = a * dpx - b * dpy;
+            let py = b * dpx + a * dpy;
+            let rx = px - dqx;
+            let ry = py - dqy;
+            ep_par += (rx * ux + ry * uy).powi(2);
+            ep_perp += (rx * vx + ry * vy).powi(2);
+            pred_perp_sq += (px * vx + py * vy).powi(2);
+        }
+        let fails_total = resid_sq >= explained_sq;
+        let fails_major = q_major > 0.0 && ep_par >= 0.5 * q_major;
+        let fails_minor = has_q_minor && pred_perp_sq >= 0.5 * q_minor && ep_perp > q_minor;
+        if fails_total || fails_major || fails_minor {
+            let pct_str = if resid_pct < 1.0 {
+                format!("{resid_pct:.2}%")
+            } else {
+                format!("{resid_pct:.0}%")
+            };
+            return Err(format!(
+                "InvalidGCP: control points are inconsistent (residual rms {resid_rms_m:.3} m is {pct_str} of \
+                 the control-point spread {spread_rms_m:.3} m). Check each --gcp for typos or mismatched pairs"
+            ));
+        }
     }
     let scale_merc = a.hypot(b);
     if !scale_merc.is_finite() || scale_merc <= 1e-9 {
@@ -4202,6 +4211,24 @@ mod tests {
             (0.0, 2.0, -1.2, 2.0),
         ]);
         assert!(gcp_mapper(&corridor_1000x2, None).is_ok(), "corridor_1000x2");
+        // 7. Valid 2-point sets and exact 3-point collinear sets must never trip rank-1 ULP roundoff.
+        let human_2pt = gcps_of(&[
+            "10.3,20.7,116.397128,39.916527",
+            "147.9,283.1,116.398912,39.918741",
+        ]);
+        assert!(gcp_mapper(&human_2pt, None).is_ok(), "human_2pt");
+        for i in 0..360 {
+            let ang = (i as f64) * 1.0_f64.to_radians();
+            let (ca, sa) = (ang.cos(), ang.sin());
+            let col2 = make(&[(10.3, 20.7, 0.0, 0.0), (10.3 + 200.0 * ca, 20.7 + 200.0 * sa, 300.0 * ca, 300.0 * sa)]);
+            assert!(gcp_mapper(&col2, None).is_ok(), "col2 angle={i}");
+            let col3 = make(&[
+                (10.3, 20.7, 0.0, 0.0),
+                (10.3 + 100.0 * ca, 20.7 + 100.0 * sa, 150.0 * ca, 150.0 * sa),
+                (10.3 + 250.0 * ca, 20.7 + 250.0 * sa, 375.0 * ca, 375.0 * sa),
+            ]);
+            assert!(gcp_mapper(&col3, None).is_ok(), "col3 angle={i}");
+        }
     }
 
     /// #1777: `--gcp` used to silently override `--epsg` (even an unsupported `--epsg 99999`).
