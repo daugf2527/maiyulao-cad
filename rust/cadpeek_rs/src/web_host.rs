@@ -674,6 +674,8 @@ fn measure_in_request(
         xlsx: None,
         only: None,
     };
+    // Same flag contract as CLI `measure` and `cad.measure`: rooms refuse `layout=all` (#1726).
+    request.flags.validate()?;
     if layout.eq_ignore_ascii_case("all") {
         let layouts = list_target_layouts_for_all_file(file).map_err(CadError::from)?;
         return request.write_all(&layouts, |_| Ok(None), ValueJson);
