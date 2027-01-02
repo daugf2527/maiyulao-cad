@@ -1954,6 +1954,7 @@ struct ProtoStroke {
     handle: Handle,
     pts: Vec<[f64; 3]>,
     closed: bool,
+    plinegen: bool,
     layer: String,
     layer_lower: String,
     layer_is_zero: bool,
@@ -2277,6 +2278,18 @@ impl<'a> RichBuildCtx<'a> {
         }
     }
 
+    /// Whether a polyline restarts its linetype pattern at every vertex (PLINEGEN off) instead
+    /// of running one pattern along the whole path.
+    ///
+    /// `vertices` must be the entity's original vertex count (before bulge sampling or dropping
+    /// duplicate points), so a two-vertex open polyline stays one segment however finely it is
+    /// sampled. A cached block can inherit a different linetype at each insertion, so `lt_name`
+    /// is the already resolved linetype, just as in the ordinary entity walk.
+    fn restart_pattern(&self, plinegen: bool, closed: bool, vertices: usize, lt_name: &str) -> bool {
+        !plinegen && (closed || vertices >= 3)
+            && crate::render::linetype_can_dash(&self.merged_linetypes, lt_name)
+    }
+
     /// Strokes a thin or evenly wide `LWPOLYLINE` / 2D `POLYLINE` with its linetype.
     ///
     /// With linetype generation off (PLINEGEN, group 70 bit 128 clear, AutoCAD's default for
@@ -2294,9 +2307,7 @@ impl<'a> RichBuildCtx<'a> {
         style: PolylineStyle<'_>,
     ) {
         use crate::entity_geom::polyline::{sample_planar_bulge_world, sample_planar_bulge_world_segments};
-        let one_segment = spec.raw_vertices.len() < 3 && !spec.closed;
-        let can_dash = crate::render::linetype_can_dash(&self.merged_linetypes, style.lt_name);
-        if plinegen || one_segment || !can_dash {
+        if !self.restart_pattern(plinegen, spec.closed, spec.raw_vertices.len(), style.lt_name) {
             let pts = sample_planar_bulge_world(spec, px_scale);
             self.emit_polyline_with_linetype(pts, spec.closed, style);
         } else {
@@ -6949,6 +6960,7 @@ fn compile_block_proto(
             handle: c.handle,
             pts,
             closed,
+            plinegen: matches!(e, EntityType::LwPolyline(lp) if lp.plinegen),
             layer: c.layer.clone(),
             layer_lower,
             layer_is_zero,
@@ -7965,11 +7977,21 @@ impl<'a, 'b> RichWalkSink<'a, 'b> {
             if finite && wpts.len() >= 2 {
                 // Cached block strokes bypass the normal entity visit.
                 let previous = std::mem::replace(&mut self.ctx.linetype_source, st.handle);
-                self.ctx.emit_polyline_with_linetype(
-                    wpts,
-                    st.closed,
-                    PolylineStyle::new(style_id, &lt_name, st.lt_scale, clip_id),
-                );
+                let style = PolylineStyle::new(style_id, &lt_name, st.lt_scale, clip_id);
+                if self.ctx.restart_pattern(st.plinegen, st.closed, st.pts.len(), &lt_name) {
+                    // Prototypes contain straight segments only. Split before
+                    // raster simplification, including the closing edge once.
+                    if st.closed {
+                        wpts.push(wpts[0]);
+                    }
+                    for pair in wpts.windows(2) {
+                        if pair[0] != pair[1] {
+                            self.ctx.emit_polyline_with_linetype(pair.to_vec(), false, style);
+                        }
+                    }
+                } else {
+                    self.ctx.emit_polyline_with_linetype(wpts, st.closed, style);
+                }
                 self.ctx.linetype_source = previous;
             }
         }
