@@ -2,7 +2,7 @@
 //! that draw one picture. An option that scripts cannot use is refused, because ignoring it would
 //! return another picture than the one asked for.
 
-use super::doc_handle::{parse_bbox_opt, parse_string_list};
+use super::doc_handle::{parse_region_opt, parse_string_list};
 use crate::command_dispatch::{
     execute_pdf_render, execute_raster_render, execute_svg_render, PdfRenderOutput,
     PdfRenderRequest, RasterRenderOutput, RasterRenderRequest, SvgRenderRequest,
@@ -43,11 +43,8 @@ pub(super) fn call_render_in_process(
 ) -> Result<Value, String> {
     let get = |name: &str| opts.and_then(|o| o.get(name)).filter(|v| !v.is_null());
     let flag = |name: &str| get(name).and_then(Value::as_bool).unwrap_or(false);
-    let region = |name: &str| {
-        parse_bbox_opt(get(name))
-            .map(|r| r.map(|[a, b, c, d]| (a, b, c, d)))
-            .map_err(|e| e.replace("bbox", name))
-    };
+    let region =
+        |name: &str| parse_region_opt(opts, name).map(|r| r.map(|[a, b, c, d]| (a, b, c, d)));
     if let Some(name) = COMMAND_ONLY
         .into_iter()
         .find(|name| get(name).is_some_and(|v| *v != Value::Bool(false)))
@@ -65,6 +62,27 @@ pub(super) fn call_render_in_process(
     let layers = (!layers.is_empty()).then_some(layers.as_slice());
     let grid = flag("grid");
     let max_px = get("max_px").and_then(Value::as_u64).map(|n| n as u32);
+    let max_kb = super::count_options::count_option(opts, "max_kb")?;
+    let ext = Path::new(out_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    // Same rule as the `render` command: only a JPEG output reads `max_kb`, and a `source`
+    // highlight is always a PNG. Checked before any branch returns.
+    // A script passes no `format`, so the raster branch writes PNG exactly when
+    // `raster_out_is_png` says so; reuse it instead of a second extension check.
+    let non_jpeg_output = if get("source").is_some() {
+        Some("source")
+    } else {
+        match ext.as_str() {
+            "pdf" => Some(".pdf output"),
+            "svg" => Some(".svg output"),
+            _ if crate::command_dispatch::raster_out_is_png(out_path, None) => Some(".png output"),
+            _ => None,
+        }
+    };
+    crate::command_dispatch::refuse_unused_max_kb(max_kb.is_some(), non_jpeg_output)?;
 
     if let Some(args) = opts.filter(|_| get("source").is_some()) {
         let action = Action::Render {
@@ -75,11 +93,6 @@ pub(super) fn call_render_in_process(
         return from_options(path, args, action).map_err(String::from);
     }
 
-    let ext = Path::new(out_path)
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
     let result = match ext.as_str() {
         "pdf" => {
             let out = execute_pdf_render(&PdfRenderRequest {
@@ -126,7 +139,7 @@ pub(super) fn call_render_in_process(
                 bbox,
                 norm,
                 max_px: max_px.unwrap_or(1200),
-                max_kb: get("max_kb").and_then(Value::as_u64).map_or(100, |n| n as usize),
+                max_kb: max_kb.unwrap_or(crate::command_dispatch::DEFAULT_RENDER_MAX_KB),
                 grid,
                 layers,
                 ..Default::default()

@@ -876,8 +876,37 @@ fn set_value_on_a_new_multileader() {
                 m.context.text_string = value.into();
                 assert_same(after.get_entity(e.common().handle).unwrap(), &expected, value);
             }
-            let request = json!({"operations": [set(&hex(e.common().handle), json!({"value": "ONE\nTWO"}))]});
-            assert_refused(&src, request, &["leader lines"]);
+            // Attached at the middle of its first line, like a new leader with more lines, so more
+            // lines hang down from it instead of being refused (#1338).
+            let (after, _) = edit(&src, json!([set(&hex(e.common().handle), json!({"value": "ONE\nTWO"}))]));
+            let mut expected = e.clone();
+            let EntityType::MultiLeader(m) = &mut expected else { unreachable!() };
+            m.context.text_string = r"ONE\PTWO".into();
+            assert_same(after.get_entity(e.common().handle).unwrap(), &expected, &format!("{ext} {tips} ONE\\nTWO"));
+        }
+    }
+}
+
+/// A MULTILEADER from `add` with more than one line takes a new text too, with or without line
+/// breaks, on both sides (#1338).
+#[test]
+fn set_value_on_a_new_multi_line_multileader() {
+    for ext in ["dwg", "dxf"] {
+        for tips in [json!([[0, 100]]), json!([[60, 100]]), json!([[0, 100], [10, 90]]), json!([[50, 90], [60, 100]])] {
+            let dir = hermetic_tempdir();
+            let mut item = multileader();
+            item["points"] = tips.clone();
+            item["value"] = json!("NOTE\nSECOND LINE");
+            let src = create(dir.path(), &format!("new.{ext}"), &json!({"units": "mm", "entities": [item]}));
+            let before = read(&src);
+            let e = &multileaders(&before)[0];
+            for value in ["X", "A MUCH LONGER FIRST LINE\nTWO\nTHREE"] {
+                let (after, _) = edit(&src, json!([set(&hex(e.common().handle), json!({"value": value}))]));
+                let mut expected = e.clone();
+                let EntityType::MultiLeader(m) = &mut expected else { unreachable!() };
+                m.context.text_string = value.replace('\n', r"\P");
+                assert_same(after.get_entity(e.common().handle).unwrap(), &expected, &format!("{ext} {tips} {value}"));
+            }
         }
     }
 }

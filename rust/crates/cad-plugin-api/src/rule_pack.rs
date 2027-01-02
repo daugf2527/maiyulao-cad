@@ -31,7 +31,11 @@ pub struct UnitConversion {
     pub confidence: String,
 }
 
-/// Normalize user/CLI/TOML unit strings to one of `"mm"`, `"cm"`, `"m"`, `"inch"`, `"foot"`.
+/// Canonical base CAD length units, the single source of truth for every unit code
+/// [`normalize_unit_name`] returns and [`unit_conversion_for`] converts.
+pub const CANONICAL_LENGTH_UNITS: [&str; 5] = ["mm", "cm", "m", "inch", "foot"];
+
+/// Normalize user/CLI/TOML unit strings to one of [`CANONICAL_LENGTH_UNITS`].
 pub fn normalize_unit_name(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" | "毫米" => Some("mm"),

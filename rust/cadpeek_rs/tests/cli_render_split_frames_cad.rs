@@ -42,7 +42,7 @@ fn build_two_sheet_fixture(path: &Path) {
             label.insertion_point = Vector3::new(x0 + dx, y, 0.0);
             label.height = 15.0;
             label.common.layer = "0".to_string();
-            doc.add_entity(EntityType::Text(label)).expect("add label");
+            doc.add_entity(EntityType::Text(Box::new(label))).expect("add label");
         }
     }
     DxfWriter::new(&doc).write_to_file(path).expect("write dxf");
@@ -377,7 +377,7 @@ fn build_paperspace_two_sheet_fixture(path: &Path, oblique_first: bool) {
             label.insertion_point = Vector3::new(x + 620.0, y, 0.0);
             label.height = 10.0;
             label.value = val.into();
-            doc.add_entity_to_layout(EntityType::Text(label), "Layout1")
+            doc.add_entity_to_layout(EntityType::Text(Box::new(label)), "Layout1")
                 .unwrap();
         }
         let mut vp = Viewport::new();

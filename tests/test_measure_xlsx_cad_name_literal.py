@@ -141,8 +141,13 @@ def test_1103_measure_xlsx_keeps_formula_like_cad_names_literal(tmp_path: Path) 
     assert _column(blocks, "E", 1) == [("=TAG==v", None)]
 
     # The workbook's own live totals stay formulas: Layers/Blocks footers and Summary cross-sheet sums.
+    # The Closed Area footer is the drawing's area, a live reference to Summary's Total Net Area
+    # (#1281), or a static label when that area is unavailable; never a SUM of the layer column.
     layer_formulas = sorted(f for _, f in layers.values() if f)
-    assert len(layer_formulas) == 3 and all(re.fullmatch(r"SUM\([BCD]4:[BCD]\d+\)", f) for f in layer_formulas)
+    sums = [f for f in layer_formulas if f.startswith("SUM(")]
+    assert len(sums) == 2 and all(re.fullmatch(r"SUM\(([BC])4:\1\d+\)", f) for f in sums), layer_formulas
+    rest = [f for f in layer_formulas if f not in sums]
+    assert len(rest) <= 1 and all(re.fullmatch(r"Summary!B\d+", f) for f in rest), layer_formulas
     block_formulas = sorted(f for _, f in blocks.values() if f)
     assert block_formulas == ["SUM(B4:B4)", "SUM(C4:C4)"]
     summary_formulas = {f for _, f in _sheet_cells(xlsx, 1).values() if f}

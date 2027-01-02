@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useEffectEvent, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from 'react'
 import { flushSync } from 'react-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { SlidersHorizontalIcon } from 'lucide-react'
@@ -8,6 +8,7 @@ import type { Messages } from '../../i18n/en'
 import { useI18n } from '../../i18n/useI18n'
 import { api, ApiError, errorText } from '../../lib/api'
 import { boxAround, boxSize } from '../../../shared/box'
+import { isTiny, usualHeight } from '../../../shared/textHeight'
 import { shortName, type CommandId } from '../../lib/commands'
 import { aciColor, softenColor } from '../../lib/colors'
 import { changeKey } from '../../lib/format'
@@ -20,18 +21,22 @@ import { Segments } from '../../ui/Segments'
 import { ErrorBoundary, Problem, Working } from '../../ui/Status'
 import { AiMenu } from '../ask/AiMenu'
 import { RestBar } from '../ask/RestBar'
+import type { AskHandle } from '../ask/Ask'
 import type { SigningIn } from '../ask/useSignIn'
 import { CheckPanel } from '../check/CheckPanel'
 import { CommandLine } from '../commands/CommandLine'
 import { OPTION_KEYS } from '../commands/options'
-import { isTiny, usualHeight } from '../commands/textHeight'
 import { useCommand } from '../commands/useCommand'
 import { useCommandLine } from '../commands/useCommandLine'
 import { ComparePanel } from '../compare/ComparePanel'
 import { HistoryButtons } from '../edit/HistoryButtons'
 import { useEditing } from '../edit/useEditing'
+import { isInRow } from '../edit/history'
 import type { Edits } from '../edit/useHistory'
 import { ExportMenu } from '../export/ExportMenu'
+import { LiveBar, LiveStatus } from '../live/LiveBar'
+import { actionsOf, drawnOf } from '../live/live'
+import { useLive } from '../live/useLive'
 import { InfoPanel } from '../info/InfoPanel'
 import { LayerMenu } from '../layers/LayerMenu'
 import { LayersPanel } from '../layers/LayersPanel'
@@ -62,6 +67,7 @@ import { Header } from './Header'
 import { Sidebar } from './Sidebar'
 import { useLines } from './useLines'
 import { useProperties } from './useProperties'
+import { isInUse, useShow } from './useShow'
 import { useLayerVisibility } from './useLayerVisibility'
 import { useSheet } from './useSheet'
 
@@ -74,6 +80,8 @@ type Props = {
   before: Doc | null
   theme: Theme
   opening: boolean
+  /** Asks if the drawing can be left now, and says why not. */
+  mayLeave: Ref<() => boolean>
   signIn: SigningIn
   notify: Notify
   /** The message to show now, if any. */
@@ -98,7 +106,7 @@ function promptText({ prompts, options }: Messages, id: Exclude<keyof Messages['
 }
 
 /** One open drawing. It joins the viewer and the panels; the work itself is in their own folders. */
-export function Workspace({ doc, edits, before, theme, opening, signIn, notify, toast, ...actions }: Props) {
+export function Workspace({ doc, edits, before, theme, opening, mayLeave, signIn, notify, toast, ...actions }: Props) {
   const queryClient = useQueryClient()
   const { t } = useI18n()
   const viewer = useRef<ViewerHandle>(null)
@@ -118,6 +126,9 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
   /** Where the bar was at the first click. */
   const [askFirst, setAskFirst] = useState<DOMRect>()
   const barsRef = useRef<HTMLDivElement>(null)
+  const ask = useRef<AskHandle>(null)
+  /** What the AI does now, in a few words. */
+  const [doing, setDoing] = useState<string | null>(null)
   /** What to go back to when the chat closes. */
   const [beforeAsk, setBeforeAsk] = useState<{ tab: Tab; open: boolean }>({ tab: 'takeoff', open: true })
   /** The card for new objects. */
@@ -165,6 +176,21 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
   const editing = useEditing({ edits, settling: sheet.settling, notify })
   /** What goes on a layer must be visible there. */
   const showLayer = (name: string) => layers.hidden.has(name) && layers.toggle(name)
+  const live = useLive({
+    docId: doc.id, changing: editing.changing, settling: sheet.settling, adopt: editing.adopt, notify,
+    onStop: () => ask.current?.stop(),
+    onKept: (names) => {
+      // The first change must stay on this sheet, even when the CLI would now pick another one.
+      sheet.setLayout(layout)
+      names.forEach(showLayer)
+    },
+  })
+  /** The draft is only on the sheet that it is for. */
+  const draft = useMemo(() => (
+    editable && live.live?.id !== undefined ? { id: live.live.id, steps: live.live.steps, isDrawing: live.live.phase === 'drawing', isStopped: live.live.isStopped === true } : null
+  ), [editable, live.live])
+
+  const shownDraft = live.live?.phase === 'kept' ? null : live.live
 
   const clearSelection = useCallback(() => setFocus((now) => (now?.kind === 'entities' ? null : now)), [setFocus])
   const { lines, gone, finder, added } = useLines({
@@ -183,7 +209,7 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
   const lastChosen = useRef<string[]>([])
   const selectAll = () => sheet.drawing && picking.pickAll(sheet.drawing.bbox)
   const canEdit = () => {
-    const why = shownSide === 'before' ? t.edit.olderVersion : layout === 'Model' ? null : t.edit.onlyModel
+    const why = shownSide === 'before' ? t.edit.olderVersion : layout === 'Model' ? live.whyNot : t.edit.onlyModel
     if (why) notify(why, { bad: true })
     return why === null
   }
@@ -235,8 +261,10 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
   if (needsLines && snapWantedKey !== sheetKey) setSnapWantedKey(sheetKey)
   const fresh = useMemo(() => {
     const drawing = editing.pending.flatMap(({ edit: { action } }) => (action.op === 'add' && !added.includes(action) ? [action] : []))
-    return snapOf([...added, ...drawing, { layer: layer.name, shapes: command.shapes }])
-  }, [added, editing.pending, command.shapes, layer.name])
+    // The person can measure a draft before they decide.
+    const drafted = live.isWaiting && live.live ? actionsOf(drawnOf(live.live)) : []
+    return snapOf([...added, ...drawing, ...drafted, { layer: layer.name, shapes: command.shapes }])
+  }, [added, editing.pending, command.shapes, layer.name, live.isWaiting, live.live])
 
   const save = useMutation({
     mutationFn: (job: () => Promise<string>) => job(),
@@ -250,12 +278,16 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
   const saveChecked = () =>
     save.mutate(() => api.export(doc.id, { kind: 'notes-dwg', layout, notes: [], includeAudit: true }))
 
+  const leaveSide = () => {
+    dropSelection()
+    show.forget()
+  }
   const changeTab = (next: Tab) => {
-    if (sideOf(next) !== shownSide) picking.forget()
+    if (sideOf(next) !== shownSide) leaveSide()
     setTab(next)
     if (next === 'ask' && tab !== 'ask') setBeforeAsk({ tab, open: panelOpen })
     // A question can be about the selected objects, but only about those in the version that it is sent with.
-    setFocus((now) => (next === 'ask' && shownSide === 'after' && now?.kind === 'entities' ? now : null))
+    setFocus((now) => (next === 'ask' && shownSide === 'after' && (now?.kind === 'entities' || show.isPointed) ? now : null))
     setPanelOpen(true)
   }
   const openAskBar = () => {
@@ -271,14 +303,14 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
     if (!askCode) loadAsk().then(setAskCode, (error: unknown) => notify(errorText(error, t), { bad: true }))
   }
   const closeAsk = () => {
-    if (sideOf(beforeAsk.tab) !== shownSide) dropSelection()
+    if (sideOf(beforeAsk.tab) !== shownSide) leaveSide()
     setTab(beforeAsk.tab)
     setPanelOpen(beforeAsk.open)
   }
   const changeSide = (next: Side) => {
     setSide(next)
-    // The two versions are different files, so an object of one is not in the other.
-    dropSelection()
+    if (next !== shownSide) leaveSide()
+    else dropSelection()
   }
   const changeSheet = (name: string) => {
     sheet.setLayout(name)
@@ -286,6 +318,17 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
     command.stop()
     command.forgetMeasured()
     setFocus(null)
+  }
+  /** The draft is on Model of the newest version, and the person decides only about what they see. */
+  const toDraft = () => {
+    if (draft) return viewer.current?.toDraft()
+    if (shownSide === 'before') changeSide('after')
+    if (layout !== 'Model') changeSheet('Model')
+  }
+  const keepDraft = () => {
+    if (draft) live.keep()
+    else toDraft()
+    return draft !== null
   }
   const lookAt = (next: Focus, box: Box) => {
     setFocus(next)
@@ -307,7 +350,7 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
   }, [ready])
   const change = (settings: Settings) => {
     const targets = properties.changedBy(settings)
-    if (targets.length === 0) return
+    if (targets.length === 0 || !canEdit()) return
     if (settings.layer !== undefined) showLayer(settings.layer)
     lastChosen.current = targets.map((entity) => entity.handle_hex)
     if (settings.value !== undefined || settings.attributes) rewritten.current = lastChosen.current
@@ -335,6 +378,12 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
     goToCard('[aria-haspopup]')
   }
 
+  /** A draft of the AI belongs to the version on screen. */
+  const mayTravel = () => {
+    if (live.whyNot) notify(live.whyNot, { bad: true })
+    return live.whyNot === null
+  }
+  useImperativeHandle(mayLeave, () => mayTravel)
   const travel = (go: () => void) => {
     command.stop()
     clearSelection()
@@ -355,7 +404,7 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
   const startSize = (tool: AddTool) => () => {
     start(tool)()
     const { name, height } = newLook.dimStyle
-    // Many drawings only have a style for paper size, and the CLI cannot make a new one yet.
+    // Many drawings only have a style for paper size.
     if (editable && isTiny(height, textHeight)) notify(t.edit.smallSize(name, numberText(height)))
   }
   const commands: Record<CommandId, () => void> = {
@@ -395,8 +444,13 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
     pan: start('pan'),
     zoom: start('zoom'),
     // TRIM and the like go on, so one wrong click does not end them.
-    undo: () => command.undoStep() || travel(editing.undo),
-    redo: () => travel(editing.redo),
+    undo: () => {
+      if (command.undoStep()) return
+      // The draft is the newest thing. A change after it goes first, and the draft can be kept again then.
+      if (live.isWaiting && !live.isOld) (draft ? live.undo : toDraft)()
+      else if (live.isOld || mayTravel()) travel(editing.undo)
+    },
+    redo: () => (live.isOld || mayTravel()) && travel(editing.redo),
     save: () => (edits.canSave ? exportFile('drawing') : notify(t.edit.nothingToSave)),
     open: actions.onOpen,
     // Without a question, so in the unit that the person works in now.
@@ -415,10 +469,16 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
     onRun: (id) => commands[id](),
     onAnswer: (text) => command.word(text) || (viewer.current?.typePoint(text) ?? false),
     onEnter: command.enter,
+    onDecide: (isClear) => {
+      if (live.isWaiting && isClear) keepDraft()
+      else if (live.whyNot) notify(live.whyNot, { bad: true })
+      return live.whyNot !== null
+    },
     onCancel: () => {
       // Like AutoCAD, Escape first puts away what is half done, and only then the selection.
       if (viewer.current?.dropArea()) return
       if (command.tool === 'select') {
+        if (!live.escape() && doing && focus === null && !newOpen) ask.current?.stop()
         setFocus(null)
         setNewOpen(false)
       }
@@ -432,12 +492,30 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
     onAsk: () => ready && openAskBar(),
   })
 
+  const isWorking = command.tool !== 'select' && command.tool !== 'pan'
+  const show = useShow({
+    docId: doc.id,
+    layout,
+    ready: sheet.hasPicture,
+    isOther: shownSide === 'before' || editing.pending.length > 0,
+    isKnown: (id) => (edits.history ? isInRow(edits.history, id) : id === doc.id),
+    isWorking,
+    isBusy: () => isInUse({ isWorking, typed: line.typed, isDragging: viewer.current?.isBusy() === true, card: cardRef.current }),
+    focus,
+    hidden: layers.hidden,
+    viewer,
+    onFocus: setFocus,
+    onSheet: changeSheet,
+    onLayer: showLayer,
+    notify,
+  })
+
   const select = () => {
     notes.close()
     command.stop()
   }
   const history = {
-    canUndo: editing.canUndo,
+    canUndo: editing.canUndo || live.isWaiting,
     canRedo: editing.canRedo,
     onUndo: () => line.run('undo'),
     onRedo: () => line.run('redo'),
@@ -445,7 +523,7 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
 
   // A switch through either the tabs or the comparison buttons invalidates both selections.
   const lastSide = useRef(shownSide)
-  const leaveSide = useEffectEvent(() => {
+  const onSideSwitched = useEffectEvent(() => {
     dropSelection()
     if (command.tool === 'drawOrder') {
       command.stop()
@@ -454,7 +532,7 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
     }
   })
   useEffect(() => {
-    if (lastSide.current !== shownSide) leaveSide()
+    if (lastSide.current !== shownSide) onSideSwitched()
     lastSide.current = shownSide
   }, [shownSide])
 
@@ -576,7 +654,7 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
               )}
             </ToolStrip>
             <main className="@container relative min-h-0 flex-1 overflow-hidden">
-              {(sheet.svg || sheet.rawSvg || sheet.drawBin) && sheet.drawing && !sheet.workerFailed ? (
+              {sheet.hasPicture && sheet.drawing && !sheet.workerFailed ? (
                 <Viewer
                   key={layout}
                   ref={viewer}
@@ -596,6 +674,8 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
                   selection={selection}
                   leaving={command.lifting}
                   pending={editing.pending}
+                  draft={draft}
+                  onDraftSeen={live.onSeen}
                   paint={({ layer: on, color = BY_LAYER.color }) => colorOf({ ...newLook.look, layer: on, color })}
                   dimStyles={properties.dimStyles}
                   writing={command.writing && { ...command.writing, color: newColor, onRefused: (why) => notify(t.edit.refused[why], { bad: true }) }}
@@ -651,7 +731,8 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
                 </div>
               )}
 
-              <div ref={cardRef} className="pointer-events-none absolute inset-x-3 top-3 z-10 flex justify-start *:pointer-events-auto">
+              {/* On a small screen with the chat open, the card of what the AI selected would cover the place that it shows. */}
+              <div ref={cardRef} className={`pointer-events-none absolute inset-x-3 top-3 z-10 flex justify-start *:pointer-events-auto ${show.isPointed && askShown && !notes.open ? 'max-lg:hidden' : ''}`}>
                 {notes.open ? (
                   <NoteCard
                     key={notes.open.id}
@@ -703,6 +784,21 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
                 >
                   {sheet.drawing?.unseen && <p role="status" className="floating rise max-w-lg rounded-[10px] px-3 py-2 text-xs text-ink">{t.viewer.unseen}</p>}
                   {toast}
+                  <LiveStatus live={live.live} isOld={live.isOld} armed={live.armed} />
+                  {/* Without the panel, the bar of the chat says what the AI does before it draws. */}
+                  {(shownDraft || (doing !== null && askShown)) && (
+                    <LiveBar
+                      live={shownDraft}
+                      doing={doing}
+                      isOld={live.isOld}
+                      armed={live.armed}
+                      onStop={() => ask.current?.stop()}
+                      onKeep={keepDraft}
+                      onUndo={live.undo}
+                      onShow={toDraft}
+                      onLeave={() => viewer.current?.focusView()}
+                    />
+                  )}
                   <CommandLine
                     name={command.tool === 'select' || command.tool === 'pan' ? null : t.commands[command.tool]}
                     prompt={command.prompt === 'objects' ? t.prompts.objects(selection.length) : command.prompt && promptText(t, command.prompt, command.values)}
@@ -721,7 +817,8 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
                   />
                   {ready && (askCode ? (
                     <askCode.default
-                      about={{ docId: doc.id, layout, selected: asked.map((entity) => entity.handle_hex) }}
+                      ref={ask}
+                      about={{ docId: doc.id, layout, selected: asked.map((entity) => entity.handle_hex), isPointed: show.isPointed }}
                       changing={editing.pending.length > 0}
                       inPanel={askShown && askPanel !== null}
                       panel={askPanel}
@@ -731,6 +828,15 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
                       onWide={setAskWide}
                       onOpen={() => changeTab('ask')}
                       onClose={closeAsk}
+                      onStart={show.start}
+                      onFollow={show.follow}
+                      onShow={show.goTo}
+                      onDraft={live.onNews}
+                      onDoing={setDoing}
+                      onEscape={live.escape}
+                      isDrawing={live.live?.phase === 'drawing'}
+                      undecided={live.isUndecided ? { onKeep: keepDraft } : undefined}
+                      maySend={mayTravel}
                       onProblem={(error) => notify(errorText(error, t), { bad: true })}
                     />
                   ) : <RestBar selected={asked.length} onOpen={openAskBar} />)}

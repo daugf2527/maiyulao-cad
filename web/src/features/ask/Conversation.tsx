@@ -1,9 +1,10 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type Ref, type RefObject } from 'react'
 import { PencilIcon, RotateCcwIcon, SparklesIcon } from 'lucide-react'
+import type { Shown } from '../../../shared/chat'
 import { useI18n } from '../../i18n/useI18n'
 import { dollars } from '../../lib/format'
 import { IconButton } from '../../ui/Buttons'
-import { fluidHeight, slideFrom } from '../../ui/fluidHeight'
+import { fluidHeight, slideFrom } from '../../ui/fluidSize'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { tip } from '../../ui/tip'
 import { Answer } from './Answer'
@@ -31,11 +32,13 @@ type Props = {
   /** Sends the question that is open in `edit`. */
   onEdit: () => void
   onAgain: (id: number) => void
+  /** Goes to something that the AI pointed at. */
+  onShow: (shown: Shown) => void
   /** The person pays for each answer, so they see what it cost. */
   pays: boolean
 }
 
-export function Conversation({ messages, lastQuestion, edit, isBusy, canSend, onEdit, onAgain, pays }: Props) {
+export function Conversation({ messages, lastQuestion, edit, isBusy, canSend, onEdit, onAgain, onShow, pays }: Props) {
   const { t } = useI18n()
   const area = useRef<HTMLDivElement>(null)
   const lastPaid = messages.findLast(({ cost, earlierCost }) => cost || earlierCost)
@@ -46,9 +49,9 @@ export function Conversation({ messages, lastQuestion, edit, isBusy, canSend, on
   const goingBack = useRef<{ id: number; top: number } | null>(null)
   const topOf = (id: number) => area.current?.querySelector(`[data-id="${id}"]`)?.getBoundingClientRect().top ?? 0
   /** The newest, for the questions above that are not drawn again with every piece of an answer. */
-  const latest = useRef({ edit, onEdit, onAgain })
+  const latest = useRef({ edit, onEdit, onAgain, onShow })
   useLayoutEffect(() => {
-    latest.current = { edit, onEdit, onAgain }
+    latest.current = { edit, onEdit, onAgain, onShow }
   })
   const [actions] = useState((): Actions => {
     const goBack = (id: number) => (goingBack.current = { id, top: topOf(id) })
@@ -66,6 +69,7 @@ export function Conversation({ messages, lastQuestion, edit, isBusy, canSend, on
         goBack(message.id)
         latest.current.onAgain(message.id)
       },
+      show: (shown) => latest.current.onShow(shown),
     }
   })
   useLayoutEffect(() => {
@@ -122,7 +126,7 @@ export function Conversation({ messages, lastQuestion, edit, isBusy, canSend, on
   )
 }
 
-type Actions = { start: (message: Message) => void; send: (id: number) => void; again: (message: Message) => void }
+type Actions = { start: (message: Message) => void; send: (id: number) => void; again: (message: Message) => void; show: (shown: Shown) => void }
 
 type ExchangeProps = {
   message: Message
@@ -174,7 +178,7 @@ const Exchange = memo(({ message, isLast, today, question: ref, edit, isBlocked,
         )}
       </div>
       <div className="message flex flex-col gap-2">
-        {parts.map((part, i) => (part.type === 'text' ? <Answer key={i} text={part.text} /> : part.type === 'request' ? <ReplyRow key={i} {...part} running={isRunning} /> : <StepRow key={i} {...part} running={isRunning && part.state === 'running'} />))}
+        {parts.map((part, i) => (part.type === 'text' ? <Answer key={i} text={part.text} /> : part.type === 'request' ? <ReplyRow key={i} {...part} running={isRunning} /> : <StepRow key={i} {...part} running={isRunning && part.state === 'running'} onShow={actions.show} />))}
         {isRunning && (!last || (last.type === 'step' && last.state !== 'running') || (last.type === 'request' && (last.reply || last.ended) && !parts.some((part) => part.type === 'step' && part.state === 'running'))) && (
           <p role="status" className="flex animate-pulse items-center gap-2 text-xs text-muted motion-reduce:animate-none">
             <SparklesIcon className="size-3.5 shrink-0" aria-hidden="true" />{t.ask.thinking}
