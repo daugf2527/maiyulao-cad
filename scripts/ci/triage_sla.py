@@ -385,6 +385,16 @@ class GitHub:
             if exc.code != 404:  # 已被人工摘掉：幂等
                 raise
 
+    def has_marker_comment(self, number: int, marker: str) -> bool:
+        """检查目标 Issue/PR 是否已存在以 `marker` 开头的评论（分页遍历）。"""
+        url: str | None = f"/repos/{self.repo}/issues/{number}/comments?per_page=100"
+        while url:
+            page, headers = self.request("GET", url)
+            if any(str(c.get("body") or "").startswith(marker) for c in page or () if isinstance(c, dict)):
+                return True
+            url = next_link(headers.get("Link") or headers.get("link") or "")
+        return False
+
     def comment(self, number: int, body: str) -> None:
         """发评论；评论不是幂等写入，不做盲目重试。
 
@@ -443,7 +453,15 @@ def apply_plan(plan: Plan, client: Any, policy: Policy, now: datetime) -> list[s
     facets = {item.number: fs for item, fs in plan.untriaged}
     for item in plan.add_label if label_ready else ():
         body = issue_comment(facets[item.number], policy)
-        if _try(failures, f"#{item.number} comment", lambda n=item.number, b=body: client.comment(n, b)):
+        already = False
+        check_ok = False
+        def _check(n=item.number) -> None:
+            nonlocal already, check_ok
+            already = client.has_marker_comment(n, ISSUE_MARKER)
+            check_ok = True
+        if not _try(failures, f"#{item.number} check comments", _check) or not check_ok:
+            continue
+        if already or _try(failures, f"#{item.number} comment", lambda n=item.number, b=body: client.comment(n, b)):
             _try(failures, f"#{item.number} add label", lambda n=item.number: client.add_label(n))
     for item in plan.remove_label:
         _try(failures, f"#{item.number} remove label", lambda n=item.number: client.remove_label(n))

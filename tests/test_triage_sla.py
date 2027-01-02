@@ -65,6 +65,7 @@ class FakeClient:
     def __init__(self, fail=()):
         self.calls = []
         self.fail = set(fail)  # {("comment", 30), ("ensure",), ...}
+        self.comments = {}  # {number: [body, ...]}
 
     def _record(self, call):
         self.calls.append(call)
@@ -80,8 +81,14 @@ class FakeClient:
     def remove_label(self, n):
         self._record(("remove", n))
 
+    def has_marker_comment(self, n, marker):
+        if ("check_comments", n) in self.fail:
+            raise _http_error(500)
+        return any(body.startswith(marker) for body in self.comments.get(n, ()))
+
     def comment(self, n, body):
         self._record(("comment", n, body))
+        self.comments.setdefault(n, []).append(body)
 
 
 class FakeResponse:
@@ -489,6 +496,29 @@ class RateLimitTests(unittest.TestCase):
         gh.request("DELETE", "/e")
         self.assertEqual(sleeps, [ts.WRITE_INTERVAL_S, ts.WRITE_INTERVAL_S])
 
+    def test_retry_after_label_failure_does_not_double_post_issue_comment(self):
+        client = FakeClient(fail={("add", 70)})
+        plan = _plan(_item(70))
+        with unittest.mock.patch("sys.stderr", io.StringIO()):
+            first_failures = ts.apply_plan(plan, client, ts.Policy(), NOW)
+        self.assertEqual(len(first_failures), 1)
+        self.assertEqual(sum(1 for c in client.calls if c[:2] == ("comment", 70)), 1)
+        # Retry once label writes recover: existing marker skips duplicate comment and applies label.
+        client.fail.clear()
+        second_failures = ts.apply_plan(plan, client, ts.Policy(), NOW)
+        self.assertEqual(second_failures, [])
+        self.assertEqual(sum(1 for c in client.calls if c[:2] == ("comment", 70)), 1)
+        self.assertEqual(sum(1 for c in client.calls if c == ("add", 70)), 2)
+
+    def test_comment_check_failure_fails_safe_without_posting(self):
+        client = FakeClient(fail={("check_comments", 71)})
+        plan = _plan(_item(71))
+        with unittest.mock.patch("sys.stderr", io.StringIO()):
+            failures = ts.apply_plan(plan, client, ts.Policy(), NOW)
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(sum(1 for c in client.calls if c[:2] == ("comment", 71)), 0)
+        self.assertEqual(sum(1 for c in client.calls if c == ("add", 71)), 0)
+
     def test_main_exits_nonzero_when_writes_fail(self):
         class Boom(FakeClient):
             def open_items(self):
@@ -529,9 +559,16 @@ class PolicyConsistencyTests(unittest.TestCase):
         self.assertNotRegex(wf, r"contents:\s*write")
         self.assertIsNone(re.search(r"\bgh (issue|pr) close\b", wf))
         # 仓库已迁到 maiyulao-collective：守卫写旧名会让 job 每天静默 skipped
-        guard = re.search(r"^\s*if:\s*(.+)$", wf, re.MULTILINE)
-        self.assertIsNotNone(guard)
-        self.assertEqual(guard.group(1).strip(), "github.repository == 'maiyulao-collective/maiyulao-cad'")
+        guards = re.findall(r"^\s*if:\s*(.+)$", wf, re.MULTILINE)
+        self.assertEqual(len(guards), 2)
+        for g in guards:
+            self.assertIn("github.repository == 'maiyulao-collective/maiyulao-cad'", g)
+        # cron 仅跑只读报告；写操作必须显式 workflow_dispatch + apply=true
+        self.assertIn("github.event_name == 'schedule' || inputs.apply != true", guards[0])
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.apply == true", guards[1])
+        self.assertRegex(wf, r"default:\s*false")
+        self.assertRegex(wf, r"uses:\s*actions/checkout@[0-9a-f]{40}\b")
+        self.assertNotIn("actions/checkout@v7", wf)
         self.assertNotIn("daugf2527", wf)
 
     def test_contributing_documents_draft_exemption(self):

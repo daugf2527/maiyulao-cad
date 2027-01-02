@@ -12,7 +12,7 @@ on:
       apply:
         description: "Write labels/comments (false = report only)"
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
@@ -22,11 +22,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  triage:
-    name: Issue/PR triage SLA
+  report:
+    name: Issue/PR triage SLA (report only)
     # 仓库已迁到 maiyulao-collective，github.repository 取的是当前 owner/name；
     # 写迁移前的旧名会让 job 每天静默 skipped（旧名重定向不影响该值）。
-    if: github.repository == 'maiyulao-collective/maiyulao-cad'
+    if: github.repository == 'maiyulao-collective/maiyulao-cad' && (github.event_name == 'schedule' || inputs.apply != true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Report triage SLA
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRIAGE_BACKLOG_CEILING: ${{ vars.TRIAGE_BACKLOG_CEILING }}
+        run: python3 scripts/ci/triage_sla.py
+
+  apply:
+    name: Issue/PR triage SLA (apply)
+    if: github.repository == 'maiyulao-collective/maiyulao-cad' && github.event_name == 'workflow_dispatch' && inputs.apply == true
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -34,16 +49,9 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Enforce triage SLA
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TRIAGE_BACKLOG_CEILING: ${{ vars.TRIAGE_BACKLOG_CEILING }}
-          APPLY: ${{ github.event_name == 'schedule' || inputs.apply }}
-        run: |
-          set -euo pipefail
-          if [ "$APPLY" = "true" ]; then
-            python3 scripts/ci/triage_sla.py --apply
-          else
-            python3 scripts/ci/triage_sla.py
-          fi
+        run: python3 scripts/ci/triage_sla.py --apply
