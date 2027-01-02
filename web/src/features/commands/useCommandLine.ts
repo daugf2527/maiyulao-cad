@@ -12,6 +12,8 @@ type Options = {
   /** Returns false when the running command cannot use the text. */
   onAnswer: (text: string) => boolean
   onEnter: () => void
+  /** Enter or Space when no command runs. Only Enter is a clear yes, as Space is pressed all the time to repeat a command. Returns false when nothing waits for it, and then the last command starts again. */
+  onDecide: (isClear: boolean) => boolean
   onCancel: () => void
   onUnknown: (text: string, why: 'answer' | 'busy' | 'other' | 'unknown') => void
   /** Only when no command runs. Does nothing when nothing is selected. */
@@ -44,11 +46,11 @@ export function useCommandLine(options: Options) {
     setLast(id)
     onRun(id)
   }
-  const enter = () => {
+  const enter = (key: 'Enter' | ' ') => {
     write('')
     if (typed === '') {
       if (running) onEnter()
-      else if (last) run(last)
+      else if (!options.onDecide(key === 'Enter') && last) run(last)
       return
     }
     if (asking) {
@@ -63,7 +65,8 @@ export function useCommandLine(options: Options) {
   const onPlainKey = (event: KeyboardEvent): (() => void) | undefined => {
     const { key } = event
     if (key === 'Escape') {
-      return () => {
+      // A key that is held down is one press.
+      return event.repeat ? () => {} : () => {
         write('')
         onCancel()
       }
@@ -71,7 +74,7 @@ export function useCommandLine(options: Options) {
     if (key === 'Enter' || key === ' ') {
       // Someone who moves around with Tab expects these keys to press the button they are on.
       const onButton = typed === '' && event.target instanceof Element && event.target.matches('button:focus-visible')
-      return onButton ? undefined : event.repeat ? () => {} : enter
+      return onButton ? undefined : event.repeat ? () => {} : () => enter(key)
     }
     if (key === 'Backspace' && typed !== '') return () => write(typed.slice(0, -1))
     // Someone who corrects a number can press Backspace once too often, and must not lose the objects.

@@ -25,7 +25,7 @@ fn office_at(origin: f64, scale: f64, units: i16) -> CadDocument {
     }
     let mid = origin + 5000. * scale;
     let label = Text::with_value("OFFICE", Vector3::new(mid, mid, 0.)).with_height(250. * scale);
-    doc.add_entity(EntityType::Text(label)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(label))).unwrap();
     doc
 }
 
@@ -104,7 +104,7 @@ fn only_closed_curves_on_column_layers_are_obstacles() {
         );
         ellipse.common.layer = layer.into();
         ellipse.end_parameter = if closed { TAU } else { PI };
-        doc.add_entity(EntityType::Ellipse(ellipse)).unwrap();
+        doc.add_entity(EntityType::Ellipse(Box::new(ellipse))).unwrap();
 
         let corners = [
             (6000., 6000.),
@@ -119,7 +119,7 @@ fn only_closed_curves_on_column_layers_are_obstacles() {
         let mut spline = Spline::from_control_points(1, controls);
         spline.common.layer = layer.into();
         spline.flags.closed = closed;
-        doc.add_entity(EntityType::Spline(spline)).unwrap();
+        doc.add_entity(EntityType::Spline(Box::new(spline))).unwrap();
         let area = measure(&doc, count).area_m2.unwrap();
         let expected = if count == 0 {
             100.

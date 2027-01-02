@@ -330,22 +330,22 @@ fn build_dynamic_door_doc() -> (CadDocument, Handle, Handle, Handle) {
 
     // Place 2x 900mm doors and 1x 1500mm door
     let h_door_1 = doc
-        .add_entity(EntityType::Insert(Insert::new(
+        .add_entity(EntityType::Insert(Box::new(Insert::new(
             "*U1",
             Vector3::new(0.0, 0.0, 0.0),
-        )))
+        ))))
         .unwrap();
     let h_door_2 = doc
-        .add_entity(EntityType::Insert(Insert::new(
+        .add_entity(EntityType::Insert(Box::new(Insert::new(
             "*U1",
             Vector3::new(3000.0, 0.0, 0.0),
-        )))
+        ))))
         .unwrap();
     let h_door_3 = doc
-        .add_entity(EntityType::Insert(Insert::new(
+        .add_entity(EntityType::Insert(Box::new(Insert::new(
             "*U2",
             Vector3::new(6000.0, 0.0, 0.0),
-        )))
+        ))))
         .unwrap();
 
     attach_instance_cache(&mut doc, h_door_1, (900.0, 10.0), false, "Single");
@@ -501,6 +501,16 @@ fn dynamic_block_lookup_evaluates_uncached_rows_and_bom_variants_split_by_dimens
     let counts: Vec<usize> = variants.iter().map(|v| v.count).collect();
     assert!(counts.contains(&2));
     assert!(counts.contains(&1));
+    // Source-level grouping counts INSERT entities, not expanded placements: it has no
+    // placement path to report, and its wire shape stays exactly as before.
+    for variant in &variants {
+        assert!(variant.insert_handle_paths.is_empty());
+        assert!(variant.insert_spaces.is_empty());
+        let wire = serde_json::to_value(variant).unwrap();
+        assert!(wire.get("insert_handle_paths").is_none(), "{wire}");
+        assert!(wire.get("insert_spaces").is_none(), "{wire}");
+        assert_eq!(wire["insert_handles"].as_array().unwrap().len(), variant.count);
+    }
 }
 
 /// `measure` counts placements, and a nested or MINSERT placement repeats one INSERT (#1423).
@@ -687,7 +697,7 @@ fn dynamic_block_properties_table_matches_row_values() {
         .insert(def_xdict_h, ObjectType::Dictionary(def_xdict));
 
     let ins_h = doc
-        .add_entity(EntityType::Insert(Insert::new("HEX_BOLT", Vector3::ZERO)))
+        .add_entity(EntityType::Insert(Box::new(Insert::new("HEX_BOLT", Vector3::ZERO))))
         .unwrap();
     let EntityType::Insert(ins) = doc.get_entity(ins_h).unwrap() else {
         panic!("expected insert");
@@ -964,20 +974,20 @@ fn smart_block_count_detects_overlapping_duplicate_placements() {
     doc.block_records.add(br).unwrap();
 
     // Two identical fire hydrants stacked at exact same (100, 200, 0) + one valid at (500, 200, 0)
-    doc.add_entity(EntityType::Insert(Insert::new(
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new(
         "FIRE_HYDRANT",
         Vector3::new(100.0, 200.0, 0.0),
-    )))
+    ))))
     .unwrap();
-    doc.add_entity(EntityType::Insert(Insert::new(
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new(
         "FIRE_HYDRANT",
         Vector3::new(100.0, 200.0, 0.0),
-    )))
+    ))))
     .unwrap();
-    doc.add_entity(EntityType::Insert(Insert::new(
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new(
         "FIRE_HYDRANT",
         Vector3::new(500.0, 200.0, 0.0),
-    )))
+    ))))
     .unwrap();
 
     let report = run_smart_block_count(&doc);
@@ -1037,7 +1047,7 @@ fn underlays_geodata_and_map3d_object_data_extraction() {
         Vector2::new(100.0, 80.0),
         Vector2::new(0.0, 80.0),
     ];
-    doc.add_entity(EntityType::Underlay(underlay)).unwrap();
+    doc.add_entity(EntityType::Underlay(Box::new(underlay))).unwrap();
 
     // 2. Add GeoData with EPSG:3857 definition
     let geo_h = doc.allocate_handle();
@@ -1454,12 +1464,12 @@ fn dynamic_block_lookup_comma_choice_lists_and_paperspace_entity_iterators() {
         .expect("Paper_Space block record exists");
     let mut ps_ins = Insert::new("VALVE_DYN", Vector3::new(50.0, 50.0, 0.0));
     ps_ins.common.owner_handle = ps_handle;
-    let ps_ins_h = doc.add_entity(EntityType::Insert(ps_ins)).unwrap();
+    let ps_ins_h = doc.add_entity(EntityType::Insert(Box::new(ps_ins))).unwrap();
 
     // Also add a second instance with Width=950 in PaperSpace to test non-interval comma semantics
     let mut ps_ins_mid = Insert::new("VALVE_DYN", Vector3::new(150.0, 50.0, 0.0));
     ps_ins_mid.common.owner_handle = ps_handle;
-    let ps_ins_mid_h = doc.add_entity(EntityType::Insert(ps_ins_mid)).unwrap();
+    let ps_ins_mid_h = doc.add_entity(EntityType::Insert(Box::new(ps_ins_mid))).unwrap();
 
     // Attach Width=950 override to ps_ins_mid_h
     let xdict_h = doc.allocate_handle();

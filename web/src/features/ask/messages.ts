@@ -1,4 +1,4 @@
-import { MAX_FILE_BYTES, type ChatEvent, type Question, type Reply, type Request, type Shown, type Step } from '../../../shared/chat.ts'
+import { MAX_FILE_BYTES, type ChatEvent, type Drawn, type Question, type Reply, type Request, type Shown, type Step } from '../../../shared/chat.ts'
 import type { Mention } from './mentions.ts'
 import type { Attached } from './readFile.ts'
 
@@ -8,7 +8,7 @@ export const MAX_KEPT_FILE_BYTES = MAX_FILE_BYTES * 2
 /** An answer is words, steps and requests to the person, in the order they came. */
 export type Part =
   | { type: 'text'; text: string }
-  | { type: 'step'; step: Step; state: 'running' | 'done' | 'failed'; shown?: Shown }
+  | { type: 'step'; step: Step; state: 'running' | 'done' | 'failed'; shown?: Shown; drawn?: Drawn }
   | { type: 'request'; request: Request; reply?: Reply; /** The AI does not wait for a reply any more. */ ended?: true }
 
 /** What the question is about, at the moment it is sent. */
@@ -51,8 +51,10 @@ export function withEvent(parts: Part[], event: Exclude<ChatEvent, { type: 'end'
     return parts.map((part) => (part.type === 'request' && part.request.id === event.id ? { ...part, ended: true, reply: event.reply } : part))
   }
   if (event.type === 'step-end') {
-    return parts.map((part) => (part.type === 'step' && part.step.id === event.id ? { ...part, state: event.failed ? 'failed' : 'done', ...(event.shown && { shown: event.shown }) } : part))
+    return parts.map((part) => (part.type === 'step' && part.step.id === event.id ? { ...part, state: event.failed ? 'failed' : 'done', ...(event.shown && { shown: event.shown }), ...(event.drawn && { drawn: event.drawn }) } : part))
   }
+  // What the AI draws is on the drawing, and its line in the chat says how much.
+  if (event.type !== 'text') return parts
   const last = parts.at(-1)
   if (last?.type === 'text') return [...parts.slice(0, -1), { type: 'text', text: last.text + event.text }]
   // A new part is a new paragraph anyway.

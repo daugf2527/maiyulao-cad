@@ -19,7 +19,7 @@ fn write_doc(dir: &std::path::Path, normal: Vector3, name: &str) -> std::path::P
     shape.relative_x_scale = 1.0;
     shape.shape_name = "TEST".into();
     shape.normal = normal;
-    doc.add_entity(EntityType::Shape(shape)).unwrap();
+    doc.add_entity(EntityType::Shape(Box::new(shape))).unwrap();
     DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
     dxf
 }

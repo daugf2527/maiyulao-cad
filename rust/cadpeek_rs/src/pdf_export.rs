@@ -106,6 +106,8 @@ pub struct PdfPageInfo {
     #[serde(skip)]
     pub(crate) lossy_closed_shapes: usize,
     #[serde(skip)]
+    fill_fallbacks: usize,
+    #[serde(skip)]
     pub(crate) geo_measure: Option<geo_links::PdfGeoMeasure>,
 }
 
@@ -381,6 +383,7 @@ struct PdfEmitter<'a, 'b> {
     drawn: usize,
     text_drawn: usize,
     lossy_closed_shapes: usize,
+    fill_fallbacks: usize,
     layers: &'b mut Layers,
     current_ocg: Option<layers::Run>,
     clip_run: ClipRun,
@@ -633,7 +636,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             pens, ir, lut, vp, surface, font, font_metrics, fallback_fonts, shx_reg, sheet_targets, current_page_idx,
             pending_links: Vec::new(), base_lw, clip_paths, graphic_freq, graphic_cache: HashMap::new(),
             text_clip: crate::render::ClipChainCuller::new(vp, &ir.clips),
-            drawn: 0, text_drawn: 0, lossy_closed_shapes: 0, layers, current_ocg: None,
+            drawn: 0, text_drawn: 0, lossy_closed_shapes: 0, fill_fallbacks: 0, layers, current_ocg: None,
             clip_run: ClipRun::default(),
         }
     }
@@ -1543,13 +1546,10 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     gradient,
                     ..
                 } => {
-                    let canonical_rings = prim
-                        .canonical_geometry()
-                        .map(|geometry| cad_kernel::canonical_fill_rings(&geometry));
-                    let contours = canonical_rings
-                        .as_deref()
-                        .filter(|rings| !rings.is_empty())
-                        .unwrap_or(contours.as_slice());
+                    let rings = crate::rich_ir::paint_fill_rings(
+                        contours, prim.canonical_geometry(), &mut self.fill_fallbacks,
+                    );
+                    let contours = rings.as_ref();
                     let rgb_col = if *use_fill_palette {
                         pen.map_or_else(|| self.lut.resolve_fill_resolved(style.color), |p| p.0)
                     } else {
@@ -1993,7 +1993,7 @@ fn render_prepared_into_pdf_doc(
         0.70
     };
 
-    let (drawn, text_drawn, lossy_closed_shapes, pending_links) = {
+    let (drawn, text_drawn, lossy_closed_shapes, fill_fallbacks, pending_links) = {
         let mut emitter = PdfEmitter::new(
             PdfEmitterInit {
                 ir: &ir,
@@ -2026,7 +2026,7 @@ fn render_prepared_into_pdf_doc(
             emitter.draw_coord_grid(target_bbox, 4);
         }
 
-        (emitter.drawn, emitter.text_drawn, emitter.lossy_closed_shapes, emitter.pending_links)
+        (emitter.drawn, emitter.text_drawn, emitter.lossy_closed_shapes, emitter.fill_fallbacks, emitter.pending_links)
     };
 
     surface.finish();
@@ -2078,6 +2078,7 @@ fn render_prepared_into_pdf_doc(
         vp_mm_per_pt,
         invalid_lineage: ir.unsupported_kinds.contains(&"INVALID_ENTITY_LINEAGE"),
         lossy_closed_shapes,
+        fill_fallbacks,
         geo_measure,
     })
 }
@@ -2088,6 +2089,7 @@ fn push_page_geometry_reasons(pages: &[PdfPageInfo], reasons: &mut Vec<String>) 
         limits.include(&page.hatch_limits);
     }
     limits.append_reason(reasons);
+    crate::rich_ir::report_fill_fallbacks(pages.iter().map(|p| p.fill_fallbacks).sum(), reasons);
     // Closed shapes whose area even exact points in a frame of their own could not keep (#894).
     let lossy: usize = pages.iter().map(|p| p.lossy_closed_shapes).sum();
     if lossy > 0 {
@@ -2382,15 +2384,14 @@ fn render_all_layouts_into_pdf(
             continue;
         }
         let unused = shows_only_viewports(&ents, &layer_states);
-        let prepared = PreparedLayout::prepare_for_block(
-            ctx.doc,
-            ctx.path,
-            raw_name,
-            br_h,
-            ents,
-            layer_states.clone(),
-            ctx.auto_rotate,
-            true,
+        let block = crate::rich_ir::normalize::LayoutBlock {
+            raw_layout: raw_name, block_record_handle: br_h, ents,
+        };
+        let prepared = PreparedLayout::prepare_render_block(
+            ctx.doc, ctx.path, block, layer_states.clone(),
+            crate::rich_ir::normalize::RenderFrame {
+                auto_rotate: ctx.auto_rotate, need_bbox: true, shx_dir: ctx.shx_dir,
+            },
         )?;
         // Other objects without bounds, such as an XLINE, stay an error: they would be lost.
         // An OFF INSERT whose members all inherit OFF shows nothing either.
@@ -2537,13 +2538,9 @@ fn build_pdf_document_with_scale(
             },
         )?
     } else {
-        let mut prepared = PreparedLayout::prepare(
-            &doc,
-            path,
-            opts.layout,
-            auto_rotate,
-            opts.bbox_opt.is_none(),
-        )?;
+        let mut prepared = PreparedLayout::prepare_render(&doc, path, opts.layout, crate::rich_ir::normalize::RenderFrame {
+            auto_rotate, need_bbox: opts.bbox_opt.is_none(), shx_dir: opts.shx_dir,
+        })?;
         // One sheet: report its own scale even when an all-pages cache entry served it.
         // `all` keeps the book-level probe, which `for_layout("all")` leaves untouched too.
         probe.project_layout(&prepared.raw_layout);
@@ -2803,17 +2800,14 @@ pub(crate) fn export_pdf_frame_crops(
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
     let layer_states = build_layer_states(&doc);
-    let (raw_layout, br_h, ents, _summaries) =
+    let (raw_layout, block_record_handle, ents, _summaries) =
         resolve_active_layout(&doc, opts.layout_arg, &layer_states)?;
-    let prepared = PreparedLayout::prepare_for_block(
-        &doc,
-        path,
-        raw_layout,
-        br_h,
-        ents,
-        layer_states,
-        opts.auto_rotate,
-        false,
+    let block = crate::rich_ir::normalize::LayoutBlock { raw_layout, block_record_handle, ents };
+    let prepared = PreparedLayout::prepare_render_block(
+        &doc, path, block, layer_states,
+        crate::rich_ir::normalize::RenderFrame {
+            auto_rotate: opts.auto_rotate, need_bbox: false, shx_dir: opts.shx_dir,
+        },
     )?;
     probe.project_layout(&prepared.raw_layout);
     let theme = parse_theme(opts.theme_str);
@@ -3345,7 +3339,7 @@ mod tests {
         };
         let build = |p: Polyline2D| {
             let mut doc = CadDocument::new();
-            doc.add_entity(EntityType::Polyline2D(p)).unwrap();
+            doc.add_entity(EntityType::Polyline2D(Box::new(p))).unwrap();
             let path = Path::new("heavy.dxf");
             let prepared = PreparedLayout::prepare(&doc, path, "Model", false, false).unwrap();
             let opts = RichBuildOptions::default();
@@ -3394,9 +3388,9 @@ mod tests {
             .unwrap();
             fs::read(&out).unwrap()
         };
-        let heavy_png = png("heavy", EntityType::Polyline2D(heavy(10., 0.)));
+        let heavy_png = png("heavy", EntityType::Polyline2D(Box::new(heavy(10., 0.))));
         let light_png = png("light", EntityType::LwPolyline(light));
-        let thin_png = png("thin", EntityType::Polyline2D(heavy(0., 0.)));
+        let thin_png = png("thin", EntityType::Polyline2D(Box::new(heavy(0., 0.))));
         assert!(heavy_png == light_png, "a heavy polyline must render like the LWPOLYLINE");
         assert!(heavy_png != thin_png, "its widths must show");
         let _ = fs::remove_dir_all(&dir);
@@ -3856,10 +3850,10 @@ mod tests {
         let mut txt = Text::with_value("VALVE-1234", Vector3::new(10.0, 20.0, 0.0));
         txt.height = 5.0;
         txt.style = "SHX_S".to_string();
-        doc.add_entity(EntityType::Text(txt)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(txt))).unwrap();
         let mut multi_sp = Text::with_value("01   /   FLOOR PLAN", Vector3::new(10.0, 35.0, 0.0));
         multi_sp.height = 5.0;
-        doc.add_entity(EntityType::Text(multi_sp)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(multi_sp))).unwrap();
         let mut arc = Arc::default();
         arc.center = Vector3::new(50.0, 50.0, 0.0);
         arc.radius = 20.0;
@@ -3872,7 +3866,7 @@ mod tests {
         el.minor_axis_ratio = 0.5;
         el.start_parameter = 0.0;
         el.end_parameter = std::f64::consts::TAU;
-        doc.add_entity(EntityType::Ellipse(el)).unwrap();
+        doc.add_entity(EntityType::Ellipse(Box::new(el))).unwrap();
         for i in 0..6 {
             let ox = (i as f64) * 15.0;
             let mut lp = LwPolyline::new();
@@ -3955,7 +3949,7 @@ mod tests {
             .doc
             .entities()
             .filter_map(|e| match e {
-                EntityType::Text(t) if t.value.contains("VALVE") => Some(t),
+                EntityType::Text(t) if t.value.contains("VALVE") => Some(t.as_ref()),
                 _ => None,
             })
             .collect();
@@ -3975,7 +3969,7 @@ mod tests {
             .doc
             .entities()
             .filter_map(|e| match e {
-                EntityType::Text(t) if t.value.contains("FLOOR") || t.value.contains("01") => Some(t),
+                EntityType::Text(t) if t.value.contains("FLOOR") || t.value.contains("01") => Some(t.as_ref()),
                 _ => None,
             })
             .collect();
@@ -4081,7 +4075,7 @@ mod tests {
             ldoc.add_entity(EntityType::Line(l)).unwrap();
         }
         let callout = Text::with_value("DETAIL 2/A-103", Vector3::new(10.0, 10.0, 0.0));
-        ldoc.add_entity(EntityType::Text(callout)).unwrap();
+        ldoc.add_entity(EntityType::Text(Box::new(callout))).unwrap();
         let dxf3 = dir.path().join("links.dxf");
         let pdf3 = dir.path().join("links.pdf");
         DxfWriter::new(&ldoc).write_to_file(&dxf3).unwrap();

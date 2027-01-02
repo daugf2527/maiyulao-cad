@@ -34,7 +34,7 @@ fn rooms(pier: f64, capped: bool, width: f64, reverse: bool) -> VirtualRoomsRepo
     wall(6000., upper, 6200., upper);
     for (name, x) in [("OFFICE", 2500.), ("MEETING", 8500.)] {
         let label = Text::with_value(name, Vector3::new(x, 3000., 0.)).with_height(250.);
-        doc.add_entity(EntityType::Text(label)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(label))).unwrap();
     }
     extract_virtual_rooms_from_doc(&doc, "corner.dxf", "Model", false, None).unwrap()
 }

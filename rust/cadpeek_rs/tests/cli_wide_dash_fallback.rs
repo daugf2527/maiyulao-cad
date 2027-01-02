@@ -133,7 +133,7 @@ fn write_uniform(path: &Path, encoding: &str, width: f64) {
                 v.end_width = width;
                 p.vertices.push(v);
             }
-            EntityType::Polyline2D(p)
+            EntityType::Polyline2D(Box::new(p))
         }
     };
     entity.common_mut().linetype = "WIDE_12_8".into();

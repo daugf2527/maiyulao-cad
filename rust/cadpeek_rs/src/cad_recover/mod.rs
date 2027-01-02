@@ -1291,7 +1291,7 @@ mod tests {
             let p0 = Vector3::new(pts[0][0] * s, pts[0][1] * s, 0.0);
             let p1 = Vector3::new(pts[1][0] * s, pts[1][1] * s, 0.0);
             let p2 = Vector3::new(pts[2][0] * s, pts[2][1] * s, 0.0);
-            d.add_entity(EntityType::Solid(Solid::new(p0, p1, p2, p2)))
+            d.add_entity(EntityType::Solid(Box::new(Solid::new(p0, p1, p2, p2))))
                 .unwrap();
         };
         let add_word = |d: &mut CadDocument, word: &str, ox: f64, oy: f64, h: f64, rot: f64| {
@@ -1545,7 +1545,7 @@ mod tests {
             let mut doc = CadDocument::new();
             let arrow = |d: &mut CadDocument, pts: [[f64; 2]; 3]| {
                 let v = |p: [f64; 2]| Vector3::new(p[0] * s, p[1] * s, 0.0);
-                d.add_entity(EntityType::Solid(Solid::new(v(pts[0]), v(pts[1]), v(pts[2]), v(pts[2]))))
+                d.add_entity(EntityType::Solid(Box::new(Solid::new(v(pts[0]), v(pts[1]), v(pts[2]), v(pts[2])))))
                     .unwrap();
             };
             add_line(&mut doc, [0.0, -100.0 * s], [0.0, -720.0 * s]);
@@ -1555,7 +1555,7 @@ mod tests {
             add_line(&mut doc, [220.0 * s, -600.0 * s], [3380.0 * s, -600.0 * s]);
             let mut t = Text::with_value("3600", Vector3::new(1600.0 * s, -540.0 * s, 0.0));
             t.height = 130.0 * s;
-            doc.add_entity(EntityType::Text(t)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
 
             add_line(&mut doc, [-100.0 * s, 0.0], [-720.0 * s, 0.0]);
             add_line(&mut doc, [-100.0 * s, 4800.0 * s], [-720.0 * s, 4800.0 * s]);
@@ -1565,7 +1565,7 @@ mod tests {
             let mut t = Text::with_value("4800", Vector3::new(-420.0 * s, 2100.0 * s, 0.0));
             t.height = 130.0 * s;
             t.rotation = std::f64::consts::FRAC_PI_2;
-            doc.add_entity(EntityType::Text(t)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
 
             // A stroked note between the witness lines, just above the horizontal dimension.
             let glyphs = if with_glyphs { add_t_row(&mut doc, 80.0, -15.0, 8) } else { Vec::new() };
@@ -1598,7 +1598,7 @@ mod tests {
         let mut doc = CadDocument::new();
         let arrow = |d: &mut CadDocument, pts: [[f64; 2]; 3]| {
             let v = |p: [f64; 2]| Vector3::new(p[0] * s, p[1] * s, 0.0);
-            d.add_entity(EntityType::Solid(Solid::new(v(pts[0]), v(pts[1]), v(pts[2]), v(pts[2]))))
+            d.add_entity(EntityType::Solid(Box::new(Solid::new(v(pts[0]), v(pts[1]), v(pts[2]), v(pts[2])))))
                 .unwrap();
         };
         add_line(&mut doc, [0.0, -100.0 * s], [0.0, -720.0 * s]);
@@ -1608,7 +1608,7 @@ mod tests {
         add_line(&mut doc, [220.0 * s, -600.0 * s], [3380.0 * s, -600.0 * s]);
         let mut t = Text::with_value("3600", Vector3::new(1600.0 * s, -540.0 * s, 0.0));
         t.height = 130.0 * s;
-        doc.add_entity(EntityType::Text(t)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
 
         add_line(&mut doc, [-100.0 * s, 0.0], [-720.0 * s, 0.0]);
         add_line(&mut doc, [-100.0 * s, 4800.0 * s], [-720.0 * s, 4800.0 * s]);

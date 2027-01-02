@@ -597,7 +597,7 @@ mod tests {
             }
             p.vertices[0].location.z = z;
             p.vertices[0].bulge = bulge;
-            EntityType::Polyline2D(p)
+            EntityType::Polyline2D(Box::new(p))
         };
         let circle = |center: Vector3, radius: f64, normal: Vector3| {
             let mut ci = Circle::new();
@@ -613,7 +613,7 @@ mod tests {
             el.minor_axis_ratio = 0.5;
             el.start_parameter = 0.;
             el.end_parameter = TAU;
-            EntityType::Ellipse(el)
+            EntityType::Ellipse(Box::new(el))
         };
         let p3 = |x0: f64| {
             let mut p = Polyline3D::new();
@@ -621,7 +621,7 @@ mod tests {
                 .into_iter()
                 .map(|(x, y)| Vertex3DPolyline::new(Vector3::new(x, y, 0.)))
                 .collect();
-            EntityType::Polyline3D(p)
+            EntityType::Polyline3D(Box::new(p))
         };
         let z = Vector3::new(0., 0., 1.);
         let o = Vector3::new(0., 0., 0.);

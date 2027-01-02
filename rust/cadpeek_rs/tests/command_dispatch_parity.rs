@@ -118,8 +118,8 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
             ctb: None,
             grid: true,
             max_px: 980,
-            max_kb: 98,
         }),
+        max_kb: Some(98),
         ctx: ContextOpts::default(),
     };
     assert!(inspect.validate().is_ok());
@@ -134,7 +134,6 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
         ctb: None,
         grid: false,
         max_px: 980,
-        max_kb: 98,
     });
     assert!(inspect.validate().is_err());
 
@@ -149,7 +148,7 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
         norm: None,
         layers: &[],
         max_px: DEFAULT_RENDER_MAX_PX,
-        max_kb: DEFAULT_RENDER_MAX_KB,
+        max_kb: None,
         ctb: None,
         grid: false,
         font: None,
@@ -197,6 +196,42 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
             format: SplitFramesFormat::Jpg
         }
     );
+
+    // `max_kb` is kept only where JPEG files are written (#1643); an explicit value equal to the
+    // default still counts as explicit.
+    let mut capped = base_render.clone();
+    capped.max_kb = Some(DEFAULT_RENDER_MAX_KB);
+    assert_eq!(capped.validate_and_route().unwrap(), RenderRoute::Raster);
+    for (out, format) in [("out", None), ("out.JPEG", None), ("out.png", Some("jpg"))] {
+        let jpeg = RenderRequest { out, format, ..capped.clone() };
+        assert_eq!(jpeg.validate_and_route().unwrap(), RenderRoute::Raster, "{out} {format:?}");
+    }
+    for format in [None, Some("pdf")] {
+        let split = RenderRequest { split_frames: true, out: "./frames_out", format, ..capped.clone() };
+        assert!(
+            matches!(split.validate_and_route(), Ok(RenderRoute::SplitFrames { .. })),
+            "split frames {format:?} write per-frame JPGs"
+        );
+    }
+    let refused = [
+        RenderRequest { format: Some("svg"), ..capped.clone() },
+        RenderRequest { out: "out.pdf", ..capped.clone() },
+        RenderRequest { out: "out.PNG", ..capped.clone() },
+        RenderRequest { format: Some("png"), ..capped.clone() },
+        RenderRequest { split_frames: true, out: "./frames_out", format: Some("png"), ..capped.clone() },
+        RenderRequest { tiles: true, out: "./tiles", format: Some("jpg"), ..capped.clone() },
+        RenderRequest { preview: true, ..capped.clone() },
+        RenderRequest { source: Some("1A.deadbeef"), ..capped.clone() },
+        RenderRequest { export_cad_dir: Some("./cad_out"), out: "./frames_out", ..capped.clone() },
+        RenderRequest { export_cad_dir: Some("./cad_out"), out: "frames.pdf", ..capped.clone() },
+    ];
+    for req in refused {
+        let err = req.validate_and_route().expect_err("max_kb is unused on this route");
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{req:?}");
+        assert!(String::from(err).contains("max_kb only applies to JPEG"), "{req:?}");
+        let implicit = RenderRequest { max_kb: None, ..req };
+        assert!(implicit.validate_and_route().is_ok(), "{implicit:?}");
+    }
 
     // 3. Sub-request validators fail closed
     let bad_pdf = PdfRenderRequest {
@@ -495,6 +530,78 @@ fn cli_and_mcp_fail_closed_with_identical_error_codes() {
 }
 
 #[test]
+fn refuses_unused_route_options() {
+    let tmp = hermetic_tempdir();
+    let input = tmp.path().join("square.dxf");
+    write_area_fixture(&input, false);
+    let file = input.to_str().unwrap();
+    let pdf = tmp.path().join("sheet.PDF");
+    let svg = tmp.path().join("sheet.svg");
+    let png = tmp.path().join("sheet.png");
+    let jpg = tmp.path().join("sheet.jpg");
+    let dir = tmp.path().join("sheets");
+    let tiles = tmp.path().join("tiles");
+    let cad = tmp.path().join("cad");
+    let prev_png = tmp.path().join("preview.PNG");
+    let prev_jpg = tmp.path().join("preview.jpg");
+    let (png_s, jpg_s, dir_s) = (png.to_str().unwrap(), jpg.to_str().unwrap(), dir.to_str().unwrap());
+    let (prev_png_s, prev_jpg_s) = (prev_png.to_str().unwrap(), prev_jpg.to_str().unwrap());
+    // The `.dst` and directory branches never render `--preview`, so neither it nor max_kb is read.
+    let (tmp_s, dst) = (tmp.path().to_str().unwrap(), tmp.path().join("set.dst"));
+    std::fs::write(&dst, b"").unwrap();
+    let dst_s = dst.to_str().unwrap();
+    for args in [
+        vec!["render", file, "-o", pdf.to_str().unwrap(), "--max-kb", "100", "--json"],
+        vec!["render", file, "-o", svg.to_str().unwrap(), "--max-kb", "50", "--json"],
+        vec!["render", file, "-o", png_s, "--max-kb", "50", "--json"],
+        vec!["render", file, "-o", jpg_s, "--format", "png", "--max-kb", "50", "--json"],
+        vec!["render", file, "-o", dir_s, "--split-frames", "--format", "png", "--max-kb", "0", "--json"],
+        vec!["render", file, "-o", tiles.to_str().unwrap(), "--tiles", "--format", "jpg", "--max-kb", "50", "--json"],
+        vec!["render", file, "-o", png_s, "--preview", "--max-kb", "50", "--json"],
+        vec!["render", file, "-o", png_s, "--source", "1A.deadbeef", "--max-kb", "50", "--json"],
+        vec!["render", file, "-o", dir_s, "--export-cad-dir", cad.to_str().unwrap(), "--max-kb", "50", "--json"],
+        // `inspect --preview` encodes like `render`: a PNG preview or no preview reads no max_kb.
+        vec!["inspect", file, "--preview", prev_png_s, "--max-kb", "50", "--json"],
+        vec!["inspect", file, "--preview", prev_png_s, "--layout", "all", "--max-kb", "0", "--json"],
+        vec!["inspect", file, "--max-kb", "50", "--json"],
+        vec!["inspect", tmp_s, "--preview", prev_jpg_s, "--max-kb", "50", "--json"],
+        vec!["inspect", tmp_s, "--preview", prev_jpg_s, "--json"],
+        vec!["inspect", tmp_s, "--max-kb", "50", "--json"],
+        vec!["inspect", dst_s, "--preview", prev_jpg_s, "--max-kb", "50", "--json"],
+        vec!["inspect", dst_s, "--max-kb", "50", "--json"],
+        vec!["query", file, "--instances", "--include-points", "--json"],
+        vec!["query", file, "--type", "INSERT", "--include-points", "--json"],
+        vec!["query", file, "--group-by", " Block_Name ", "--include-points", "--json"],
+        // Counts never read points, so `--include-points` would be dropped silently.
+        vec!["query", file, "--count-only", "--include-points", "--json"],
+        vec!["query", file, "--group-by", "layer", "--include-points", "--json"],
+    ] {
+        let (code, body) = run_cli_json(&args);
+        assert_eq!(code, 2, "{args:?}: {body}");
+        assert_eq!(body["error_code"], "INVALID_ARGS", "{args:?}: {body}");
+    }
+    for path in [&pdf, &svg, &png, &jpg, &dir, &tiles, &cad, &prev_png, &prev_jpg] {
+        assert!(!path.exists(), "{path:?} was written");
+    }
+    let (code, body) = run_cli_json(&["inspect", file, "--preview", prev_png_s, "--json"]);
+    assert_eq!(code, 0, "{body}");
+    assert!(std::fs::read(&prev_png).unwrap().starts_with(b"\x89PNG"), "PNG preview without max_kb");
+    let (code, body) =
+        run_cli_json(&["inspect", file, "--preview", prev_jpg_s, "--max-kb", "1", "--json"]);
+    assert_eq!(code, 0, "{body}");
+    assert!(std::fs::read(&prev_jpg).unwrap().starts_with(&[0xFF, 0xD8]), "max_kb preview is JPEG");
+    assert_eq!(run_cli_json(&["render", file, "-o", svg.to_str().unwrap(), "--json"]).0, 0);
+    assert_eq!(run_cli_json(&["render", file, "-o", png_s, "--json"]).0, 0);
+    let (code, body) = run_cli_json(&["render", file, "-o", jpg_s, "--max-kb", "1", "--json"]);
+    assert_eq!(code, 0, "{body}");
+    assert!(std::fs::read(&jpg).unwrap().starts_with(&[0xFF, 0xD8]), "max_kb output is JPEG");
+    assert_eq!(run_cli_json(&["query", file, "--include-points", "--json"]).0, 0);
+    let (code, counts) = run_cli_json(&["query", file, "--group-by", " Block_Name ", "--json"]);
+    assert_eq!(code, 0, "{counts}");
+    assert_eq!(counts["scope"], "instances");
+}
+
+#[test]
 fn render_modes_without_a_region_refuse_one() {
     let tmp = hermetic_tempdir();
     let dwg = stage_fixture(tmp.path(), "lineweights.dwg");
@@ -738,6 +845,87 @@ fn write_area_fixture(path: &Path, with_paper_border: bool) {
     DxfWriter::new(&doc).write_to_file(path).expect("write fixture");
 }
 
+/// #1408: script `norm` is projected on each layout it is measured on, and an explicit world
+/// `bbox` still wins. Runs without the Python harness, so CI checks it on every Rust build.
+#[test]
+fn cad_eval_norm_uses_each_layout_and_preserves_world_bbox_priority() {
+    use acadrust::entities::{LwPolyline, LwVertex};
+    use acadrust::{CadDocument, DxfWriter, EntityType, Vector2};
+
+    let tmp = hermetic_tempdir();
+    let path = tmp.path().join("scopes.dxf");
+    let mut doc = CadDocument::new();
+    let square = |x: f64| {
+        let mut poly = LwPolyline::new();
+        poly.is_closed = true;
+        poly.vertices = [(0., 0.), (10., 0.), (10., 10.), (0., 10.)]
+            .map(|(dx, y)| LwVertex::new(Vector2::new(x + dx, y)))
+            .to_vec();
+        EntityType::LwPolyline(poly)
+    };
+    // One square on each half of Model, and the same pair far away in paper space.
+    for x in [0., 100.] {
+        doc.add_entity(square(x)).unwrap();
+        doc.add_paper_space_entity(square(x + 500.)).unwrap();
+    }
+    DxfWriter::new(&doc).write_to_file(&path).unwrap();
+    let eval = |code: &str| {
+        let (rc, out) =
+            run_cli_json(&["eval", "--workspace", tmp.path().to_str().unwrap(), "--code", code]);
+        assert_eq!(rc, 0, "{code}: {out}");
+        out["result"].clone()
+    };
+    let single = eval(
+        r#"
+        const p = "scopes.dxf";
+        const opts = {layout:"Model", norm:[0,0,0.5,1]};
+        return [
+            cad.query(p, {layout:"Model", norm:opts.norm, count_only:true}).total,
+            cad.measure(p, opts).total_linear_length,
+            cad.audit(p, opts).audit.closed_loops_count,
+            cad.query(p, {layout:"Model", norm:"1,1,0,0"}).total,
+            cad.query(p, {layout:"Model", norm:opts.norm, bbox:[-10,-10,120,15]}).total
+        ];"#,
+    );
+    assert_eq!(single, json!([1, 40, 1, 2, 2]));
+    let all = eval(
+        r#"
+        const p = "scopes.dxf";
+        const opts = {layout:"all", norm:"0,0,0.5,1"};
+        const grouped = cad.measure(p, opts);
+        return [cad.query(p, opts).total, grouped.layouts_data[0].total_linear_length,
+                grouped.layouts_data[1].total_linear_length];"#,
+    );
+    // Model and paper use different coordinates, so each layout keeps its own left square.
+    assert_eq!(all, json!([2, 40, 40]));
+}
+
+/// A `norm` the script cannot honour is refused with an error naming it, never answered with
+/// the whole drawing's totals; that includes a partial norm for `audit` on every layout,
+/// which the CLI projects layout by layout (review of #1484).
+#[test]
+fn cad_eval_norm_rejects_invalid_regions_instead_of_returning_full_totals() {
+    let tmp = hermetic_tempdir();
+    write_area_fixture(&tmp.path().join("region.dxf"), true);
+    for (verb, options) in [
+        ("query", "[0,0,1.1,1]"),
+        ("measure", "[0,0,0,1]"),
+        ("audit", "[0,0,1]"),
+        ("audit", "[0,0,0.5,1],layout:'all'"),
+        ("audit", "'0,0,0.5,1',layout:'ALL'"),
+        ("measure", "[0,0,0,1],rooms:true"),
+        ("measure", "[0,0,1.1,1],rooms:true"),
+        ("query", "[0,0,1,1],source:'42'"),
+        ("measure", "[0,0,1,1],source:'42'"),
+    ] {
+        let code = format!("return cad.{verb}('region.dxf', {{norm:{options}}});");
+        let (rc, out) =
+            run_cli_json(&["eval", "--workspace", tmp.path().to_str().unwrap(), "--code", &code]);
+        assert_ne!(rc, 0, "{code}: {out}");
+        assert!(out["message"].as_str().unwrap_or_default().contains("norm"), "{code}: {out}");
+    }
+}
+
 #[test]
 fn audit_all_layouts_does_not_add_paper_area_to_a_model_area_rule() {
     let tmp = hermetic_tempdir();
@@ -789,7 +977,7 @@ fn write_room_fixture(path: &Path, insunits: i16, k: f64) {
         doc.add_entity(EntityType::Line(jamb)).expect("jamb");
     }
     let label = Text::with_value("OFFICE".to_string(), Vector3::new(2.2 * k, 1.6 * k, 0.0));
-    doc.add_entity(EntityType::Text(label.with_height(0.18 * k))).expect("label");
+    doc.add_entity(EntityType::Text(Box::new(label.with_height(0.18 * k)))).expect("label");
     DxfWriter::new(&doc).write_to_file(path).expect("write room fixture");
 }
 
@@ -822,7 +1010,7 @@ fn measure_rooms_uses_the_given_unit_and_scale() {
     std::fs::create_dir(&with_context).expect("context directory");
     std::fs::write(
         with_context.join(".maiyulao-context.toml"),
-        "[context]\nbase_unit = \"dm\"\nscale = 2.0\n",
+        "[context]\nbase_unit = \"cm\"\nscale = 20.0\n",
     )
     .expect("write context");
 
@@ -837,7 +1025,7 @@ fn measure_rooms_uses_the_given_unit_and_scale() {
         // A 1:20 detail.
         (&plain, "detail.dxf", 4, 50.0, Some("mm"), Some(20.0), true),
         (&plain, "detail.dxf", 4, 50.0, None, Some(20.0), true),
-        // The drawing context says decimetres at 1:2; the options of a call go before it.
+        // The drawing context says centimetres at 1:20; the options of a call go before it.
         (&with_context, "context.dxf", 4, 5.0, None, None, true),
         (&with_context, "context.dxf", 4, 5.0, Some("cm"), Some(20.0), true),
     ] {
@@ -924,14 +1112,10 @@ fn shared_query_and_measure_fields_match_the_compiler_and_cli_extras_are_present
         js_numbers(&mut cli);
         assert!(cli["doc_id"].is_string());
         params["limit"] = json!(3);
-        // The compiler accepts world bounds. Normalized coordinates and face reports
-        // are CLI features, as are axis, block and length-only projections.
+        // Face reports are CLI features, as are axis, block and length-only projections.
+        // `norm` is passed through so the compiler's own projection is compared (#1408).
         if params.get("norm").is_some() {
-            use _rust_core::command_dispatch::{resolve_bbox_or_norm_coords, resolve_measure_norm_layout};
-            let (layout, _) = resolve_measure_norm_layout(file, "auto").unwrap();
-            params = json!({"bbox": resolve_bbox_or_norm_coords(
-                file, &layout, true, None, Some((0.0, 0.0, 0.5, 0.5)), true
-            ).unwrap().unwrap(), "limit":3});
+            params = json!({"norm":[0,0,0.5,0.5], "limit":3});
             assert!(cli["line_faces"].is_object() && cli["mixed_faces"].is_object());
         }
         if params.get("instances").is_some() {

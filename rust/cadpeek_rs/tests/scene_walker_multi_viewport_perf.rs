@@ -36,7 +36,7 @@ fn make_text(x: f64, y: f64, val: &str, layer: &str) -> EntityType {
     t.insertion_point = Vector3::new(x, y, 0.0);
     t.height = 4.0;
     t.value = val.to_string();
-    EntityType::Text(t)
+    EntityType::Text(Box::new(t))
 }
 
 fn add_to_block(doc: &mut CadDocument, block_name: &str, ent: EntityType) -> Handle {
@@ -216,7 +216,7 @@ fn build_six_viewport_doc(noise_count: usize, include_vps: &[i16]) -> CadDocumen
     att.insertion_point = Vector3::new(625.0, 25.0, 0.0);
     att.height = 3.0;
     mins.attributes.push(att);
-    doc.add_entity(EntityType::Insert(mins)).expect("D minsert");
+    doc.add_entity(EntityType::Insert(Box::new(mins))).expect("D minsert");
 
     // Massive off-viewport noise at x >= 20000
     for i in 0..noise_count {
@@ -225,7 +225,7 @@ fn build_six_viewport_doc(noise_count: usize, include_vps: &[i16]) -> CadDocumen
         if i % 3 == 0 {
             let mut ins = Insert::new("NOISE_BLK", Vector3::new(bx, by, 0.0));
             ins.common.layer = "WALL".to_string();
-            doc.add_entity(EntityType::Insert(ins)).expect("noise ins");
+            doc.add_entity(EntityType::Insert(Box::new(ins))).expect("noise ins");
         } else if i % 3 == 1 {
             doc.add_entity(make_rect_lwpoly(bx, by, bx + 10.0, by + 10.0, "WALL"))
                 .expect("noise poly");
@@ -535,7 +535,7 @@ fn test_scene_ir_and_rich_ir_shared_scene_walker_xclip_and_canonical_parity() {
     att.height = 4.0;
     ins_norm.attributes.push(att);
     let h_norm = doc
-        .add_entity(EntityType::Insert(ins_norm))
+        .add_entity(EntityType::Insert(Box::new(ins_norm)))
         .expect("normal xclip insert");
     attach_xclip(
         &mut doc,
@@ -548,7 +548,7 @@ fn test_scene_ir_and_rich_ir_shared_scene_walker_xclip_and_canonical_parity() {
     let mut ins_inv = Insert::new("CLIP_PART", Vector3::new(300.0, 0.0, 0.0));
     ins_inv.common.layer = "0".to_string();
     let h_inv = doc
-        .add_entity(EntityType::Insert(ins_inv))
+        .add_entity(EntityType::Insert(Box::new(ins_inv)))
         .expect("inverted xclip insert");
     attach_xclip(
         &mut doc,

@@ -1064,9 +1064,11 @@ pub(super) fn decompile_angular_3pt_dim(
     if !offset.is_finite() || offset <= 1e-9 {
         return false;
     }
+    // The arc point, not just its radius: it says which of the two sectors
+    // between the rays is measured, the reflex one included.
     let _ = writeln!(
         code,
-        "d.raw({{ type: \"dimension\", mode: \"angular\", layer: {}, vertex: [{}, {}], from: [{}, {}], to: [{}, {}], offset: {}{} }});",
+        "d.raw({{ type: \"dimension\", mode: \"angular\", layer: {}, vertex: [{}, {}], from: [{}, {}], to: [{}, {}], dim_line_point: [{}, {}]{} }});",
         js_str(layer),
         fmt_num(v.x),
         fmt_num(v.y),
@@ -1074,7 +1076,8 @@ pub(super) fn decompile_angular_3pt_dim(
         fmt_num(p1.y),
         fmt_num(p2.x),
         fmt_num(p2.y),
-        fmt_num(offset),
+        fmt_num(arc_pt.x),
+        fmt_num(arc_pt.y),
         appearance.js() + stroke,
     );
     true
