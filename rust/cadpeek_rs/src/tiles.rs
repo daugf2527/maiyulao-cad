@@ -1716,12 +1716,24 @@ impl CadGeoMapper {
                     )));
                 }
             }
-            // Zone-prefixed Gauss-Kruger eastings (>= 13,000,000) are detected from the largest
-            // easting: the minimum would let one stray origin line strip the zone prefix from the
-            // whole site (#1773). Non-prefixed eastings stay below 1,000,000 either way.
-            let projector = CrsProjector::from_epsg(ep, Some(inp.raw_cad_bbox.2)).ok_or_else(|| {
+            // Gauss-Kruger false eastings (zone-prefixed or plain, and which prefix) are inferred
+            // from a sample easting. Sampling only one end of the extent is wrong in one direction
+            // or the other: the minimum lets a stray origin line strip the zone prefix from a
+            // prefixed site, the maximum lets a far stray line impose a prefix (or another zone's
+            // prefix) on the site. Both ends must imply the same CRS, else fail closed (#1773).
+            let xmin = inp.raw_cad_bbox.0.min(inp.raw_cad_bbox.2);
+            let xmax = inp.raw_cad_bbox.0.max(inp.raw_cad_bbox.2);
+            let projector = CrsProjector::from_epsg(ep, Some(xmin)).ok_or_else(|| {
                 format!("UnsupportedEPSG: EPSG:{ep} is not supported in pure-Rust projection table")
             })?;
+            if epsg_to_proj4(ep, Some(xmin)) != epsg_to_proj4(ep, Some(xmax)) {
+                return Err(format!(
+                    "InvalidArgs: drawing eastings {xmin} to {xmax} mix Gauss-Kruger easting \
+                     conventions for EPSG:{ep} (zone-prefixed vs plain, or different zone prefixes), \
+                     so no single false easting fits the drawing; remove stray geometry far from the \
+                     site or pass the EPSG that matches the site's eastings"
+                ));
+            }
             let degraded_reasons: Vec<String> =
                 datum_transform_degraded_reason(ep).into_iter().collect();
             return Ok(Some(Self {
@@ -4656,21 +4668,50 @@ mod tests {
     }
 
     /// #1773 case A: one stray `(0,0)-(10,0)` line must not strip the zone prefix from a
-    /// zone-prefixed CGCS2000 site; the stray extent then fails closed instead of publishing metres.
+    /// zone-prefixed CGCS2000 site; the mixed extent fails closed instead of publishing metres.
     #[test]
     fn stray_origin_line_keeps_gk_zone_prefix_and_fails_closed() {
         let bbox = (0.0, 0.0, 38_500_100.0, 2_500_100.0);
-        let m = override_mapper(4526, bbox, None).unwrap().expect("EPSG:4526 mapper");
+        let err = override_mapper(4526, bbox, None).unwrap_err();
+        assert!(err.starts_with("InvalidArgs:") && err.contains("EPSG:4526"), "{err}");
+        // The site alone keeps its zone prefix and projects.
+        let site = (38_500_000.0, 2_500_000.0, 38_500_100.0, 2_500_100.0);
+        let m = override_mapper(4526, site, None).unwrap().expect("EPSG:4526 mapper");
+        assert_eq!(m.extent_projection_error(site), None);
         let (lon, lat) = m.cad_to_wgs84(38_500_050.0, 2_500_050.0);
         assert!((lon - 114.0).abs() < 0.01, "site lon {lon}");
         assert!((22.0..23.0).contains(&lat), "site lat {lat}");
         let (lon0, lat0) = m.cad_to_wgs84(0.0, 0.0);
         assert!(lon0.is_nan() && lat0.is_nan(), "origin leaked as ({lon0}, {lat0})");
-        let err = m.extent_projection_error(bbox).expect("stray extent must fail closed");
+    }
+
+    /// #1773 review: the reverse direction. A far stray line must not impose a zone prefix on a
+    /// plain-easting site, nor another zone's prefix on a prefixed site (which can still land
+    /// inside the WGS84 domain, so the extent check alone would not catch the shifted site).
+    #[test]
+    fn far_stray_line_cannot_impose_gk_zone_prefix_on_site() {
+        // Zone-prefixed EPSG, plain-easting site + stray line at a prefixed easting.
+        let err = override_mapper(4526, (500_000.0, 2_500_000.0, 38_500_100.0, 2_500_100.0), None)
+            .unwrap_err();
         assert!(err.starts_with("InvalidArgs:") && err.contains("EPSG:4526"), "{err}");
-        // The site alone still projects.
-        let site = (38_500_000.0, 2_500_000.0, 38_500_100.0, 2_500_100.0);
-        assert_eq!(m.extent_projection_error(site), None);
+        // CM-named EPSG (prefix read from the easting), prefixed site + stray line two zones east.
+        let err =
+            override_mapper(4547, (38_500_000.0, 2_500_000.0, 40_000_000.0, 2_500_100.0), None)
+                .unwrap_err();
+        assert!(err.starts_with("InvalidArgs:") && err.contains("EPSG:4547"), "{err}");
+        // Homogeneous extents keep working in both conventions.
+        for site in [
+            (500_000.0, 2_500_000.0, 500_100.0, 2_500_100.0),
+            (38_500_000.0, 2_500_000.0, 38_500_100.0, 2_500_100.0),
+        ] {
+            let m = override_mapper(4547, site, None).unwrap().expect("EPSG:4547 mapper");
+            assert_eq!(m.extent_projection_error(site), None, "{site:?}");
+            let (lon, lat) = m.cad_to_wgs84(site.0, site.1);
+            assert!((lon - 114.0).abs() < 0.01 && (22.0..23.0).contains(&lat), "({lon}, {lat})");
+        }
+        // Local drawings near the origin and non-GK CRSs are unaffected by the easting check.
+        assert!(override_mapper(4526, (0.0, 0.0, 100.0, 100.0), None).unwrap().is_some());
+        assert!(override_mapper(32650, (0.0, 0.0, 50_000_100.0, 100.0), None).unwrap().is_some());
     }
 
     /// #1773 case B: out-of-domain metres never come back as `(lon, lat)`.

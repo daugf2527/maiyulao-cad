@@ -2,8 +2,8 @@
 
 A projection that fails (or an --epsg whose family contradicts AcDbGeoData) used to fall back to
 the raw CAD/CRS values, writing `crs_mode: "WGS84"` features and bounds of 38,500,000° with exit 0
-and `degraded: false`. It now fails closed with INVALID_ARGS, and a zone-prefixed site is no
-longer stripped of its zone by one stray line at the origin.
+and `degraded: false`. It now fails closed with INVALID_ARGS, and stray geometry can neither strip
+the zone prefix from a site (a line at the origin) nor impose one on it (a line far to the east).
 """
 import json
 import os
@@ -75,6 +75,23 @@ def test_zone_prefixed_site_survives_but_stray_origin_line_fails_closed(workdir)
     proc, result, out_dir = _render(workdir, workdir / "stray.dxf", "4526", "stray")
     _assert_invalid_args(proc, result, out_dir)
     assert "EPSG:4526" in result["message"]
+
+
+@pytest.mark.parametrize(
+    ("site_x", "stray_x", "epsg"),
+    [
+        (500_000, 38_500_000, "4526"),  # plain-easting site, stray line at a prefixed easting
+        (38_500_000, 40_000_000, "4547"),  # prefixed site, stray line two zones east
+    ],
+)
+def test_far_stray_line_cannot_impose_zone_prefix(workdir, site_x, stray_x, epsg):
+    doc = ezdxf.new("R2010")
+    _site(doc.modelspace(), site_x, 2_500_000)
+    doc.modelspace().add_line((stray_x, 2_500_000), (stray_x + 10, 2_500_000))
+    doc.saveas(workdir / "far_stray.dxf")
+    proc, result, out_dir = _render(workdir, workdir / "far_stray.dxf", epsg, "far_stray")
+    _assert_invalid_args(proc, result, out_dir)
+    assert f"EPSG:{epsg}" in result["message"]
 
 
 def test_out_of_domain_metres_fail_closed(workdir):
