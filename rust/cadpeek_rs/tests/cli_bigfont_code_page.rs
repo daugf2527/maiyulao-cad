@@ -2,7 +2,7 @@
 //! #1758: a Big5 / Shift-JIS / EUC-KR big font is read at the code of the drawing's
 //! `$DWGCODEPAGE`, not at the GB18030 code, which there numbers an unrelated glyph.
 
-use acadrust::entities::Text;
+use acadrust::entities::{MText, Text};
 use acadrust::tables::TextStyle;
 use acadrust::{CadDocument, DxfWriter, EntityType, Vector3};
 use serde_json::Value;
@@ -61,19 +61,27 @@ fn run(dir: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
-/// Label box of `ch` in the PNG's sidecar and the TEXT's query bbox, drawn from a big font
-/// holding `glyphs` under `code_page`.
-fn measure(code_page: &str, ch: char, glyphs: &[(u16, &[u8])]) -> (Vec<f64>, Vec<f64>) {
-    let tmp = hermetic_tempdir();
-    let dir = tmp.path();
-    std::fs::write(dir.join("prim_t.shx"), unifont()).unwrap();
-    std::fs::write(dir.join("bf_t.shx"), bigfont(glyphs)).unwrap();
+/// A drawing in `code_page` whose text style `BF` pairs the test unifont with the big font.
+fn styled_doc(code_page: &str) -> CadDocument {
     let mut doc = CadDocument::new();
     doc.header.code_page = code_page.into();
     let mut style = TextStyle::new("BF");
     style.font_file = "prim_t.shx".into();
     style.big_font_file = "bf_t.shx".into();
     doc.text_styles.add(style).unwrap();
+    doc
+}
+
+/// Label box of a TEXT `ch` in the PNG's sidecar and the query bbox of an MTEXT `ch`, drawn
+/// from a big font holding `glyphs` under `code_page`. The query box is the MTEXT's: a TEXT's
+/// query bbox is a font-independent width estimate, while MTEXT bounds are laid out with the
+/// style's SHX advances through the document's decode context.
+fn measure(code_page: &str, ch: char, glyphs: &[(u16, &[u8])]) -> (Vec<f64>, Vec<f64>) {
+    let tmp = hermetic_tempdir();
+    let dir = tmp.path();
+    std::fs::write(dir.join("prim_t.shx"), unifont()).unwrap();
+    std::fs::write(dir.join("bf_t.shx"), bigfont(glyphs)).unwrap();
+    let mut doc = styled_doc(code_page);
     // An ASCII anchor far away fixes the view, so both drawings map world to pixels alike.
     for (value, at) in [(ch.to_string(), 100.0), ("A".to_string(), 2000.0)] {
         let mut text = Text::with_value(&value, Vector3::new(at, at, 0.)).with_height(100.);
@@ -93,13 +101,18 @@ fn measure(code_page: &str, ch: char, glyphs: &[(u16, &[u8])]) -> (Vec<f64>, Vec
         .unwrap_or_else(|| panic!("{code_page}: no label for {ch}: {labels}"));
     let pixel: Vec<f64> = label["pixel_bbox"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
 
-    let query = run(dir, &["query", path_str(&source), "--type", "TEXT"]);
+    let mut mdoc = styled_doc(code_page);
+    let mut mtext = MText::with_value(&ch.to_string(), Vector3::new(100., 100., 0.)).with_height(100.);
+    mtext.style = "BF".into();
+    mdoc.add_entity(EntityType::MText(Box::new(mtext))).unwrap();
+    let msource = dir.join("cjk_mtext.dxf");
+    DxfWriter::new(&mdoc).write_to_file(&msource).unwrap();
+    let query = run(dir, &["query", path_str(&msource), "--type", "MTEXT"]);
     let entity = query["entities"]
         .as_array()
         .unwrap()
-        .iter()
-        .find(|e| e["text"] == ch.to_string().as_str())
-        .unwrap_or_else(|| panic!("{code_page}: no TEXT {ch}: {query}"));
+        .first()
+        .unwrap_or_else(|| panic!("{code_page}: no MTEXT {ch}: {query}"));
     let bbox: Vec<f64> = entity["bbox"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
     (pixel, bbox)
 }
