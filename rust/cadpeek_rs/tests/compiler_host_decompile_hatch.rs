@@ -87,6 +87,47 @@ fn loops(file: &Path) -> Value {
     json!(hatches)
 }
 
+/// A boundary loop as its role, the centre of its box rounded to whole units, and its area.
+type PlacedLoop = (String, [i64; 2], f64);
+
+/// The role and place of each loop, without its area.
+fn shape(hatches: &[Vec<PlacedLoop>]) -> Vec<Vec<(String, [i64; 2])>> {
+    hatches.iter().map(|h| h.iter().map(|l| (l.0.clone(), l.1)).collect()).collect()
+}
+
+/// Every boundary loop, hatch by hatch, each sorted. Unlike `loops`, the order in which a
+/// hatch stores its loops does not count, because `decompile()` moves the loop flagged
+/// external first.
+fn placed_loops(file: &Path) -> Vec<Vec<PlacedLoop>> {
+    let args = ["query", path_str(file), "--layout", "Model", "--no-rotate", "--type", "HATCH"];
+    let out = hermetic_cmd().args(args).args(["--include-points", "--json"]).output().expect("query");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let found: Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    let describe = |l: &Value| {
+        let b: Vec<f64> = serde_json::from_value(l["bbox"].clone()).expect("bbox");
+        let centre = [((b[0] + b[2]) / 2.0).round() as i64, ((b[1] + b[3]) / 2.0).round() as i64];
+        // Of equal separate areas, whichever measures a hair larger is `outer`; both fill alike.
+        let role = match l["role"].as_str().expect("role") {
+            "disjoint" => "outer",
+            role => role,
+        };
+        (role.to_owned(), centre, l["area"].as_f64().expect("area"))
+    };
+    let mut hatches: Vec<Vec<PlacedLoop>> = found["entities"]
+        .as_array()
+        .expect("entities")
+        .iter()
+        .map(|row| {
+            let rows = row["hatch"]["boundary_loops"].as_array().expect("loops");
+            let mut placed: Vec<PlacedLoop> = rows.iter().map(&describe).collect();
+            placed.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+            placed
+        })
+        .collect();
+    hatches.sort_by(|a, b| shape(std::slice::from_ref(a)).cmp(&shape(std::slice::from_ref(b))));
+    hatches
+}
+
 #[test]
 fn hatches_with_separate_areas_and_islands_are_drawn_again() {
     let ws = hermetic_tempdir();
@@ -154,9 +195,45 @@ fn bulged_hatches_keep_islands_separate_areas_touching_loops_and_a_late_outer_lo
     let code = got["code"].as_str().expect("code");
     let saved = eval(ws.path(), &format!("{code}\nreturn d.save(\"again.dxf\").ok;"));
     assert_eq!(saved, true);
-    let before = loops(&source);
-    assert_eq!(before.as_array().map(Vec::len), Some(4), "{before}");
-    assert_eq!(loops(&ws.path().join("again.dxf")), before);
+    // The copy keeps every loop's role and place. Bulged spans come back as arc edges, which
+    // `query` samples with other chords than bulges, so the areas agree to that sampling only.
+    let before = placed_loops(&source);
+    let again = placed_loops(&ws.path().join("again.dxf"));
+    let owned = |r: &str, c: [i64; 2]| (r.to_owned(), c);
+    assert_eq!(
+        shape(&before),
+        vec![
+            vec![owned("hole", [50, 50]), owned("outer", [50, 50])],
+            vec![owned("hole", [50, 250]), owned("island", [50, 250]), owned("outer", [50, 250])],
+            vec![owned("hole", [220, 250]), owned("outer", [250, 250])],
+            vec![owned("outer", [250, 50]), owned("outer", [350, 50])],
+        ],
+        "{before:?}"
+    );
+    assert_eq!(shape(&again), shape(&before), "{again:?}");
+    for (copy, orig) in again.iter().flatten().zip(before.iter().flatten()) {
+        let exact = match (copy.0.as_str(), copy.1) {
+            ("outer", [50, 50] | [50, 250] | [250, 250]) => 10_000.0,
+            ("hole", [50, 250]) => std::f64::consts::PI * 900.0,
+            ("island", _) => std::f64::consts::PI * 100.0,
+            _ => std::f64::consts::PI * 400.0,
+        };
+        for area in [copy.2, orig.2] {
+            assert!((area - exact).abs() <= 0.01 * exact, "{copy:?} {orig:?} ~ {exact}");
+        }
+        assert!((copy.2 - orig.2).abs() <= 0.01 * exact, "{copy:?} != {orig:?}");
+    }
+    // Drawn once more from the copy, nothing moves: the arcs come back as the same arcs.
+    let second = eval(ws.path(), r#"return cad.open("again.dxf").decompile();"#);
+    assert_eq!(second["loss_report"]["skipped_count"], 0, "{}", second["loss_report"]);
+    let code = second["code"].as_str().expect("code");
+    let saved = eval(ws.path(), &format!("{code}\nreturn d.save(\"third.dxf\").ok;"));
+    assert_eq!(saved, true);
+    let third = placed_loops(&ws.path().join("third.dxf"));
+    assert_eq!(shape(&third), shape(&again), "{third:?}");
+    for (copy, orig) in third.iter().flatten().zip(again.iter().flatten()) {
+        assert!((copy.2 - orig.2).abs() <= 1e-9 * orig.2, "{copy:?} != {orig:?}");
+    }
 
     let hatches: Vec<&Value> = got["entities"]
         .as_array()
@@ -167,7 +244,10 @@ fn bulged_hatches_keep_islands_separate_areas_touching_loops_and_a_late_outer_lo
     assert_eq!(hatches.len(), 4);
     // Once the outer loop leads, the circle is an ordinary bulged hole.
     assert_eq!(hatches[0]["points"].as_array().map(Vec::len), Some(4), "{}", hatches[0]);
-    assert_eq!(hatches[0]["hole_bulges"], json!([[-1.0, -1.0]]), "{}", hatches[0]);
+    // Whether the script value prints as -1 or -1.0 does not matter, only the bulge does.
+    let hole_bulges: Vec<Vec<f64>> =
+        serde_json::from_value(hatches[0]["hole_bulges"].clone()).expect("hole_bulges");
+    assert_eq!(hole_bulges, [[-1.0, -1.0]], "{}", hatches[0]);
     // The rest are edge loops whose bulged spans became arcs.
     for h in &hatches[1..] {
         assert!(h["points"].is_null() && h["hole_edges"].is_array(), "{h}");
