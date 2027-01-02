@@ -159,6 +159,43 @@ def test_layer0_double_line_plan_still_pairs_its_walls(tmp_path: Path) -> None:
         assert area == pytest.approx(side * side, abs=0.01), got
 
 
+@pytest.mark.parametrize("explode", [False, True], ids=["outlines", "lines"])
+def test_layer0_room_with_doorways_at_opposite_corners_keeps_pair_closure(tmp_path: Path, explode: bool) -> None:
+    """Counter-case: doorways at the bottom-left and top-right corners split an isolated
+    double-line room into two L-shaped wall runs of two strips each that touch nowhere.
+
+    Each run stops a doorway short of the other's face, so the runs are still one wall
+    network: the room keeps pair closure and its 4 m x 3 m clear area, instead of dropping
+    to single-line closure, which only outlines the two wall bodies as 1.58 m2 ghost rooms.
+    """
+    t, door = 240.0, 900.0
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
+    m = doc.modelspace()
+    runs = (
+        [(-t, -t), (0, -t), (0, 3000), (4000 - door, 3000), (4000 - door, 3000 + t), (-t, 3000 + t)],
+        [(door, -t), (4000 + t, -t), (4000 + t, 3000 + t), (4000, 3000 + t), (4000, 0), (door, 0)],
+    )
+    for pts in runs:
+        if explode:
+            for a, b in zip(pts, pts[1:] + pts[:1]):
+                m.add_line(a, b, dxfattribs={"layer": "0"})
+        else:
+            m.add_lwpolyline(pts, close=True, dxfattribs={"layer": "0"})
+    m.add_arc((door, 0), door, 90, 180, dxfattribs={"layer": "0"})
+    m.add_line((door, 0), (door, door), dxfattribs={"layer": "0"})
+    m.add_arc((4000 - door, 3000), door, 270, 360, dxfattribs={"layer": "0"})
+    m.add_line((4000 - door, 3000), (4000 - door, 3000 - door), dxfattribs={"layer": "0"})
+    m.add_text("办公室", dxfattribs={"layer": "0", "height": 250}).set_placement((1700, 1400))
+    path = tmp_path / f"diagonal_corner_doors_{'lines' if explode else 'outlines'}.dxf"
+    doc.saveas(path)
+    out = _measure(path)
+    assert out["rooms_meta"]["wall_pairs_detected"] == 4, out["rooms_meta"]
+    got = [(r.get("name"), r["area_m2"]) for r in out["rooms"]]
+    assert [n for n, _ in got] == ["办公室"], got
+    assert got[0][1] == pytest.approx(12.0, abs=0.01), got
+
+
 def _framed_plan(tmp_path: Path, name: str, column: float, column_layer: str) -> Path:
     """Two 6 m bays of 240 mm infill walls on layer 0, broken at every column.
 

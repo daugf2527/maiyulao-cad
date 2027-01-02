@@ -16,7 +16,7 @@
 //! `single_line_door_bridges` bridges doorways with, so neither decision brings a second,
 //! tighter set of tolerances.
 
-use super::{room_label_score, LabelUse, ObstacleSegment, RoomText, VirtualRoom, PARALLEL_POCKET_FACTOR};
+use super::{names_room_for_plan_evidence, ObstacleSegment, RoomText, VirtualRoom, PARALLEL_POCKET_FACTOR};
 use crate::domains::aec_rooms_bridges::{
     dist_pt_seg, single_line_free_ends, single_line_seg_tree, sl_bridge_crosses_wall, sl_ends_face,
     sl_ray_hit, RawSeg, SL_DOOR_GAP_MIN_FACTOR,
@@ -57,14 +57,20 @@ pub(super) struct StripJoin {
     /// Obstacle island area band (`min_island_area`..=`max_island_area`): a closed outline
     /// with a footprint in it is a column body walls may stop against.
     pub island_area: (f64, f64),
+    /// Doorway widths (`g_min * SL_DOOR_GAP_MIN_FACTOR`..=`g_max`), the range single-line
+    /// closure bridges doorways over: a wall run that stops this far short of another wall's
+    /// face is a corner doorway, not the end of the wall.
+    pub doorway: (f64, f64),
 }
 
 impl StripJoin {
     /// The joins Step 2 closes walls with: `snap_tol`, `drafting_gap_max` (and its parallel-
-    /// matched collinear pocket), the `col_near` reach and the obstacle island area band.
-    pub(super) fn step2(snap: f64, drafting_gap: f64, col_reach: f64, island_area: (f64, f64)) -> Self {
+    /// matched collinear pocket), the `col_near` reach, the obstacle island area band, and the
+    /// doorway range (`g_min`, `g_max`) its doorway bridges span.
+    pub(super) fn step2(snap: f64, drafting_gap: f64, col_reach: f64, island_area: (f64, f64), door: (f64, f64)) -> Self {
         let collinear_pocket = drafting_gap * PARALLEL_POCKET_FACTOR;
-        Self { snap, drafting_gap, collinear_pocket, col_reach, island_area }
+        let doorway = (door.0 * SL_DOOR_GAP_MIN_FACTOR, door.1);
+        Self { snap, drafting_gap, collinear_pocket, col_reach, island_area, doorway }
     }
 }
 
@@ -84,7 +90,9 @@ pub(super) struct ColumnMedia<'a> {
 /// least `MIN_ENCLOSING_STRIPS` strips. Strips join through a shared face, a face end
 /// meeting another face within Step 2's T-junction gap or across a collinear pocket, or
 /// both stopping against the same column body: infill walls broken at every column of a
-/// frame are one network, not a row of isolated outlines.
+/// frame are one network, not a row of isolated outlines. A wall run turning a corner also
+/// joins the wall its two faces stop a doorway short of ([`corner_doorways`]), so a room
+/// whose doorways open at opposite corners is one network, not two L-shaped halves.
 pub(super) fn double_line_plan_evidence(
     segs: &[RawSeg],
     pairs: &[PairSpan],
@@ -226,11 +234,81 @@ fn largest_strip_network(segs: &[RawSeg], walls: &[(usize, usize)], jn: StripJoi
             }
         }
     }
+    let door_joins = corner_doorways(segs, walls, &owner, jn);
+    if !door_joins.is_empty() {
+        // Only runs already joined to another strip take a doorway: an isolated outline (a
+        // counter, a radiator) facing a wall or another outline across a doorway's width
+        // stays isolated, so a row of them never adds up to an enclosure.
+        let mut run_len: HashMap<usize, usize> = HashMap::new();
+        for w in 0..n {
+            *run_len.entry(root(&mut parent, w)).or_insert(0) += 1;
+        }
+        let in_run: Vec<bool> = (0..n).map(|w| run_len[&root(&mut parent, w)] >= 2).collect();
+        for (a, b) in door_joins {
+            if in_run[a] && in_run[b] {
+                join(&mut parent, a, b);
+            }
+        }
+    }
     let mut sizes: HashMap<usize, usize> = HashMap::new();
     for w in 0..n {
         *sizes.entry(root(&mut parent, w)).or_insert(0) += 1;
     }
     sizes.into_values().max().unwrap_or(0)
+}
+
+/// Strip pairs `(a, b)` joined by a corner doorway: at one end of strip `a`, the rays from
+/// both of its face ends, continued along the faces, land first on faces of strip `b`, each
+/// at a distance in the doorway range (the pass-2 corner test of `single_line_door_bridges`,
+/// [`sl_ray_hit`]). Both faces must agree, so a wall end facing a stray stroke with one face
+/// only is no doorway.
+fn corner_doorways(segs: &[RawSeg], walls: &[(usize, usize)], owner: &HashMap<usize, usize>, jn: StripJoin) -> Vec<(usize, usize)> {
+    let (g_lo, g_hi) = jn.doorway;
+    if !(g_lo.is_finite() && g_hi.is_finite()) || g_hi <= 0.0 || g_lo > g_hi {
+        return Vec::new();
+    }
+    let mut faces: Vec<usize> = owner.keys().copied().collect();
+    faces.sort_unstable();
+    let tree = seg_tree(segs, &faces, jn.snap);
+    // The strip owning the nearest face the ray from the end `p` of face `k` lands on.
+    let landing = |k: usize, p: [f64; 2], q: [f64; 2]| -> Option<usize> {
+        let (dx, dy) = (p[0] - q[0], p[1] - q[1]);
+        let len = dx.hypot(dy);
+        if len <= f64::EPSILON {
+            return None;
+        }
+        let d = [dx / len, dy / len];
+        let r1 = [p[0] + d[0] * g_hi, p[1] + d[1] * g_hi];
+        let pad = jn.snap;
+        let env = AABB::from_corners(
+            [p[0].min(r1[0]) - pad, p[1].min(r1[1]) - pad],
+            [p[0].max(r1[0]) + pad, p[1].max(r1[1]) + pad],
+        );
+        tree.locate_in_envelope_intersecting(env)
+            .filter(|nb| nb.data != k)
+            // From just behind the end, so a face the end already meets lands first (at ~0)
+            // and the end is no doorway.
+            .filter_map(|nb| sl_ray_hit(p, d, &segs[nb.data], -jn.snap, g_hi).map(|(t, _)| (t, nb.data)))
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+            .filter(|&(t, _)| t >= g_lo)
+            .and_then(|(_, o)| owner.get(&o).copied())
+    };
+    let mut out = Vec::new();
+    for (w, &(i, j)) in walls.iter().enumerate() {
+        let (si, sj) = (&segs[i], &segs[j]);
+        let u = [si.b[0] - si.a[0], si.b[1] - si.a[1]];
+        let along = |p: [f64; 2]| p[0] * u[0] + p[1] * u[1];
+        // Each face's ends, ordered along the strip axis: [low end, high end].
+        let ends = |s: &RawSeg| if along(s.a) <= along(s.b) { [(s.a, s.b), (s.b, s.a)] } else { [(s.b, s.a), (s.a, s.b)] };
+        let (ei, ej) = (ends(si), ends(sj));
+        for side in 0..2 {
+            let (via_i, via_j) = (landing(i, ei[side].0, ei[side].1), landing(j, ej[side].0, ej[side].1));
+            if let Some(a) = via_i.filter(|&a| via_j == Some(a) && a != w) {
+                out.push((w, a));
+            }
+        }
+    }
+    out
 }
 
 /// Bounding boxes of the column bodies wall strips may stop against: each group of
@@ -503,7 +581,7 @@ pub(super) fn note_unclosed_named_plan(
     texts: &[RoomText],
     wall_pairs: usize,
 ) {
-    let labels = texts.iter().filter(|t| room_label_score(&t.text, LabelUse::PlanEvidence) > 0).count();
+    let labels = texts.iter().filter(|t| names_room_for_plan_evidence(&t.text)).count();
     if rooms.is_empty() && labels > 0 {
         degradation.push(format!("virtual_rooms_named_plan_closed_no_room(labels={labels},wall_pairs={wall_pairs})"));
     }
@@ -530,14 +608,77 @@ mod tests {
     }
 
     /// Default rule pack in mm: snap 9, drafting gap 175 (collinear pocket 1.7x), column
-    /// reach 100, obstacle islands 0.02..=4 m2.
+    /// reach 100, obstacle islands 0.02..=4 m2, doorways 500..=2600 (from 425 as bridged).
     const JOIN: StripJoin = StripJoin {
         snap: 9.0,
         drafting_gap: 175.0,
         collinear_pocket: 175.0 * PARALLEL_POCKET_FACTOR,
         col_reach: 100.0,
         island_area: (20_000.0, 4_000_000.0),
+        doorway: (500.0 * SL_DOOR_GAP_MIN_FACTOR, 2600.0),
     };
+
+    #[test]
+    fn step2_join_takes_the_single_line_doorway_range() {
+        let jn = StripJoin::step2(9.0, 175.0, 100.0, (20_000.0, 4_000_000.0), (500.0, 2600.0));
+        assert_eq!(jn.doorway, JOIN.doorway);
+        assert_eq!(jn.collinear_pocket, JOIN.collinear_pocket);
+    }
+
+    /// A 4000 x 3000 room, walls `w` thick on layer 0, with a `door` wide doorway at the
+    /// bottom-left and the top-right corner: the walls fall into two L-shaped runs (left +
+    /// top, bottom + right) of two strips each that touch nowhere. Faces only, as Step 1
+    /// pairs them; the 240 mm jamb caps pair with nothing.
+    fn room_with_diagonal_corner_doors(w: f64, door: f64) -> (Vec<RawSeg>, Vec<PairSpan>) {
+        let (x1, y1) = (4000.0, 3000.0);
+        let segs = vec![
+            seg([-w, -w], [-w, y1 + w]),           // 0 left, outer
+            seg([0.0, -w], [0.0, y1]),             // 1 left, inner
+            seg([-w, y1 + w], [x1 - door, y1 + w]), // 2 top, outer
+            seg([0.0, y1], [x1 - door, y1]),       // 3 top, inner
+            seg([door, -w], [x1 + w, -w]),         // 4 bottom, outer
+            seg([door, 0.0], [x1, 0.0]),           // 5 bottom, inner
+            seg([x1 + w, -w], [x1 + w, y1 + w]),   // 6 right, outer
+            seg([x1, 0.0], [x1, y1 + w]),          // 7 right, inner
+        ];
+        let pairs: Vec<PairSpan> = (0..4).map(|k| span(&segs, 2 * k, 2 * k + 1)).collect();
+        (segs, pairs)
+    }
+
+    #[test]
+    fn room_split_by_doorways_at_opposite_corners_is_one_network() {
+        for (w, door) in [(120.0, 900.0), (240.0, 900.0), (240.0, 1500.0), (240.0, 500.0), (370.0, 2400.0)] {
+            let (segs, pairs) = room_with_diagonal_corner_doors(w, door);
+            assert!(evidence(&segs, &pairs), "w={w} door={door}");
+        }
+    }
+
+    #[test]
+    fn corner_gap_outside_the_doorway_range_joins_nothing() {
+        // 3000 is wider than any doorway (g_max 2600), and 300 sits between the T-junction
+        // gap (175) and the narrowest bridged doorway (425): both L-shaped runs stay apart.
+        for door in [300.0, 3000.0] {
+            let (segs, pairs) = room_with_diagonal_corner_doors(240.0, door);
+            assert!(!evidence(&segs, &pairs), "door={door}");
+        }
+    }
+
+    #[test]
+    fn isolated_outlines_a_doorway_from_each_other_stay_isolated() {
+        // A 2400 x 450 counter whose ends stop 900 short of two 450-deep vertical counters:
+        // both faces of each end land on the same outline across a doorway's width, but no
+        // outline is a wall run turning a corner, so three isolated outlines stay three.
+        let segs = vec![
+            seg([0.0, 0.0], [2400.0, 0.0]),
+            seg([0.0, 450.0], [2400.0, 450.0]),
+            seg([3300.0, -1000.0], [3300.0, 3000.0]),
+            seg([3750.0, -1000.0], [3750.0, 3000.0]),
+            seg([-900.0, -1000.0], [-900.0, 3000.0]),
+            seg([-1350.0, -1000.0], [-1350.0, 3000.0]),
+        ];
+        let pairs = vec![span(&segs, 0, 1), span(&segs, 2, 3), span(&segs, 4, 5)];
+        assert!(!evidence(&segs, &pairs));
+    }
 
     const NO_COLUMNS: ColumnMedia<'static> = ColumnMedia { col_segs: &[], islands: &[] };
 

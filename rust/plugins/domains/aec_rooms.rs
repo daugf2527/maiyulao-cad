@@ -487,6 +487,13 @@ fn room_label_candidate<'a>(s: &'a str, usage: LabelUse<'_>) -> (&'a str, i32) {
     (text, room_label_score(text, usage))
 }
 
+// Whether a text names a room as plan evidence. Single-line detection (`has_arch_signal`)
+// and the named-plan-closed-no-room degradation both ask this, so one never counts a
+// label the other ignores: a wrapped tag is judged by the line that names the room.
+fn names_room_for_plan_evidence(text: &str) -> bool {
+    room_label_candidate(text, LabelUse::PlanEvidence).1 > 0
+}
+
 // A level or finish can support single-line room detection without
 // becoming the name of the room. Evidence never consults project rules.
 fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
@@ -3685,13 +3692,22 @@ fn extract_rooms_on_layers_with_budget(
     let col_reach = w_min.max(100.0 * mm_to_unit); // Step 2's `col_near` reach
     // Pairs that show no double-line plan must not switch a single-line plan to pair closure (#1316);
     // strips join with Step 2's tolerances and through columns, so framed plans keep pair closure.
-    let join = wall_evidence::StripJoin::step2(snap_tol, drafting_gap_max, col_reach, (min_island_area_cad, max_island_area_cad));
+    let join = wall_evidence::StripJoin::step2(
+        snap_tol,
+        drafting_gap_max,
+        col_reach,
+        (min_island_area_cad, max_island_area_cad),
+        (g_min, g_max),
+    );
     let rings: Vec<&[[f64; 2]]> = island_polys.iter().map(|(pts, _)| pts.as_slice()).collect();
     let cols = wall_evidence::ColumnMedia { col_segs: &col_segs, islands: &rings };
     if wall_pairs_detected > 0 && !step1_budget_hit && !wall_evidence::double_line_plan_evidence(&cand_segs, &accepted_pairs, join, cols) {
         crate::cad_trace!("rooms.pairs_not_plan_evidence", "pairs" => wall_pairs_detected);
         confirmed_wall.iter_mut().for_each(|c| *c = false);
         wall_strips.clear();
+        // The cleared strips no longer count against the cap: only pair closure reads it today,
+        // but a single-line plan must not inherit a cap notice from strips it dropped.
+        wall_strip_cap_hit = false;
         wall_pairs_detected = 0;
     }
     if wall_pairs_detected == 0 {
@@ -3702,9 +3718,7 @@ fn extract_rooms_on_layers_with_budget(
                 .iter()
                 .any(|s| s.lineweight_mm.is_some_and(|lw| lw >= 0.30));
             let has_arch_signal = cand_explicit_wall_count >= 3
-                || room_texts
-                    .iter()
-                    .any(|rt| room_label_candidate(&rt.text, LabelUse::PlanEvidence).1 > 0)
+                || room_texts.iter().any(|rt| names_room_for_plan_evidence(&rt.text))
                 || !door_arcs.is_empty()
                 || !opening_hints.is_empty()
                 || has_heavy_stroke;
