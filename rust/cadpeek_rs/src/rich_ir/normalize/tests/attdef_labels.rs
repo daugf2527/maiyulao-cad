@@ -30,13 +30,13 @@ fn drawing() -> CadDocument {
     ] {
         let mut def = def;
         def.common.owner_handle = owner;
-        doc.add_entity(EntityType::AttributeDefinition(def)).expect("add entity");
+        doc.add_entity(EntityType::AttributeDefinition(Box::new(def))).expect("add entity");
     }
-    doc.add_entity(EntityType::Insert(Insert::new("EQ", Vector3::new(100.0, 50.0, 0.0))))
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("EQ", Vector3::new(100.0, 50.0, 0.0)))))
         .expect("add entity");
-    doc.add_entity(EntityType::AttributeDefinition(attdef("TOPTAG", "TOPVAL", (0.0, 30.0), false, false)))
+    doc.add_entity(EntityType::AttributeDefinition(Box::new(attdef("TOPTAG", "TOPVAL", (0.0, 30.0), false, false))))
         .expect("add entity");
-    doc.add_entity(EntityType::AttributeDefinition(attdef("TOPHID", "TOPHIDDEN", (0.0, 40.0), false, true)))
+    doc.add_entity(EntityType::AttributeDefinition(Box::new(attdef("TOPHID", "TOPHIDDEN", (0.0, 40.0), false, true))))
         .expect("add entity");
     doc.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 150.0, 80.0, 0.0)))
         .expect("add entity");
@@ -101,9 +101,9 @@ fn every_entity_routed_to_the_text_emitter_passes_the_text_only_filter_1286() {
     let def = AttributeDefinition::new("T".into(), "T".into(), "V".into());
     let att = AttributeEntity::from_definition(&def, Some("V".into()));
     for e in [
-        EntityType::Text(acadrust::entities::Text::new()),
-        EntityType::AttributeEntity(att),
-        EntityType::AttributeDefinition(def),
+        EntityType::Text(Box::new(acadrust::entities::Text::new())),
+        EntityType::AttributeEntity(Box::new(att)),
+        EntityType::AttributeDefinition(Box::new(def)),
     ] {
         assert!(can_emit_text(&e), "{}", crate::dxftype_name(&e));
     }

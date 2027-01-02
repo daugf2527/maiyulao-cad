@@ -21,7 +21,7 @@ Black, white and cool greys, with orange as the only accent. Always use the name
 | `accent-soft` | The ground of something that is on |
 | `good`, `warn`, `bad`, each with `-soft` | Results, warnings, errors |
 
-Orange means "main action", "chosen" or "on". Do not use it as decoration. The light at the highest effort of the chat is the one exception.
+Orange means "main action", "chosen" or "on". Do not use it as decoration. There are two exceptions: the light at the highest effort of the chat, and the draft of the AI with its pen, because it is not in the drawing yet.
 
 ## Corners
 
@@ -79,9 +79,10 @@ Orange means "main action", "chosen" or "on". Do not use it as decoration. The l
 | A menu or a window opens | `.pop`, 200ms |
 | Something new comes in | `.rise`, 260ms, or `.swap` for a new tab |
 | A panel opens or closes | `.panel-motion`, 320ms |
-| Content that is in a new place | `slideFrom` in `src/ui/fluidHeight.ts`, 260ms |
-| The content of a box changes its height | `ref={fluidHeight}`, 260ms |
+| Content that is in a new place | `slideFrom` in `src/ui/fluidSize.ts`, 260ms |
+| The content of a box changes its height or width | `ref={fluidHeight}`, `ref={fluidWidth}`, 260ms |
 | The view goes to a place | The glide in `canvas/glide.ts` |
+| The AI draws | Its pen in `viewer/live/LiveDraft.tsx`, at most 240ms for each step, and never more than 0.9s behind the AI |
 
 - **Everything that changes its size, or opens, closes or moves a panel, does so fluidly. It never jumps.** This also counts for a box that grows because its content changes, and for everything beside it that has to make room.
 - It can turn around in the middle: a second click goes on from where it is now.

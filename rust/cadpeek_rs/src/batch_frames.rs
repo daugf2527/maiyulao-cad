@@ -185,6 +185,9 @@ pub struct SplitFrameExportItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cad_path: Option<String>,
     pub error: Option<String>,
+    /// Diagnostics of this frame's raster image, such as `canonical_fill_fallback(n)`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub raster_degraded_reasons: Vec<String>,
     pub frame: FrameInfo,
 }
 
@@ -3394,16 +3397,19 @@ fn assemble_split_frame_items(
     opts: &SplitFramesExportOpts<'_>,
     out_root: &Path,
     export_frames: &[FrameInfo],
-    raster_results: Vec<((f64, f64, f64, f64), String, Result<String, crate::CadError>)>,
+    raster_results: Vec<((f64, f64, f64, f64), String, Result<(String, usize), crate::CadError>)>,
     is_png: bool,
 ) -> (Vec<SplitFrameExportItem>, Vec<PdfFrameCrop>) {
     let mut items = Vec::with_capacity(export_frames.len());
     let mut pdf_frame_args = Vec::with_capacity(export_frames.len());
     for (frame, (padded, stem, raster_res)) in export_frames.iter().zip(raster_results) {
         let mut errs: Vec<String> = Vec::new();
+        let mut raster_degraded_reasons = Vec::new();
         let (jpg_path, png_path) = match raster_res {
-            Ok(p) if is_png => (None, Some(p)),
-            Ok(p) => (Some(p), None),
+            Ok((p, fill_fallbacks)) => {
+                crate::rich_ir::report_fill_fallbacks(fill_fallbacks, &mut raster_degraded_reasons);
+                if is_png { (None, Some(p)) } else { (Some(p), None) }
+            }
             Err(e) => {
                 errs.push(format!("{}: {e}", if is_png { "png" } else { "jpg" }));
                 (None, None)
@@ -3459,6 +3465,7 @@ fn assemble_split_frame_items(
             pdf_path,
             cad_path: None,
             error: (!errs.is_empty()).then(|| errs.join("; ")),
+            raster_degraded_reasons,
             frame: frame.clone(),
         });
     }
@@ -3568,7 +3575,7 @@ fn frame_padded_and_stem(frame: &FrameInfo) -> ((f64, f64, f64, f64), String) {
 fn render_split_frame_jpgs_shared(
     opts: &SplitFrameJpgBatchOpts<'_>,
     export_frames: &[FrameInfo],
-) -> Vec<((f64, f64, f64, f64), String, Result<String, crate::CadError>)> {
+) -> Vec<((f64, f64, f64, f64), String, Result<(String, usize), crate::CadError>)> {
     let planned: Vec<((f64, f64, f64, f64), String, String)> = export_frames
         .iter()
         .map(|frame| {
@@ -3625,7 +3632,7 @@ fn render_split_frame_jpgs_shared(
     let run_one = |(padded, stem, target): &((f64, f64, f64, f64), String, String)| {
         let res = request
             .run(|| batch.render_frame_jpg(target, *padded))
-            .map(|()| target.clone())
+            .map(|fill_fallbacks| (target.clone(), fill_fallbacks))
             .map_err(crate::CadError::from);
         (*padded, stem.clone(), res)
     };
@@ -4255,6 +4262,7 @@ pub fn write_frame_cad_files(
                 pdf_path: None,
                 cad_path,
                 error: err_opt,
+                raster_degraded_reasons: Vec::new(),
                 frame: frame.clone(),
             });
         }
@@ -6412,6 +6420,67 @@ pub fn search_dir_or_catalog_paged_rs(
 mod tests {
     use super::*;
 
+    /// Each frame's raster reports its own fill fallbacks, and a clean frame keeps the exact
+    /// manifest shape it had before the field existed.
+    #[test]
+    fn split_frame_item_reports_raster_fill_fallbacks_only_when_present() {
+        let item = |fallbacks: usize| {
+            let mut raster_degraded_reasons = Vec::new();
+            crate::rich_ir::report_fill_fallbacks(fallbacks, &mut raster_degraded_reasons);
+            SplitFrameExportItem {
+                index: 1,
+                bbox: [0.0, 0.0, 10.0, 5.0],
+                padded_bbox: [-1.0, -1.0, 11.0, 6.0],
+                drawing_no: None,
+                drawing_title: None,
+                text_count: 0,
+                table_count: 0,
+                jpg_path: Some("out/frame_1.jpg".into()),
+                png_path: None,
+                pdf_path: None,
+                cad_path: None,
+                error: None,
+                raster_degraded_reasons,
+                frame: FrameInfo {
+                    index: 1,
+                    bbox: [0.0, 0.0, 10.0, 5.0],
+                    width: 10.0,
+                    height: 5.0,
+                    aspect_ratio: 2.0,
+                    source: "test".into(),
+                    layer: String::new(),
+                    drawing_no: None,
+                    drawing_no_source: None,
+                    drawing_no_confidence: None,
+                    drawing_title: None,
+                    text_count: 0,
+                    table_count: 0,
+                    dims_count: 0,
+                    table_titles: Vec::new(),
+                    table_indices: Vec::new(),
+                    design_notes: Vec::new(),
+                    design_note_indices: Vec::new(),
+                    design_note_counts: DesignNoteCounts::default(),
+                    inferred_scale: None,
+                    sub_views: Vec::new(),
+                    sub_views_truncated: false,
+                    total_sub_views_detected: 0,
+                    title_block: None,
+                },
+            }
+        };
+        let clean = serde_json::to_value(item(0)).unwrap();
+        assert!(clean.get("raster_degraded_reasons").is_none(), "{clean}");
+        let single = serde_json::to_value(item(1)).unwrap();
+        assert_eq!(
+            single["raster_degraded_reasons"],
+            serde_json::json!(["canonical_fill_fallback(1)"])
+        );
+        let many = serde_json::to_value(item(usize::MAX)).unwrap();
+        let expected = format!("canonical_fill_fallback({})", usize::MAX);
+        assert_eq!(many["raster_degraded_reasons"], serde_json::json!([expected]));
+    }
+
     #[test]
     fn bbox_overlap_preserves_inverted_and_tiny_frame_rules() {
         let unit = [0.0, 0.0, 1.0, 1.0];
@@ -6938,8 +7007,8 @@ mod tests {
                     format!("PLAN-{j}")
                 };
                 doc.add_entity(EntityType::Text(
-                    Text::with_value(label, Vector3::new(x + 100.0 * s, y + (300.0 + j as f64 * 45.0) * s, 0.0))
-                        .with_height(24.0 * s),
+                    Box::new(Text::with_value(label, Vector3::new(x + 100.0 * s, y + (300.0 + j as f64 * 45.0) * s, 0.0))
+                        .with_height(24.0 * s)),
                 ))
                 .unwrap();
             }
@@ -7006,8 +7075,8 @@ mod tests {
             ];
             doc.add_entity(EntityType::LwPolyline(room)).unwrap();
             doc.add_entity(EntityType::Text(
-                Text::with_value(format!("ROOM-{i}"), Vector3::new(x + 1800.0, 1400.0, 0.0))
-                    .with_height(300.0),
+                Box::new(Text::with_value(format!("ROOM-{i}"), Vector3::new(x + 1800.0, 1400.0, 0.0))
+                    .with_height(300.0)),
             ))
             .unwrap();
         }
@@ -7045,7 +7114,7 @@ mod tests {
         }
         for &(t, x, y, h) in labels {
             doc.add_entity(EntityType::Text(
-                Text::with_value(t, Vector3::new(o + x * s, o + y * s, 0.0)).with_height(h * s),
+                Box::new(Text::with_value(t, Vector3::new(o + x * s, o + y * s, 0.0)).with_height(h * s)),
             ))
             .unwrap();
         }
@@ -7166,11 +7235,11 @@ mod tests {
         }
         for text_idx in 0..3 {
             doc.add_entity(EntityType::Text(
-                Text::with_value(
+                Box::new(Text::with_value(
                     format!("T{text_idx}"),
                     Vector3::new(500.0, 100.0 + text_idx as f64 * 20.0, 0.0),
                 )
-                .with_height(3.0),
+                .with_height(3.0)),
             ))
             .unwrap();
         }
@@ -7471,7 +7540,7 @@ mod tests {
             ("SCALE 1:100", 650.0, 60.0),
         ] {
             doc.add_entity(EntityType::Text(
-                Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(15.0),
+                Box::new(Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(15.0)),
             ))
             .unwrap();
         }
@@ -7489,7 +7558,7 @@ mod tests {
             ("SCALE 1:100", 1850.0, 60.0),
         ] {
             doc.add_entity(EntityType::Text(
-                Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(15.0),
+                Box::new(Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(15.0)),
             ))
             .unwrap();
         }
@@ -7580,11 +7649,11 @@ mod tests {
             }
             for text_idx in 0..3 {
                 doc.add_entity(EntityType::Text(
-                    Text::with_value(
+                    Box::new(Text::with_value(
                         format!("S{}-{text_idx}", sheet_idx + 1),
                         Vector3::new(x0 + 100.0, y0 + 100.0 + text_idx as f64 * 30.0, 0.0),
                     )
-                    .with_height(3.0),
+                    .with_height(3.0)),
                 ))
                 .unwrap();
             }
@@ -7645,7 +7714,7 @@ mod tests {
         dim_a.base.text = left.to_string();
         dim_a.base.text_middle_point = Vector3::new(200.0, 250.0, 0.0);
         doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim_a)))).unwrap();
-        doc.add_entity(EntityType::Text(Text::with_value("A-A".to_string(), Vector3::new(190.0, 580.0, 0.0)).with_height(14.0))).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(Text::with_value("A-A".to_string(), Vector3::new(190.0, 580.0, 0.0)).with_height(14.0)))).unwrap();
 
         // Right sub-view 键槽大样图 [600..900, 220..560]
         let mut rect_b = LwPolyline::new();
@@ -7663,7 +7732,7 @@ mod tests {
         dim_b.base.text = right.to_string();
         dim_b.base.text_middle_point = Vector3::new(750.0, 250.0, 0.0);
         doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim_b)))).unwrap();
-        doc.add_entity(EntityType::Text(Text::with_value("键槽大样图".to_string(), Vector3::new(720.0, 580.0, 0.0)).with_height(14.0))).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(Text::with_value("键槽大样图".to_string(), Vector3::new(720.0, 580.0, 0.0)).with_height(14.0)))).unwrap();
 
         doc
     }
@@ -7682,7 +7751,7 @@ mod tests {
         // Three text items qualify the border independently of any title block.
         let mut doc = dimensioned_sheet("300", "300");
         let label = Text::with_value("Sheet".to_string(), Vector3::new(475.0, 650.0, 0.0));
-        doc.add_entity(EntityType::Text(label.with_height(14.0))).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(label.with_height(14.0)))).unwrap();
         let mut ins = inspect_doc_rs(
             "tables.dxf",
             &doc,
@@ -7783,7 +7852,7 @@ mod tests {
 
         let mut doc = dimensioned_sheet("300", "300");
         let label = Text::with_value("Sheet".to_string(), Vector3::new(475.0, 650.0, 0.0));
-        doc.add_entity(EntityType::Text(label.with_height(14.0))).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(label.with_height(14.0)))).unwrap();
         let mut ins = inspect_doc_rs(
             "notes.dxf",
             &doc,
@@ -8019,8 +8088,8 @@ mod tests {
         let dxf = in_dir.join("sheet_a.dxf");
         let mut doc = CadDocument::new();
         doc.add_entity(EntityType::Text(
-            Text::with_value("PHASE6_MANIFEST_TOKEN".to_string(), Vector3::new(10.0, 20.0, 0.0))
-                .with_height(5.0),
+            Box::new(Text::with_value("PHASE6_MANIFEST_TOKEN".to_string(), Vector3::new(10.0, 20.0, 0.0))
+                .with_height(5.0)),
         ))
         .unwrap();
         acadrust::DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
@@ -8092,7 +8161,7 @@ mod tests {
         fs::create_dir_all(&in_dir).unwrap();
         let mut doc = CadDocument::new();
         doc.add_entity(EntityType::Text(
-            Text::with_value("GRAPH_GATE".to_string(), Vector3::new(0.0, 0.0, 0.0)).with_height(5.0),
+            Box::new(Text::with_value("GRAPH_GATE".to_string(), Vector3::new(0.0, 0.0, 0.0)).with_height(5.0)),
         ))
         .unwrap();
         acadrust::DxfWriter::new(&doc).write_to_file(in_dir.join("sheet.dxf")).unwrap();
@@ -8127,8 +8196,8 @@ mod tests {
         let dxf = in_dir.join("mb.dxf");
         let mut doc = CadDocument::new();
         doc.add_entity(EntityType::Text(
-            Text::with_value("MULTIBYTE_GUARD".to_string(), Vector3::new(0.0, 0.0, 0.0))
-                .with_height(5.0),
+            Box::new(Text::with_value("MULTIBYTE_GUARD".to_string(), Vector3::new(0.0, 0.0, 0.0))
+                .with_height(5.0)),
         ))
         .unwrap();
         acadrust::DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
@@ -8173,8 +8242,8 @@ mod tests {
         let dxf = in_dir.join("toctou.dxf");
         let mut doc = CadDocument::new();
         doc.add_entity(EntityType::Text(
-            Text::with_value("VERIFIED_GEN1_TOKEN".to_string(), Vector3::new(0.0, 0.0, 0.0))
-                .with_height(5.0),
+            Box::new(Text::with_value("VERIFIED_GEN1_TOKEN".to_string(), Vector3::new(0.0, 0.0, 0.0))
+                .with_height(5.0)),
         ))
         .unwrap();
         acadrust::DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
@@ -8224,8 +8293,8 @@ mod tests {
         let dxf = in_dir.join("inplace.dxf");
         let mut doc = CadDocument::new();
         doc.add_entity(EntityType::Text(
-            Text::with_value("IMMUTABLE_SNAPSHOT_OK".to_string(), Vector3::new(0.0, 0.0, 0.0))
-                .with_height(5.0),
+            Box::new(Text::with_value("IMMUTABLE_SNAPSHOT_OK".to_string(), Vector3::new(0.0, 0.0, 0.0))
+                .with_height(5.0)),
         ))
         .unwrap();
         acadrust::DxfWriter::new(&doc).write_to_file(&dxf).unwrap();

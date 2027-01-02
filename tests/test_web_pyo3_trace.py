@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -102,6 +103,23 @@ def web_server(tmp_path, trace):
             server.wait(timeout=10)
 
 
+def wait_for_trace_ends(trace, expected_traces, timeout=5.0):
+    """`cad-web` drops the request trace after `write_http_response` returns so write errors are
+    captured as HTTP_WRITE_ERROR (`cad-web/src/http/mod.rs`). Wait briefly for that post-write
+    flush instead of racing the final `trace.end` row right after the client reads the socket."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            rows = read_rows(trace)
+        except (OSError, json.JSONDecodeError):
+            time.sleep(0.02)
+            continue
+        ends = sum(1 for row in rows if row.get("node") == "trace.end")
+        if ends >= expected_traces:
+            return
+        time.sleep(0.02)
+
+
 @pytest.mark.skipif(not CLI, reason="CLI required")
 def test_live_web_requests_have_independent_scopes(tmp_path):
     trace = tmp_path / "web.jsonl"
@@ -116,6 +134,7 @@ def test_live_web_requests_have_independent_scopes(tmp_path):
         get(prefix + "private-route?input=private-input", 404)
         get(prefix + "ask", 503, method="POST")
         # Replay while the server is alive. No server-lifetime CLI trace may remain open.
+        wait_for_trace_ends(trace, expected_traces=8)
         verbs, _ = check_replay(trace, "web")
         assert verbs == ["startup", "session", "inspect", "inspect", "measure", "rooms", "unknown", "ask"]
         # OpenTelemetry server spans: a 4xx is Unset (ok=None) with the body's code, a 5xx fails with it.

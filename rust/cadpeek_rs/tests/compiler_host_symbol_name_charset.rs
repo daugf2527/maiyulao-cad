@@ -113,7 +113,7 @@ fn add_block(doc: &mut CadDocument, name: &str, x: f64) {
     line.common.owner_handle = block.handle;
     doc.block_records.add(block).unwrap();
     doc.add_entity(EntityType::Line(line)).unwrap();
-    doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(x, 10., 0.))))
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new(name, Vector3::new(x, 10., 0.)))))
         .unwrap();
 }
 

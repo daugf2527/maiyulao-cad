@@ -1,6 +1,6 @@
 //! Native CAD Protocol Schema Layer & Mathematical First-Principles Extractors (v3).
 //!
-//! Directly consumes `acadrust-0.6.9` official DWG/DXF protocol structures:
+//! Directly consumes `acadrust-0.7.0` official DWG/DXF protocol structures:
 //! 1. `doc.classes: DxfClassCollection` -> `ProxyBannerRegistry` (exact Zombie proxy banner filter)
 //! 2. `INSERT.attributes` JOIN `BlockRecord.ATTDEF(tag, prompt, default_value, flags.constant)`
 //!    + `ObjectType::Field` (`ACAD_FIELD`) + `doc.summary_info` (`DWGPROPS`)
@@ -960,12 +960,9 @@ pub fn extract_protocol_title_block(
             if val.is_empty() {
                 continue;
             }
-            let (ox, oy) = crate::transform::ocs_to_wcs_2d(
-                att.normal,
-                att.insertion_point.x,
-                att.insertion_point.y,
-                att.insertion_point.z,
-            );
+            // Same DXF 72/74 anchor scene geometry and inspect draw the ATTRIB at: group 11
+            // for Center/Middle/Right and Left with group 74 != Baseline, not stale group 10.
+            let (ox, oy) = crate::geometry_core::attrib_anchor_xy(att);
             let xy = if do_rot { rot_xy(ox, oy, cos_a, sin_a) } else { (ox, oy) };
             let slot = classify_attrib_slot(&tag, &prompt, field_code.as_deref());
             seen_tags_lower.insert(tag.to_ascii_uppercase());
@@ -1007,12 +1004,10 @@ pub fn extract_protocol_title_block(
                 let prompt = decode_ctx.decode_text(&ad.prompt, font)
                     .trim()
                     .to_string();
-                let (wx, wy) = child_mat.apply_ocs_xy(
-                    ad.normal,
-                    ad.insertion_point.x,
-                    ad.insertion_point.y,
-                    ad.insertion_point.z,
-                );
+                // A constant ATTDEF draws at the justified anchor an ATTRIB of its
+                // justification uses, mapped with its elevation through the INSERT cell.
+                let anchor = crate::geometry_core::AttribPlacement::from(ad).anchor_ocs();
+                let (wx, wy) = child_mat.apply_ocs_xy(ad.normal, anchor.x, anchor.y, anchor.z);
                 let xy = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
                 let slot = classify_attrib_slot(&tag, &prompt, None);
                 joined.push(JoinedAttrib {
@@ -3910,7 +3905,7 @@ mod tests {
 
         ins.attributes.push(att_title);
         ins.attributes.push(att_no);
-        let ent = EntityType::Insert(ins);
+        let ent = EntityType::Insert(Box::new(ins));
 
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
         let layer_states = crate::build_layer_states(&doc);
@@ -4083,7 +4078,7 @@ mod tests {
                     acadrust::types::Vector3::new(if i % 2 == 0 { 0.0 } else { 841.0 }, 0.0, 0.0),
                 );
                 ins.common.handle = doc.allocate_handle();
-                owned_ents.push(EntityType::Insert(ins));
+                owned_ents.push(EntityType::Insert(Box::new(ins)));
             }
             let ent_refs: Vec<&EntityType> = owned_ents.iter().collect();
             let mut capped = false;

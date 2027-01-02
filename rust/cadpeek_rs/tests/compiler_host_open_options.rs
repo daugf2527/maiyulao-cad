@@ -59,7 +59,7 @@ fn text(value: &str, x: f64, y: f64, rotation_deg: f64, layer: &str) -> EntityTy
     t.rotation = rotation_deg.to_radians();
     t.insertion_point = Vector3::new(x, y, 0.0);
     t.common.layer = layer.to_owned();
-    EntityType::Text(t)
+    EntityType::Text(Box::new(t))
 }
 
 /// Model holds a 100 x 100 rectangle and `Layout1` a 40 x 30 one. `$TILEMODE` is 1, so `auto`
@@ -376,7 +376,7 @@ fn all_layout_queries_honour_hidden_layers_for_block_instances() {
     for (layer, x) in [("0", 10.), ("FROZEN", 50.)] {
         let mut insert = Insert::new("TAG", Vector3::new(x, 0., 0.));
         insert.common.layer = layer.to_owned();
-        doc.add_entity(EntityType::Insert(insert)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     }
     write_dxf(&doc, ws.path(), "blocks.dxf");
     let got = eval(
@@ -467,7 +467,7 @@ fn text_pages_apply_bounds_and_wipeout_visibility_before_offset() {
         Vector2::new(150.0, 20.0),
         Vector2::new(80.0, 20.0),
     ];
-    doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&boundary, 0.0)))
+    doc.add_entity(EntityType::Wipeout(Box::new(Wipeout::polygonal(&boundary, 0.0))))
         .expect("wipeout");
     write_dxf(&doc, ws.path(), "masked.dxf");
     let got = eval(
@@ -522,7 +522,7 @@ fn write_tilemode0_sheet(dir: &Path) {
     doc.add_entity(EntityType::Line(mark)).expect("TAG geometry");
     let mut tag_ref = Insert::new("TAG", Vector3::new(50.0, 250.0, 0.0));
     tag_ref.common.layer = "LABEL".to_owned();
-    doc.add_entity(EntityType::Insert(tag_ref)).expect("TAG insert");
+    doc.add_entity(EntityType::Insert(Box::new(tag_ref))).expect("TAG insert");
     doc.add_layout("Sheet").expect("add Sheet");
     doc.add_entity_to_layout(text("SHEET", 10.0, 150.0, 0.0, "0"), "Sheet")
         .expect("sheet title");

@@ -20,7 +20,7 @@ fn sample(populated: bool) -> (tempfile::TempDir, Handle, Handle) {
     let insert = Insert::new("PART", Vector3::new(10., 20., 0.))
         .with_scale(2., 3., 1.)
         .with_rotation(1.);
-    let owner = doc.add_entity(EntityType::Insert(insert)).unwrap();
+    let owner = doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     let child = doc.ensure_extension_dictionary(owner);
     if populated {
         doc.ensure_xrecord(owner, "CUSTOM");

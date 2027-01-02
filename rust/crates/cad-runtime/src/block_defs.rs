@@ -135,7 +135,18 @@ pub fn extract_referenced_block_definitions(
     doc: &CadDocument,
     referenced_names: &[String],
 ) -> Vec<BlockDefinitionOut> {
-    let mut export = BlockExport::default();
+    extract_with_index(doc, referenced_names, cad_kernel::DynamicBlockIndex::default())
+}
+
+/// [`extract_referenced_block_definitions`] deciding every record's
+/// `is_dynamic_block` through the one `index` of `doc`: most records carry no
+/// extension dictionary, and without a shared index each would walk every object.
+fn extract_with_index(
+    doc: &CadDocument,
+    referenced_names: &[String],
+    index: cad_kernel::DynamicBlockIndex,
+) -> Vec<BlockDefinitionOut> {
+    let mut export = BlockExport { index, ..BlockExport::default() };
     for raw_name in referenced_names {
         collect_block_def_postorder(doc, raw_name, &mut export);
     }
@@ -144,6 +155,8 @@ pub fn extract_referenced_block_definitions(
 
 #[derive(Default)]
 struct BlockExport {
+    /// The one index of the exported document every record's dynamic test asks.
+    index: cad_kernel::DynamicBlockIndex,
     visited: HashSet<String>,
     stack: Vec<String>,
     definitions: Vec<BlockDefinitionOut>,
@@ -452,7 +465,12 @@ fn collect_block_def_postorder(doc: &CadDocument, raw_name: &str, export: &mut B
         handle_hex: format!("{:X}", br.handle.value()),
         base_point: [br.base_point.x, br.base_point.y],
         is_anonymous: br.is_anonymous(),
-        is_dynamic_block: doc.is_dynamic_block(br.handle),
+        // Only "is this record itself a definition": the owner-aware graph test, not
+        // `is_dynamic_block` (misses an owner-only DWG dictionary) nor the gates'
+        // `block_record_dynamic_definition` (also counts a tagged `*U`, exported as
+        // false here). `index` keeps it O(1).
+        is_dynamic_block: cad_kernel::dynamic_evaluation_graph(doc, br.handle, Some(&export.index))
+            .is_some(),
         entity_count: br.entity_handles.len(),
         attdefs,
         entities,
@@ -499,7 +517,7 @@ mod tests {
             .expect("add parent line");
         let nested_ins = Insert::new("CHILD_BLK", Vector3::new(3.0, 4.0, 0.0));
         let nested_ins_h = doc
-            .add_entity(EntityType::Insert(nested_ins))
+            .add_entity(EntityType::Insert(Box::new(nested_ins)))
             .expect("add nested insert");
         if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
             ms.entity_handles
@@ -538,7 +556,7 @@ mod tests {
             att.value = value.into();
             ins.attributes.push(att);
         }
-        let handle = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let handle = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         let mut parent = BlockRecord::new("PAIR");
         parent.handle = doc.allocate_handle();
         parent.entity_handles.push(handle);
@@ -705,7 +723,7 @@ mod tests {
         arc.start_angle = -1e-17;
         arc.end_angle = std::f64::consts::FRAC_PI_2;
         let mut handles = Vec::new();
-        for ent in [EntityType::Text(text), EntityType::AttributeDefinition(attdef), EntityType::Arc(arc)] {
+        for ent in [EntityType::Text(Box::new(text)), EntityType::AttributeDefinition(Box::new(attdef)), EntityType::Arc(arc)] {
             handles.push(doc.add_entity(ent).unwrap());
         }
         if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
@@ -853,7 +871,7 @@ mod tests {
             att.value = value.into();
             ins.attributes.push(att);
         }
-        let h = doc.add_entity(EntityType::Insert(ins)).expect("add nested insert");
+        let h = doc.add_entity(EntityType::Insert(Box::new(ins))).expect("add nested insert");
         if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
             ms.entity_handles.retain(|&id| id != h);
         }
@@ -924,5 +942,59 @@ mod tests {
         assert!((got - 330.0).abs() < 1e-9, "{got}");
         let got = mtext_rotation_in_block(45.0, Some(Vector3::new(0.0, 0.0, 0.0)));
         assert!((got - 45.0).abs() < 1e-9, "{got}");
+    }
+
+    #[test]
+    fn dynamic_flag_reads_the_one_shared_index() {
+        // A DWG record whose `ACAD_ENHANCEDBLOCK` dictionary is reachable only
+        // through its owner, beside a static record with no extension dictionary.
+        use acadrust::objects::{
+            BlockEvaluationGraph, Dictionary, DynamicBlockData, DynamicBlockObject, ObjectType,
+        };
+        let mut doc = CadDocument::new();
+        doc.dwg_source_version = Some(acadrust::types::DxfVersion::AC1032);
+        let mut handles = Vec::new();
+        for name in ["Parent", "Bench"] {
+            let mut record = BlockRecord::new(name);
+            record.handle = doc.allocate_handle();
+            handles.push(record.handle);
+            doc.block_records.add(record).expect("add block");
+        }
+        let (root, node) = (doc.allocate_handle(), doc.allocate_handle());
+        let mut dict = Dictionary::new();
+        dict.handle = root;
+        dict.owner = handles[0];
+        dict.add_entry("ACAD_ENHANCEDBLOCK", node);
+        doc.objects.insert(root, ObjectType::Dictionary(dict));
+        doc.objects.insert(
+            node,
+            ObjectType::DynamicBlock(DynamicBlockObject {
+                handle: node,
+                owner: root,
+                data: DynamicBlockData::EvaluationGraph(BlockEvaluationGraph::default()),
+                ..Default::default()
+            }),
+        );
+        let names = ["Parent".to_string(), "Bench".to_string()];
+        let flags = |defs: Vec<BlockDefinitionOut>| -> Vec<(String, bool)> {
+            defs.into_iter().map(|d| (d.name, d.is_dynamic_block)).collect()
+        };
+        let expected = vec![("Parent".to_owned(), true), ("Bench".to_owned(), false)];
+
+        // Positive: the owner-only graph makes Parent dynamic, through the public
+        // entry and through an index built from this document.
+        assert!(!doc.is_dynamic_block(handles[0]));
+        assert_eq!(flags(extract_referenced_block_definitions(&doc, &names)), expected);
+        let full = cad_kernel::DynamicBlockIndex::with_owned_dictionaries(doc.owned_dictionaries());
+        assert_eq!(flags(extract_with_index(&doc, &names, full)), expected);
+
+        // Negative: an index whose owner table lacks Parent proves every record is
+        // decided by that index alone; a per-record walk over all objects (the
+        // quadratic path) would still find the graph.
+        let blind = cad_kernel::DynamicBlockIndex::with_owned_dictionaries(Default::default());
+        assert_eq!(
+            flags(extract_with_index(&doc, &names, blind)),
+            vec![("Parent".to_owned(), false), ("Bench".to_owned(), false)]
+        );
     }
 }

@@ -189,7 +189,7 @@ fn capped_index_keeps_coverage_warning_separate_from_search_pagination() {
     for (name, label) in [("a.dxf", "ALPHA"), ("b.dxf", "ALPHA"), ("c.dxf", "BETA")] {
         let mut doc = CadDocument::new();
         doc.add_entity(EntityType::Text(
-            Text::with_value(label.to_string(), Vector3::new(0.0, 0.0, 0.0)).with_height(5.0),
+            Box::new(Text::with_value(label.to_string(), Vector3::new(0.0, 0.0, 0.0)).with_height(5.0)),
         )).unwrap();
         acadrust::DxfWriter::new(&doc).write_to_file(&dir.join(name)).unwrap();
     }

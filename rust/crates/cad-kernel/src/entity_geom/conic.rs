@@ -269,7 +269,7 @@ mod tests {
             for e in [el(bad, TAU), el(0.0, bad), el(bad, bad)] {
                 assert!(!ellipse_is_valid(&e), "{bad}");
                 assert!(extract_ellipse(&e, &Mat4::IDENTITY).is_none(), "{bad}");
-                assert!(extract_conic(&EntityType::Ellipse(e), &Mat4::IDENTITY).is_none());
+                assert!(extract_conic(&EntityType::Ellipse(Box::new(e)), &Mat4::IDENTITY).is_none());
             }
         }
         // Defined sweeps stay: full, half, wrap-around (start > end), negative and far from 0.
@@ -340,7 +340,7 @@ mod tests {
             assert_eq!(extract_circle(&ci, &w).is_some(), ok, "circle {at:?}");
             assert_eq!(extract_arc(&ar, &w).is_some(), ok, "arc {at:?}");
             assert_eq!(extract_ellipse(&el, &w).is_some(), ok, "ellipse {at:?}");
-            for e in [EntityType::Circle(ci), EntityType::Arc(ar), EntityType::Ellipse(el)] {
+            for e in [EntityType::Circle(ci), EntityType::Arc(ar), EntityType::Ellipse(Box::new(el))] {
                 assert_eq!(extract_conic(&e, &w).is_some(), ok, "conic {at:?}");
             }
             assert_eq!(lwpolyline_is_valid(&lw(n)), ok, "lwpolyline {at:?}");
@@ -381,7 +381,7 @@ mod tests {
             let conics = [
                 EntityType::Circle(circle(n)),
                 EntityType::Arc(arc(n)),
-                EntityType::Ellipse(ellipse(n)),
+                EntityType::Ellipse(Box::new(ellipse(n))),
             ];
             conics.map(|e| extract_conic(&e, &w).expect("defined conic").bbox)
         };

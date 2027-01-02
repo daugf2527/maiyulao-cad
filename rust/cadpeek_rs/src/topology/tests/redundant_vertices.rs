@@ -31,7 +31,7 @@ fn diff_ignores_zero_length_edges_but_preserves_outgoing_bulge_and_width() {
             record.handle = doc.allocate_handle();
             poly.common.owner_handle = record.handle;
             doc.block_records.add(record).unwrap();
-            doc.add_entity(EntityType::Insert(Insert::new("EDGE", Vector3::ZERO)))
+            doc.add_entity(EntityType::Insert(Box::new(Insert::new("EDGE", Vector3::ZERO))))
                 .unwrap();
         }
         doc.add_entity(EntityType::LwPolyline(poly)).unwrap();

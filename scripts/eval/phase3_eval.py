@@ -2,7 +2,7 @@
 """Phase 3 semantic verification probe (MIT-safe, zero private paths).
 
 Evaluates:
-  - 3.1 extents_bbox == union(query finite physical entities)
+  - 3.1 extents_bbox == union(query finite physical entities), dimensional-constraint layers excluded
   - 3.3 drawing_title_candidate recall (overall + parent-directory grouped + domain ablation
         with MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN=1 + external heterogeneous non-corpus title blocks)
   - 3.4 calibrated_scale accuracy, m2=null safety when uncalibrated, unit_mismatch_warning rate
@@ -24,6 +24,12 @@ import common
 from saferun import safe_run
 
 B = common.cad_bin()
+# Dimensional-constraint system layers, whole-name and case-insensitive like
+# `cad_kernel::is_dynamic_constraint_layer` (#1329). They stay queryable but never plot,
+# so `extents_bbox` leaves them out and 3.1 must too.
+CONSTRAINT_LAYER = re.compile(
+    r"\*(?:layernamefordynamicconstraint|adsk_constraints(?:_[0-9]+)?)", re.ASCII | re.IGNORECASE
+)
 
 
 def run_cad(args, env_extra=None, timeout=60):
@@ -110,7 +116,12 @@ def eval_one(path: str) -> dict:
     rc_q, out_q, _ = run_cad(["query", path, "--layout", "Model", "--no-rotate", "--limit", "100000", "--json"])
     if eb and rc_q == 0:
         q = json.loads(out_q)
-        ents = [e for e in (q.get("entities") or []) if e["etype"] not in ("RAY", "XLINE", "ATTDEF", "STITCHED_TOKEN")]
+        ents = [
+            e
+            for e in (q.get("entities") or [])
+            if e["etype"] not in ("RAY", "XLINE", "ATTDEF", "STITCHED_TOKEN")
+            and not CONSTRAINT_LAYER.fullmatch(str(e.get("layer") or ""))
+        ]
         if ents:
             qbb = [
                 min(e["bbox"][0] for e in ents),

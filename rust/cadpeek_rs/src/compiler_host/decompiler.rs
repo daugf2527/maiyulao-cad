@@ -1791,7 +1791,7 @@ fn emit_attdef_in_block(
     };
     let rot = if ad.rotation.is_finite() { ad.rotation.to_degrees() } else { 0.0 };
     let layer = ctx.safe_layer(&ad.common.layer);
-    let style_opt = ctx.entity_text_style_opt(doc, &EntityType::AttributeDefinition(ad.clone()));
+    let style_opt = ctx.entity_text_style_opt(doc, &EntityType::AttributeDefinition(Box::new(ad.clone())));
     let lt = ctx.entity_linetype_opt(doc, &ad.common);
     let app = Appearance::new(&ad.common, None).js() + fmt_lineweight_opt(ad.common.line_weight).as_str() + &lt;
     let inv_opt = if ad.flags.invisible { ", invisible: true" } else { "" };

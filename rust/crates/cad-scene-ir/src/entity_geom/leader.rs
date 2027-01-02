@@ -153,7 +153,7 @@ pub fn block_attribute_value(child: &EntityType, value: &str) -> Option<Box<Enti
     }
     let mut att = AttributeEntity::from_definition(def, Some(value.to_owned()));
     att.common = def.common.clone();
-    Some(Box::new(EntityType::AttributeEntity(att)))
+    Some(Box::new(EntityType::AttributeEntity(Box::new(att))))
 }
 
 /// Frame of a MULTILEADER: its leader lines and landings, plus its content.
