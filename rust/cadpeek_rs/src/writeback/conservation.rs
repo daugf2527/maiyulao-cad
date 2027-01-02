@@ -305,6 +305,15 @@ pub(crate) fn same_owned(a: &EntityCommon, b: &EntityCommon, owner: Handle) -> b
         && a.reactors == b.reactors
 }
 
+/// Registered application name of the standard annotative XDATA record.
+const ANNOTATIVE_XDATA_APP: &str = "AcadAnnotative";
+/// Leading string item of an `AcadAnnotative` record.
+const ANNOTATIVE_XDATA_MARKER: &str = "AnnotativeData";
+/// Record layout version, the first `Integer16` inside the braces; the
+/// second one is the flag. Compare with acadrust's
+/// `read_annotative_xdata` / `annotative_eed::decode_flag`.
+const ANNOTATIVE_XDATA_VERSION: i16 = 1;
+
 /// Whether an MTEXT is annotative in the file, not just in one encoding.
 /// `MText::is_annotative` is the inline bit of an R2018+ DWG record (and is
 /// set by annotative recomposition); DXF and older DWG have no such bit and
@@ -325,22 +334,28 @@ pub(crate) fn same_owned(a: &EntityCommon, b: &EntityCommon, owner: Handle) -> b
 /// own, so an R2018+ -> R2018+ write that keeps the bit but drops the XDATA
 /// still compares equal (`same_common` does not compare `extended_data`
 /// either).
-fn mtext_is_annotative(m: &MText) -> bool {
+///
+/// Shared by writeback conservation and the AC1021 annotation storage
+/// check, so both decide annotativeness from the file carrier the same way.
+pub(crate) fn mtext_is_annotative(m: &MText) -> bool {
     use acadrust::xdata::XDataValue;
     m.is_annotative
         || m.common
             .extended_data
-            .get_record("AcadAnnotative")
+            .get_record(ANNOTATIVE_XDATA_APP)
             .is_some_and(|record| {
                 matches!(
                     record.values.as_slice(),
                     [
                         XDataValue::String(marker),
                         XDataValue::ControlString(open),
-                        XDataValue::Integer16(1),
+                        XDataValue::Integer16(ANNOTATIVE_XDATA_VERSION),
                         XDataValue::Integer16(flag),
                         XDataValue::ControlString(close),
-                    ] if marker == "AnnotativeData" && open == "{" && close == "}" && *flag != 0
+                    ] if marker == ANNOTATIVE_XDATA_MARKER
+                        && open == "{"
+                        && close == "}"
+                        && *flag != 0
                 )
             })
 }
@@ -999,6 +1014,36 @@ mod tests {
                 "non-standard AcadAnnotative must not vouch for a lost inline bit"
             );
         }
+    }
+
+    /// #1299 review: the AC1021 annotation storage check uses this helper
+    /// too, so an MTEXT read from DXF / pre-R2018 DWG (bit `false`, record
+    /// on disk) still counts as annotative there.
+    #[test]
+    fn mtext_is_annotative_reads_the_inline_bit_or_the_file_record() {
+        use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+        let text = |bit: bool, flag: Option<i16>| {
+            let mut t = MText::new();
+            t.is_annotative = bit;
+            if let Some(flag) = flag {
+                let mut record = ExtendedDataRecord::new(ANNOTATIVE_XDATA_APP);
+                for value in [
+                    XDataValue::String(ANNOTATIVE_XDATA_MARKER.into()),
+                    XDataValue::ControlString("{".into()),
+                    XDataValue::Integer16(ANNOTATIVE_XDATA_VERSION),
+                    XDataValue::Integer16(flag),
+                    XDataValue::ControlString("}".into()),
+                ] {
+                    record.add_value(value);
+                }
+                t.common.extended_data.add_record(record);
+            }
+            t
+        };
+        assert!(mtext_is_annotative(&text(true, None)));
+        assert!(mtext_is_annotative(&text(false, Some(1))));
+        assert!(!mtext_is_annotative(&text(false, Some(0))));
+        assert!(!mtext_is_annotative(&text(false, None)));
     }
 
     #[test]
