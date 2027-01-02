@@ -277,11 +277,13 @@ fn multileader_block_placement_validates_group_47_matrix() {
     doc.block_records.add(block).unwrap();
     let boxes = HashMap::from([("BUBBLE".to_owned(), (3., 4., 6., 4.))]);
 
-    // Group 47 per the MLEADER DXF reference: unset (all-zero), identity, and the exact
+    // Group 47 per the MLEADER DXF reference: unset (all-zero), identity, and the
     // placement composed from groups 14/15/16/46 (with or without `-base`, row- or
     // column-major) agree with those groups without moving or scaling the block twice.
-    // Contradicting non-identity matrices (e.g. stale translation or extra shear) fail loudly
-    // with `UnsupportedBlockTransform` instead of silently drawing at the wrong position.
+    // AutoCAD leaves group 47's translation stale after the content moves (#1822), so a
+    // matrix that differs only there still places the block at group 15. A linear part
+    // that contradicts groups 16/46 (identity scale against 2x3, extra shear) fails loudly
+    // with `UnsupportedBlockTransform` instead of silently drawing at the wrong scale.
     let p = ml.context.block_content_location;
     let composed = Mat4::translation(p.x, p.y, p.z)
         .mul(&Mat4::rotation_z(ml.context.block_rotation))
@@ -298,6 +300,13 @@ fn multileader_block_placement_validates_group_47_matrix() {
     let mut stale = identity;
     stale[3] = 999.;
     stale[7] = -999.;
+    // The offsets of the real AutoCAD sample in #1822, in both storage orders.
+    let mut moved = full;
+    moved[3] -= 0.315;
+    moved[7] += 0.914;
+    let mut moved_transposed = transposed;
+    moved_transposed[12] += 0.171;
+    moved_transposed[13] -= 0.315;
     let mut shear = composed;
     shear[1] = 0.5;
     let mut nonfinite = identity;
@@ -310,7 +319,7 @@ fn multileader_block_placement_validates_group_47_matrix() {
     // (3, 4) is the base point: the line starts at the WCS anchor and runs along +Y.
     assert_eq!(expected_draw.1, [vec![[110., 220.], [110., 226.]]]);
     assert_eq!(expected_draw.0, [("T42".to_owned(), [104., 222.])]);
-    for matrix in [zeros, composed, full, transposed] {
+    for matrix in [zeros, composed, full, transposed, moved, moved_transposed] {
         let mut variant = ml.clone();
         variant.context.transform_matrix = matrix;
         assert_eq!(frame(&doc, &variant, &boxes), expected_frame, "{matrix:?}");
@@ -655,7 +664,8 @@ fn multileader_block_issues_leave_the_leader_drawn() {
     let mut far = ml.clone();
     far.context.block_content_location = Vector3::new(f64::INFINITY, 0., 0.);
     let mut bad_tm = ml.clone();
-    bad_tm.context.transform_matrix[3] = 999.;
+    // Only a contradicting scale fails: a stale translation alone is AutoCAD's own (#1822).
+    bad_tm.context.transform_matrix[0] = 999.;
     let mut text = ml.clone();
     text.content_type = acadrust::entities::LeaderContentType::MText;
     for (variant, issue, reason) in [
