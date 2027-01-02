@@ -608,9 +608,10 @@ fn is_collinear_overlap(s: &RawSeg, os: &RawSeg, tol: f64) -> bool {
 /// Pure geometric structural-gridline overhang filter (works with ZERO layer names / ZERO lexicons):
 ///
 /// A structural axis/gridline drawn across a single-line plan cuts transversely through >= 2
-/// non-parallel wall segments AND protrudes beyond the outermost crossings as free dangling tails
-/// on BOTH ends (length >= `min_overhang`, e.g. 300mm). Genuine interior partition walls terminate
-/// at perimeter walls without overhanging freely on both sides.
+/// distinct non-parallel wall segments (in-place copies of one wall count once) AND protrudes
+/// beyond the outermost crossings as free dangling tails on BOTH ends (length >= `min_overhang`,
+/// e.g. 300mm). Genuine interior partition walls terminate at perimeter walls without overhanging
+/// freely on both sides.
 pub(crate) fn filter_overhanging_gridlines(
     cand_segs: &[RawSeg],
     sl_indices: &[usize],
@@ -665,7 +666,8 @@ pub(crate) fn filter_overhanging_gridlines(
             kept.push(si);
             continue;
         }
-        // Find transverse crossings along `s` in parameter `t ∈ (0, 1)`
+        // Find transverse crossings along `s` in parameter `t ∈ (0, 1)`. An in-place copy of a
+        // crossed wall is the same wall, so it adds no second crossing (#1433, #1374).
         let env = AABB::from_corners(
             [s.a[0].min(s.b[0]) - snap_tol, s.a[1].min(s.b[1]) - snap_tol],
             [s.a[0].max(s.b[0]) + snap_tol, s.a[1].max(s.b[1]) + snap_tol],
@@ -761,7 +763,8 @@ fn is_same_carrier_line(pt: [f64; 2], out_dir: [f64; 2], os: &RawSeg, tol: f64) 
 ///
 /// Such a stroke is the same wall drawn twice (an un-OVERKILLed copy, a PDF double stroke) and
 /// adds no junction at `pt`. A stroke that continues past `pt`, meets it at an angle, or is too
-/// short to carry a direction (`<= 2 * tol`) is a real junction and is not exempt.
+/// short to carry a direction (`<= 2 * tol`) is not a backing stroke; see
+/// `is_backing_fragment` for the short ones.
 fn is_collinear_backing(pt: [f64; 2], out_dir: [f64; 2], os: &RawSeg, tol: f64) -> bool {
     if (os.b[0] - os.a[0]).hypot(os.b[1] - os.a[1]) <= tol * 2.0 {
         return false;
@@ -773,6 +776,34 @@ fn is_collinear_backing(pt: [f64; 2], out_dir: [f64; 2], os: &RawSeg, tol: f64) 
         let across = (rx * out_dir[1] - ry * out_dir[0]).abs();
         across <= tol && along <= tol
     })
+}
+
+/// Whether `os` is a fragment of the wall end at `pt` too short to carry a direction of its own
+/// (`0 < len <= 2 * tol`): both ends lie within `tol` of the wall's carrier line, neither runs past
+/// `pt` by more than `tol`, and it runs along the wall rather than across it.
+///
+/// Such a sliver is a partial copy of the wall (a 15 mm piece left over from a trimmed or
+/// re-drawn stroke), so like `is_collinear_backing` it is neither a junction nor an anchor at `pt`:
+/// otherwise one leftover sliver on a jamb closes the doorway while the same wall drawn once keeps
+/// it (#1374, #1385 review). A short transverse tick (running across), a sliver past the end, and
+/// a degenerate point are still real contacts.
+fn is_backing_fragment(pt: [f64; 2], out_dir: [f64; 2], os: &RawSeg, tol: f64) -> bool {
+    let len = (os.b[0] - os.a[0]).hypot(os.b[1] - os.a[1]);
+    if !(len > 0.0 && len <= tol * 2.0) {
+        return false;
+    }
+    let mut along = [0.0; 2];
+    let mut across = [0.0; 2];
+    for (k, q) in [os.a, os.b].into_iter().enumerate() {
+        let rx = q[0] - pt[0];
+        let ry = q[1] - pt[1];
+        along[k] = rx * out_dir[0] + ry * out_dir[1];
+        across[k] = rx * out_dir[1] - ry * out_dir[0];
+        if across[k].abs() > tol || along[k] > tol {
+            return false;
+        }
+    }
+    (along[0] - along[1]).abs() > (across[0] - across[1]).abs()
 }
 
 /// Degree-1 free end record used internally by `single_line_door_bridges`.
@@ -892,8 +923,9 @@ fn single_line_seg_tree(
 /// coordinates, with the ends reported by the copies of one doubled wall collapsed to one
 /// (`dedup_backed_free_ends`).
 ///
-/// Overlapping collinear copies of the same wall (`is_collinear_backing`) are one stroke, not a
-/// junction, so a doorway jamb drawn twice keeps its free end (#1374).
+/// Overlapping collinear copies of the same wall (`is_collinear_backing`) and slivers of it too
+/// short to carry a direction (`is_backing_fragment`) are one stroke, not a junction, so a doorway
+/// jamb drawn twice keeps its free end (#1374).
 fn single_line_free_ends_with_anchor(
     cand_segs: &[RawSeg],
     sl_indices: &[usize],
@@ -927,7 +959,9 @@ fn single_line_free_ends_with_anchor(
                     continue;
                 }
                 let os = &cand_segs[oi];
-                if dist_pt_seg(pt, os.a, os.b) > sl_snap {
+                if dist_pt_seg(pt, os.a, os.b) > sl_snap
+                    || is_backing_fragment(pt, out_dir, os, sl_snap)
+                {
                     continue;
                 }
                 if is_same_carrier_line(pt, out_dir, os, sl_snap) {
@@ -1603,6 +1637,44 @@ mod tests {
             let tie = ([3700.0, 9000.0], [4300.0, 9000.0]);
             let kept = gridline_kept(&[axis, axis, tie], deg, off);
             assert_eq!(kept, vec![0, 1, 2, 3, 4, 5, 6], "deg={deg}");
+        }
+    }
+
+    #[test]
+    fn a_sliver_left_on_a_jamb_is_a_copy_not_a_junction() {
+        for (deg, off) in MOTIONS {
+            let t = rigid(deg, off);
+            let (foot, jamb) = (t([5000.0, 0.0]), t([5000.0, 2000.0]));
+            let (dx, dy) = (jamb[0] - foot[0], jamb[1] - foot[1]);
+            let len = dx.hypot(dy);
+            let out = [dx / len, dy / len];
+            let frag =
+                |a: [f64; 2], b: [f64; 2]| is_backing_fragment(jamb, out, &seg(t(a), t(b)), SNAP);
+            // Slivers on the wall at the jamb: flush, reversed, 0.5 mm off the line, 4 mm past.
+            assert!(frag([5000.0, 1985.0], [5000.0, 2000.0]), "{deg}");
+            assert!(frag([5000.0, 2000.0], [5000.0, 1982.0]), "{deg}");
+            assert!(frag([5000.5, 1990.0], [5000.5, 2004.0]), "{deg}");
+            // Not slivers: a transverse tick, one running past the jamb, a point, a long stroke.
+            assert!(!frag([4995.0, 2000.0], [5005.0, 2000.0]), "{deg}");
+            assert!(!frag([5000.0, 1995.0], [5000.0, 2012.0]), "{deg}");
+            assert!(!frag([5000.0, 2000.0], [5000.0, 2000.0]), "{deg}");
+            assert!(!frag([5000.0, 1000.0], [5000.0, 2000.0]), "{deg}");
+
+            // End to end: a sliver on the jamb leaves the single 900 mm doorway exactly as it is
+            // without it; a sliver running past the jamb still closes it.
+            let single = bridges(&two_rooms(&[]), deg, off);
+            assert_eq!(single.len(), 1, "deg={deg}");
+            for sliver in [
+                ([5000.0, 1985.0], [5000.0, 2000.0]),
+                ([5000.4, 2000.0], [5000.4, 1990.0]),
+                ([5000.0, 2900.0], [5000.0, 2915.0]),
+            ] {
+                let out = bridges(&two_rooms(&[sliver]), deg, off);
+                assert_eq!(out, single, "deg={deg} sliver={sliver:?}");
+            }
+            let past = ([5000.0, 1995.0], [5000.0, 2012.0]);
+            let out = bridges(&two_rooms(&[past]), deg, off);
+            assert!(out.is_empty(), "deg={deg} bridges={out:?}");
         }
     }
 }
