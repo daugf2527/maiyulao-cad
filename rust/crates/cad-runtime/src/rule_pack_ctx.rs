@@ -735,5 +735,49 @@ mod tests {
             assert_eq!(src, None);
             assert_eq!(pack.context.base_unit.as_deref(), Some("cm"));
         }
+
+        #[test]
+        fn discovered_context_symlinks_cannot_escape_the_workspace() {
+            let (_dir, top, ws, drawing) = layout();
+            let outside = top.join("outside.toml");
+            fs::write(&outside, unit_toml("m")).unwrap();
+            // Symlink at workspace root and in subdir pointing outside must be refused.
+            for link_path in [ws.join(".maiyulao-context.toml"), ws.join("sub/.maiyulao-context.toml")] {
+                let _ = fs::remove_file(&link_path);
+                symlink(&outside, &link_path).unwrap();
+                let err = resolve_rule_pack_readonly_bounded(&drawing, None, Some(ws.as_path()))
+                    .expect_err(&link_path.display().to_string());
+                assert_eq!(err.code(), crate::error_classify::CadErrorCode::InvalidArgs, "{link_path:?}: {err}");
+                assert!(err.to_string().contains("escapes workspace boundary"), "{link_path:?}: {err}");
+                fs::remove_file(&link_path).unwrap();
+            }
+            // Dangling symlink and self-loop must be refused instead of silently skipped or looping.
+            let root_ctx = ws.join(".maiyulao-context.toml");
+            symlink(top.join("missing.toml"), &root_ctx).unwrap();
+            let err = resolve_rule_pack_readonly_bounded(&drawing, None, Some(ws.as_path())).unwrap_err();
+            assert_eq!(err.code(), crate::error_classify::CadErrorCode::InvalidArgs, "{err}");
+            assert!(err.to_string().contains("escapes workspace boundary"), "{err}");
+            fs::remove_file(&root_ctx).unwrap();
+            symlink(&root_ctx, &root_ctx).unwrap();
+            let err = resolve_rule_pack_readonly_bounded(&drawing, None, Some(ws.as_path())).unwrap_err();
+            assert_eq!(err.code(), crate::error_classify::CadErrorCode::InvalidArgs, "{err}");
+            assert!(err.to_string().contains("escapes workspace boundary"), "{err}");
+            fs::remove_file(&root_ctx).unwrap();
+            // Symlink pointing to a context file inside the workspace remains allowed.
+            let shared = ws.join("shared");
+            fs::create_dir_all(&shared).unwrap();
+            let inside = shared.join("ctx.toml");
+            fs::write(&inside, unit_toml("cm")).unwrap();
+            symlink(&inside, &root_ctx).unwrap();
+            let (src, pack) =
+                resolve_rule_pack_readonly_bounded(&drawing, None, Some(ws.as_path())).unwrap();
+            assert_eq!(src.as_deref(), Some(inside.as_path()));
+            assert_eq!(pack.context.base_unit.as_deref(), Some("cm"));
+            // Direct bounded discovery refuses a drawing outside workspace_root without climbing.
+            let outside_dwg = top.join("outside.dxf");
+            fs::write(&outside_dwg, b"0\nEOF\n").unwrap();
+            let err = discover_context_for_drawing_bounded(&outside_dwg, Some(ws.as_path())).unwrap_err();
+            assert!(err.contains("escapes workspace boundary"), "{err}");
+        }
     }
 }
