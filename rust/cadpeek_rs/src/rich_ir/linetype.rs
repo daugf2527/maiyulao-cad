@@ -13,9 +13,6 @@ use std::path::{Path, PathBuf};
 /// Maximum pattern repetitions emitted per polyline to prevent DoS on huge entities.
 const MAX_REPS: usize = 4096;
 const DOT_THRESHOLD: f64 = 1e-9;
-/// Per-operation rounding bound for arc lengths, in the `k * f64::EPSILON * scale` form used by
-/// `drawing/geometry.rs` and `symbol_match.rs`.
-const ARC_LEN_ROUNDOFF: f64 = 4.0 * f64::EPSILON;
 
 /// Source entities, not repeated draws in INSERTs, viewports, or PDF pages.
 /// Handles are local to a drawing, including when an XREF reuses a host handle.
@@ -157,7 +154,7 @@ pub fn expand_complex_linetype(
 
     let reps = (total_len / pattern_len).ceil() as usize;
     let mut out = ComplexLinetypeOutput::default();
-    let path_slack = path_rounding_slack(&path, total_len);
+    let path_slack = path_rounding_slack(&path);
 
     // Compute cursor from cycle index + compensated intra-cycle offset instead of
     // accumulating across hundreds of cycles, avoiding drift without a wide slack.
@@ -374,17 +371,35 @@ fn build_path_and_cum_len(pts: &[[f64; 2]], closed: bool) -> (Vec<[f64; 2]>, Vec
     (path, cum_len)
 }
 
-/// Rounding error `total_len` may carry from the coordinates it was measured between.
+fn coord_ulp(v: f64) -> f64 {
+    let a = v.abs();
+    if !a.is_finite() {
+        return 0.0;
+    }
+    let hi = a.next_up();
+    if hi.is_finite() {
+        hi - a
+    } else {
+        a - a.next_down()
+    }
+}
+
+/// Exact per-segment IEEE-754 rounding error bound for `total_len` from vertex coordinates.
 ///
-/// Each vertex is a world coordinate already rounded at its own magnitude (INSERT and UCS
-/// transforms land it there), so every segment's `hypot` is off by a few ULPs of the largest
-/// coordinate, not of the segment, and the running sum adds a few ULPs of `total_len` per
-/// segment. Scale- and translation-relative: there is no absolute floor.
-fn path_rounding_slack(path: &[[f64; 2]], total_len: f64) -> f64 {
-    let coord_scale = path
-        .iter()
-        .fold(0.0f64, |m, p| m.max(p[0].abs()).max(p[1].abs()));
-    ARC_LEN_ROUNDOFF * path.len() as f64 * coord_scale.max(total_len)
+/// Each endpoint coordinate is rounded by at most `0.5 * ulp(coord)`, so by the triangle
+/// inequality each segment's `hypot(dx, dy)` can differ from its exact length by at most
+/// `0.5 * hypot(ulp(x0) + ulp(x1), ulp(y0) + ulp(y1))` plus `0.5 * ulp(seg_len)`. Summing per
+/// segment avoids inflating a single-segment bound by `k * path.len() * max_coord` and cannot
+/// swallow distinguishable overhangs near large offsets.
+fn path_rounding_slack(path: &[[f64; 2]]) -> f64 {
+    let mut acc = NeumaierSum::default();
+    for w in path.windows(2) {
+        let ex = 0.5 * (coord_ulp(w[0][0]) + coord_ulp(w[1][0]));
+        let ey = 0.5 * (coord_ulp(w[0][1]) + coord_ulp(w[1][1]));
+        let seg_len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+        acc.add(ex.hypot(ey) + 0.5 * coord_ulp(seg_len));
+    }
+    acc.value()
 }
 
 fn normalize_angle_neg_pi_pi(angle: f64) -> f64 {
@@ -701,6 +716,13 @@ mod tests {
         let dot_lt = make_lt(&[(1.0, false), (0.0, false), (-1.0, true)]);
         let dot_out = expand_complex_linetype(&[[0.0, 0.0], [1.000_000_000_5, 0.0]], false, &dot_lt, 1.0, None);
         assert!(dot_out.dashes.iter().flatten().all(|p| p[0] <= 1.000_000_000_5), "{:?}", dot_out.dashes);
+
+        // Large-offset short segment (offset=1e8, dx=6e-7, LTSCALE=1e-3): a 1.04e-7 overhang
+        // exceeds the per-segment IEEE-754 ULP bound (~1.67e-8) and must be rejected (#1363).
+        let far_lt = make_lt(&[(2.0e-4, false), (-5.0e-4, true)]);
+        let far_pts = [[1.0e8, 0.5e8], [1.0e8 + 6.0e-7, 0.5e8]];
+        let far_out = expand_complex_linetype(&far_pts, false, &far_lt, 1.0e-3, None);
+        assert!(far_out.texts.is_empty(), "distinguishable overhang at 1e8 must be rejected: {:?}", far_out.texts);
     }
 
     /// `A,.5,<gap1>,["GAS",STANDARD,S=.1,U=<upright>,X=<x>,Y=-.05],<gap2>` as AutoCAD writes it:
