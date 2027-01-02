@@ -1356,6 +1356,15 @@ mod tests {
         cubic.knots = vec![0., 0., 0., 0., 1., 1., 1., 1.];
         let matches = |sp: &Spline| same_spline_shape(&fit, sp, std::convert::identity);
         assert!(matches(&cubic));
+        // Readback runs either way round.
+        assert!(same_spline_shape(&cubic, &fit, std::convert::identity));
+        // A tangent or a closed flag takes the fit off the elevated path.
+        let mut bent = fit.clone();
+        bent.begin_tangent = Vector3::new(0., 1., 0.);
+        assert!(!same_spline_shape(&bent, &cubic, std::convert::identity));
+        let mut closed = fit.clone();
+        closed.flags.closed = true;
+        assert!(!same_spline_shape(&closed, &cubic, std::convert::identity));
         // Smaller than the solve allowance at this origin, but a real edit.
         cubic.control_points[1].y = 0.0001;
         assert!(!matches(&cubic));

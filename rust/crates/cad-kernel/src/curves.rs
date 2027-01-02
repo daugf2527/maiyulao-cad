@@ -852,10 +852,15 @@ pub fn spline_comparison(
     map: impl Fn(Vector3) -> Vector3,
 ) -> CurveResult<SplineComparison> {
     let mut controls = spline_controls(sp, map)?;
-    // Only a natural two-point fit produces a single linear span without stored
-    // controls. DXF materializes the same parameterization as a clamped cubic.
+    // A two-point fit without usable end tangents traces as one linear span,
+    // and DXF materializes that open segment as a clamped cubic. Elevate only
+    // that case: stored controls, another degree, closed or periodic flags and
+    // explicit end tangents keep their own nets. Coincident fit points never
+    // get here, because the fit cleanup rejects them before tracing.
+    let natural_ends = fit_end_tangents(sp).iter().all(Option::is_none);
+    let open_fit = sp.control_points.is_empty() && !sp.flags.closed && !sp.flags.periodic;
     let mut elevated_fit_line = false;
-    if sp.control_points.is_empty() && sp.degree == 3 && !sp.flags.closed && !sp.flags.periodic {
+    if open_fit && sp.degree == 3 && natural_ends {
         if let [part] = controls.as_mut_slice() {
             if let &[a, b] = part.as_slice() {
                 let third = |p: [f64; 4], q: [f64; 4]| {
@@ -2055,6 +2060,67 @@ mod tests {
         let chord = (sp.fit_points[1] - sp.fit_points[0]).length();
         let expected = sp.fit_points[0] + sp.begin_tangent.normalize() * (chord / 3.);
         assert!(near(net(&sp)[1], expected), "{:?}", net(&sp));
+    }
+
+    /// #1858: only an open, natural two-point fit is compared as its degree-elevated cubic.
+    #[test]
+    fn comparison_elevates_only_an_open_natural_two_point_fit() {
+        let (a, b) = (Vector3::new(1e6, 2., 0.5), Vector3::new(1e6 + 9., -4., 2.));
+        let xyz = |c: &[f64; 4]| Vector3::new(c[0], c[1], c[2]);
+        let line = Spline::from_fit_points(vec![a, b]);
+        let elevated = spline_comparison(&line, |p| p).unwrap();
+        assert!(elevated.elevated_fit_line);
+        // The same segment as the clamped cubic a writer materializes from the fit.
+        let cubic = fit_cubic_to_clamped_nurbs(&line.fit_points, false, None, None, 0).unwrap();
+        let [part] = elevated.controls.as_slice() else { panic!("{:?}", elevated.controls) };
+        assert_eq!(part.len(), cubic.control_points.len());
+        for (got, want) in part.iter().zip(&cubic.control_points) {
+            assert!((xyz(got) - *want).length() < 1e-9, "{got:?} vs {want:?}");
+            assert_eq!(got[3], 1.);
+        }
+        // A repeated end point is cleaned away before the fit, as in the writer.
+        let repeated = Spline::from_fit_points(vec![a, b, b]);
+        assert_eq!(spline_comparison(&repeated, |p| p).unwrap().controls, elevated.controls);
+        // A stored tangent too short to give a direction is a natural end for the trace too.
+        let mut vanishing = line.clone();
+        vanishing.begin_tangent = Vector3::new(1e-12, 0., 0.);
+        assert!(spline_comparison(&vanishing, |p| p).unwrap().elevated_fit_line);
+
+        let keeps_its_net = |sp: &Spline| {
+            let net = spline_comparison(sp, |p| p).unwrap();
+            assert!(!net.elevated_fit_line);
+            assert_eq!(net.controls, spline_controls(sp, |p| p).unwrap());
+            net.controls
+        };
+        // End tangents bend the segment: its own cubic, never the elevated line.
+        for (begin, end) in [(true, false), (false, true), (true, true)] {
+            let mut tangent = line.clone();
+            if begin {
+                tangent.begin_tangent = Vector3::new(0., 1., 0.);
+            }
+            if end {
+                tangent.end_tangent = Vector3::new(0., 1., 0.);
+            }
+            assert_ne!(keeps_its_net(&tangent), elevated.controls);
+        }
+        // Closed, periodic or another degree keep the two-point linear span.
+        let mut closed = line.clone();
+        closed.flags.closed = true;
+        let mut periodic = line.clone();
+        periodic.flags.periodic = true;
+        let mut quadratic = line.clone();
+        quadratic.degree = 2;
+        for sp in [&closed, &periodic, &quadratic] {
+            assert_eq!(keeps_its_net(sp)[0].len(), 2);
+        }
+        // More fit points, or stored controls, are never a fit line.
+        let mid = a + (b - a) * 0.5;
+        assert_eq!(keeps_its_net(&Spline::from_fit_points(vec![a, mid, b])).len(), 1);
+        let mut stored = Spline::from_control_points(1, vec![a, b]);
+        stored.knots = vec![0., 0., 1., 1.];
+        keeps_its_net(&stored);
+        // Coincident fit points are rejected before any comparison.
+        assert!(spline_comparison(&Spline::from_fit_points(vec![a, a]), |p| p).is_err());
     }
 
     #[test]
