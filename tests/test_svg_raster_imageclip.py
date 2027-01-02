@@ -165,3 +165,70 @@ def test_image_only_svg_counts_the_image(tmp_path: Path):
     svg, meta = _render_svg(_clipped_image_dxf(tmp_path, clip=False, border=False))
     assert len(_image_tags(svg)) == 1, meta
     assert meta["elements_written"] >= 1, meta
+
+
+def _image_bounds_fixture(tmp: Path, mode: str) -> Path:
+    _write_red_png(tmp / "red.png", 100)
+    doc = ezdxf.new("R2010")
+    idef = doc.add_image_def("red.png", size_in_pixel=(100, 100))
+    space = doc.blocks.new("PHOTO") if mode == "rotated" else doc.modelspace()
+    img = space.add_image(idef, insert=(0, 0), size_in_units=(100, 100))
+    # Top-down pixel centres. The triangle occupies (10,20), (40,20), (10,60).
+    if mode in ("polygon", "rotated"):
+        img.set_boundary_path([(9.5, 79.5), (39.5, 79.5), (9.5, 39.5)])
+    else:
+        img.set_boundary_path([(0, 80), (20, 100)])
+    img.dxf.flags = SHOW_IMAGE if mode == "no_flag" else SHOW_IMAGE | USE_CLIPPING_BOUNDARY
+    img.dxf.clipping = int(mode != "off")
+    img.dxf.clip_mode = int(mode == "inverted")
+    if mode == "rotated":
+        doc.modelspace().add_blockref("PHOTO", (100, 200), dxfattribs={"rotation": 45})
+    dxf = tmp / f"image_{mode}.dxf"
+    doc.saveas(dxf)
+    return dxf
+
+
+def _image_json(dxf: Path, verb: str, *args: str) -> dict:
+    result = subprocess.run(
+        [_cad_bin(), verb, str(dxf), *args, "--json"],
+        capture_output=True, text=True, check=True, timeout=60,
+    )
+    return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize(
+    "mode,expected",
+    [
+        ("rect", [0.5, -0.5, 20.5, 19.5]),
+        ("polygon", [10, 20, 40, 60]),
+        # Project the three vertices, not the four corners of their unrotated box.
+        ("rotated", [100 - 25 * 2**0.5, 200 + 15 * 2**0.5, 100 + 10 * 2**0.5, 200 + 35 * 2**0.5]),
+        ("inverted", [0, 0, 100, 100]),
+        ("off", [0, 0, 100, 100]),
+        ("no_flag", [0, 0, 100, 100]),
+    ],
+)
+def test_imageclip_scene_and_auto_frame(tmp_path: Path, mode: str, expected: list[float]):
+    dxf = _image_bounds_fixture(tmp_path, mode)
+    rows = _image_json(dxf, "query")["entities"]
+    image, = (row for row in rows if row["etype"] == "IMAGE")
+    assert image["bbox"] == pytest.approx(expected)
+    bounds = _image_json(dxf, "inspect")["inspect"]["bbox"]
+    frame = [bounds[key] for key in ("xmin", "ymin", "xmax", "ymax")]
+    svg, meta = _render_svg(dxf)
+    assert meta["bbox"] == frame
+    # inspect and render round the frame outwards to hundredths at this scale.
+    assert frame == pytest.approx(expected, abs=0.01)
+    if mode in ("rect", "polygon", "rotated"):
+        clip = re.search(r'<clipPath [^>]*><path [^>]*d="([^"]+)"', svg)
+        assert clip
+        matrix = re.search(r"matrix\(([^)]+)\)", _image_tags(svg)[0])
+        assert matrix
+        a, b = (float(v) for v in matrix.group(1).split()[:2])
+        scale = (a * a + b * b) ** 0.5
+        extent = [expected[2] - expected[0], expected[3] - expected[1]]
+        # SVG path positions are serialized to hundredths of a pixel.
+        assert _path_extent(clip.group(1)) == pytest.approx([v * scale for v in extent], abs=0.02)
+    if mode == "rect":
+        assert _image_json(dxf, "query", "--bbox", "70,70,95,95")["total"] == 0
+        assert _image_json(dxf, "query", "--bbox", "2,2,8,8")["total"] == 1

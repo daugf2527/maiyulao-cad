@@ -17,6 +17,7 @@ use crate::{
     build_layer_states, check_block_expand, BlockExpandGuard, LayerState, MAX_BLOCK_DEPTH,
 };
 
+pub mod raster;
 pub mod tolerance;
 
 /// Preserve the caller's short-segment policy and the original endpoint bits.
@@ -1129,6 +1130,11 @@ fn exact_insert_leaf_bbox_mat4<'a>(
     // conic (e.g. a NaN/Inf OCS normal that `normalize_ocs_normal` would quietly turn into +Z)
     // contributes no bounds instead of an INSERT extent nothing else draws or measures.
     match e {
+        EntityType::RasterImage(img) => raster::clip_bounds(
+            source().doc,
+            img,
+            cad_kernel::KernelMat2D::projected(*world),
+        ).map(|bounds| Some(bounds.into())),
         EntityType::Tolerance(tol) => Some(
             tolerance::Layout::new(tol, source()).bounds(|x, y| world.apply_xy(x, y)),
         ),

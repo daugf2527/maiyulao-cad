@@ -1341,45 +1341,60 @@ impl<'a> BuildCtx<'a> {
         if let EntityType::Underlay(underlay) = e {
             return self.visit_underlay(underlay, leaf);
         }
-        let bb = e.bounding_box();
-        let is_zero = bb.min.x.abs() < 1e-12
-            && bb.min.y.abs() < 1e-12
-            && bb.max.x.abs() < 1e-12
-            && bb.max.y.abs() < 1e-12;
-        let raw = [bb.min.x, bb.min.y, bb.max.x, bb.max.y];
-        if !is_zero && raw.iter().all(|v| v.is_finite()) {
-            let corners = [
-                leaf.mat.apply(raw[0], raw[1]),
-                leaf.mat.apply(raw[2], raw[1]),
-                leaf.mat.apply(raw[2], raw[3]),
-                leaf.mat.apply(raw[0], raw[3]),
-            ];
-            let pts: Vec<[f64; 2]> = corners.into_iter().map(|(x, y)| [x, y]).collect();
-            if let Some(bbox) = bbox_from_points(&pts) {
-                self.push_entity(
-                    SceneEntity {
-                        representation: Representation::BoundingBox,
-                        handle: leaf.handle,
-                        handle_hex: leaf.handle_hex,
-                        etype: leaf.etype,
-                        layer: leaf.layer,
-                        space: leaf.space.to_string(),
-                        block_path: Arc::clone(leaf.block_path),
-                        bbox,
-                        text: None,
-                        points: pts,
-                        length: 0.0,
-                        area: 0.0,
-                        closed: false,
-                        height: 0.0,
-                        rotation_deg: 0.0,
-                        ..Default::default()
-                    },
-                    leaf.clips,
-                );
-                return Some(bbox);
+        let clipped = match e {
+            EntityType::RasterImage(img) => {
+                crate::geometry_core::raster::clip_bounds(self.doc, img, leaf.mat)
             }
-        }
+            _ => None,
+        };
+        let pts = if let Some([l, b, r, t]) = clipped {
+            // The IMAGECLIP vertices are already placed, including any containing INSERT.
+            vec![[l, b], [r, b], [r, t], [l, t]]
+        } else {
+            fallback_box_points(e, leaf.mat)?
+        };
+        let bbox = bbox_from_points(&pts)?;
+        self.push_entity(
+            SceneEntity {
+                representation: Representation::BoundingBox,
+                handle: leaf.handle,
+                handle_hex: leaf.handle_hex,
+                etype: leaf.etype,
+                layer: leaf.layer,
+                space: leaf.space.to_string(),
+                block_path: Arc::clone(leaf.block_path),
+                bbox,
+                text: None,
+                points: pts,
+                length: 0.0,
+                area: 0.0,
+                closed: false,
+                height: 0.0,
+                rotation_deg: 0.0,
+                ..Default::default()
+            },
+            leaf.clips,
+        );
+        Some(bbox)
+    }
+}
+
+fn fallback_box_points(e: &EntityType, mat: SceneMat2D) -> Option<Vec<[f64; 2]>> {
+    let bb = e.bounding_box();
+    let is_zero = bb.min.x.abs() < 1e-12
+        && bb.min.y.abs() < 1e-12
+        && bb.max.x.abs() < 1e-12
+        && bb.max.y.abs() < 1e-12;
+    let raw = [bb.min.x, bb.min.y, bb.max.x, bb.max.y];
+    if !is_zero && raw.iter().all(|v| v.is_finite()) {
+        let corners = [
+            mat.apply(raw[0], raw[1]),
+            mat.apply(raw[2], raw[1]),
+            mat.apply(raw[2], raw[3]),
+            mat.apply(raw[0], raw[3]),
+        ];
+        Some(corners.into_iter().map(|(x, y)| [x, y]).collect())
+    } else {
         None
     }
 }
