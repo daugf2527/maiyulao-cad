@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::explode::LocalGeometry;
-use cad_kernel::mat2d::{effective_text_height_wcs, oriented_text_height_wcs};
+use cad_kernel::mat2d::oriented_text_height_wcs;
 
 mod underlay;
 pub(super) use underlay::{split_reasons, unknown_extents_reason};
@@ -1109,13 +1109,15 @@ impl<'a> BuildCtx<'a> {
                     continue;
                 }
                 // Same baseline as the rotation below, so height and bbox agree under a
-                // nonuniform INSERT (#1057).
-                let h = effective_text_height_wcs(
+                // nonuniform INSERT (#1057). The sign records which side of that baseline the
+                // span's up vector projects to, as for native text rows.
+                let signed_height = oriented_text_height_wcs(
                     &leaf.mat,
                     acadrust::Vector3::UNIT_Z,
                     span.rotation_rad,
                     span.height,
                 );
+                let h = signed_height.abs();
                 let base_rot =
                     cad_kernel::mat2d::effective_text_rotation_rad(&leaf.mat, 1.0, span.rotation_rad);
                 let rot_rad = if is_dim {
@@ -1123,6 +1125,10 @@ impl<'a> BuildCtx<'a> {
                 } else {
                     base_rot
                 };
+                // Turning a dimension label upright reverses the reported baseline, which moves
+                // the projected up vector to its other side.
+                let turned = (rot_rad - base_rot).cos() < 0.0;
+                let text_frame_mirrored = (signed_height < 0.0) != turned;
                 let (bbox, anchors) =
                     custom_span_bbox_and_anchors(txt, [wx, wy], h, rot_rad, (span.align_x, span.align_y));
                 merged_bbox = merge_bbox_opt(merged_bbox, Some(bbox));
@@ -1144,6 +1150,7 @@ impl<'a> BuildCtx<'a> {
                         closed: false,
                         height: h,
                         rotation_deg: rot_rad.to_degrees(),
+                        text_frame_mirrored,
                         custom_decoded_text: true,
                         ..Default::default()
                     },
@@ -1716,9 +1723,18 @@ mod tests {
         renderable: DecodedCustomRenderable,
         skip: (bool, bool),
     ) -> (Option<[f64; 4]>, Vec<SceneEntity>) {
+        run_emit_in(dec, renderable, skip, SceneMat2D::identity())
+    }
+
+    fn run_emit_in(
+        dec: &DecodedCustomEntity,
+        renderable: DecodedCustomRenderable,
+        skip: (bool, bool),
+        mat: SceneMat2D,
+    ) -> (Option<[f64; 4]>, Vec<SceneEntity>) {
         with_ctx("Model", true, |ctx| {
             let block_path: Arc<[String]> = Arc::default();
-            let leaf = make_leaf(&block_path);
+            let leaf = LeafVisitCtx { mat, ..make_leaf(&block_path) };
             let bbox = ctx.emit_decoded_renderable(dec, renderable, &leaf, skip);
             (bbox, std::mem::take(&mut ctx.entities))
         })
@@ -1870,6 +1886,78 @@ mod tests {
         assert_eq!(partial_ents[0].representation, Representation::TextAnchor);
         assert!(partial_ents[0].custom_decoded_text);
         assert_eq!(partial_ents[0].text.as_deref(), Some("±0.000"));
+    }
+
+    fn span_at(text: &str, y: f64, rotation_rad: f64) -> CustomTextSpan {
+        CustomTextSpan {
+            text: text.to_string(),
+            anchor: [0.0, y],
+            height: 10.0,
+            rotation_rad,
+            align_x: 0.0,
+            align_y: 0.0,
+            wrap_width: None,
+            box_height: None,
+            line_step: None,
+            width_factor: None,
+        }
+    }
+
+    /// Decoded spans carry the same frame orientation as native text, so a reflecting parent
+    /// is visible to consumers that stack rows across the baseline (#1809).
+    #[test]
+    fn decoded_text_spans_record_a_reflected_frame() {
+        let reflect_x = SceneMat2D::from_array([-1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let reflect_y = SceneMat2D::from_array([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
+        let rotate_pi = SceneMat2D::from_array([-1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
+        let dec = make_decoded("TCH_MULTILEADER", CustomEntityKind::Text, None);
+        for (mat, rot, mirrored) in [
+            (SceneMat2D::identity(), 0.0, false),
+            (SceneMat2D::identity(), 0.6, false),
+            (reflect_x, 0.0, true),
+            (reflect_y, 0.6, true),
+            (rotate_pi, 0.6, false),
+        ] {
+            let renderable = DecodedCustomRenderable {
+                strokes: Vec::new(),
+                texts: vec![span_at("KL4(3) 250×400", 15.0, rot), span_at("4Φ22", 0.0, rot)],
+            };
+            let (_, ents) = run_emit_in(&dec, renderable, (false, false), mat);
+            assert_eq!(ents.len(), 2);
+            for row in &ents {
+                assert!(row.custom_decoded_text);
+                assert_eq!(row.text_frame_mirrored, mirrored, "{mat:?} rot={rot}");
+                // The reported height stays unsigned.
+                assert!((row.height - 10.0).abs() < 1e-9, "{}", row.height);
+            }
+        }
+    }
+
+    /// An upright dimension label reports the reversed baseline, so a reflection that turned
+    /// the label around leaves the reported frame unmirrored, and an unreflected turn mirrors it.
+    #[test]
+    fn upright_dimension_spans_fold_the_turn_into_the_frame() {
+        let reflect_x = SceneMat2D::from_array([-1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let dec = make_decoded("TCH_DIMENSION2", CustomEntityKind::Dimension, None);
+        for (mat, rot, mirrored) in [
+            (SceneMat2D::identity(), 0.0, false),
+            // Baseline points at 180 degrees; upright turns it to 0 with up on its right.
+            (SceneMat2D::identity(), std::f64::consts::PI, true),
+            // The reflection sends the baseline to 180 degrees with up on the left of -X.
+            (reflect_x, 0.0, false),
+        ] {
+            let renderable = DecodedCustomRenderable {
+                strokes: Vec::new(),
+                texts: vec![span_at("3600", 0.0, rot)],
+            };
+            let (_, ents) = run_emit_in(&dec, renderable, (false, false), mat);
+            let row = ents
+                .iter()
+                .find(|e| e.representation == Representation::TextAnchor)
+                .expect("text row");
+            assert_eq!(row.text_frame_mirrored, mirrored, "{mat:?} rot={rot}");
+            assert!(row.rotation_deg.abs() < 1e-9, "{}", row.rotation_deg);
+        }
     }
 
     /// TianZheng text whose height came from $DIMSCALE: model space keeps the drawing-unit

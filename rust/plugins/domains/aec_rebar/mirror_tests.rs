@@ -4,6 +4,9 @@ use acadrust::entities::{EntityType, Insert, MText, Text};
 use acadrust::tables::BlockRecord;
 use acadrust::{CadDocument, Vector3};
 
+// The parent module is already test-gated, but `scripts/ci/verify_architecture_gates.py`
+// classifies each item by its own `#[cfg(test)]`/`#[test]` attribute. Without it these
+// helpers count as production code (raw `CadDocument`, `EntityType::Insert(`, `.unwrap()`).
 #[cfg(test)]
 fn stack(mtext: bool, normal_z: f64) -> CadDocument {
     let mut doc = CadDocument::new();
