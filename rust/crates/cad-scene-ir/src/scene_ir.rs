@@ -558,7 +558,7 @@ impl<'a> BuildCtx<'a> {
             leaf.mat.scale_est(),
             |x, y| leaf.mat.apply(x, y),
         )?;
-        let bbox = ex.bbox;
+        let bbox = self.block_multileader_frame(ml, &leaf.world).unwrap_or(ex.bbox);
         self.push_entity(
             SceneEntity {
                 representation: Representation::Leader,
@@ -582,6 +582,32 @@ impl<'a> BuildCtx<'a> {
             leaf.clips,
         );
         Some(bbox)
+    }
+
+    /// #1375: a block MULTILEADER frames the way render draws it: its leader lines and
+    /// landings plus its content block and shown instance values, never the bare content
+    /// anchor (group 15), which is only where the block's base point lands. This is the same
+    /// [`crate::geometry_core::LeaderContentBounds`] frame render's extents read, with this
+    /// walk's layer states and XCLIP index. `None` (not block content, a block that does not
+    /// resolve, or nothing measurable) keeps the kernel box with the anchor as its stand-in.
+    fn block_multileader_frame(
+        &self,
+        ml: &acadrust::entities::MultiLeader,
+        world: &Mat4,
+    ) -> Option<[f64; 4]> {
+        let (content, _) =
+            crate::entity_geom::leader::block_content_placement(self.doc, ml).ok()?;
+        let leaf = crate::geometry_core::BlockLeafBounds { decode: &self.decode_ctx, shown: None };
+        let mut stack = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
+        let frame = crate::geometry_core::LeaderContentBounds::new(
+            self.doc,
+            leaf,
+            Some(self.layer_states),
+            Some(self.xclip),
+        )
+        .measure(ml, content, world, 0, &mut stack)
+        .ok()??;
+        Some([frame.0, frame.1, frame.2, frame.3])
     }
 
     fn visit_planar_polyline(
