@@ -1,5 +1,7 @@
 # 项目治理（Governance）
 
+> **Status:** active · **Owner:** @daugf2527 · **Last verified:** 2026-12-30 · **Applies to:** v13.5.0
+
 本文件是 `maiyulao-cad` 角色、审查权、发版权与关键决策归属的**单一事实源**。
 `.github/CODEOWNERS` 里出现的每个账号都必须在下方「当前名单」中登记，
 `scripts/ci/verify_architecture_gates.py --phase p2` 会机械校验这一点，并在巴士因子不达标时打印提示。

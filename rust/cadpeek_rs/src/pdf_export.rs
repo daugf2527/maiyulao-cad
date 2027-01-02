@@ -1941,10 +1941,7 @@ fn render_prepared_into_pdf_doc(
         doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),
     );
     ir.check_publish_limits()?;
-    let shx_reg = crate::shx_font::cached_shx_registry_for_drawing(
-        shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
-        Some(parent_path),
-    );
+    let shx_reg = crate::render::shx_registry_for_render(shx_dir, parent_path, doc);
     let missing_glyphs = scan_ir_missing_glyphs(
         &ir,
         font_scan.map(|(f, _)| f),
