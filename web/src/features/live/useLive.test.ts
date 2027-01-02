@@ -231,3 +231,11 @@ test('a chat that ends while the draft is kept adds nothing to the drawing', asy
   await run(() => send(kept(1)()))
   assert.deepEqual([adopted, now.live.live, calls.at(-1)], [[], null, 'DELETE /api/docs/two'])
 })
+
+test('a draft is told of in the name of the program that draws it', async () => {
+  const { now, draw, news } = open()
+  await draw()
+  await news({ ...begin, program: 'agy' } as DraftNews)
+  assert.equal(now.live.live?.program, 'agy')
+  assert.match(now.live.whyNot!, /Antigravity/)
+})

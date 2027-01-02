@@ -3,14 +3,19 @@
 //! (with smooth normals) and `Scene.strokes` (occluded crease/edge lines) directly from `acadrust`,
 //! then composite underneath 2D annotations/leaders/dimensions.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use acadrust::entities::Insert;
+use acadrust::objects::ObjectType;
 use acadrust::render::{
     compile, CompileOptions, DisplaySpace, DrawPath, Fill, SolidStyle, StandardVisualStyle, Stroke,
     VisualStyleRequest,
 };
 use acadrust::types::{Handle, Vector3};
 use acadrust::{CadDocument, EntityType};
+use cad_kernel::transform::Mat4;
+use cad_scene_ir::scene_ir::{build_xclip_index, ActiveClip, XClipIndex};
 use tiny_skia::Pixmap;
 
 use crate::render::{PixelProjector, ThemeMode, Viewport};
@@ -122,6 +127,149 @@ fn prune_doc_for_3d_solids(doc: &CadDocument) -> Option<CadDocument> {
     Some(pruned)
 }
 
+/// Upper bound on world placements enumerated for one insert path (`MINSERT` cells multiply
+/// along nested inserts); placements past it get no hole.
+const MAX_HOLE_PLACEMENTS: usize = 4096;
+
+/// Inverted `XCLIP`s (`ACAD_XREC_ROUNDTRIP` 70=1, read by `cad-scene-ir`'s [`XClipIndex`]).
+/// `acadrust::render::compile` only reads `SpatialFilter::boundary_points` and always keeps the
+/// inside, so these filters are switched off in the pruned document and their boundaries are
+/// cut back out of the raster as holes, matching `rich_ir`'s even-odd clip (#1760).
+struct InvertedClips {
+    index: XClipIndex,
+    inserts: HashSet<Handle>,
+}
+
+/// The insert's `ACAD_FILTER` / `SPATIAL` object, found the same way `acadrust` finds it.
+fn spatial_filter_handle(doc: &CadDocument, ins: &Insert) -> Option<Handle> {
+    let entry = |handle: Handle, name: &str| match doc.objects.get(&handle)? {
+        ObjectType::Dictionary(d) => d
+            .entries
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, h)| *h),
+        _ => None,
+    };
+    let filters = entry(ins.common.xdictionary_handle?, "ACAD_FILTER")?;
+    let spatial = entry(filters, "SPATIAL")?;
+    matches!(doc.objects.get(&spatial)?, ObjectType::SpatialFilter(_)).then_some(spatial)
+}
+
+/// Switch off every inverted clip the pruned walk would reach and remember its inserts.
+fn detach_inverted_clips(pruned: &mut CadDocument) -> Option<InvertedClips> {
+    let clipped: Vec<Handle> = pruned
+        .block_records
+        .iter()
+        .flat_map(|br| br.entity_handles.iter().copied())
+        .filter(|h| {
+            pruned
+                .get_entity(*h)
+                .and_then(cad_kernel::as_insert)
+                .is_some_and(|ins| ins.common.xdictionary_handle.is_some())
+        })
+        .collect();
+    if clipped.is_empty() {
+        return None;
+    }
+    let index = build_xclip_index(pruned);
+    let mut inserts = HashSet::new();
+    let mut filters = Vec::new();
+    for h in clipped {
+        let Some(ins) = pruned.get_entity(h).and_then(cad_kernel::as_insert) else {
+            continue;
+        };
+        if !index.get(ins).is_some_and(|clip| clip.inverted) {
+            continue;
+        }
+        if let Some(filter) = spatial_filter_handle(pruned, ins) {
+            filters.push(filter);
+            inserts.insert(h);
+        }
+    }
+    for filter in filters {
+        if let Some(ObjectType::SpatialFilter(sf)) = pruned.objects.get_mut(&filter) {
+            sf.display_enabled = false;
+        }
+    }
+    (!inserts.is_empty()).then_some(InvertedClips { index, inserts })
+}
+
+impl InvertedClips {
+    /// WCS hole rings of every inverted clip on `path` (outermost insert first), one ring per
+    /// `MINSERT` placement, placed like `rich_ir` does (block base point included).
+    fn hole_rings(&self, doc: &CadDocument, path: &[Handle]) -> Vec<Vec<[f64; 2]>> {
+        let mut rings = Vec::new();
+        if !path.iter().any(|h| self.inserts.contains(h)) {
+            return rings;
+        }
+        let mut parents = vec![Mat4::IDENTITY];
+        for h in path {
+            let Some(ins) = doc.get_entity(*h).and_then(cad_kernel::as_insert) else {
+                return Vec::new();
+            };
+            let base = cad_kernel::block_base_point(doc, &ins.block_name);
+            let (cells, _) = cad_kernel::expand_insert_cells_se3_capped(
+                ins,
+                base,
+                None,
+                cad_kernel::MAX_MINSERT_DIM,
+                MAX_HOLE_PLACEMENTS,
+            );
+            let placed: Vec<Mat4> = parents
+                .iter()
+                .flat_map(|p| cells.iter().map(move |cell| p.mul(&cell.mat4)))
+                .take(MAX_HOLE_PLACEMENTS)
+                .collect();
+            if self.inserts.contains(h) {
+                if let Some(clip) = self.index.get(ins) {
+                    rings.extend(
+                        placed
+                            .iter()
+                            .map(|m| clip.placed(|x, y| m.apply_xyz_xy(x, y, 0.0))),
+                    );
+                }
+            }
+            parents = placed;
+        }
+        rings
+    }
+}
+
+/// A hole ring projected to pixel space, with its pixel bounds for a cheap reject.
+struct HolePx {
+    ring: ActiveClip,
+    bbox: [f64; 4],
+}
+
+fn holes_to_px(rings: Vec<Vec<[f64; 2]>>, vp: &Viewport) -> Vec<HolePx> {
+    rings
+        .into_iter()
+        .filter(|ring| ring.len() >= 3)
+        .map(|ring| {
+            let px: Vec<[f64; 2]> = ring
+                .iter()
+                .map(|&[x, y]| {
+                    let (u, v) = vp.to_px_f64(x, y);
+                    [u, v]
+                })
+                .collect();
+            let bbox = px.iter().fold(
+                [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+                |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])],
+            );
+            HolePx { ring: ActiveClip::new(px, false), bbox }
+        })
+        .collect()
+}
+
+/// Whether the pixel-space point falls inside (or on) any hole.
+#[inline]
+fn in_hole(holes: &[HolePx], x: f64, y: f64) -> bool {
+    holes.iter().any(|h| {
+        x >= h.bbox[0] && x <= h.bbox[2] && y >= h.bbox[1] && y <= h.bbox[3] && h.ring.passes(x, y)
+    })
+}
+
 /// Derive a screen-density-adaptive ACIS chord tolerance (`~0.75 px` in model units)
 /// so 3D solids stay silhouette-smooth without oversampling sub-pixel micro-triangles.
 fn adaptive_chord_tolerance(doc: &CadDocument, layout_name: &str, vp: &Viewport) -> f64 {
@@ -171,13 +319,20 @@ pub(crate) fn composite_3d_solids_zbuf(
     theme: ThemeMode,
     pixmap: &mut Pixmap,
 ) -> Result<ZBuf3dOutput, String> {
-    let Some(pruned_doc) = prune_doc_for_3d_solids(doc) else {
+    let Some(mut pruned_doc) = prune_doc_for_3d_solids(doc) else {
         return Ok(ZBuf3dOutput::default());
     };
     let space = if layout_name.is_empty() || layout_name.eq_ignore_ascii_case("Model") {
         DisplaySpace::Model
     } else {
         DisplaySpace::Layout(layout_name.to_string())
+    };
+    // Holes are placed in WCS; a layout maps model geometry through its viewports, so only the
+    // model space walk takes them (a layout keeps `acadrust`'s own clip).
+    let inverted_clips = if matches!(space, DisplaySpace::Model) {
+        detach_inverted_clips(&mut pruned_doc)
+    } else {
+        None
     };
     let chord_tol = adaptive_chord_tolerance(&pruned_doc, layout_name, vp);
     let opts = CompileOptions {
@@ -237,12 +392,24 @@ pub(crate) fn composite_3d_solids_zbuf(
         h,
         theme,
     };
+    let no_holes: Arc<[HolePx]> = Arc::from(Vec::new());
+    let mut hole_cache: HashMap<Arc<[Handle]>, Arc<[HolePx]>> = HashMap::new();
+    let mut holes_for = |path: &Arc<[Handle]>| -> Arc<[HolePx]> {
+        let Some(clips) = inverted_clips.as_ref() else {
+            return no_holes.clone();
+        };
+        hole_cache
+            .entry(path.clone())
+            .or_insert_with(|| Arc::from(holes_to_px(clips.hole_rings(&pruned_doc, path), vp)))
+            .clone()
+    };
     for fill in &scene.fills {
         crate::cache_version::check_cancelled()?;
         if fill.background || fill.normals.is_empty() || fill.triangles.len() < 3 {
             continue;
         }
-        tris_drawn += rasterize_fill(&mut fb, fill, vp)?;
+        let holes = holes_for(&fill.source.insert_path);
+        tris_drawn += rasterize_fill(&mut fb, fill, vp, &holes)?;
     }
     // Scale-adaptive depth bias relative to scene Z span.
     let depth_bias = ((z_max - z_min).max(1e-3) * 1.5e-3) as f32;
@@ -254,7 +421,8 @@ pub(crate) fn composite_3d_solids_zbuf(
     for stroke in &scene.strokes {
         crate::cache_version::check_cancelled()?;
         if stroke.path == DrawPath::Dedicated && solid_handles.contains(&stroke.source.handle) {
-            rasterize_stroke_ztested(&mut fb, stroke, vp, depth_bias, edge_rgb);
+            let holes = holes_for(&stroke.source.insert_path);
+            rasterize_stroke_ztested(&mut fb, stroke, vp, depth_bias, edge_rgb, &holes);
         }
     }
     crate::cad_trace!("render.3d_raster", "us" => raster_timer.map(|t| t.elapsed().as_micros()),
@@ -328,7 +496,12 @@ fn fill_base_rgb(fill: &Fill, idx: usize, theme: ThemeMode) -> [u8; 3] {
     }
 }
 
-fn rasterize_fill(fb: &mut ZBufTarget<'_>, fill: &Fill, vp: &Viewport) -> Result<usize, String> {
+fn rasterize_fill(
+    fb: &mut ZBufTarget<'_>,
+    fill: &Fill,
+    vp: &Viewport,
+    holes: &[HolePx],
+) -> Result<usize, String> {
     let mut drawn = 0usize;
     let has_vnorm = fill.normals.len() == fill.triangles.len();
     let wf = fb.w as i32;
@@ -382,6 +555,9 @@ fn rasterize_fill(fb: &mut ZBufTarget<'_>, fill: &Fill, vp: &Viewport) -> Result
                 if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
                     continue;
                 }
+                if !holes.is_empty() && in_hole(holes, sx, sy) {
+                    continue;
+                }
                 let z = (w0 * a.z + w1 * b.z + w2 * c.z) as f32;
                 let idx = (py as usize) * fb.w + (px as usize);
                 if z > fb.zbuf[idx] {
@@ -412,6 +588,7 @@ fn rasterize_stroke_ztested(
     vp: &Viewport,
     depth_bias: f32,
     rgb: [u8; 3],
+    holes: &[HolePx],
 ) {
     let n = stroke.points.len();
     if n < 2 {
@@ -438,6 +615,9 @@ fn rasterize_stroke_ztested(
             if px < 0 || px >= wf || py < 0 || py >= hf {
                 continue;
             }
+            if !holes.is_empty() && in_hole(holes, f64::from(px) + 0.5, f64::from(py) + 0.5) {
+                continue;
+            }
             let z = (a.z + (b.z - a.z) * t) as f32;
             let idx = (py as usize) * fb.w + (px as usize);
             if z + depth_bias >= fb.zbuf[idx] {
@@ -459,6 +639,102 @@ mod tests {
     use super::*;
     use acadrust::entities::acis::primitives::build_box;
     use acadrust::entities::Solid3D;
+    use acadrust::objects::{Dictionary, SpatialFilter, XRecord};
+    use acadrust::tables::BlockRecord;
+    use acadrust::types::Vector2;
+
+    /// Block `BLK3D` holding a red `[0..100]²` box, inserted at the origin with a
+    /// `[25..75]²` `XCLIP`, inverted via `ACAD_XREC_ROUNDTRIP` 70=1 when asked (#1760).
+    fn clipped_box_doc(inverted: bool) -> CadDocument {
+        let mut doc = CadDocument::new();
+        let br_h = doc.allocate_handle();
+        let mut blk = BlockRecord::new("BLK3D");
+        blk.handle = br_h;
+        doc.block_records.add(blk).unwrap();
+        // `build_box` takes the box CENTER.
+        let body = build_box([50.0, 50.0, 0.0], 100.0, 100.0, 10.0);
+        let mut solid = Solid3D::from_sat(&body.to_sat_string());
+        solid.common.owner_handle = br_h;
+        solid.common.color = acadrust::Color::Rgb { r: 220, g: 40, b: 40 };
+        doc.add_entity(EntityType::Solid3D(Box::new(solid))).unwrap();
+
+        let root_h = doc.allocate_handle();
+        let mut ins = Insert::new("BLK3D", Vector3::new(0.0, 0.0, 0.0));
+        ins.common.xdictionary_handle = Some(root_h);
+        let ins_h = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
+
+        let sf_h = doc.allocate_handle();
+        let filter_h = doc.allocate_handle();
+        let mut sf = SpatialFilter::new();
+        sf.handle = sf_h;
+        sf.owner = filter_h;
+        sf.boundary_points = vec![Vector2::new(25.0, 25.0), Vector2::new(75.0, 75.0)];
+        sf.display_enabled = true;
+        let mut filter_dic = Dictionary::new();
+        filter_dic.handle = filter_h;
+        filter_dic.owner = root_h;
+        filter_dic.add_entry("SPATIAL", sf_h);
+        let mut root_dic = Dictionary::new();
+        root_dic.handle = root_h;
+        root_dic.owner = ins_h;
+        root_dic.add_entry("ACAD_FILTER", filter_h);
+        if inverted {
+            let inv_h = doc.allocate_handle();
+            let mut inv_dic = Dictionary::new();
+            inv_dic.handle = inv_h;
+            inv_dic.owner = sf_h;
+            let mut xr = XRecord::new();
+            xr.handle = doc.allocate_handle();
+            xr.owner = inv_h;
+            xr.add_int16(70, 1);
+            inv_dic.add_entry("ACAD_XREC_ROUNDTRIP", xr.handle);
+            doc.objects.insert(xr.handle, ObjectType::XRecord(xr));
+            doc.objects.insert(inv_h, ObjectType::Dictionary(inv_dic));
+        }
+        doc.objects.insert(sf_h, ObjectType::SpatialFilter(Box::new(sf)));
+        doc.objects.insert(filter_h, ObjectType::Dictionary(filter_dic));
+        doc.objects.insert(root_h, ObjectType::Dictionary(root_dic));
+        doc
+    }
+
+    /// Whether the rendered pixel at WCS `(x, y)` is still the white background.
+    fn is_background(doc: &CadDocument, layout: &str, x: f64, y: f64) -> bool {
+        let vp = Viewport::new((-10.0, -10.0, 110.0, 110.0), 120, 0.0);
+        let (pw, ph) = vp.dims();
+        let mut pixmap = Pixmap::new(pw, ph).unwrap();
+        pixmap.fill(tiny_skia::Color::WHITE);
+        composite_3d_solids_zbuf(doc, layout, &vp, ThemeMode::Light, &mut pixmap)
+            .expect("zbuf render");
+        let (px, py) = vp.to_px_f64(x, y);
+        let idx = (py.floor() as usize * pw as usize + px.floor() as usize) * 4;
+        pixmap.data()[idx..idx + 3] == [255, 255, 255]
+    }
+
+    #[test]
+    fn zbuf_inverted_xclip_cuts_hole_and_keeps_outside() {
+        let doc = clipped_box_doc(true);
+        assert!(
+            is_background(&doc, "Model", 50.0, 50.0),
+            "inverted XCLIP must cut the [25..75] hole out of the 3D solid"
+        );
+        assert!(
+            !is_background(&doc, "Model", 12.0, 50.0),
+            "inverted XCLIP must keep the 3D solid outside the hole"
+        );
+        assert!(!is_background(&doc, "Model", 90.0, 90.0));
+        // The source document keeps its clip switched on; only the render copy is detached.
+        assert!(doc.objects.values().any(
+            |o| matches!(o, ObjectType::SpatialFilter(sf) if sf.display_enabled)
+        ));
+    }
+
+    #[test]
+    fn zbuf_plain_xclip_still_keeps_only_inside() {
+        let doc = clipped_box_doc(false);
+        assert!(!is_background(&doc, "Model", 50.0, 50.0));
+        assert!(is_background(&doc, "Model", 12.0, 50.0));
+        assert!(is_background(&doc, "Model", 90.0, 90.0));
+    }
 
     #[test]
     fn zbuf_shades_and_occludes_overlapping_3d_boxes() {

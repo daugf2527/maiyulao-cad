@@ -187,7 +187,7 @@ export function Workspace({ doc, edits, before, theme, opening, mayLeave, signIn
   })
   /** The draft is only on the sheet that it is for. */
   const draft = useMemo(() => (
-    editable && live.live?.id !== undefined ? { id: live.live.id, steps: live.live.steps, isDrawing: live.live.phase === 'drawing', isStopped: live.live.isStopped === true } : null
+    editable && live.live?.id !== undefined ? { id: live.live.id, steps: live.live.steps, isDrawing: live.live.phase === 'drawing', isStopped: live.live.isStopped === true, program: live.live.program } : null
   ), [editable, live.live])
 
   const shownDraft = live.live?.phase === 'kept' ? null : live.live

@@ -797,17 +797,18 @@ impl SceneScaleEvidence {
             }
 
             // 3. Inspect DIMENSION entities (override witness + imperial/metric format cues).
+            // Only length-bearing subtypes may witness a linear scale (fail closed).
             if let Some(ref dim) = e.dimension {
-                if let Some(ref shown) = e.text {
-                    if shown.contains('\'') || shown.contains('"') {
-                        ev.has_imperial_dim_format = true;
-                    } else if let Some(v) = parse_pure_positive_number(shown) {
-                        if (500.0..=60_000.0).contains(&v) {
-                            metric_dim_count += 1;
+                if dim.bears_length() {
+                    if let Some(ref shown) = e.text {
+                        if shown.contains('\'') || shown.contains('"') {
+                            ev.has_imperial_dim_format = true;
+                        } else if let Some(v) = parse_pure_positive_number(shown) {
+                            if (500.0..=60_000.0).contains(&v) {
+                                metric_dim_count += 1;
+                            }
                         }
                     }
-                }
-                if dim.dimension_type != "angular" {
                     if let (Some(ref ov), Some(meas)) = (&dim.override_text, dim.measured_cad) {
                         let ov_t = ov.trim();
                         if !ov_t.is_empty() && !ov_t.contains("<>") && meas.is_finite() && meas > 1e-6
@@ -2441,5 +2442,65 @@ mod tests {
             cluster_scale_ratios(&[0.12485, 0.12, 0.1224]),
             vec![(0.12, 2), (0.12485, 1)]
         );
+    }
+
+    fn scale_dim(dim_type: &'static str, shown: &str, over: &str, measured: f64) -> SceneEntity {
+        SceneEntity {
+            etype: "DIMENSION".to_string(),
+            text: Some(shown.to_string()),
+            dimension: Some(Box::new(
+                crate::entity_geom::dimension::DimensionGeometry {
+                    dimension_type: dim_type,
+                    defpoint1: None,
+                    defpoint2: None,
+                    angle_vertex: None,
+                    defpoint3: None,
+                    dim_line_point: None,
+                    text_middle_point: Some([0.0, 0.0]),
+                    direction: None,
+                    angle_deg: None,
+                    measured_cad: Some(measured),
+                    override_text: Some(over.to_string()),
+                    dimlfac: None,
+                    style_name: None,
+                    graphics: None,
+                },
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn angular_dimensions_never_enter_override_pairs_1713() {
+        for subtype in ["angular_3pt", "angular_2ln"] {
+            let mut ents = vec![SceneEntity {
+                etype: "TEXT".to_string(),
+                text: Some("NOT TO SCALE".to_string()),
+                ..Default::default()
+            }];
+            for (shown, measured) in [("30", 30.0), ("60", 60.0), ("90", 90.0)] {
+                ents.push(scale_dim(subtype, shown, shown, measured));
+            }
+            let ev = SceneScaleEvidence::extract(&ents, None, true, false);
+            assert!(ev.is_nts);
+            assert!(
+                ev.override_dim_consensus.is_none(),
+                "{subtype} dims voted: {:?}",
+                ev.override_dim_consensus
+            );
+            assert!(!ev.has_metric_range_dims, "{subtype} counted as metric dim");
+        }
+
+        // Positive control: length-bearing overrides still form consensus.
+        for subtype in ["linear", "aligned"] {
+            let linear: Vec<SceneEntity> = [("200", 100.0), ("300", 150.0), ("400", 200.0)]
+                .into_iter()
+                .map(|(ov, meas)| scale_dim(subtype, ov, ov, meas))
+                .collect();
+            let ev = SceneScaleEvidence::extract(&linear, None, true, false);
+            let ov = ev.override_dim_consensus.expect("length overrides must still vote");
+            assert_eq!(ov.support, 3, "{subtype}");
+            assert!((ov.ratio - 2.0).abs() < 1e-9, "{subtype}");
+        }
     }
 }

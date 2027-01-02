@@ -71,13 +71,37 @@ export type AiModel = {
   isOlder: boolean
 }
 
-export const ANTHROPIC = 'Anthropic'
-/** The name beside the pen of the AI. A name is the same in every language. */
-export const AI_NAME = 'Claude'
+export const PROGRAMS = ['claude', 'agy'] as const
+export type ProgramId = (typeof PROGRAMS)[number]
+export const isProgram = (value: unknown): value is ProgramId =>
+  typeof value === 'string' && (PROGRAMS as readonly string[]).includes(value)
 
-export type AiStatus = {
-  state: 'ready' | 'missing' | 'signed-out'
-  /** Who pays: a plan of Claude, or the person for each use. Not known for another service or an older program. */
+export const ANTHROPIC = 'Anthropic'
+export const ANTIGRAVITY = 'Google Antigravity'
+/** What each program is called: `short` for the AI in a sentence, `long` for the program. Names are the same in every language. */
+export const AI_NAMES: Record<ProgramId, { short: string; long: string }> = {
+  claude: { short: 'Claude', long: 'Claude Code' },
+  agy: { short: 'Antigravity', long: 'Antigravity' },
+}
+
+/** What a program can do in this chat. Antigravity cannot ask before a web search, and `agy` drops PDF files without a word. */
+export const CAN: Record<ProgramId, { search: boolean; pdf: boolean }> = {
+  claude: { search: true, pdf: true },
+  agy: { search: false, pdf: false },
+}
+
+/**
+ * `unchecked` is installed, but not asked yet, because asking goes to its service. `failed` could not be asked, and
+ * `old` is too old for this page.
+ */
+export type AiState = 'ready' | 'missing' | 'signed-out' | 'unchecked' | 'failed' | 'old' | 'new'
+
+export type ProgramStatus = {
+  id: ProgramId
+  name: string
+  service: string
+  state: AiState
+  /** Who pays: a plan, or the person for each use. Not known for another service or an older program. */
   pays?: 'plan' | 'use'
   /** Where the AI runs when the person's own settings send it to another service, such as a company's gateway. */
   runsOn?: string
@@ -87,20 +111,42 @@ export type AiStatus = {
   model?: string
 }
 
-/** The two ways to sign in. Both belong to the AI program, and the page never sees a password or a key. */
-export const SIGN_INS = ['plan', 'console'] as const
+export type AiStatus = {
+  state: AiState
+  /** Who pays: a plan of Claude, or the person for each use. Not known for another service or an older program. */
+  pays?: 'plan' | 'use'
+  /** Where the AI runs when the person's own settings send it to another service, such as a company's gateway. */
+  runsOn?: string
+  /** What the person can choose from, as the AI program itself tells. Without a list there is no choice. */
+  models?: AiModel[]
+  /** The one to use when the person has not chosen. */
+  model?: string
+  /** Active program chosen by the helper when several are registered. */
+  program?: ProgramId
+  /** Status of every registered AI program. */
+  programs?: ProgramStatus[]
+}
+
+/** The ways to sign in. Every one belongs to its AI program, and the page never sees a password or a key. */
+export const SIGN_INS = ['plan', 'console', 'google'] as const
 export type SignIn = (typeof SIGN_INS)[number]
+
+export type ProgramChoice = { model?: string; effort?: string }
 
 /** What the person chose, for every browser on this computer. Never a password, a key or who is signed in. */
 export type AiSettings = {
+  /** Which AI program the person chose. Absent means pick a ready one. */
+  program?: ProgramId
   /** The services that the person agreed to send to. */
   agreed: string[]
   search: boolean
   model?: string
   effort?: string
+  /** Per-program model and effort choices. */
+  choices?: Partial<Record<ProgramId, ProgramChoice>>
 }
 /** Only what changes. Null takes the choice back. */
-export type SettingsChange = { agree?: string; search?: boolean; model?: string; effort?: string | null }
+export type SettingsChange = { program?: ProgramId; agree?: string; search?: boolean; model?: string; effort?: string | null }
 
 /** The page names this many of the questions before. The newest one that the helper knows is enough. */
 export const MAX_KEPT = 100
@@ -112,6 +158,8 @@ export type Question = {
   turn: string
   /** The turns before this question that still count, oldest first. The AI remembers nothing of any other. */
   after: string[]
+  /** Which AI program answers this question. Defaults to Claude Code when omitted. */
+  program?: ProgramId
   /** The service the person agreed to use for this question. */
   service: string
   question: string
