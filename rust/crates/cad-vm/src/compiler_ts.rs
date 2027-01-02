@@ -47,6 +47,56 @@ pub(super) enum ParseOutcome {
 /// build, while 256 fit in an unoptimised one. Real programs stay far below
 /// this.
 pub(crate) const MAX_SOURCE_NESTING: usize = 256;
+pub(crate) const MAX_AST_DEPTH: usize = 768;
+
+/// Byte offset of the first AST node deeper than `limit` (`expr`, `stmt`, `pat`,
+/// or `ts_type`), bounding zero-bracket constructs such as `x => x => ...`,
+/// `1 + 1 + ...`, `a ? b : ...`, and `!!!x` on every target including `wasm32`.
+pub(crate) fn ast_depth_overflow(module: &ast::Module, base_pos: u32, limit: usize) -> Option<usize> {
+    struct DepthChecker {
+        base_pos: u32,
+        limit: usize,
+        depth: usize,
+        overflow: Option<usize>,
+    }
+    impl DepthChecker {
+        fn enter<T: Spanned>(&mut self, node: &T, visit_children: impl FnOnce(&mut Self)) {
+            if self.overflow.is_some() {
+                return;
+            }
+            self.depth += 1;
+            if self.depth > self.limit {
+                self.overflow = Some(node.span().lo.0.saturating_sub(self.base_pos) as usize);
+                self.depth -= 1;
+                return;
+            }
+            crate::compiler::with_compiler_stack(|| visit_children(self));
+            self.depth -= 1;
+        }
+    }
+    impl Visit for DepthChecker {
+        fn visit_expr(&mut self, node: &ast::Expr) {
+            self.enter(node, |me| node.visit_children_with(me));
+        }
+        fn visit_stmt(&mut self, node: &ast::Stmt) {
+            self.enter(node, |me| node.visit_children_with(me));
+        }
+        fn visit_pat(&mut self, node: &ast::Pat) {
+            self.enter(node, |me| node.visit_children_with(me));
+        }
+        fn visit_ts_type(&mut self, node: &ast::TsType) {
+            self.enter(node, |me| node.visit_children_with(me));
+        }
+    }
+    let mut checker = DepthChecker {
+        base_pos,
+        limit,
+        depth: 0,
+        overflow: None,
+    };
+    crate::compiler::with_compiler_stack(|| module.visit_with(&mut checker));
+    checker.overflow
+}
 
 /// Byte offset of the first `(`, `[`, `{` or template `${` that nests deeper
 /// than `limit`, found in one lexical pass before parsing. Brackets inside
@@ -56,127 +106,478 @@ pub(crate) const MAX_SOURCE_NESTING: usize = 256;
 /// division after an operand; a string or regular expression that reaches a
 /// line end stops there, as an unterminated one does in the real grammar.
 /// Unbalanced closers are ignored: reporting them is the parser's job.
-pub(crate) fn nesting_overflow(source: &str, limit: usize) -> Option<usize> {
-    const OPERATOR_WORDS: &[&[u8]] = &[
-        b"return", b"typeof", b"case", b"do", b"else", b"in", b"of", b"new", b"delete", b"void",
-        b"throw", b"instanceof", b"yield", b"await",
-    ];
-    let b = source.as_bytes();
-    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c == b'\\' || c >= 0x80;
-    // Template text from `i` up to its closing backtick or the next `${`.
-    // True when it stopped at `${`, with `i` just past it.
-    let template_text = |i: &mut usize| -> bool {
-        while *i < b.len() {
-            match b[*i] {
-                b'\\' => *i += 2,
-                b'`' => {
-                    *i += 1;
-                    return false;
-                }
-                b'$' if b.get(*i + 1) == Some(&b'{') => {
-                    *i += 2;
-                    return true;
-                }
-                _ => *i += 1,
+struct NestScanState {
+    stack: Vec<(u8, usize, usize)>,
+    regex_allowed: bool,
+    after_dot: bool,
+    cond_keyword: bool,
+    expr_value_expected: bool,
+    flow_depth: usize,
+    prefix_ops: usize,
+    expr_ops: usize,
+    saw_newline: bool,
+    after_arrow: bool,
+    pending_if_chain: bool,
+    max_flow: Option<usize>,
+    max_ops: Option<usize>,
+}
+
+impl NestScanState {
+    fn new(chain_limits: Option<(usize, usize)>) -> Self {
+        Self {
+            stack: Vec::new(),
+            regex_allowed: true,
+            after_dot: false,
+            cond_keyword: false,
+            expr_value_expected: true,
+            flow_depth: 0,
+            prefix_ops: 0,
+            expr_ops: 0,
+            saw_newline: false,
+            after_arrow: false,
+            pending_if_chain: false,
+            max_flow: chain_limits.map(|(flow, _)| flow),
+            max_ops: chain_limits.map(|(_, ops)| ops),
+        }
+    }
+
+    fn reset_stmt(&mut self) {
+        self.flow_depth = 0;
+        self.prefix_ops = 0;
+        self.expr_ops = 0;
+        self.after_arrow = false;
+        self.pending_if_chain = false;
+    }
+
+    fn clear_pending_if(&mut self) {
+        if self.pending_if_chain {
+            self.flow_depth = 0;
+            self.pending_if_chain = false;
+        }
+    }
+
+    fn check_asi_reset(&mut self) {
+        if !self.regex_allowed && self.saw_newline && !self.after_dot {
+            self.reset_stmt();
+        }
+    }
+
+    fn bump_flow(&mut self, pos: usize) -> Option<usize> {
+        self.flow_depth += 1;
+        self.max_flow.filter(|&limit| self.flow_depth > limit).map(|_| pos)
+    }
+
+    fn bump_prefix(&mut self, pos: usize) -> Option<usize> {
+        self.prefix_ops += 1;
+        self.max_flow.filter(|&limit| self.prefix_ops > limit).map(|_| pos)
+    }
+
+    fn bump_expr_op(&mut self, pos: usize) -> Option<usize> {
+        self.expr_ops += 1;
+        self.max_ops.filter(|&limit| self.expr_ops > limit).map(|_| pos)
+    }
+
+    fn set_after_operand(&mut self) {
+        self.regex_allowed = false;
+        self.after_dot = false;
+        self.cond_keyword = false;
+        self.expr_value_expected = false;
+        self.prefix_ops = 0;
+        self.after_arrow = false;
+    }
+
+    fn push_template_if_interp(
+        &mut self,
+        b: &[u8],
+        i: &mut usize,
+        open_pos: Option<usize>,
+        limit: usize,
+    ) -> Option<usize> {
+        if scan_template_text(b, i) {
+            self.stack.push((b'$', self.flow_depth, self.expr_ops));
+            if self.stack.len() > limit {
+                return Some(open_pos.unwrap_or(*i - 2));
+            }
+            self.regex_allowed = true;
+            self.expr_value_expected = true;
+            self.flow_depth = 0;
+            self.expr_ops = 0;
+            self.prefix_ops = 0;
+            self.after_arrow = false;
+            self.pending_if_chain = false;
+        } else {
+            self.set_after_operand();
+        }
+        self.after_dot = false;
+        self.cond_keyword = false;
+        self.saw_newline = false;
+        None
+    }
+
+    fn push_open(
+        &mut self,
+        tag: u8,
+        pos: usize,
+        limit: usize,
+        expr_val: bool,
+        saved_flow: usize,
+    ) -> Option<usize> {
+        self.stack.push((tag, saved_flow, self.expr_ops));
+        if self.stack.len() > limit {
+            return Some(pos);
+        }
+        self.regex_allowed = true;
+        self.after_dot = false;
+        self.cond_keyword = false;
+        self.expr_value_expected = expr_val;
+        self.flow_depth = 0;
+        self.expr_ops = 0;
+        self.prefix_ops = 0;
+        self.after_arrow = false;
+        self.pending_if_chain = false;
+        None
+    }
+
+    fn consume_word(&mut self, b: &[u8], i: &mut usize) -> Option<usize> {
+        const OPERATOR_WORDS: &[&[u8]] = &[
+            b"return", b"typeof", b"case", b"do", b"else", b"in", b"of", b"new", b"delete",
+            b"void", b"throw", b"instanceof", b"yield", b"await",
+        ];
+        const BINARY_OP_WORDS: &[&[u8]] = &[b"as", b"satisfies", b"in", b"instanceof", b"of", b"is"];
+        const PREFIX_OP_WORDS: &[&[u8]] = &[b"typeof", b"void", b"delete", b"await", b"yield", b"new"];
+        const COND_WORDS: &[&[u8]] = &[b"if", b"while", b"for", b"with"];
+        const STMT_START_WORDS: &[&[u8]] = &[
+            b"const", b"let", b"var", b"return", b"throw", b"break", b"continue", b"debugger",
+            b"import", b"export", b"switch", b"try", b"catch", b"finally",
+            b"case", b"default", b"function", b"class", b"enum", b"interface",
+        ];
+        let start = *i;
+        while *i < b.len() && is_js_word_byte(b[*i]) {
+            *i += if b[*i] == b'\\' { 2 } else { 1 };
+        }
+        let word = &b[start..(*i).min(b.len())];
+        if self.after_dot {
+            self.set_after_operand();
+            return None;
+        }
+        let is_binary_word = BINARY_OP_WORDS.contains(&word);
+        if word == b"else" {
+            self.pending_if_chain = false;
+        } else {
+            self.clear_pending_if();
+            if !is_binary_word {
+                self.check_asi_reset();
             }
         }
-        false
-    };
-    let mut stack: Vec<u8> = Vec::new();
-    let mut regex_allowed = true;
+        if STMT_START_WORDS.contains(&word) {
+            self.reset_stmt();
+        } else if COND_WORDS.contains(&word) {
+            if let Some(off) = self.bump_flow(start) {
+                return Some(off);
+            }
+        } else if PREFIX_OP_WORDS.contains(&word) {
+            if let Some(off) = self.bump_prefix(start) {
+                return Some(off);
+            }
+        } else if is_binary_word {
+            if let Some(off) = self.bump_expr_op(start) {
+                return Some(off);
+            }
+        }
+        let is_op = OPERATOR_WORDS.contains(&word) || is_binary_word;
+        self.regex_allowed = is_op;
+        self.cond_keyword = COND_WORDS.contains(&word);
+        self.expr_value_expected = is_op && word != b"else" && word != b"do";
+        self.after_dot = false;
+        self.after_arrow = false;
+        if !PREFIX_OP_WORDS.contains(&word) {
+            self.prefix_ops = 0;
+        }
+        None
+    }
+
+    fn scan_open_delim(&mut self, c: u8, pos: usize, limit: usize) -> Option<usize> {
+        let is_postfix = matches!(c, b'(' | b'[') && !self.regex_allowed && !self.cond_keyword;
+        if is_postfix {
+            if let Some(off) = self.bump_expr_op(pos) {
+                return Some(off);
+            }
+        }
+        let (tag, expr_val, saved_flow) = match c {
+            b'(' => (if self.cond_keyword { b'I' } else { b'(' }, true, self.flow_depth),
+            b'[' => (b'[', true, self.flow_depth),
+            _ if self.after_arrow => (b'A', false, self.flow_depth.saturating_sub(1)),
+            _ if self.regex_allowed && !self.expr_value_expected => (b'B', false, self.flow_depth),
+            _ => (b'{', false, self.flow_depth),
+        };
+        self.push_open(tag, pos, limit, expr_val, saved_flow)
+    }
+
+    fn scan_close_delim(&mut self) {
+        let popped = self
+            .stack
+            .last()
+            .is_some_and(|(o, _, _)| *o != b'$')
+            .then(|| self.stack.pop())
+            .flatten();
+        if let Some((tag, saved_flow, saved_ops)) = popped {
+            self.flow_depth = saved_flow;
+            self.expr_ops = saved_ops;
+            self.set_after_operand();
+            self.regex_allowed = matches!(tag, b'I' | b'B');
+            self.pending_if_chain = tag == b'B';
+        } else {
+            self.set_after_operand();
+        }
+    }
+
+    fn scan_operator_punct(&mut self, c: u8, pos: usize) -> Option<usize> {
+        self.clear_pending_if();
+        if c == b',' {
+            self.reset_stmt();
+            self.regex_allowed = true;
+            self.after_dot = false;
+            self.cond_keyword = false;
+            self.expr_value_expected = true;
+            return None;
+        }
+        if c == b'~' || ((c == b'+' || c == b'-') && self.regex_allowed) {
+            if let Some(off) = self.bump_prefix(pos) {
+                return Some(off);
+            }
+        } else if !self.regex_allowed {
+            if let Some(off) = self.bump_expr_op(pos) {
+                return Some(off);
+            }
+        }
+        self.regex_allowed = true;
+        self.after_dot = false;
+        self.cond_keyword = false;
+        self.after_arrow = false;
+        self.expr_value_expected = matches!(
+            c,
+            b'=' | b':' | b'?' | b'&' | b'|' | b'^' | b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'~'
+        );
+        None
+    }
+}
+
+fn is_js_word_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c == b'\\' || c >= 0x80
+}
+
+fn scan_template_text(b: &[u8], i: &mut usize) -> bool {
+    while *i < b.len() {
+        match b[*i] {
+            b'\\' => *i += 2,
+            b'`' => {
+                *i += 1;
+                return false;
+            }
+            b'$' if b.get(*i + 1) == Some(&b'{') => {
+                *i += 2;
+                return true;
+            }
+            _ => *i += 1,
+        }
+    }
+    false
+}
+
+fn skip_regex_literal(b: &[u8], i: &mut usize) {
+    *i += 1;
+    let mut class = false;
+    while *i < b.len() && b[*i] != b'\n' && b[*i] != b'\r' {
+        match b[*i] {
+            b'\\' => *i += 1,
+            b'[' => class = true,
+            b']' => class = false,
+            b'/' if !class => break,
+            _ => {}
+        }
+        *i += 1;
+    }
+    *i += 1;
+}
+
+fn skip_quoted_string(b: &[u8], i: &mut usize, quote: u8) {
+    *i += 1;
+    while *i < b.len() && b[*i] != quote && b[*i] != b'\n' && b[*i] != b'\r' {
+        *i += if b[*i] == b'\\' { 2 } else { 1 };
+    }
+    *i += 1;
+}
+
+impl NestScanState {
+    fn scan_dot(&mut self, b: &[u8], i: &mut usize) -> Option<usize> {
+        self.clear_pending_if();
+        let is_spread = b.get(*i + 1) == Some(&b'.') && b.get(*i + 2) == Some(&b'.');
+        if !is_spread && !self.regex_allowed {
+            if let Some(off) = self.bump_expr_op(*i) {
+                return Some(off);
+            }
+        }
+        self.set_after_operand();
+        self.after_dot = !is_spread && !b.get(*i + 1).is_some_and(u8::is_ascii_digit);
+        self.regex_allowed = is_spread;
+        self.expr_value_expected = is_spread;
+        *i += if is_spread { 3 } else { 1 };
+        None
+    }
+
+    fn scan_bang(&mut self, pos: usize) -> Option<usize> {
+        self.clear_pending_if();
+        if self.regex_allowed {
+            if let Some(off) = self.bump_prefix(pos) {
+                return Some(off);
+            }
+        } else if let Some(off) = self.bump_expr_op(pos) {
+            return Some(off);
+        }
+        self.after_dot = false;
+        self.cond_keyword = false;
+        self.after_arrow = false;
+        self.expr_value_expected = self.regex_allowed;
+        None
+    }
+}
+
+fn scan_source_limits(
+    source: &str,
+    bracket_limit: usize,
+    chain_limits: Option<(usize, usize)>,
+) -> Option<usize> {
+    let b = source.as_bytes();
+    let mut st = NestScanState::new(chain_limits);
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
         match c {
-            b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c => i += 1,
+            b'\r' | b'\n' => {
+                st.saw_newline = true;
+                i += 1;
+                continue;
+            }
+            b' ' | b'\t' | 0x0b | 0x0c => {
+                i += 1;
+                continue;
+            }
             b'/' if b.get(i + 1) == Some(&b'/') => {
                 while i < b.len() && b[i] != b'\n' {
                     i += 1;
                 }
+                continue;
             }
             b'/' if b.get(i + 1) == Some(&b'*') => {
-                i = source[i + 2..].find("*/").map_or(b.len(), |end| i + 2 + end + 2);
+                let end = source[i + 2..].find("*/").map_or(b.len(), |off| i + 2 + off + 2);
+                if source[i + 2..end.min(b.len())].contains(['\n', '\r']) {
+                    st.saw_newline = true;
+                }
+                i = end;
+                continue;
             }
             b'\'' | b'"' => {
-                i += 1;
-                while i < b.len() && b[i] != c && b[i] != b'\n' && b[i] != b'\r' {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
-                }
-                i += 1;
-                regex_allowed = false;
+                st.clear_pending_if();
+                st.check_asi_reset();
+                skip_quoted_string(b, &mut i, c);
+                st.set_after_operand();
             }
             b'`' => {
+                st.clear_pending_if();
+                st.check_asi_reset();
                 let start = i;
                 i += 1;
-                if template_text(&mut i) {
-                    stack.push(b'$');
-                    if stack.len() > limit {
-                        return Some(start);
-                    }
-                    regex_allowed = true;
-                } else {
-                    regex_allowed = false;
+                if let Some(off) = st.push_template_if_interp(b, &mut i, Some(start), bracket_limit) {
+                    return Some(off);
                 }
             }
-            b'/' if regex_allowed => {
-                i += 1;
-                let mut class = false;
-                while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
-                    match b[i] {
-                        b'\\' => i += 1,
-                        b'[' => class = true,
-                        b']' => class = false,
-                        b'/' if !class => break,
-                        _ => {}
-                    }
-                    i += 1;
-                }
-                i += 1;
-                regex_allowed = false;
+            b'/' if st.regex_allowed => {
+                st.clear_pending_if();
+                skip_regex_literal(b, &mut i);
+                st.set_after_operand();
             }
             b'(' | b'[' | b'{' => {
-                stack.push(c);
-                if stack.len() > limit {
-                    return Some(i);
+                st.clear_pending_if();
+                if let Some(off) = st.scan_open_delim(c, i, bracket_limit) {
+                    return Some(off);
                 }
                 i += 1;
-                regex_allowed = true;
             }
-            b'}' if stack.last() == Some(&b'$') => {
-                stack.pop();
+            b'}' if st.stack.last().is_some_and(|(o, _, _)| *o == b'$') => {
+                st.stack.pop();
                 i += 1;
-                if template_text(&mut i) {
-                    stack.push(b'$');
-                    regex_allowed = true;
-                } else {
-                    regex_allowed = false;
+                if let Some(off) = st.push_template_if_interp(b, &mut i, None, bracket_limit) {
+                    return Some(off);
                 }
             }
             b')' | b']' | b'}' => {
-                if stack.last().is_some_and(|open| *open != b'$') {
-                    stack.pop();
+                st.clear_pending_if();
+                st.scan_close_delim();
+                i += 1;
+            }
+            b'.' => {
+                if let Some(off) = st.scan_dot(b, &mut i) {
+                    return Some(off);
+                }
+            }
+            b'!' if b.get(i + 1) != Some(&b'=') => {
+                if let Some(off) = st.scan_bang(i) {
+                    return Some(off);
                 }
                 i += 1;
-                regex_allowed = false;
             }
             b'+' | b'-' if b.get(i + 1) == Some(&c) => {
-                i += 2;
-                regex_allowed = false;
-            }
-            c if is_word(c) => {
-                let start = i;
-                while i < b.len() && is_word(b[i]) {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
+                st.clear_pending_if();
+                if st.regex_allowed {
+                    if let Some(off) = st.bump_prefix(i) {
+                        return Some(off);
+                    }
                 }
-                regex_allowed = OPERATOR_WORDS.contains(&&b[start..i.min(b.len())]);
+                i += 2;
+                st.set_after_operand();
+            }
+            b'=' if b.get(i + 1) == Some(&b'>') => {
+                st.clear_pending_if();
+                if let Some(off) = st.bump_flow(i) {
+                    return Some(off);
+                }
+                i += 2;
+                st.regex_allowed = true;
+                st.after_dot = false;
+                st.cond_keyword = false;
+                st.expr_value_expected = true;
+                st.prefix_ops = 0;
+                st.after_arrow = true;
+            }
+            b';' => {
+                i += 1;
+                st.reset_stmt();
+                st.set_after_operand();
+                st.regex_allowed = true;
+            }
+            c if is_js_word_byte(c) => {
+                if let Some(off) = st.consume_word(b, &mut i) {
+                    return Some(off);
+                }
             }
             _ => {
+                if let Some(off) = st.scan_operator_punct(c, i) {
+                    return Some(off);
+                }
                 i += 1;
-                regex_allowed = true;
             }
         }
+        st.saw_newline = false;
     }
     None
+}
+
+pub(crate) fn nesting_overflow(source: &str, limit: usize) -> Option<usize> {
+    scan_source_limits(source, limit, None)
+}
+
+pub(crate) fn source_depth_overflow(source: &str) -> Option<usize> {
+    scan_source_limits(source, MAX_SOURCE_NESTING, Some((MAX_SOURCE_NESTING, MAX_AST_DEPTH)))
 }
 
 fn try_parse_once(
@@ -196,7 +597,7 @@ fn try_parse_once(
         Some(&comments),
     );
     let mut parser = Parser::new_from(lexer);
-    match parser.parse_module() {
+    match crate::compiler::with_parse_stack(|| parser.parse_module()) {
         Ok(module) => {
             let mut errs = parser.take_errors();
             if allow_top_level_return {
@@ -222,53 +623,61 @@ pub(super) fn parse_module_ts_or_es(
     allow_top_level_return: bool,
     strict_es_only: bool,
 ) -> ParseOutcome {
-    if let Some(offset) = nesting_overflow(&file.src, MAX_SOURCE_NESTING) {
+    if let Some(offset) = source_depth_overflow(&file.src) {
         return ParseOutcome::TooDeep { offset };
     }
-    let es_syntax = Syntax::Es(EsSyntax {
-        allow_return_outside_function: allow_top_level_return,
-        ..Default::default()
-    });
-    if strict_es_only {
-        return match try_parse_once(file, es_syntax, allow_top_level_return) {
-            (Some(module), comments, errs) if errs.is_empty() => {
-                ParseOutcome::Ok { module, comments }
+    crate::compiler::with_parse_stack(|| {
+        let es_syntax = Syntax::Es(EsSyntax {
+            allow_return_outside_function: allow_top_level_return,
+            ..Default::default()
+        });
+        if strict_es_only {
+            return match try_parse_once(file, es_syntax, allow_top_level_return) {
+                (Some(module), comments, errs) if errs.is_empty() => {
+                    ParseOutcome::Ok { module, comments }
+                }
+                (_, _, errors) => ParseOutcome::Err { errors },
+            };
+        }
+        let ts_syntax = Syntax::Typescript(TsSyntax {
+            tsx: false,
+            ..Default::default()
+        });
+        let (ts_mod, ts_comments, ts_errs) = try_parse_once(file, ts_syntax, allow_top_level_return);
+        if let Some(module) = ts_mod {
+            if ts_errs.is_empty() {
+                if let Some(offset) = ast_depth_overflow(&module, file.start_pos.0, MAX_AST_DEPTH) {
+                    return ParseOutcome::TooDeep { offset };
+                }
+                return ParseOutcome::Ok {
+                    module,
+                    comments: ts_comments,
+                };
             }
-            (_, _, errors) => ParseOutcome::Err { errors },
-        };
-    }
-    let ts_syntax = Syntax::Typescript(TsSyntax {
-        tsx: false,
-        ..Default::default()
-    });
-    let (ts_mod, ts_comments, ts_errs) = try_parse_once(file, ts_syntax, allow_top_level_return);
-    if let Some(module) = ts_mod {
-        if ts_errs.is_empty() {
-            return ParseOutcome::Ok {
-                module,
-                comments: ts_comments,
-            };
         }
-    }
-    let (es_mod, es_comments, es_errs) = try_parse_once(file, es_syntax, allow_top_level_return);
-    if let Some(module) = es_mod {
-        if es_errs.is_empty() {
-            return ParseOutcome::Ok {
-                module,
-                comments: es_comments,
-            };
+        let (es_mod, es_comments, es_errs) = try_parse_once(file, es_syntax, allow_top_level_return);
+        if let Some(module) = es_mod {
+            if es_errs.is_empty() {
+                if let Some(offset) = ast_depth_overflow(&module, file.start_pos.0, MAX_AST_DEPTH) {
+                    return ParseOutcome::TooDeep { offset };
+                }
+                return ParseOutcome::Ok {
+                    module,
+                    comments: es_comments,
+                };
+            }
         }
-    }
-    // Both grammars rejected it: report whichever error reached further into
-    // the source (the more specific diagnostic); on a tie keep the TypeScript
-    // diagnostic, which is what user programs have always been reported with.
-    let first_pos =
-        |errs: &[swc_ecma_parser::error::Error]| errs.first().map(|e| e.span().lo.0);
-    match (first_pos(&ts_errs), first_pos(&es_errs)) {
-        (Some(ts_pos), Some(es_pos)) if es_pos > ts_pos => ParseOutcome::Err { errors: es_errs },
-        (None, Some(_)) => ParseOutcome::Err { errors: es_errs },
-        _ => ParseOutcome::Err { errors: ts_errs },
-    }
+        // Both grammars rejected it: report whichever error reached further into
+        // the source (the more specific diagnostic); on a tie keep the TypeScript
+        // diagnostic, which is what user programs have always been reported with.
+        let first_pos =
+            |errs: &[swc_ecma_parser::error::Error]| errs.first().map(|e| e.span().lo.0);
+        match (first_pos(&ts_errs), first_pos(&es_errs)) {
+            (Some(ts_pos), Some(es_pos)) if es_pos > ts_pos => ParseOutcome::Err { errors: es_errs },
+            (None, Some(_)) => ParseOutcome::Err { errors: es_errs },
+            _ => ParseOutcome::Err { errors: ts_errs },
+        }
+    })
 }
 
 /// Collect names explicitly exported via ESM `export` before stripping, so
@@ -355,7 +764,7 @@ fn lower_and_strip(module: &mut ast::Module, emit_exports: bool) {
 
     // 2. Recursively strip types and lower TS sugar across the entire AST.
     let mut stripper = TsStripper;
-    module.visit_mut_with(&mut stripper);
+    crate::compiler::with_compiler_stack(|| module.visit_mut_with(&mut stripper));
 }
 
 /// Whether the module has any ESM `export` (or TS `export =`) item that could
@@ -1297,8 +1706,12 @@ impl VisitMut for TsStripper {
         tpl.visit_mut_children_with(self);
     }
 
+    fn visit_mut_stmt(&mut self, stmt: &mut ast::Stmt) {
+        crate::compiler::with_compiler_stack(|| stmt.visit_mut_children_with(self));
+    }
+
     fn visit_mut_expr(&mut self, expr: &mut ast::Expr) {
-        expr.visit_mut_children_with(self);
+        crate::compiler::with_compiler_stack(|| expr.visit_mut_children_with(self));
         loop {
             let unwrapped = match std::mem::replace(
                 expr,

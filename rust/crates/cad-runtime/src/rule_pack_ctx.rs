@@ -200,7 +200,14 @@ pub fn resolve_rule_pack_readonly_bounded(
         }
     };
     let (mut source_file, mut pack) = match discovered {
-        Some((p, discovered)) => (Some(p), discovered),
+        Some((p, discovered)) => {
+            if let Some(ws) = workspace_root {
+                let checked = crate::path_policy::resolve_within_root(ws, &p)?;
+                (Some(checked), discovered)
+            } else {
+                (Some(p), discovered)
+            }
+        }
         None => (None, RulePack::default()),
     };
 

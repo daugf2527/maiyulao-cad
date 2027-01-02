@@ -373,17 +373,23 @@ fn array_method(heap: &mut Heap, id: HeapId, name: &str, args: &[VmValue]) -> Re
                 ("toString", _) | (_, VmValue::Undefined) => ",".to_owned(),
                 (_, value) => to_string(heap, &value)?,
             };
-            let mut parts = Vec::with_capacity(len);
+            let mut budget = crate::js_value::ToStringBudget::default();
+            let mut out = String::new();
             for (index, item) in items.iter().enumerate() {
-                parts.push(if !present(index) || matches!(item, VmValue::Undefined | VmValue::Null) {
-                    String::new()
+                if index > 0 {
+                    budget.charge_bytes(separator.len())?;
+                    out.push_str(&separator);
+                }
+                if !present(index) || matches!(item, VmValue::Undefined | VmValue::Null) {
+                    budget.charge_visit()?;
                 } else {
                     // The receiver is the outer level: an element that leads
                     // back to it joins as empty, and nesting stays bounded.
-                    to_string_within(heap, item, id)?
-                });
+                    let part = to_string_within(heap, item, id, &mut budget)?;
+                    out.push_str(&part);
+                }
             }
-            text_result(parts.join(&separator))?
+            text_result(out)?
         }
         "slice" => {
             let start = match arg(args, 0) {

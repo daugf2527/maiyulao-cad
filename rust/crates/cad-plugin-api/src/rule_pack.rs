@@ -1061,9 +1061,32 @@ impl RulePack {
     /// Always embeds the rule pack file path and `RulePackError:` prefix in any parse/validation
     /// error so auto-discovered ancestor `.maiyulao-context.toml` errors are immediately actionable (#5.29).
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let content = fs::read_to_string(path).map_err(|e| {
+        use std::io::Read;
+        const MAX_RULE_PACK_BYTES: u64 = 1024 * 1024;
+        let file = fs::File::open(path).map_err(|e| {
             format!(
                 "RulePackError: failed reading context file '{}': {e}",
+                path.display()
+            )
+        })?;
+        let mut buf = Vec::new();
+        file.take(MAX_RULE_PACK_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| {
+                format!(
+                    "RulePackError: failed reading context file '{}': {e}",
+                    path.display()
+                )
+            })?;
+        if buf.len() as u64 > MAX_RULE_PACK_BYTES {
+            return Err(format!(
+                "RulePackError: context file '{}' exceeds 1 MiB limit",
+                path.display()
+            ));
+        }
+        let content = String::from_utf8(buf).map_err(|e| {
+            format!(
+                "RulePackError: context file '{}' is not valid UTF-8: {e}",
                 path.display()
             )
         })?;

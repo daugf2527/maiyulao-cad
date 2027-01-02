@@ -686,10 +686,16 @@ impl Runtime {
                         let message=super::vm_eval::member(&self.heap,&receiver,&VmValue::String("message".into()))?;
                         // Convert name and message as parts of the receiver, so an
                         // error whose name or message leads back to itself ends.
-                        let part=|heap:&super::heap::Heap,value:&VmValue|match &receiver{VmValue::Reference(owner)=>super::js_value::to_string_within(heap,value,*owner),_=>super::js_value::to_string(heap,value)};
-                        let name=if name==VmValue::Undefined{"Error".into()}else{part(&self.heap,&name)?};
-                        let message=if message==VmValue::Undefined{String::new()}else{part(&self.heap,&message)?};
-                        let text=if name.is_empty(){message}else if message.is_empty(){name}else{format!("{name}: {message}")};self.store(destination,VmValue::String(text))?;return Ok(None);
+                        let mut budget = super::js_value::ToStringBudget::default();
+                        let part = |heap: &super::heap::Heap, value: &VmValue, budget: &mut super::js_value::ToStringBudget| match &receiver {
+                            VmValue::Reference(owner) => super::js_value::to_string_within(heap, value, *owner, budget),
+                            _ => super::js_value::to_string(heap, value),
+                        };
+                        let name = if name == VmValue::Undefined { budget.charge_bytes(5)?; "Error".into() } else { part(&self.heap, &name, &mut budget)? };
+                        let message = if message == VmValue::Undefined { String::new() } else { part(&self.heap, &message, &mut budget)? };
+                        let text = if name.is_empty() { message } else if message.is_empty() { name } else { budget.charge_bytes(2)?; format!("{name}: {message}") };
+                        ensure!(text.len() <= super::js_value::MAX_TO_STRING_BYTES, "RangeError: string result exceeds 4 MiB");
+                        self.store(destination, VmValue::String(text))?; return Ok(None);
                     }
                     return self.invoke_method(receiver,method,args,destination,true);
                 }
