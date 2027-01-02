@@ -467,6 +467,10 @@ fn bbox_intersects_filter(bbox: [f64; 4], filter: [f64; 4]) -> bool {
     bbox[2] >= filter[0] && bbox[0] <= filter[2] && bbox[3] >= filter[1] && bbox[1] <= filter[3]
 }
 
+/// Tick positions and heights arrive in drawing units (`extract_with_space_scale` undoes the
+/// viewport scale), so the absolute row floors `height.max(1.0)` and `(h * 1.25).max(2.0)` are drawing
+/// units too. A metre drawing seen through a viewport bands exactly as it does in model space;
+/// the floors are wide for such drawings in both spaces alike, not a viewport regression.
 fn detect_graphic_scale_bar(
     ticks: &[ScaleTickToken],
     unit_tokens: &[StandaloneUnitToken],
@@ -1807,7 +1811,8 @@ mod tests {
         row.length /= 25.;
         let arc = row.projected_arc.as_deref_mut().unwrap();
         arc.sweep = -arc.sweep;
-        assert_eq!(scene.host_scale_evidence(None, false).door_arc_radii_cad, vec![36.]);
+        let radii = scene.host_scale_evidence(None, false).door_arc_radii_cad;
+        assert_eq!(radii.into_iter().map(round_sig12).collect::<Vec<_>>(), vec![36.]);
 
         let row = scene.entities.iter_mut().find(|e| e.etype == "ARC").unwrap();
         row.projected_arc.as_deref_mut().unwrap().sweep = std::f64::consts::PI;

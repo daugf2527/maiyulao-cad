@@ -2278,9 +2278,9 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
                 .entry(ent.layer.to_ascii_lowercase())
                 .or_insert_with(|| (canon, 0, 0.0));
             entry.1 += 1;
+            // Viewport finalize already restored `length` (never a DIMENSION here): no 2nd divide.
             if ent.length.is_finite() && ent.length > 0.0 {
-                let sc = scene.space_scale(&ent.space);
-                entry.2 += ent.length / sc;
+                entry.2 += ent.length;
             }
             return false;
         }
