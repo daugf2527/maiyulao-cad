@@ -305,6 +305,15 @@ pub(crate) fn same_owned(a: &EntityCommon, b: &EntityCommon, owner: Handle) -> b
         && a.reactors == b.reactors
 }
 
+/// Registered application name of the standard annotative XDATA record.
+const ANNOTATIVE_XDATA_APP: &str = "AcadAnnotative";
+/// Leading string item of an `AcadAnnotative` record.
+const ANNOTATIVE_XDATA_MARKER: &str = "AnnotativeData";
+/// Record layout version, the first `Integer16` inside the braces; the
+/// second one is the flag. Compare with acadrust's
+/// `read_annotative_xdata` / `annotative_eed::decode_flag`.
+const ANNOTATIVE_XDATA_VERSION: i16 = 1;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AnnotativeState {
     Off,
@@ -332,7 +341,7 @@ fn mtext_annotative_state(m: &MText) -> AnnotativeState {
         .extended_data
         .records()
         .iter()
-        .filter(|r| r.application_name.eq_ignore_ascii_case("AcadAnnotative"));
+        .filter(|r| r.application_name.eq_ignore_ascii_case(ANNOTATIVE_XDATA_APP));
     let Some(record) = matched.next() else {
         return AnnotativeState::from_flag(m.is_annotative);
     };
@@ -344,12 +353,22 @@ fn mtext_annotative_state(m: &MText) -> AnnotativeState {
         [
             XDataValue::String(marker),
             XDataValue::ControlString(open),
-            XDataValue::Integer16(1),
+            XDataValue::Integer16(ANNOTATIVE_XDATA_VERSION),
             XDataValue::Integer16(flag),
             XDataValue::ControlString(close),
-        ] if marker == "AnnotativeData" && open == "{" && close == "}" && *flag != 0
+        ] if marker == ANNOTATIVE_XDATA_MARKER
+            && open == "{"
+            && close == "}"
+            && *flag != 0
     );
     AnnotativeState::from_flag(m.is_annotative || xdata_on)
+}
+
+/// Shared by writeback conservation and the AC1021 annotation storage check.
+/// Ambiguous duplicate records return `false` here (fail-closed) and are
+/// refused explicitly by `same_mtext` via `mtext_annotative_state`.
+pub(crate) fn mtext_is_annotative(m: &MText) -> bool {
+    matches!(mtext_annotative_state(m), AnnotativeState::On)
 }
 
 fn same_mtext(a: &MText, b: &MText) -> bool {
@@ -943,9 +962,10 @@ mod tests {
         // A non-annotative MTEXT must not gain annotation either way.
         assert!(!same_payload(&marked(false, None), &marked(false, Some(1))));
         assert!(!same_payload(&marked(false, None), &marked(true, None)));
-        let with_xdata = |values: Vec<XDataValue>| {
+        let with_xdata = |bit: bool, values: Vec<XDataValue>| {
             let mut t = MText::new();
             t.value = "NOTE".into();
+            t.is_annotative = bit;
             let mut record = ExtendedDataRecord::new("AcadAnnotative");
             for value in values {
                 record.add_value(value);
@@ -992,12 +1012,20 @@ mod tests {
         ];
         for values in malformed {
             assert!(
-                same_payload(&marked(false, None), &with_xdata(values.clone())),
+                same_payload(&marked(false, None), &with_xdata(false, values.clone())),
                 "malformed AcadAnnotative must not set annotative flag: {values:?}"
             );
             assert!(
-                !same_payload(&marked(true, Some(1)), &with_xdata(values)),
+                !same_payload(&marked(true, Some(1)), &with_xdata(false, values.clone())),
                 "malformed AcadAnnotative must not match valid annotative MTEXT"
+            );
+            // Fail-closed trade-off: an R2018+ source (bit set) whose record is
+            // not the exact layout is refused against its DXF / older DWG
+            // reread (bit gone, same record), even where acadrust's
+            // last-`Integer16` reading would call both annotative.
+            assert!(
+                !same_payload(&with_xdata(true, values.clone()), &with_xdata(false, values)),
+                "non-standard AcadAnnotative must not vouch for a lost inline bit"
             );
         }
         // Duplicate AcadAnnotative records (including case variants and identical flags) are
@@ -1034,6 +1062,36 @@ mod tests {
             assert!(!same_payload(&marked(false, None), &dup), "must refuse dup {entries:?}");
             assert!(!same_payload(&dup, &dup), "ambiguous dup must not match itself {entries:?}");
         }
+    }
+
+    /// #1299 review: the AC1021 annotation storage check uses this helper
+    /// too, so an MTEXT read from DXF / pre-R2018 DWG (bit `false`, record
+    /// on disk) still counts as annotative there.
+    #[test]
+    fn mtext_is_annotative_reads_the_inline_bit_or_the_file_record() {
+        use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+        let text = |bit: bool, flag: Option<i16>| {
+            let mut t = MText::new();
+            t.is_annotative = bit;
+            if let Some(flag) = flag {
+                let mut record = ExtendedDataRecord::new(ANNOTATIVE_XDATA_APP);
+                for value in [
+                    XDataValue::String(ANNOTATIVE_XDATA_MARKER.into()),
+                    XDataValue::ControlString("{".into()),
+                    XDataValue::Integer16(ANNOTATIVE_XDATA_VERSION),
+                    XDataValue::Integer16(flag),
+                    XDataValue::ControlString("}".into()),
+                ] {
+                    record.add_value(value);
+                }
+                t.common.extended_data.add_record(record);
+            }
+            t
+        };
+        assert!(mtext_is_annotative(&text(true, None)));
+        assert!(mtext_is_annotative(&text(false, Some(1))));
+        assert!(!mtext_is_annotative(&text(false, Some(0))));
+        assert!(!mtext_is_annotative(&text(false, None)));
     }
 
     #[test]
