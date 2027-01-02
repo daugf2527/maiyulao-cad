@@ -1113,8 +1113,10 @@ pub fn attrib_visual_corners_2d_with_font(
 
 /// Exact SE(3) `Mat4` bounding-box evaluator for insert-safe geometric leaf entities
 /// (excluding `Line`/`Point` which carry dedicated segment/point clippers inside
-/// [`exact_insert_bbox_mat4_with_clips`], and excluding `TEXT`/`TABLE`/`DIMENSION`/`3DSOLID`/etc.
-/// that must fall back to cached `blk_bboxes`).
+/// [`exact_insert_bbox_mat4_with_clips`], and excluding `TEXT`/`DIMENSION`/`3DSOLID`/etc.
+/// that must fall back to cached `blk_bboxes`). `ACAD_TABLE` is measured here from the same
+/// `MergedTableLayout` that `query` and `rich_ir` draw (flow direction from its `TABLESTYLE`,
+/// corners projected through `world`), so `inspect`/auto-framed `render` agree with them (#1710).
 ///
 /// Returns `Some(bbox_opt)` when `e` is handled analytically, or `None` when `e` is outside
 /// the exact-insert geometric subset.
@@ -1132,6 +1134,13 @@ fn exact_insert_leaf_bbox_mat4<'a>(
         EntityType::Tolerance(tol) => Some(
             tolerance::Layout::new(tol, source()).bounds(|x, y| world.apply_xy(x, y)),
         ),
+        // No layout (empty or oversized grid) or non-finite corners: keep the older fallbacks.
+        EntityType::Table(tb) => {
+            let layout = crate::hatch_table::MergedTableLayout::from_table_with_doc(Some(source().doc), tb)?;
+            let [x0, y0, x1, y1] = layout.world_bounds(|x, y| world.apply_xy(x, y));
+            let b = (x0, y0, x1, y1);
+            is_finite_box(b).then_some(Some(b))
+        }
         EntityType::Shape(shp) => Some(shape_leaf_bbox_mat4(shp, world)),
         EntityType::Circle(c) => Some(
             conic_rule::circle_is_valid(c)
@@ -3621,7 +3630,8 @@ pub fn exact_insert_bbox_mat4_with_clips(
                             push_clipped_box!(b, &cell_clips);
                         }
                     } else {
-                        // Fall back cleanly on complex entities (TEXT, TABLE, DIMENSION, 3DSOLID, etc.)
+                        // Fall back cleanly on complex entities (TEXT, DIMENSION, 3DSOLID, a TABLE with
+                        // no `MergedTableLayout`, etc.)
                         // so block_bboxes path handles full visual corners & layer visibility.
                         stack.pop();
                         return ExactInsertBbox::Fallback;
@@ -4587,6 +4597,73 @@ mod leaf_bbox_tests {
         assert_eq!(ucs(true, false), 30.0, "off: only the ON-layer texts vote");
         assert_eq!(ucs(false, false), 0.0, "visible: the layer-0 texts outvote the UCS");
         assert_eq!(ucs(false, true), 0.0, "frozen: no text votes");
+    }
+
+    /// `ACAD_TABLE` extents read the same `MergedTableLayout` as `query`/`rich_ir` (#1710):
+    /// a TABLESTYLE that flows up grows the rows along +Y, and a rotated table inside a
+    /// rotated INSERT is boxed from its projected corners, not from a re-boxed local AABB.
+    #[test]
+    fn table_bbox_follows_style_flow_and_projects_corners_through_insert_1710() {
+        use acadrust::entities::{Insert, Table, TableCell, TableColumn, TableRow};
+        use acadrust::objects::{ObjectType, TableFlowDirection, TableStyle};
+        let table = |rows: usize, at: Vector3, dir: Vector3| {
+            let mut tb = Table::default();
+            tb.insertion_point = at;
+            tb.horizontal_direction = dir;
+            tb.columns = (0..2)
+                .map(|_| {
+                    let mut c = TableColumn::default();
+                    c.width = 50.0;
+                    c
+                })
+                .collect();
+            tb.rows = (0..rows)
+                .map(|_| {
+                    let mut r = TableRow::default();
+                    r.height = 20.0;
+                    r.cells = vec![TableCell::default(), TableCell::default()];
+                    r
+                })
+                .collect();
+            tb
+        };
+        let near = |got: Option<(f64, f64, f64, f64)>, want: (f64, f64, f64, f64)| {
+            let got = got.expect("table bbox");
+            // Fixed absolute tolerance: every expected coordinate here is <= 200, so 2e-7 is
+            // ~1e-9 relative; test-only, never applied on a production path.
+            let tol = 2e-7;
+            assert!(
+                (got.0 - want.0).abs() < tol
+                    && (got.1 - want.1).abs() < tol
+                    && (got.2 - want.2).abs() < tol
+                    && (got.3 - want.3).abs() < tol,
+                "got {got:?}, want {want:?}"
+            );
+        };
+
+        // Case 1: 3x2 table at (100, 100) bound to a flow-up TABLESTYLE.
+        let mut doc = CadDocument::new();
+        let mut style = TableStyle::new("UpStyle");
+        style.flow_direction = TableFlowDirection::Up;
+        let style_h = acadrust::Handle::new(0x81);
+        doc.objects.insert(style_h, ObjectType::TableStyle(Box::new(style)));
+        let mut up = table(3, Vector3::new(100.0, 100.0, 0.0), Vector3::new(1.0, 0.0, 0.0));
+        up.table_style_handle = Some(style_h);
+        let up = EntityType::Table(Box::new(up));
+        let blk = HashMap::new();
+        near(entity_bbox_rotated_indexed(&doc, &up, &blk, None, 1.0, 0.0, false), (100.0, 100.0, 200.0, 160.0));
+
+        // Case 2: 45 deg 2x2 table inside a 45 deg INSERT (net 90 deg): 40 wide, 100 tall.
+        let mut doc = CadDocument::new();
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let tb = table(2, Vector3::new(0.0, 0.0, 0.0), Vector3::new(s, s, 0.0));
+        let mut br = BlockRecord::new("TBL_BLK");
+        br.entity_handles.push(doc.add_entity(EntityType::Table(Box::new(tb))).expect("add table"));
+        doc.block_records.add(br).expect("add block record");
+        let mut ins = Insert::new("TBL_BLK", Vector3::new(100.0, 100.0, 0.0));
+        ins.rotation = std::f64::consts::FRAC_PI_4;
+        let ins = EntityType::Insert(Box::new(ins));
+        near(entity_bbox_rotated_indexed(&doc, &ins, &blk, None, 1.0, 0.0, false), (100.0, 100.0, 140.0, 200.0));
     }
 
     #[test]

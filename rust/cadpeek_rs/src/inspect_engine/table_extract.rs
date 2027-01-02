@@ -104,33 +104,45 @@ pub(crate) fn extract_table_entity(
     let rgb = placement.rgb;
 
     let handle_str = Some(format!("{:X}", tb.common.handle.value()));
-    let raw_bb = entity_bbox_rotated_indexed(
-        doc,
-        e,
-        &ctx.blk_bboxes,
-        Some(&ctx.xclip_index),
-        1.0,
-        0.0,
-        false,
-    )
-    .unwrap_or((
-        tb.insertion_point.x,
-        tb.insertion_point.y,
-        tb.insertion_point.x,
-        tb.insertion_point.y,
-    ));
+    // Same layout `query` (Scene IR) and `rich_ir` use, so the extent follows the table's
+    // flow direction and is projected corner by corner through `mat` (#1710).
+    let merged_layout = hatch_table::MergedTableLayout::from_table_with_doc(Some(doc), tb);
+    let world_corners: [(f64, f64); 4] = match &merged_layout {
+        Some(layout) => layout.outer_corners_world().map(|(x, y)| mat.apply(x, y)),
+        None => {
+            let raw_bb = entity_bbox_rotated_indexed(
+                doc,
+                e,
+                &ctx.blk_bboxes,
+                Some(&ctx.xclip_index),
+                1.0,
+                0.0,
+                false,
+            )
+            .unwrap_or((
+                tb.insertion_point.x,
+                tb.insertion_point.y,
+                tb.insertion_point.x,
+                tb.insertion_point.y,
+            ));
+            [
+                mat.apply(raw_bb.0, raw_bb.1),
+                mat.apply(raw_bb.2, raw_bb.1),
+                mat.apply(raw_bb.2, raw_bb.3),
+                mat.apply(raw_bb.0, raw_bb.3),
+            ]
+        }
+    };
+    let world_center = (
+        0.25 * world_corners.iter().map(|c| c.0).sum::<f64>(),
+        0.25 * world_corners.iter().map(|c| c.1).sum::<f64>(),
+    );
     let bb = {
-        let corners = [
-            mat.apply(raw_bb.0, raw_bb.1),
-            mat.apply(raw_bb.2, raw_bb.1),
-            mat.apply(raw_bb.2, raw_bb.3),
-            mat.apply(raw_bb.0, raw_bb.3),
-        ];
         let mut xmin = f64::INFINITY;
         let mut ymin = f64::INFINITY;
         let mut xmax = f64::NEG_INFINITY;
         let mut ymax = f64::NEG_INFINITY;
-        for (wx, wy) in corners {
+        for (wx, wy) in world_corners {
             let (rx, ry) = rot.rotate_xy(wx, wy);
             xmin = xmin.min(rx);
             ymin = ymin.min(ry);
@@ -175,7 +187,6 @@ pub(crate) fn extract_table_entity(
         .max(tb.columns.len());
     let mut grid_2d: Vec<Vec<String>> = vec![vec![String::new(); n_cols_usize]; n_rows_usize];
     let mut cells_meta: Vec<GridCellItem> = Vec::new();
-    let merged_layout = hatch_table::MergedTableLayout::from_table_with_doc(Some(doc), tb);
 
     for (r_idx, row) in tb.rows.iter().enumerate() {
         for (c_idx, cell) in row.cells.iter().enumerate() {
@@ -325,7 +336,7 @@ pub(crate) fn extract_table_entity(
             .trim()
             .to_string();
         if !ftxt.is_empty() && !seen_cell_texts.contains(&ftxt) {
-            let (fwx, fwy) = mat.apply(0.5 * (raw_bb.0 + raw_bb.2), 0.5 * (raw_bb.1 + raw_bb.3));
+            let (fwx, fwy) = world_center;
             if !placement.in_clip(fwx, fwy) {
                 continue;
             }
