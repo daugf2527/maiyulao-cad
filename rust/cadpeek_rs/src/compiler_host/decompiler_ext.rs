@@ -869,7 +869,12 @@ fn table_cells(
                 values.push(String::new());
                 continue;
             };
-            let text = crate::text_decode::resolve_table_cell_text_with_ctx(doc, &decode, cell);
+            let text = crate::text_decode::resolve_table_cell_text_with_ctx(
+                doc,
+                &decode,
+                tb.common.handle,
+                cell,
+            );
             values.push(sanitize_table_cell(&text)?);
             // A block cell's legacy handle names its block record. A text cell's
             // handle and per-content FIELD links cannot survive literal replay.

@@ -5225,7 +5225,7 @@ impl<'a> RichBuildCtx<'a> {
                             let Some((rx0, ry_top, rx1, ry_bot)) = layout.anchor_rect(ri, ci) else {
                                 continue;
                             };
-                            let ctxt = resolve_table_cell_text(self.doc, cell);
+                            let ctxt = resolve_table_cell_text(self.doc, tb.common.handle, cell);
                             if !ctxt.is_empty() {
                                 let cw = (rx1 - rx0).abs().max(1e-9);
                                 let rh = (ry_top - ry_bot).abs().max(1e-9);

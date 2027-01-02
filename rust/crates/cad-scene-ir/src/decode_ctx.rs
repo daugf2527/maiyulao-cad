@@ -428,6 +428,30 @@ impl DocDecodeCtx {
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
+    /// Text of the FIELD `field_h` that an `ACAD_TABLE` `host` links from one of its cells.
+    ///
+    /// The live evaluation is chosen against `cached` (the cell's own decoded cache) by
+    /// the same `select_field_text` rule [`Self::resolve_entity_field_text`] applies to
+    /// TEXT/MTEXT/ATTRIB fields: a context field's live value wins, while a table formula
+    /// (`AcExpr`) only repairs an empty or `####` cache. A table cell is MTEXT, so the live
+    /// value is decoded as MTEXT like the cache it replaces.
+    pub fn resolve_table_field_text(
+        &self,
+        doc: &CadDocument,
+        field_h: Handle,
+        host: Handle,
+        cached: impl FnOnce() -> String,
+    ) -> String {
+        select_field_text(
+            field_tree_has_evaluator(doc, field_h, ACEXPR_EVALUATOR),
+            || {
+                crate::host_evaluate_field_handle(doc, field_h, host)
+                    .map(|raw| self.strip_mtext(&raw, "").trim().to_string())
+            },
+            cached,
+        )
+    }
+
     /// Authoritative `AttributeEntity` text extractor (`V6-17`):
     /// 1. `xdictionary -> ACAD_FIELD` dynamic field value (if cached & non-empty)
     /// 2. R2018+ `att.embedded_mtext` (full multiline MTEXT payload, parsed via `strip_mtext`)

@@ -164,7 +164,7 @@ pub(crate) fn extract_table_entity(
 
     for (r_idx, row) in tb.rows.iter().enumerate() {
         for (c_idx, cell) in row.cells.iter().enumerate() {
-            let ctxt = resolve_table_cell_text(doc, cell);
+            let ctxt = resolve_table_cell_text(doc, tb.common.handle, cell);
             if !ctxt.is_empty() {
                 seen_cell_texts.insert(ctxt.clone()); // still dedupes clipped block copies
                 if !table_cell_in_clip(merged_layout.as_ref(), (r_idx, c_idx), placement) {
@@ -298,7 +298,10 @@ pub(crate) fn extract_table_entity(
         }
     }
     for &fh in &tb.field_handles {
-        let ftxt = resolve_field_object_text(doc, fh, 0)
+        let ftxt = decode_ctx
+            .resolve_table_field_text(doc, fh, tb.common.handle, || {
+                resolve_field_object_text(doc, fh, 0)
+            })
             .replace('\n', " ")
             .trim()
             .to_string();
