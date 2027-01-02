@@ -303,3 +303,47 @@ def test_nested_clip_matches_shallow_render(tmp_path):
             assert len(cols) and cols.min() > rgb.shape[1] * .38
             assert cols.max() > rgb.shape[1] * .78
             assert np.array_equal(baseline.setdefault(fmt, red), red), (fmt, depth)
+
+
+def test_ctb_recolors_shaded_3d_solids(tmp_path):
+    """#1759: the 3D Z-buffer pass resolves 3DSOLID colors through the same CTB as 2D fills."""
+    from ezdxf.acis import api as acis_api
+    from ezdxf.render import forms
+
+    def cube(x):
+        mesh = forms.cube(center=True).scale(40, 40, 10).translate(x, 50, 0)
+        return [acis_api.body_from_mesh(mesh)]
+
+    doc = ezdxf.new("R2010")
+    model = doc.modelspace()
+    direct = model.add_3dsolid(dxfattribs={"color": 1})
+    acis_api.export_dxf(direct, cube(25))
+    block = doc.blocks.new("RED_BOX")
+    nested = block.add_3dsolid(dxfattribs={"color": 0})
+    acis_api.export_dxf(nested, cube(0))
+    model.add_blockref("RED_BOX", (75, 0), dxfattribs={"color": 1})
+    model.add_lwpolyline([(0, 0), (100, 0), (100, 100), (0, 100)], close=True,
+                         dxfattribs={"color": 7})
+    path = tmp_path / "ctb_3d.dxf"
+    doc.saveas(path)
+    ctb = blue_ctb(tmp_path / "blue.ctb")
+
+    def halves(*style):
+        out = tmp_path / f"out{len(style)}.png"
+        run("render", path, "Model", "--theme", "light", "--bbox", "0,0,100,100",
+            "-o", out, *style)
+        with Image.open(out) as image:
+            px = np.asarray(image.convert("RGB")).astype(int)
+        mid = px.shape[1] // 2
+        return px[:, :mid], px[:, mid:]
+
+    def count(px, hue):
+        other = [c for c in range(3) if c != hue]
+        return int(((px[..., hue] > 60) & (px[..., hue] > px[..., other[0]] + 40)
+                    & (px[..., hue] > px[..., other[1]] + 40)).sum())
+
+    for half in halves():
+        assert count(half, 0) > 500
+    for half in halves("--ctb", ctb):
+        assert count(half, 0) == 0
+        assert count(half, 2) > 500
