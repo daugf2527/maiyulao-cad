@@ -3875,10 +3875,20 @@ impl<'a> RichBuildCtx<'a> {
         }, stack);
     }
 
-    /// Accumulated block `INSERT` scale of an entity placed by `placement`, relative to the
-    /// frame the current walk starts from (see [`LtFrame::insert_scale`]).
-    fn insert_lt_scale(&self, placement: &Mat4) -> f64 {
-        self.lt_frame.insert_scale(placement)
+    /// Accumulated block `INSERT` scale that applies to the dashes of an entity drawn with
+    /// `lt_name` and placed by `placement`, relative to the frame the current walk starts from
+    /// (see [`LtFrame::insert_scale`]).
+    ///
+    /// `1.0` for a linetype that can never draw a gap (`CONTINUOUS` and its spellings, or an
+    /// `LTYPE` pattern every backend strokes solid, see [`crate::render::linetype_can_dash`]):
+    /// the scale would change nothing on screen, but it would split one solid style into one
+    /// `StyleEntry` per distinct block scale and grow the style table (#1815 review). A complex
+    /// linetype that is expanded here always counts, since its shapes and text follow the scale.
+    fn insert_lt_scale(&self, lt_name: &str, placement: &Mat4) -> f64 {
+        let dashes = crate::render::linetype_can_dash(&self.merged_linetypes, lt_name)
+            || (self.expand_complex_linetypes
+                && self.complex_linetypes.contains_key(&lt_name.to_ascii_lowercase()));
+        if dashes { self.lt_frame.insert_scale(placement) } else { 1.0 }
     }
 
     fn emit_placed_entity(
@@ -3921,7 +3931,7 @@ impl<'a> RichBuildCtx<'a> {
         let world_lt_scale = ent_lt_scale
             * self.global_lt_scale
             * self.vp_lt_scale
-            * self.insert_lt_scale(&world);
+            * self.insert_lt_scale(&lt_name, &world);
         let style_id = self.styles.intern_ref(
             eff_layer,
             eff_color,
@@ -7949,6 +7959,9 @@ impl<'a, 'b> RichWalkSink<'a, 'b> {
             alpha_u8,
             None,
             "continuous",
+            // A solid box never takes the block `INSERT` scale (see `insert_lt_scale`), so it keeps
+            // the scale every other unscaled `CONTINUOUS` stroke of this walk interns and shares
+            // their style; `1.0` would add a style of its own whenever `$LTSCALE != 1`.
             StyleEntry::encode_lt_scale(self.ctx.global_lt_scale * self.ctx.vp_lt_scale),
         );
         self.ctx.primitives.push(RichPrimitive::StrokePolyline {
@@ -8050,7 +8063,7 @@ impl<'a, 'b> RichWalkSink<'a, 'b> {
             let world_lt_scale = st.lt_scale
                 * self.ctx.global_lt_scale
                 * self.ctx.vp_lt_scale
-                * self.ctx.insert_lt_scale(&visit.child_world);
+                * self.ctx.insert_lt_scale(&lt_name, &visit.child_world);
             let style_id = self.ctx.styles.intern_ref(
                 eff_layer,
                 eff_color,
