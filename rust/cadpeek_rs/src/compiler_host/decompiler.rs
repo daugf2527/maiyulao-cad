@@ -94,6 +94,21 @@ pub(super) fn fmt_lineweight_opt(weight: acadrust::types::LineWeight) -> String 
     }
 }
 
+/// The `lineweight` option of a generated `d.layer(...)`: only an explicit width.
+///
+/// Deliberately not built on [`entity_lineweight`]. `d.layer` refuses every named
+/// lineweight (`check_lineweight(_, true)`), and a layer has nothing to inherit from,
+/// so ByBlock and ByLayer have no meaning there and leaving the option out is exactly
+/// Default. Sharing the entity mapping would write `lineweight: "ByBlock"` or
+/// `"Default"` onto layers and make the generated code fail to replay.
+pub(super) fn fmt_layer_lineweight_opt(weight: acadrust::types::LineWeight) -> String {
+    use acadrust::types::LineWeight;
+    match weight {
+        LineWeight::Value(n) => format!(", lineweight: {n}"),
+        LineWeight::ByLayer | LineWeight::ByBlock | LineWeight::Default => String::new(),
+    }
+}
+
 /// Preserve inheritance as well as appearance. An omitted color / transparency
 /// means ByLayer, which differs from both ByBlock and an explicit opaque override.
 #[derive(Clone, Copy)]
@@ -1454,10 +1469,8 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
         // A layer mapped to "0" by the cap must never redefine layer zero.
         let custom_zero = ly.name == "0" && (rgb.is_some() || color != 7 || !tr.is_opaque());
         if include_code && (safe != "0" || custom_zero) {
-            let weight = match ly.line_weight {
-                acadrust::types::LineWeight::Value(n) => format!(", lineweight: {n}"),
-                _ => String::new(),
-            };
+            // Not `fmt_lineweight_opt`: layers take no named lineweight, see `fmt_layer_lineweight_opt`.
+            let weight = fmt_layer_lineweight_opt(ly.line_weight);
             let linetype = layer_linetype_opt(doc, &ly.line_type, &mut linetype_defs, &mut lost_linetypes);
             let plot = if ly.is_plottable { "" } else { ", plot: false" };
             let mut appearance = match rgb {

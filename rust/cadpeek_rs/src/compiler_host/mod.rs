@@ -2033,6 +2033,21 @@ mod tests {
     }
 
     #[test]
+    fn decompiler_layer_lineweight_stays_numeric_only() {
+        use acadrust::types::LineWeight;
+
+        // `d.layer` refuses named lineweights, so only an explicit width may be written.
+        assert_eq!(decompiler::fmt_layer_lineweight_opt(LineWeight::Value(35)), ", lineweight: 35");
+        assert_eq!(decompiler::fmt_layer_lineweight_opt(LineWeight::Value(0)), ", lineweight: 0");
+        for weight in [LineWeight::ByLayer, LineWeight::ByBlock, LineWeight::Default] {
+            assert_eq!(decompiler::fmt_layer_lineweight_opt(weight), "", "{weight:?}");
+            let name = json!(weight.to_string());
+            assert!(crate::drawing::check_lineweight(&name, false).is_ok(), "entities take {name}");
+            assert!(crate::drawing::check_lineweight(&name, true).is_err(), "layers refuse {name}");
+        }
+    }
+
+    #[test]
     fn decompiler_keeps_layer_and_object_lineweights() {
         let dir = std::env::temp_dir().join(format!("cadpeek_decompile_lineweight_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
