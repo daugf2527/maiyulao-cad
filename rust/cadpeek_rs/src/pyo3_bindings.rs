@@ -748,6 +748,39 @@ fn loops_file(
     }
     let layout_owned = layout.to_string();
     let layer_vec = layers.unwrap_or_default();
+    if layout_owned.eq_ignore_ascii_case("all") {
+        return compute_typed(py, "loops", || {
+            if let Some(bounds) = bbox {
+                crate::error_classify::validate_region_bbox_typed(bounds)?;
+            }
+            let opts = command_dispatch::Pyo3StatsOpts {
+                path: &path,
+                layout: &layout_owned,
+                auto_rotate,
+                layer_filter: None,
+                region_bbox: bbox,
+                unit: unit.as_deref(),
+                scale,
+                include_nonplot_layers,
+                gap_tol,
+                include_occluded,
+                source: None,
+            };
+            let page = command_dispatch::python_layouts::LoopPage {
+                layers: &layer_vec,
+                min_area,
+                include_vertices,
+                limit,
+            };
+            panic::catch_unwind(AssertUnwindSafe(|| {
+                crate::with_request_layout_snapshot(&path, &layout_owned, || {
+                    command_dispatch::python_layouts::measure(&opts, Some(page))
+                })
+            }))
+            .map_err(|_| CadError::runtime("Rust loops_file panicked safely inside catch_unwind"))?
+        })
+        .map_err(map_cad_err);
+    }
     let bb = bbox.map(|b| [b.0, b.1, b.2, b.3]);
     let unit_owned = unit.clone();
     let out = compute(py, "loops", || {

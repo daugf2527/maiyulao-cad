@@ -67,6 +67,7 @@ use crate::{
 };
 
 pub mod query;
+pub(crate) mod python_layouts;
 pub mod measure;
 mod measure_bom;
 pub(crate) use measure_bom::PlacementScope;
@@ -1465,6 +1466,9 @@ fn pyo3_inspect_in_request(
     auto_rotate: bool,
     include_occluded: bool,
 ) -> Result<(String, usize), CadError> {
+    if layout.eq_ignore_ascii_case("all") {
+        return python_layouts::inspect(path, auto_rotate, include_occluded);
+    }
     let file_path = Path::new(path);
     let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(file_path, None)?;
     let cached = load_cad_doc_cached(path)?;
@@ -1552,6 +1556,10 @@ pub fn pyo3_stats_json(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), CadE
 }
 
 fn pyo3_stats_in_request(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), CadError> {
+    if opts.source.is_none() && opts.layout.eq_ignore_ascii_case("all") {
+        // Each layout is serialized separately. There is no single visible-entity count.
+        return python_layouts::measure(opts, None).map(|json| (json, 0));
+    }
     let file_path = Path::new(opts.path);
     let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(file_path, None)?;
     if let Some(selector) = opts.source {
@@ -1779,6 +1787,10 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
         return pyo3_agent_json(value["snapshot_version"].as_str(), &value, &envelope);
     }
 
+    if opts.layout.eq_ignore_ascii_case("all") {
+        return python_layouts::query_rows(opts, instances, source_file.as_deref(), &pack);
+    }
+
     let query = crate::scene_ir::QueryPage::load(
         opts.path,
         opts.layout,
@@ -1903,6 +1915,23 @@ pub fn pyo3_audit_json_with_spec(
         let file_path = Path::new(path);
         let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(file_path, None)?;
         let eff_domain = rule_pack_ctx::resolve_audit_domain("core", &pack);
+        if layout.eq_ignore_ascii_case("all") {
+            return python_layouts::audit(
+                AuditLayoutBuildOpts {
+                    file: path,
+                    layout: "all",
+                    auto_rotate,
+                    domain: eff_domain,
+                    bbox_filter: None,
+                    layers: &[],
+                    max_anomalies: None,
+                    pack: &pack,
+                },
+                gap_tol,
+                spec,
+                source_file.as_deref(),
+            );
+        }
         let ctx = crate::health_annotate::audit_with_health_and_context(
             &crate::health_annotate::AuditWithHealthOpts {
                 path_str: path,
