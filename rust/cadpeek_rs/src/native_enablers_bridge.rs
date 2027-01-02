@@ -602,7 +602,7 @@ mod tests {
             }),
         );
         let mut add = |name: &str| {
-            doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::ZERO)))
+            doc.add_entity(EntityType::Insert(Box::new(Insert::new(name, Vector3::ZERO))))
                 .unwrap()
                 .value()
         };

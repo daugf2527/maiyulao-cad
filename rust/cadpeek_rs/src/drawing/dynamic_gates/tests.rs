@@ -55,7 +55,7 @@ fn fixture() -> (CadDocument, [Handle; 2], [Handle; 2]) {
     for (slot, (name, x)) in inserts.iter_mut().zip([("Parent", 0.0), ("Bench", 50.0)]) {
         let mut insert = Insert::new(name, Vector3::new(x, 0.0, 0.0));
         insert.common.owner_handle = model;
-        *slot = doc.add_entity(EntityType::Insert(insert)).expect("insert");
+        *slot = doc.add_entity(EntityType::Insert(Box::new(insert))).expect("insert");
     }
     // The fixture is the case the native flag misses.
     assert!(!doc.is_dynamic_block(records[0]));

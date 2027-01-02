@@ -54,7 +54,7 @@ fn rooms_at(
     for (name, x) in [("OFFICE", 1500.), ("STORE", 5000.)] {
         let text = Text::with_value(name, Vector3::new(coord(x), coord(5000.), 0.))
             .with_height(150. * scale);
-        doc.add_entity(EntityType::Text(text)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
     }
     let result = extract_virtual_rooms_from_doc(&doc, "nested.dxf", "Model", false, None).unwrap();
     assert!(!result.degradation.degraded, "{:?}", result.degradation);

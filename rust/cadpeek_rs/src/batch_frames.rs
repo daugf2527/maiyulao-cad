@@ -7751,7 +7751,7 @@ mod tests {
         // Three text items qualify the border independently of any title block.
         let mut doc = dimensioned_sheet("300", "300");
         let label = Text::with_value("Sheet".to_string(), Vector3::new(475.0, 650.0, 0.0));
-        doc.add_entity(EntityType::Text(label.with_height(14.0))).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(label.with_height(14.0)))).unwrap();
         let mut ins = inspect_doc_rs(
             "tables.dxf",
             &doc,
@@ -7852,7 +7852,7 @@ mod tests {
 
         let mut doc = dimensioned_sheet("300", "300");
         let label = Text::with_value("Sheet".to_string(), Vector3::new(475.0, 650.0, 0.0));
-        doc.add_entity(EntityType::Text(label.with_height(14.0))).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(label.with_height(14.0)))).unwrap();
         let mut ins = inspect_doc_rs(
             "notes.dxf",
             &doc,

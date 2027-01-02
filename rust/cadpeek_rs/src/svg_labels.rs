@@ -2689,7 +2689,7 @@ mod tests {
             t.value = value.to_string();
             t.insertion_point = Vector3::new(20.0, y, 0.0);
             t.height = h;
-            doc.add_entity(EntityType::Text(t)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
         }
         DxfWriter::new(&doc).write_to_file(&dxf_path).unwrap();
         let bbox = [0.0, 0.0, 400.0, 200.0];

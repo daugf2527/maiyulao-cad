@@ -523,7 +523,7 @@ return d.save("seed.dxf").ok;
             ],
             0.0,
         );
-        doc.add_entity(EntityType::Wipeout(mask)).unwrap();
+        doc.add_entity(EntityType::Wipeout(Box::new(mask))).unwrap();
         DxfWriter::new(&doc)
             .write_to_file(tmp.path().join("mask.dxf"))
             .unwrap();
@@ -614,10 +614,10 @@ return d.save("seed.dxf").ok;
         }
         doc.get_entity_mut(table_h).unwrap().common_mut().owner_handle = bh;
         let ins_h = doc
-            .add_entity(EntityType::Insert(Insert::new(
+            .add_entity(EntityType::Insert(Box::new(Insert::new(
                 "CLIPPED_TABLE",
                 Vector3::new(0.0, 0.0, 0.0),
-            )))
+            ))))
             .unwrap();
 
         let sf_h = doc.allocate_handle();

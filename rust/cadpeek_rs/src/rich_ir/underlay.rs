@@ -843,7 +843,7 @@ mod tests {
                     insert.set_x_scale(3.0);
                     insert.set_y_scale(3.0);
                     insert.common.layer = layer.to_owned();
-                    doc.add_entity(EntityType::Insert(insert)).unwrap();
+                    doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
                 }
             }
             let (_, render_bounds) = draw(&doc, dir.path());

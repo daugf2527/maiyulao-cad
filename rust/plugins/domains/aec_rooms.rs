@@ -5825,7 +5825,7 @@ mod tests {
             add_wall_lines(&mut doc, extra);
             for (name, x) in [("A室", 1000.0), ("B室", 7000.0)] {
                 doc.add_entity(EntityType::Text(
-                    Text::with_value(name.to_string(), Vector3::new(x, 1000.0, 0.0)).with_height(300.0),
+                    Box::new(Text::with_value(name.to_string(), Vector3::new(x, 1000.0, 0.0)).with_height(300.0)),
                 ))
                 .unwrap();
             }
@@ -5864,8 +5864,8 @@ mod tests {
             );
             add_wall_lines(&mut doc, &extra);
             doc.add_entity(EntityType::Text(
-                Text::with_value("斜角办公室".to_string(), Vector3::new(2200.0, 2600.0, 0.0))
-                    .with_height(250.0),
+                Box::new(Text::with_value("斜角办公室".to_string(), Vector3::new(2200.0, 2600.0, 0.0))
+                    .with_height(250.0)),
             ))
             .unwrap();
             let rep = extract_virtual_rooms_from_doc(&doc, "chamfer.dxf", "Model", false, None).unwrap();

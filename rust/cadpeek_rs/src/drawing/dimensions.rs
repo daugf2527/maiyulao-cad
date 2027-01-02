@@ -202,8 +202,14 @@ pub(super) fn dimension(
         if !dlp[0].is_finite() || !dlp[1].is_finite() {
             return Err("dim_line_point must be finite".into());
         }
-        if !matches!(mode, DimensionMode::Linear | DimensionMode::Aligned) {
-            return Err("dim_line_point is only supported for linear and aligned dimensions".into());
+        if !matches!(
+            mode,
+            DimensionMode::Linear | DimensionMode::Aligned | DimensionMode::Angular
+        ) {
+            return Err(
+                "dim_line_point is only supported for linear, aligned and angular dimensions"
+                    .into(),
+            );
         }
     }
     if let Some(tmp) = text_middle_point {
@@ -214,28 +220,43 @@ pub(super) fn dimension(
     let mut dim = match (mode, axis, rotation_deg) {
         (DimensionMode::Angular, None, None) => {
             let v = point(vertex.ok_or("missing angle vertex")?);
-            if a == v || b == v || offset <= 0. {
+            if a == v || b == v || (dim_line_point.is_none() && offset <= 0.) {
                 return Err("angular requires nonzero rays and positive arc radius offset".into());
             }
             let (u, w) = ((a - v).normalize(), (b - v).normalize());
-            let cross = u.cross(&w).z;
-            if cross.abs() <= super::path::EPS {
+            if u.cross(&w).z.abs() <= super::path::EPS {
                 return Err("angular requires non-collinear rays".into());
             }
-            // Order the rays CCW around the minor sector, including the +X seam.
-            let mut d = if cross > 0. {
-                DimensionAngular3Pt::new(v, a, b)
-            } else {
-                DimensionAngular3Pt::new(v, b, a)
-            };
-            let bisector = (u + w).normalize();
-            d.definition_point = v + bisector * offset;
-            d.base.text_middle_point = v + bisector * (offset + height * 1.6 + gap);
-            d.base.actual_measurement = d.measurement_radians();
-            if !(d.base.actual_measurement > 0. && d.base.actual_measurement < std::f64::consts::PI)
-            {
+            // The arc point (DXF group 10) picks the sector, the reflex one
+            // included, and `offset` is then ignored as for linear and
+            // aligned dimensions; without one the arc sits `offset` out on
+            // the bisector of the smaller sector.
+            let minor_bisector = (u + w).normalize();
+            let arc = dim_line_point.map_or(v + minor_bisector * offset, point);
+            let radius = (arc - v).length();
+            if !radius.is_finite() {
+                return Err("angular arc radius must be finite".into());
+            }
+            if radius <= super::path::EPS {
+                return Err("angular dim_line_point must not be the vertex".into());
+            }
+            let (first, second, sweep) = angular_sector(v, a, b, arc);
+            if !(sweep > 0. && sweep < std::f64::consts::TAU) {
                 return Err("invalid angular sector".into());
             }
+            let mut d = DimensionAngular3Pt::new(v, first, second);
+            let bisector = if sweep < std::f64::consts::PI {
+                minor_bisector
+            } else {
+                -minor_bisector
+            };
+            d.definition_point = arc;
+            d.base.text_middle_point = v + bisector * (radius + height * 1.6 + gap);
+            // Group 42 and the block text both come from acadrust's ray
+            // sector of the arc point, the one `AngularFrame::of_points`
+            // draws the arc over, not the smaller angle
+            // `DimensionAngular3Pt::new` assumes.
+            d.base.actual_measurement = d.measurement_radians();
             Dimension::Angular3Pt(d)
         }
         (DimensionMode::Linear, Some(axis), None) => {
@@ -317,6 +338,31 @@ pub(super) fn dimension(
         super::dim_jog::attach(doc, &mut dim, at).map_err(|e| e.message().to_owned())?;
     }
     finish(doc, dim, place).map_err(|e| e.message().to_owned())
+}
+
+/// Of the two sectors the rays from `v` through `a` and `b` make, the one
+/// holding `arc`: its first and second points counter-clockwise and its sweep,
+/// more than half a turn when `arc` lies outside the smaller sector. This is
+/// the sector the native exploder draws the arc in (`AngularFrame::of_points`),
+/// so the stored measurement and the drawn arc agree.
+///
+/// An arc point on either ray belongs to the sector counter-clockwise from
+/// `a` to `b`, as in `AngularFrame::of_points` and in acadrust's
+/// `DimensionAngular3Pt::measurement_radians` reading the file back, so a
+/// decompiled angle whose arc point was snapped onto a line replays as the
+/// same sector. The rays are normalized before `atan2` exactly as
+/// `of_points` does, so the choice near a ray rounds the way the drawn arc
+/// does.
+fn angular_sector(v: Vector3, a: Vector3, b: Vector3, arc: Vector3) -> (Vector3, Vector3, f64) {
+    use std::f64::consts::TAU;
+    let angle = |p: Vector3| p.y.atan2(p.x);
+    let start = angle((a - v).normalize());
+    let between = (angle((b - v).normalize()) - start).rem_euclid(TAU);
+    if (angle(arc - v) - start).rem_euclid(TAU) <= between {
+        (a, b, between)
+    } else {
+        (b, a, TAU - between)
+    }
 }
 
 fn linear(
@@ -1249,6 +1295,136 @@ mod tests {
             json!({"mode": "linear", "axis": "x", "from": [0, 0], "to": [5000, 0], "offset": 1000, "text_middle_point": [70, 80]}),
         );
         assert_near(text_middle(&doc, h, 250.0), [70.0, 80.0], "given point");
+    }
+
+    fn angular(doc: &CadDocument, h: Handle) -> DimensionAngular3Pt {
+        match doc.get_entity(h) {
+            Some(EntityType::Dimension(dim)) => match dim.as_ref() {
+                Dimension::Angular3Pt(d) => d.clone(),
+                other => panic!("expected a three-point angle, got {other:?}"),
+            },
+            _ => panic!("expected a dimension"),
+        }
+    }
+
+    /// #1305: the arc point (DXF group 10) picks which of the two sectors
+    /// between the rays is measured, the reflex one included; group 42, the
+    /// text position and the drawn arc all follow that sector.
+    #[test]
+    fn angular_arc_point_picks_the_measured_sector_reflex_included() {
+        use std::f64::consts::{PI, TAU};
+        let at = |deg: f64| {
+            let r = deg.to_radians();
+            [100.0 * r.cos(), 100.0 * r.sin()]
+        };
+        let cases = [
+            ("reflex", [0.0, 100.0], [100.0, 0.0], [-50.0, -50.0], 1.5 * PI),
+            ("minor", [0.0, 100.0], [100.0, 0.0], [50.0, 50.0], 0.5 * PI),
+            ("reflex, rays swapped", [100.0, 0.0], [0.0, 100.0], [-50.0, -50.0], 1.5 * PI),
+            ("reflex across +X", at(350.0), at(20.0), at(180.0), 330f64.to_radians()),
+            ("minor across +X", at(350.0), at(20.0), at(5.0), 30f64.to_radians()),
+            ("near a full turn", at(0.0), at(1.0), at(180.0), 359f64.to_radians()),
+            // An arc point on a ray: the sector counter-clockwise from
+            // `from` to `to`, whichever ray it is on and however wide.
+            ("on from, minor", [100.0, 0.0], [0.0, 100.0], [50.0, 0.0], 0.5 * PI),
+            ("on to, minor", [100.0, 0.0], [0.0, 100.0], [0.0, 50.0], 0.5 * PI),
+            ("on from, reflex", [0.0, 100.0], [100.0, 0.0], [0.0, 50.0], 1.5 * PI),
+            ("on to, reflex", [0.0, 100.0], [100.0, 0.0], [50.0, 0.0], 1.5 * PI),
+            ("on from, diagonal", [100.0, 100.0], [-100.0, 100.0], [30.0, 30.0], 0.5 * PI),
+            ("on to, diagonal reflex", [-100.0, 100.0], [100.0, 100.0], [30.0, 30.0], 1.5 * PI),
+        ];
+        for (case, from, to, arc, sweep) in cases {
+            let mut doc = scaled_doc(1.0);
+            let h = place(
+                &mut doc,
+                json!({"mode": "angular", "vertex": [0, 0], "from": from, "to": to, "dim_line_point": arc}),
+            );
+            let d = angular(&doc, h);
+            let v = d.angle_vertex;
+            assert!((d.base.actual_measurement - sweep).abs() < 1e-12, "{case}: group 42 {}", d.base.actual_measurement);
+            assert!((d.measurement_radians() - sweep).abs() < 1e-12, "{case}: acadrust measures {}", d.measurement_radians());
+            assert_eq!([d.definition_point.x, d.definition_point.y], arc, "{case}: the arc point is kept");
+            // First to second point counter-clockwise is the measured sector.
+            let angle = |p: Vector3| (p.y - v.y).atan2(p.x - v.x);
+            let ccw = (angle(d.second_point) - angle(d.first_point)).rem_euclid(TAU);
+            assert!((ccw - sweep).abs() < 1e-12, "{case}: rays ordered over {ccw}");
+            let inside = |p: Vector3| (angle(p) - angle(d.first_point)).rem_euclid(TAU) < sweep;
+            assert!(inside(d.base.text_middle_point), "{case}: text outside the sector");
+            let block = doc.block_records.get(&d.base.block_name).unwrap();
+            let arcs: Vec<_> = block
+                .entity_handles
+                .iter()
+                .filter_map(|&id| match doc.get_entity(id) {
+                    Some(EntityType::Arc(a)) => Some(a.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert!(!arcs.is_empty(), "{case}: no arc drawn");
+            // The block's text says the measured sector too: 270, not 90.
+            let texts: Vec<String> = block
+                .entity_handles
+                .iter()
+                .filter_map(|&id| match doc.get_entity(id) {
+                    Some(EntityType::MText(t)) => Some(t.value.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(texts.len(), 1, "{case}: {texts:?}");
+            let said: f64 = texts[0]
+                .trim_start_matches("\\A1;")
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect::<String>()
+                .parse()
+                .unwrap_or_else(|_| panic!("{case}: no figure in {texts:?}"));
+            assert!((said - sweep.to_degrees()).abs() < 1e-9, "{case}: the text says {texts:?}");
+            for a in arcs {
+                let mid = (a.start_angle + (a.end_angle - a.start_angle).rem_euclid(TAU) * 0.5)
+                    .rem_euclid(TAU);
+                let p = a.center + Vector3::new(mid.cos(), mid.sin(), 0.0) * a.radius;
+                assert!(inside(p), "{case}: arc {:?} drawn outside the sector", (a.start_angle, a.end_angle));
+            }
+        }
+    }
+
+    /// Without an arc point the arc keeps to the smaller sector at `offset`.
+    #[test]
+    fn angular_offset_alone_still_measures_the_smaller_sector() {
+        let mut doc = scaled_doc(1.0);
+        let h = place(
+            &mut doc,
+            json!({"mode": "angular", "vertex": [0, 0], "from": [0, 10], "to": [10, 0], "offset": 5}),
+        );
+        let d = angular(&doc, h);
+        let r = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+        assert!((d.base.actual_measurement - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert!((d.definition_point - Vector3::new(r, r, 0.0)).length() < 1e-12);
+    }
+
+    #[test]
+    fn angular_arc_point_on_the_vertex_or_collinear_rays_are_refused() {
+        let refused = |spec: Value| {
+            let mut doc = scaled_doc(1.0);
+            let mut spec = spec;
+            spec["type"] = json!("dimension");
+            spec["layer"] = json!("0");
+            spec["style"] = json!("Scaled");
+            let err = super::super::batch::Batch::new().add(&mut doc, spec.clone(), 0);
+            assert!(err.is_err(), "{spec} was accepted");
+            format!("{:?}", err.err().unwrap())
+        };
+        let msg = refused(json!({"mode": "angular", "vertex": [0, 0], "from": [0, 10], "to": [10, 0], "dim_line_point": [0, 0]}));
+        assert!(msg.contains("must not be the vertex"), "{msg}");
+        for to in [[0, -10], [0, 20]] {
+            let msg = refused(json!({"mode": "angular", "vertex": [0, 0], "from": [0, 10], "to": to, "dim_line_point": [-5, -5]}));
+            assert!(msg.contains("non-collinear"), "{msg}");
+        }
+        let msg = refused(json!({"mode": "angular", "vertex": [0, 0], "from": [0, 10], "to": [10, 0]}));
+        assert!(msg.contains("positive arc radius offset"), "{msg}");
+        let msg = refused(json!({"mode": "angular", "vertex": [0, 0], "from": [0, 10], "to": [10, 0], "dim_line_point": [f64::MAX, 1.0e308]}));
+        assert!(msg.contains("must be finite"), "{msg}");
+        let msg = refused(json!({"mode": "radius", "from": [0, 0], "to": [10, 0], "dim_line_point": [5, 5]}));
+        assert!(msg.contains("linear, aligned and angular"), "{msg}");
     }
     #[test]
     fn dimension_scale_matches_native_zero_and_nonfinite_defaults() {

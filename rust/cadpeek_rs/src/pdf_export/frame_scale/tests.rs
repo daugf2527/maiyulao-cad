@@ -602,7 +602,7 @@ fn sheet_bound_label(view_height: f64) -> CadDocument {
         .unwrap();
     let label = "SCALE 1:100 @ A1 / 1:200 @ A3";
     let text = Text::with_value(label.to_string(), Vector3::new(430., 20., 0.)).with_height(10.);
-    doc.add_entity_to_layout(EntityType::Text(text), "Layout1")
+    doc.add_entity_to_layout(EntityType::Text(Box::new(text)), "Layout1")
         .unwrap();
     let key = doc
         .objects
