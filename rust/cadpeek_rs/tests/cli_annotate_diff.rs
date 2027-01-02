@@ -102,12 +102,14 @@ fn rot(deg: f64, (x, y): (f64, f64)) -> (f64, f64) {
 const INJECT_MSG: &str = "inj\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n9999\n21\n9999\n\
 0\nCIRCLE\n8\n0\n10\n5\n20\n5\n40\n1";
 const INJECT_LAYER: &str = "AI\n0\nLINE\n8\n0";
+/// 合法的批注图层名：--note 注入用例用它，确保只考察消息里的换行
+const NOTE_LAYER: &str = "AI_INJECT";
 /// 注入几何的坐标：任何实体 bbox 触及该值即说明载荷被当作几何解析
 const INJECT_COORD: f64 = 9999.0;
 
 /// annotate 的 --note 消息与 --layer 图层名中的换行不得产生 DXF 组码注入 ——
-/// 输出 DXF 原文只多出修订云 + 引线 + 文字 3 个实体，query 读回的语义计数一致，且无注入几何。
-/// 不断言图层名逐字符往返（写出时的转义形式属实现细节）。
+/// 消息里的换行被转义：输出 DXF 原文只多出修订云 + 引线 + 文字 3 个实体，query 读回的语义计数一致，且无注入几何；
+/// 图层名里的换行（控制字符，`audit --spec` 会拒收）在写任何东西之前以 INVALID_ARGS 拒绝（#1730），不产出文件。
 #[test]
 fn annotate_newline_injection_escaped() {
     let tmp = hermetic_tempdir();
@@ -120,6 +122,34 @@ fn annotate_newline_injection_escaped() {
     let src = write_dxf(tmp.path(), "src.dxf", PLAIN_HEADER, &lines);
     let out = tmp.path().join("out.dxf");
     let note = format!("200,30,{INJECT_MSG}");
+
+    // 图层名载荷：拒绝（退出码 2 / INVALID_ARGS），且不写出任何文件
+    let refused = hermetic_cmd()
+        .args([
+            "annotate",
+            path_str(&src),
+            "-o",
+            path_str(&out),
+            "--note",
+            note.as_str(),
+            "--layer",
+            INJECT_LAYER,
+            "--json",
+        ])
+        .output()
+        .expect("spawn maiyulao-cad");
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(
+        refused.status.code(),
+        Some(2),
+        "annotate with a newline in --layer must be refused: {refused_err}"
+    );
+    assert!(
+        refused_err.contains("INVALID_ARGS") && refused_err.contains("invalid review layer name"),
+        "refusal must name the layer argument: {refused_err}"
+    );
+    assert!(!out.exists(), "a refused annotate must not write {out:?}");
+
     let ann = run_json(&[
         "annotate",
         path_str(&src),
@@ -128,9 +158,10 @@ fn annotate_newline_injection_escaped() {
         "--note",
         &note,
         "--layer",
-        INJECT_LAYER,
+        NOTE_LAYER,
         "--json",
     ]);
+    assert_eq!(ann["layer"].as_str(), Some(NOTE_LAYER), "annotate layer: {ann}");
     assert_eq!(
         ann["annotations_added"].as_u64(),
         Some(1),
@@ -161,10 +192,7 @@ fn annotate_newline_injection_escaped() {
     let layer = notes[0]["layer"]
         .as_str()
         .expect("annotation layer is a string");
-    assert!(
-        layer.contains("AI"),
-        "annotation layer {layer:?} lost its AI prefix"
-    );
+    assert_eq!(layer, NOTE_LAYER, "annotation layer");
     assert!(
         notes.iter().all(|e| e["layer"].as_str() == Some(layer)),
         "annotations split across layers: {notes:?}"
