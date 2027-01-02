@@ -308,7 +308,6 @@ pub(crate) struct InspectDiagnostics {
     pub other_layouts: Vec<OtherLayoutHint>,
     pub geodata: Option<crate::tiles::GeoDataInfo>,
     pub diagonal_headers: Vec<advanced_tables::DiagonalHeaderInfo>,
-    pub stitched_tables: Vec<advanced_tables::StitchedTableItem>,
     pub xref_status: Vec<fidelity_ext::XrefStatusItem>,
     pub needs_oda_fallback: bool,
     pub oda_fallback_reason: Option<String>,
@@ -375,8 +374,6 @@ pub(crate) fn collect_inspect_diagnostics(
         .into_iter()
         .map(|(_, info)| info)
         .collect();
-    let stitched_tables =
-        advanced_tables::stitch_split_tables_rs(input.grid_tables, &accum.native_tables);
 
     if accum.proxy_fallback_extracted_count > 0 {
         accum.warning_counts.insert(
@@ -630,7 +627,6 @@ pub(crate) fn collect_inspect_diagnostics(
         other_layouts,
         geodata,
         diagonal_headers,
-        stitched_tables,
         xref_status,
         needs_oda_fallback,
         oda_fallback_reason,
