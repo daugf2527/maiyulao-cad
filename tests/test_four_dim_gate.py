@@ -732,6 +732,30 @@ class TestReforgedFourDimGate(unittest.TestCase):
             self.assertEqual(order["untouched_geometry_drift"], 1, order)
             self.assertEqual(order["untouched_geometry_drift_details"][0]["reordered"], True, order)
 
+            # Duplicate DXF handles (including leading-zero variants) must fail closed instead of
+            # letting a trailing original record overwrite a drifted one (#1310).
+            for dup_name, dup_handle in (("exact", "50"), ("padded", "0050")):
+                dup_after = export(root / f"dup_{dup_name}.dxf", 0x102, seed="102", prelude=("FE", "FF"), added=True)
+                orig = dup_after.read_text(encoding="utf-8")
+                drifted_line = pairs(
+                    0, "LINE", 5, "50", 102, "{ACAD_XDICTIONARY", 360, "102", 102, "}",
+                    330, "1F", 100, "AcDbEntity", 8, "0", 10, "9.0", 20, "0.0",
+                )
+                orig_line = pairs(
+                    0, "LINE", 5, dup_handle, 102, "{ACAD_XDICTIONARY", 360, "102", 102, "}",
+                    330, "1F", 100, "AcDbEntity", 8, "0", 10, "1.0", 20, "0.0",
+                )
+                marker = pairs(
+                    0, "LINE", 5, "50", 102, "{ACAD_XDICTIONARY", 360, "102", 102, "}",
+                    330, "1F", 100, "AcDbEntity", 8, "0", 10, "1.0", 20, "0.0",
+                )
+                self.assertIn(marker, orig)
+                dup_after.write_text(orig.replace(marker, drifted_line + orig_line, 1), encoding="utf-8")
+                with self.assertRaises(OdaDxfAuditError):
+                    oda_strict_compare_pair(before, dup_after, added)
+                with self.assertRaises(OdaDxfAuditError):
+                    oda_strict_compare_pair(dup_after, after, added)
+
     def test_strict_edit_hands_the_receipts_added_handles_to_the_oda_audit_1306(self) -> None:
         """The corpus strict edit asks for its changes and audits with the two handles they list (#1306)."""
         receipts = {

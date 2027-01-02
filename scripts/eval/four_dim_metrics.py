@@ -674,6 +674,7 @@ def _snapshot_dxf_tags(
     per_handle: dict[str, dict[str, Any]] = {}
     owners: dict[str, str] = {}
     types: dict[str, str] = {}
+    seen_handle_values: set[int] = set()
     round_trip_candidates: dict[str, str] = {}
     raw_contents: dict[str, str] = {}
     dict_entries: dict[str, list[tuple[str, int, str]]] = {}
@@ -705,7 +706,12 @@ def _snapshot_dxf_tags(
                 elif last == "SEQEND":
                     seqends[(handle, str(grp.get_first_value(330, "")).upper())] += 1
                 if handle and last not in {"SECTION", "ENDSEC", "EOF", "TABLE", "ENDTAB"}:
+                    hval = _handle_value(handle)
+                    if handle in types or (hval is not None and hval in seen_handle_values):
+                        raise OdaDxfAuditError(f"Duplicate DXF handle {handle} in {dxf_path}")
                     types[handle] = str(last)
+                    if hval is not None:
+                        seen_handle_values.add(hval)
                     lw_370 = tuple(t.value for t in grp if t.code == 370)
                     dict_360 = tuple(str(t.value).upper() for t in grp if t.code == 360)
                     xdata_apps = tuple(str(t.value).upper() for t in grp if t.code == 1001)
