@@ -3114,6 +3114,7 @@ fn decode_all_pdf_pages_parallel(
                                 materialization: PdfMaterialization::default(),
                             },
                         )
+                        .map(calibrate_decoded_by_dimensions)
                     })
                     .collect()
             });
@@ -3191,7 +3192,8 @@ fn decode_single_pdf_page_fold(
                 curve_mode: PdfCurveMode::Native,
                 materialization: PdfMaterialization::default(),
             },
-        )?;
+        )
+        .map(calibrate_decoded_by_dimensions)?;
         single.max_raster_coverage_ratio = decoded.raster_coverage_ratio();
         single.total_vectors = decoded.paths.len();
         single.total_texts = decoded.texts.len();
@@ -3311,11 +3313,10 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
         fold.total_texts,
         fold.total_short_strokes,
     );
-    let mut primary_scale = fold.primary_scale;
-    let mut layout_scales = fold.layout_scales;
-    if !is_raster_only {
-        calibrate_pdf_sheets_by_dimensions(&mut doc, scope, &mut primary_scale, &mut layout_scales);
-    }
+    // Sheets calibrated by their exploded dimensions were already built at that scale before
+    // being folded in (`calibrate_decoded_by_dimensions`, issue #1721).
+    let primary_scale = fold.primary_scale;
+    let layout_scales = fold.layout_scales;
     // Set `$INSUNITS = 4` (Millimeters) ONLY when scale calibration succeeded on vector content.
     // Uncalibrated, NTS, or raster-only PDFs stay `$INSUNITS = 0` (Unitless) so takeoff fails closed.
     doc.header.insertion_units = if !is_raster_only && primary_scale.ratio.is_some() {
@@ -3521,6 +3522,18 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
         },
     };
     let is_raster_only = page_content.is_raster_only();
+    if scale_mode == PdfScaleMode::Auto && scale_ratio.is_none() && !is_nts && !is_raster_only
+        && allows_dimension_scale(scale_source)
+    {
+        // Resolve the dimension scale before building entities so the sheet is materialized
+        // exactly as `--scale N` would build it (issue #1721).
+        let mut scale = PdfScaleResolution { ratio: None, is_nts, source: scale_source };
+        resolve_scale_by_dimensions(&decoded, &mut scale);
+        scale_source = scale.source;
+        if let Some(r) = scale.ratio {
+            (scale_ratio, coord_scale, insunits) = (Some(r), r, 4_i16);
+        }
+    }
     let has_raster_underlay = raster_coverage_ratio >= HYBRID_RASTER_COVERAGE_THRESHOLD;
     let stroked_text_suspected =
         is_stroked_text_suspected(is_raster_only, text_entities, decoded.short_strokes);
@@ -3552,11 +3565,6 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     );
     if use_source_identity && entity_stream_order.len() != vector_entities + text_entities {
         return Err(CadError::invalid_args("PDF materialization lost vector or text entities"));
-    }
-    if scale_mode == PdfScaleMode::Auto && scale_ratio.is_none() && !is_nts && !is_raster_only
-        && allows_dimension_scale(scale_source)
-    {
-        apply_dimension_consensus_scale(&mut doc, &mut scale_ratio, &mut scale_source, &mut coord_scale, &mut insunits);
     }
     if has_dashed && !doc.line_types.contains("DASHED") {
         if let Err(err) = doc.line_types.add(LineType::dashed()) {
@@ -3599,25 +3607,6 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     })
 }
 
-fn apply_dimension_consensus_scale(
-    doc: &mut CadDocument,
-    scale_ratio: &mut Option<f64>,
-    scale_source: &mut &'static str,
-    coord_scale: &mut f64,
-    insunits: &mut i16,
-) {
-    let probe = crate::cad_recover::dimensions::probe_dimension_consensus_scale(doc);
-    if let Some(r) = probe.ratio {
-        rescale_model_entities_in_place(doc, r);
-        *scale_ratio = Some(r);
-        *scale_source = probe.source;
-        *coord_scale = r;
-        *insunits = 4_i16;
-    } else if probe.source == "multi_scale_pdf_uncalibrated" {
-        *scale_source = probe.source;
-    }
-}
-
 pub(crate) fn write_pdf_scale_provenance_xrecord(doc: &mut CadDocument, ratio: f64, source: &str) {
     if !ratio.is_finite() || ratio <= 0.0 || doc.header.insertion_units == 0 {
         return;
@@ -3637,36 +3626,59 @@ pub(crate) fn write_pdf_scale_provenance_xrecord(doc: &mut CadDocument, ratio: f
     }
 }
 
-/// The block record that holds the `0`-based PDF sheet `page_idx` after ingestion: page 1 is
-/// `*Model_Space`, later pages are the paper-space block of their `Page N` layout.
-fn pdf_sheet_owner(doc: &CadDocument, page_idx: usize) -> Option<acadrust::Handle> {
-    if page_idx == 0 {
-        return Some(doc.header.model_space_block_handle);
-    }
-    let name = format!("Page {}", page_idx + 1);
-    doc.objects.values().find_map(|o| match o {
-        acadrust::objects::ObjectType::Layout(l) if l.name == name && !l.block_record.is_null() => {
-            Some(l.block_record)
-        }
-        _ => None,
-    })
-}
-
 /// Whether a decoded sheet still needs the exploded-dimension fallback: no printed or graphic
 /// scale, not NTS, and no viewport/multi-scale verdict that forbids calibrating it.
 fn needs_dimension_scale(scale: &PdfScaleResolution) -> bool {
     !scale.is_nts && scale.ratio.is_none() && allows_dimension_scale(scale.source)
 }
 
-/// Fold a dimension-consensus probe into one sheet's scale, rescaling exactly `handles`.
-fn apply_sheet_dimension_probe(
-    doc: &mut CadDocument,
-    probe: crate::cad_recover::dimensions::DimensionScaleProbe,
-    handles: Vec<acadrust::Handle>,
-    scale: &mut PdfScaleResolution,
-) {
+/// Probe a decoded sheet's exploded dimensions for its drawing scale before it is materialized.
+///
+/// Building entities makes scale-dependent choices that cannot be undone by rescaling the result:
+/// a filled ribbon only becomes a pen-width `LwPolyline` while its world width stays within
+/// `MAX_RIBBON_WORLD_WIDTH_MM`, and a tiling-pattern hatch bakes `coord_scale` into its pattern
+/// lines. A sheet calibrated by its dimensions is therefore built once at the probed scale, the
+/// same way an explicit `--scale N` builds it (issue #1721). The probe runs on a throwaway paper-mm
+/// copy of the sheet's vectors and text in its own `*Model_Space`.
+fn probe_decoded_dimension_scale(
+    decoded: &DecodedPdfPage,
+) -> crate::cad_recover::dimensions::DimensionScaleProbe {
+    let probe_page = DecodedPdfPage {
+        page_idx: 0,
+        paths: decoded
+            .paths
+            .iter()
+            .map(|p| RawPathEntity { source: None, ..p.clone() })
+            .collect(),
+        texts: decoded
+            .texts
+            .iter()
+            .map(|t| RawTextEntity { source: None, ..t.clone() })
+            .collect(),
+        images: Vec::new(),
+        skipped_raster_images: 0,
+        short_strokes: 0,
+        raster_images: 0,
+        raster_area_mm2: 0.0,
+        page_area_mm2: 0.0,
+        unsupported_shadings: 0,
+        unsupported_patterns: 0,
+        skipped_unmapped_glyphs: 0,
+        approximate_clips: 0,
+        truncated_entities: false,
+        scale: PdfScaleResolution { ratio: None, is_nts: false, source: "uncalibrated" },
+    };
+    let mut scratch = CadDocument::new();
+    let mut known_layers = HashSet::from(["0".to_string()]);
+    let mut has_dashed = false;
+    append_decoded_page_to_doc(&mut scratch, &mut known_layers, &mut has_dashed, probe_page, Some(1.0));
+    crate::cad_recover::dimensions::probe_dimension_consensus_scale(&scratch)
+}
+
+/// Fold a dimension-consensus probe of `decoded` into `scale`.
+fn resolve_scale_by_dimensions(decoded: &DecodedPdfPage, scale: &mut PdfScaleResolution) {
+    let probe = probe_decoded_dimension_scale(decoded);
     if let Some(r) = probe.ratio {
-        rescale_entities_in_place(doc, handles, r);
         scale.ratio = Some(r);
         scale.source = probe.source;
     } else if probe.source == "multi_scale_pdf_uncalibrated" {
@@ -3674,171 +3686,16 @@ fn apply_sheet_dimension_probe(
     }
 }
 
-/// Calibrate every decoded sheet without a usable scale from its own exploded dimensions, in the
-/// space it was materialized into: page 1 in `*Model_Space`, later pages in their `Page N` layout
-/// (issue #1733). `SinglePage` reports the requested sheet as `primary`; `AllPages` reports page 1
-/// as `primary` and page `slot + 2` as `layouts[slot]` (batches are folded in page order).
-fn calibrate_pdf_sheets_by_dimensions(
-    doc: &mut CadDocument,
-    scope: PdfLoadScope,
-    primary: &mut PdfScaleResolution,
-    layouts: &mut [PdfScaleResolution],
-) {
-    let primary_page = match scope {
-        PdfLoadScope::SinglePage(target_idx) => target_idx,
-        PdfLoadScope::AllPages => 0,
-    };
-    let mut sheets: Vec<(usize, &mut PdfScaleResolution)> = Vec::new();
-    if needs_dimension_scale(primary) {
-        sheets.push((primary_page, primary));
+/// Calibrate one decoded sheet without a usable scale from its own exploded dimensions before it
+/// is materialized, so `append_decoded_page_to_doc` builds it at that scale: page 1 into
+/// `*Model_Space`, later pages into their `Page N` layout (issues #1733, #1721).
+fn calibrate_decoded_by_dimensions(mut decoded: DecodedPdfPage) -> DecodedPdfPage {
+    if needs_dimension_scale(&decoded.scale) && !decoded.content().is_raster_only() {
+        let mut scale = decoded.scale.clone();
+        resolve_scale_by_dimensions(&decoded, &mut scale);
+        decoded.scale = scale;
     }
-    if matches!(scope, PdfLoadScope::AllPages) {
-        sheets.extend(
-            layouts
-                .iter_mut()
-                .enumerate()
-                .filter(|(_, s)| needs_dimension_scale(s))
-                .map(|(slot, s)| (slot + 1, s)),
-        );
-    }
-    if sheets.is_empty() {
-        return;
-    }
-    // Resolve each later sheet's block record, then bucket entities by owner in one pass so a
-    // long uncalibrated book does not rescan the whole document once per page.
-    let owners: HashMap<usize, acadrust::Handle> = sheets
-        .iter()
-        .filter(|(page_idx, _)| *page_idx > 0)
-        .filter_map(|(page_idx, _)| pdf_sheet_owner(doc, *page_idx).map(|h| (*page_idx, h)))
-        .collect();
-    let wanted: HashSet<acadrust::Handle> = owners.values().copied().collect();
-    let mut by_owner: HashMap<acadrust::Handle, Vec<acadrust::Handle>> = HashMap::new();
-    if !wanted.is_empty() {
-        for e in doc.entities() {
-            let c = e.common();
-            if wanted.contains(&c.owner_handle) {
-                by_owner.entry(c.owner_handle).or_default().push(c.handle);
-            }
-        }
-    }
-    for (page_idx, scale) in sheets {
-        if page_idx == 0 {
-            let probe = crate::cad_recover::dimensions::probe_dimension_consensus_scale(doc);
-            let ms = doc.header.model_space_block_handle;
-            let handles = owned_entity_handles(doc, ms);
-            apply_sheet_dimension_probe(doc, probe, handles, scale);
-            continue;
-        }
-        let Some(owner) = owners.get(&page_idx) else {
-            continue;
-        };
-        let handles = by_owner.remove(owner).unwrap_or_default();
-        let probe = crate::cad_recover::dimensions::probe_dimension_consensus_scale_of(
-            handles.iter().filter_map(|h| doc.get_entity(*h)),
-        );
-        apply_sheet_dimension_probe(doc, probe, handles, scale);
-    }
-}
-
-fn owned_entity_handles(doc: &CadDocument, owner: acadrust::Handle) -> Vec<acadrust::Handle> {
-    doc.entities()
-        .filter(|e| e.common().owner_handle == owner)
-        .map(|e| e.common().handle)
-        .collect()
-}
-
-pub(crate) fn rescale_model_entities_in_place(doc: &mut CadDocument, factor: f64) {
-    if !factor.is_finite() || factor <= 0.0 || (factor - 1.0).abs() <= 1e-12 {
-        return;
-    }
-    let handles = owned_entity_handles(doc, doc.header.model_space_block_handle);
-    rescale_entities_in_place(doc, handles, factor);
-}
-
-/// Scale `handles` (entities directly owned by one space block record) about the origin.
-fn rescale_entities_in_place(doc: &mut CadDocument, handles: Vec<acadrust::Handle>, factor: f64) {
-    if !factor.is_finite() || factor <= 0.0 || (factor - 1.0).abs() <= 1e-12 {
-        return;
-    }
-    let scale_xf = acadrust::types::Transform::from_scaling(Vector3::new(factor, factor, 1.0));
-    for h in handles {
-        let Some(ent) = doc.get_entity_mut(h) else {
-            continue;
-        };
-        if let Some(i) = crate::expander::as_insert_mut(ent) {
-            i.insert_point.x *= factor;
-            i.insert_point.y *= factor;
-            i.set_x_scale(i.x_scale() * factor);
-            i.set_y_scale(i.y_scale() * factor);
-            continue;
-        }
-        match ent {
-            EntityType::Line(l) => {
-                l.start.x *= factor;
-                l.start.y *= factor;
-                l.end.x *= factor;
-                l.end.y *= factor;
-            }
-            EntityType::LwPolyline(lp) => {
-                for v in &mut lp.vertices {
-                    v.location = Vector2::new(v.location.x * factor, v.location.y * factor);
-                    v.start_width *= factor;
-                    v.end_width *= factor;
-                }
-                lp.constant_width *= factor;
-            }
-            EntityType::Circle(c) => {
-                c.center.x *= factor;
-                c.center.y *= factor;
-                c.radius *= factor;
-            }
-            EntityType::Arc(a) => {
-                a.center.x *= factor;
-                a.center.y *= factor;
-                a.radius *= factor;
-            }
-            EntityType::Ellipse(el) => {
-                el.center.x *= factor;
-                el.center.y *= factor;
-                el.major_axis.x *= factor;
-                el.major_axis.y *= factor;
-            }
-            EntityType::Spline(sp) => {
-                for pt in &mut sp.control_points {
-                    pt.x *= factor;
-                    pt.y *= factor;
-                }
-                for pt in &mut sp.fit_points {
-                    pt.x *= factor;
-                    pt.y *= factor;
-                }
-            }
-            EntityType::Hatch(_) => {
-                ent.apply_transform(&scale_xf);
-            }
-            EntityType::Solid(s) => {
-                for corner in [
-                    &mut s.first_corner,
-                    &mut s.second_corner,
-                    &mut s.third_corner,
-                    &mut s.fourth_corner,
-                ] {
-                    corner.x *= factor;
-                    corner.y *= factor;
-                }
-            }
-            EntityType::Text(t) => {
-                t.insertion_point.x *= factor;
-                t.insertion_point.y *= factor;
-                if let Some(ref mut ap) = t.alignment_point {
-                    ap.x *= factor;
-                    ap.y *= factor;
-                }
-                t.height = (t.height * factor).max(1e-7);
-            }
-            _ => {}
-        }
-    }
+    decoded
 }
 
 /// Convenience entry point decoding all pages (used by standalone callers and unit tests).
@@ -3849,6 +3706,9 @@ pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, 
 
 #[cfg(test)]
 mod page_units_tests;
+
+#[cfg(test)]
+mod dimension_scale_order_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -5974,7 +5834,7 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         pdf_from_objects(&objs)
     }
 
-    fn pdf_from_objects(objs: &[String]) -> Vec<u8> {
+    pub(crate) fn pdf_from_objects(objs: &[String]) -> Vec<u8> {
         let mut buf: Vec<u8> = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
         let mut offsets = Vec::new();
         for (idx, body) in objs.iter().enumerate() {
