@@ -191,6 +191,19 @@ pub struct SplitFrameExportItem {
     pub frame: FrameInfo,
 }
 
+/// Files a previous split-frame export left in this directory that this manifest does not list
+/// (#1447). They stay in place while the export that would supersede them failed, or could not
+/// be removed; the next successful export into the directory retires `retained`.
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreviousOutputs {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained: Vec<String>,
+    /// The previous manifest could not be read, listed paths outside this directory, or left more
+    /// stale files than one manifest tracks (the newest are kept in `retained`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
+}
+
 #[derive(Serialize, Clone)]
 pub struct SplitFramesOutcome {
     pub ok: bool,
@@ -211,6 +224,8 @@ pub struct SplitFramesOutcome {
     pub pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pdf_degraded_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_outputs: Option<PreviousOutputs>,
     pub items: Vec<SplitFrameExportItem>,
 }
 
@@ -235,7 +250,15 @@ pub struct UnifiedFramesOutcome {
     pub pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pdf_degraded_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_outputs: Option<PreviousOutputs>,
     pub items: Vec<SplitFrameExportItem>,
+    /// The combined PDF the split exporter wrote into `out_dir` (`frames_all.pdf`), which the
+    /// `out_dir` manifest keeps as its owner record. `combined_pdf_path` may instead name a
+    /// caller-chosen `export_pdf_path`; a rewrite of that manifest must not record it there, or
+    /// the next export can no longer retire `frames_all.pdf` (#1447).
+    #[serde(skip)]
+    pub(crate) manifest_combined_pdf_path: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -1406,7 +1429,6 @@ fn drop_tiled_multi_sheet_containers(cands: Vec<FrameCandidate>) -> Vec<FrameCan
 fn deduplicate_nested_frames_with_stats(
     mut cands: Vec<FrameCandidate>,
 ) -> (Vec<FrameCandidate>, usize, bool) {
-    const MAX_KEPT_FRAMES: usize = 256;
     cands.sort_by(|a, b| bbox_area(b.bbox).total_cmp(&bbox_area(a.bbox)));
     let mut kept: Vec<FrameCandidate> = Vec::new();
     let mut total_detected = 0usize;
@@ -3484,6 +3506,7 @@ fn finalize_split_frames_manifest(
     let mut pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport> = None;
     let mut pdf_degraded_reasons: Vec<String> = Vec::new();
     let mut ok = items.iter().all(|item| item.error.is_none());
+    let mut combined_failed = false;
     let combined_pdf_path = if opts.export_pdf && !pdf_frame_args.is_empty() {
         let all_pdf_str = all_pdf.to_string_lossy().into_owned();
         match export_pdf_frame_crops(&PdfFrameCropsOpts {
@@ -3506,6 +3529,7 @@ fn finalize_split_frames_manifest(
             Err(e) => {
                 // A custom combined destination makes this legacy copy optional.
                 ok &= !opts.require_default_combined_pdf;
+                combined_failed = true;
                 pdf_degraded_reasons.push(format!("frames_all.pdf: {e}"));
                 None
             }
@@ -3515,7 +3539,7 @@ fn finalize_split_frames_manifest(
     };
 
     let frames_json_str = frames_json.to_string_lossy().into_owned();
-    let outcome = SplitFramesOutcome {
+    let mut outcome = SplitFramesOutcome {
         ok,
         file: opts.path_str.to_string(),
         out_dir: opts.out_dir.to_string(),
@@ -3529,14 +3553,10 @@ fn finalize_split_frames_manifest(
         combined_pdf_path,
         pdf_missing_glyphs,
         pdf_degraded_reasons,
+        previous_outputs: None,
         items,
     };
-
-    let json_text = serde_json::to_string_pretty(&outcome)
-        .map_err(|e| crate::CadError::from(format!("Failed serializing frames.json: {e}")))?;
-    fs::write(&frames_json, json_text)
-        .map_err(|e| crate::CadError::from(format!("Failed writing frames.json: {e}")))?;
-
+    stale_outputs::publish(out_root, &mut outcome, combined_failed)?;
     Ok(outcome)
 }
 
@@ -3555,19 +3575,25 @@ struct SplitFrameJpgBatchOpts<'a> {
     shx_dir: Option<&'a str>,
 }
 
+const MAX_KEPT_FRAMES: usize = 256;
+mod stale_outputs;
+pub(crate) use stale_outputs::write_json_atomic;
+
 fn frame_padded_and_stem(frame: &FrameInfo) -> ((f64, f64, f64, f64), String) {
     let [x0, y0, x1, y1] = frame.bbox;
     let pad_x = (x1 - x0).abs() * 0.015;
     let pad_y = (y1 - y0).abs() * 0.015;
     let padded = (x0 - pad_x, y0 - pad_y, x1 + pad_x, y1 + pad_y);
-    let name_hint = frame
-        .drawing_no
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| frame.drawing_title.as_deref().filter(|s| !s.trim().is_empty()))
-        .unwrap_or("sheet");
-    let stem = format!("frame_{:02}_{}", frame.index, sanitize_filename_part(name_hint));
+    let stem = frame_stem(frame.index, frame.drawing_no.as_deref(), frame.drawing_title.as_deref());
     (padded, stem)
+}
+
+fn frame_stem(index: usize, drawing_no: Option<&str>, drawing_title: Option<&str>) -> String {
+    let name_hint = drawing_no
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| drawing_title.filter(|s| !s.trim().is_empty()))
+        .unwrap_or("sheet");
+    format!("frame_{index:02}_{}", sanitize_filename_part(name_hint))
 }
 
 /// Prepare the host drawing's `PreparedLayout`, palette, font, and SHX registry ONCE and render
@@ -3822,7 +3848,9 @@ pub fn export_frames_unified_rs(
             combined_pdf_path,
             pdf_missing_glyphs,
             pdf_degraded_reasons,
+            previous_outputs: split.previous_outputs,
             items: split.items,
+            manifest_combined_pdf_path: split.combined_pdf_path,
         });
     }
 
@@ -3872,7 +3900,9 @@ pub fn export_frames_unified_rs(
         combined_pdf_path,
         pdf_missing_glyphs,
         pdf_degraded_reasons,
+        previous_outputs: None,
         items: Vec::new(),
+        manifest_combined_pdf_path: None,
     })
 }
 
@@ -4361,25 +4391,37 @@ pub fn export_frames_unified_with_cad_rs(
         .iter()
         .all(|item| item.cad_path.is_some() && item.error.is_none());
     let cad_manifest = Path::new(cad_dir_str).join("frames.json");
-    let json_text = serde_json::to_string_pretty(&outcome)
-        .map_err(|e| format!("Failed serializing frames.json: {e}"))?;
-    fs::write(&cad_manifest, &json_text)
-        .map_err(|e| format!("Failed writing frames.json: {e}"))?;
-    if let Some(ref primary_manifest) = outcome.frames_json_path {
-        let primary_path = Path::new(primary_manifest);
-        let write_primary = match (
+    let serialize = |value: &UnifiedFramesOutcome| {
+        serde_json::to_string_pretty(value)
+            .map_err(|e| format!("Failed serializing frames.json: {e}"))
+    };
+    // Both manifests are replaced atomically: `publish` already retired superseded outputs, so a
+    // torn out_dir manifest would orphan every file listed in `previous_outputs.retained`.
+    if let Some(primary_manifest) = outcome.frames_json_path.clone() {
+        let primary_path = Path::new(&primary_manifest);
+        let same_manifest = match (
             std::fs::canonicalize(primary_path),
             std::fs::canonicalize(cad_dir_str),
         ) {
-            (Ok(a), Ok(b)) => a != b.join("frames.json"),
-            _ => primary_path != cad_manifest.as_path(),
+            (Ok(a), Ok(b)) => a == b.join("frames.json"),
+            _ => primary_path == cad_manifest.as_path(),
         };
-        if write_primary {
-            fs::write(primary_path, &json_text)
-                .map_err(|e| format!("Failed updating frames.json: {e}"))?;
+        // The out_dir manifest keeps the split's own `frames_all.pdf` as the combined-PDF owner;
+        // a custom `export_pdf_path` stays in the returned outcome and the separate CAD manifest.
+        let mut primary = outcome.clone();
+        primary.combined_pdf_path = outcome.manifest_combined_pdf_path.clone();
+        write_json_atomic(primary_path, &serialize(&primary)?)
+            .map_err(|e| format!("Failed updating frames.json: {e}"))?;
+        if !same_manifest {
+            write_json_atomic(&cad_manifest, &serialize(&outcome)?)
+                .map_err(|e| format!("Failed writing frames.json: {e}"))?;
         }
     } else {
+        // Record the manifest's own path inside it, like every split manifest, so a later split
+        // export into this directory can parse it instead of reporting it `unverified`.
         outcome.frames_json_path = Some(cad_manifest.to_string_lossy().into_owned());
+        write_json_atomic(&cad_manifest, &serialize(&outcome)?)
+            .map_err(|e| format!("Failed writing frames.json: {e}"))?;
     }
 
     check_frame_cad_failures(&outcome.items, fmt, cad_dir_str).map_err(|e| e.to_string())?;

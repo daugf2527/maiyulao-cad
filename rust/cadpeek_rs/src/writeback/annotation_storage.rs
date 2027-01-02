@@ -72,7 +72,10 @@ pub(super) fn prepare(
             // dimensions, even when an unrelated entity is being edited.
             match (e, original.get_entity(e.common().handle)) {
                 (EntityType::Dimension(_), Some(EntityType::Dimension(_))) => true,
-                (EntityType::MText(_), Some(EntityType::MText(m))) => m.is_annotative,
+                // DXF / older DWG keep annotativeness only in the XDATA.
+                (EntityType::MText(_), Some(EntityType::MText(m))) => {
+                    super::mtext_is_annotative(m)
+                }
                 _ => false,
             }
         })

@@ -158,6 +158,16 @@ function __isSnapExpr(pt) {
   return !!(pt && typeof pt === "object" && !Array.isArray(pt) && typeof pt.snap === "string");
 }
 
+/**
+ * Whether an object reads other objects when it is made. Delegates directly to
+ * Rust `drawing::session::reads_other_objects_raw` (shared with `is_deferred_raw`)
+ * so the JS queue and the native session cannot drift apart.
+ */
+function __readsOtherObjects(ent) {
+  if (!ent || typeof ent !== "object" || Array.isArray(ent)) return false;
+  return __native.readsOtherObjects(ent);
+}
+
 function __polylineWidths(ent, o, count) {
   const bad = function (msg, actual) {
     throw new CoachError("COACH_INVALID_POLYLINE", msg, { actual: actual });
@@ -680,6 +690,14 @@ class Drawing {
     this._layers = {};
     this._clearQueues();
     this._nextRefId = 1;
+    // Monotonic declaration slots ("e" in entities, "o" in operations) kept across chunk
+    // drains and saves so numeric continue_from/baseline_from references never drift when
+    // later plain entities shift the operations base index (#1350).
+    this._declSlots = [];
+    this._totalEntities = 0;
+    this._totalOps = 0;
+    // Set by the first fillet, trim, mirror, offset or other edit, and kept across saves.
+    this._editsQueued = false;
     this._session = null;
     // "draft": all content is in the queues. "streamed": some of it is in the native session.
     // "saved": a file was written. "closed" and "released" are final.
@@ -827,7 +845,56 @@ class Drawing {
     if (this._entities.length > 0) this._drain(this._ensureSession());
   }
 
+  /** Send the queued operations. The session takes all of them or none. */
+  _drainOps(sess) {
+    if (this._operations.length === 0) return;
+    sess.pushOps(this._operations, this._operationLines);
+    this._operations = [];
+    this._operationLines = [];
+    this._moved();
+  }
+
+  _rewriteDeclRefs(obj) {
+    for (const [idxKey, opKey] of [["continue_from", "continue_from_op"], ["baseline_from", "baseline_from_op"]]) {
+      const val = obj[idxKey];
+      if (typeof val !== "number" || !Number.isInteger(val) || val < 0) continue;
+      const slot = this._declSlots[val];
+      if (!slot) continue;
+      if (slot[0] === "e") {
+        obj[idxKey] = slot[1];
+      } else {
+        delete obj[idxKey];
+        obj[opKey] = slot[1];
+      }
+    }
+    return obj;
+  }
+
+  /** Operations stream like objects: a long script keeps at most one chunk of them in the VM. */
+  _queueOp(op) {
+    this._rewriteDeclRefs(op);
+    this._declSlots.push(["o", this._totalOps++]);
+    this._operations.push(op);
+    this._operationLines.push(__native.sourceLine());
+    if (!this._collector && this._operations.length >= __DRAWING_CHUNK_SIZE) {
+      this._drainOps(this._ensureSession());
+    }
+  }
+
   _pushEntity(ent) {
+    // Edits run as operations after all queued objects. An object that reads others and comes
+    // after an edit goes in the operations too, so it sees the geometry the script has made by
+    // then: a dimension of a trimmed wall measures the trimmed wall, and the product of a mirror
+    // can be measured by its id. Like the edits, such an object is drawn after every plain
+    // object, also one written after it: a solid fill here covers a later line. A collector (a
+    // block builder, a single add) keeps no edits, so its objects always stay with its entities.
+    if (!this._collector && this._editsQueued && __readsOtherObjects(ent)) {
+      this._assertUsable();
+      this._queueOp(Object.assign({ op: "add" }, ent));
+      return;
+    }
+    this._rewriteDeclRefs(ent);
+    this._declSlots.push(["e", this._totalEntities++]);
     this._entities.push(ent);
     this._entityLines.push(__native.sourceLine());
     if (!this._collector && this._entities.length >= __DRAWING_CHUNK_SIZE) {
@@ -1793,8 +1860,18 @@ class Drawing {
 
   _pushDeriveOp(op) {
     this._assertUsable();
-    this._operations.push(op);
-    this._operationLines.push(__native.sourceLine());
+    if (this._collector) {
+      // Only entities leave a collector; an edit queued here would be lost without a word.
+      throw new CoachError(
+        "COACH_EDIT_IN_BLOCK",
+        op.op + "() is not available inside a block builder. Draw the block's final geometry, or make the edit in the drawing and then draw the result into the block",
+        { op: op.op }
+      );
+    }
+    // Set first: when the session refuses this chunk, the edit stays queued, and so do the
+    // objects after it.
+    this._editsQueued = true;
+    this._queueOp(op);
     return this;
   }
 
@@ -2062,7 +2139,7 @@ class Drawing {
       throw new CoachError(
         "COACH_SPEC_STREAMED",
         "toSpec() is unavailable because content already moved to the native session. This happens at " +
-          __DRAWING_CHUNK_SIZE + " queued entities, in autoLayoutLabels(), and in a save() that failed for another reason than its path. To write the drawing, call save(). If save() reports an invalid object, block, style or operation, close this drawing and draw it again",
+          __DRAWING_CHUNK_SIZE + " queued entities or operations, in autoLayoutLabels(), and in a save() that failed for another reason than its path. To write the drawing, call save(). If save() reports an invalid object, block, style or operation, close this drawing and draw it again",
         { chunk_size: __DRAWING_CHUNK_SIZE }
       );
     }
@@ -2109,12 +2186,7 @@ class Drawing {
       }
     }
     this._drain(sess);
-    if (this._operations.length > 0) {
-      sess.pushOps(this._operations, this._operationLines);
-      this._operations = [];
-      this._operationLines = [];
-      this._moved();
-    }
+    this._drainOps(sess);
     const receipt = sess.save(outPath, opts || {});
     this._state = "saved";
     this._changed = false;
