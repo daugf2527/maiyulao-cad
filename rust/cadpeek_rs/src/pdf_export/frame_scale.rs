@@ -93,6 +93,15 @@ pub(super) fn resolve(
     }
 }
 
+/// The paper area a page shows, in the (rotated) paper frame its viewports are clipped in: a
+/// --plot draws the layout's plot window onto the media, so this, not the drawing bbox, bounds
+/// which views the page carries (#1719).
+pub(super) fn page_paper_bounds(page: PdfViewport) -> [f64; 4] {
+    let x = |pt: f64| page.xmin + (pt - page.pad) / page.scale;
+    let y = |pt: f64| page.ymin + (pt - page.pad) / page.scale;
+    [x(0.), y(0.), x(f64::from(page.width_pt)), y(f64::from(page.height_pt))]
+}
+
 /// Preserve independent ISO /Measure dictionaries without assigning a
 /// page-wide scale. A title-block label cannot supply units for several views.
 fn mixed_measures(model_mm: Option<f64>, page: PdfViewport, views: Vec<([f64; 4], f64)>) -> FrameScale {

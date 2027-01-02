@@ -2029,17 +2029,26 @@ fn render_prepared_into_pdf_doc(
     surface.finish();
     geo_links::attach_page_links(&mut page, pending_links);
     page.finish();
-    // Only a plot keeps the sheet's paper size. Every other sheet page, a --bbox crop as much as
-    // the whole layout or each page of --layout all, is fitted to the PDF page, so the printed
-    // 1:N no longer holds and the viewports must calibrate the page or mark it uncalibrated (#1308).
-    // Model pages carry no viewports (`PreparedLayout::ps_viewports` is paper-only), so they keep
-    // their own unit scale.
-    let frame_scale = if plot.is_none() && !prepared.ps_viewports.is_empty() {
-        let bounds = scale_bbox_opt.unwrap_or(target_bbox).into();
-        let sheet_frame = scale_bbox_opt.or_else(|| ctx.bbox_opt.is_none().then_some(target_bbox)).map(Into::into);
-        frame_scale::resolve(doc, model_units, prepared, vp, frame_scale::FrameRegion { bounds, sheet_frame }, &ir)
-    } else {
+    // A sheet page, fitted (a --bbox crop, the whole layout, each page of --layout all) or a
+    // --plot, is calibrated by its viewports or marked uncalibrated (#1308). A printed 1:N does
+    // not survive either: a fit rescales the sheet, and a plot applies the layout's own plot
+    // scale (a half-size 1:2) and may show several view scales or no title text at all (#1719).
+    // `vp.scale` already carries that plot scale, so both share one invariant. Model pages carry
+    // no viewports (`PreparedLayout::ps_viewports` is paper-only), so they keep their own scale.
+    let frame_scale = if prepared.ps_viewports.is_empty() {
         frame_scale::FrameScale::NoViewport
+    } else {
+        let region = if plot.is_some() {
+            // The plotted paper is what the page shows, whatever --bbox culls.
+            let paper = frame_scale::page_paper_bounds(vp);
+            frame_scale::FrameRegion { bounds: paper, sheet_frame: ctx.bbox_opt.is_none().then_some(paper) }
+        } else {
+            frame_scale::FrameRegion {
+                bounds: scale_bbox_opt.unwrap_or(target_bbox).into(),
+                sheet_frame: scale_bbox_opt.or_else(|| ctx.bbox_opt.is_none().then_some(target_bbox)).map(Into::into),
+            }
+        };
+        frame_scale::resolve(doc, model_units, prepared, vp, region, &ir)
     };
     let (vp_mm_per_pt, model_mm_per_paper_mm) =
         page_measure(&frame_scale, model_units, &prepared.raw_layout, vp);
