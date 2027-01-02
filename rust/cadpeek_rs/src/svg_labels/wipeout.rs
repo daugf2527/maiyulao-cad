@@ -7,57 +7,82 @@
 //! samples text on a 5×5 grid and would erase labels seen through a narrow seam.
 use super::{PixelLabelItem, PixelProjector, RichPrimitive, RichSceneIR, SvgViewport};
 use crate::render::intersect_polygon_rect_f64;
+use crate::rich_ir::{clip_chain, ClipRegion};
 use crate::scene_ir::{polygon_difference_painted_components, PathFillRule};
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use std::collections::HashMap;
 
 struct Mask {
+    order: usize,
+    clip_id: Option<u32>,
     ring: Vec<(f64, f64)>,
     bbox: [f64; 4],
 }
 
 struct DrawnLabel {
     item: usize,
-    /// Masks recorded before the label was drawn sit below it.
-    masks_below: usize,
+    order: usize,
+    clip_id: Option<u32>,
     runs: Vec<[f64; 4]>,
 }
 
-#[derive(Default)]
-struct Scope {
-    remaining: usize,
+/// True when a mask clipped to `mask_clip` covers the full clip region of `label_clip`.
+///
+/// Each label's `visible_runs` are already intersected with `clip_chain(clips, label_clip)`.
+/// Therefore an unclipped mask (`None`) or a mask in any ancestor clip along that chain
+/// applies across every visible run, while sibling viewports and sibling `XCLIP` regions
+/// remain strictly isolated.
+#[inline]
+fn mask_clip_covers_label(
+    clips: &[ClipRegion],
+    mask_clip: Option<u32>,
+    label_clip: Option<u32>,
+) -> bool {
+    if mask_clip == label_clip {
+        return true;
+    }
+    match mask_clip {
+        None => true,
+        Some(m_id) => clip_chain(clips, label_clip).any(|id| id == m_id),
+    }
+}
+
+pub(super) struct DrawnLabels {
+    clips: Vec<ClipRegion>,
+    remaining_by_clip: HashMap<Option<u32>, usize>,
+    seq: usize,
+    items: Vec<PixelLabelItem>,
     masks: Vec<Mask>,
     labels: Vec<DrawnLabel>,
 }
 
-pub(super) struct DrawnLabels {
-    items: Vec<PixelLabelItem>,
-    // A layout can contain multiple views of the same drawing. A mask
-    // clipped to one view must never erase a label in another.
-    //
-    // Scopes match by exact `clip_id`, so a PaperSpace mask (`None`) drawn over
-    // a viewport (`Some(id)`) never hides the model-space text inside it. That
-    // only keeps a label a full render would mask; it never drops a visible one.
-    scopes: HashMap<Option<u32>, Scope>,
-}
-
 impl DrawnLabels {
     pub(super) fn new(ir: &RichSceneIR) -> Self {
-        let mut scopes = HashMap::<_, Scope>::new();
+        let mut remaining_by_clip = HashMap::<Option<u32>, usize>::new();
         for prim in &ir.primitives {
             if let RichPrimitive::WipeoutMask { clip_id, .. } = prim {
-                scopes.entry(*clip_id).or_default().remaining += 1;
+                *remaining_by_clip.entry(*clip_id).or_default() += 1;
             }
         }
         Self {
+            clips: if remaining_by_clip.is_empty() {
+                Vec::new()
+            } else {
+                ir.clips.clone()
+            },
+            remaining_by_clip,
+            seq: 0,
             items: Vec::with_capacity(ir.visible_texts),
-            scopes,
+            masks: Vec::new(),
+            labels: Vec::new(),
         }
     }
 
     pub(super) fn needs_coverage(&self, clip_id: Option<u32>) -> bool {
-        self.scopes.get(&clip_id).is_some_and(|s| s.remaining > 0)
+        self.remaining_by_clip
+            .iter()
+            .any(|(&m_clip, &rem)| rem > 0 && mask_clip_covers_label(&self.clips, m_clip, clip_id))
     }
 
     /// `visible_runs` are the unrounded pixel boxes of the label's ink, including
@@ -72,17 +97,20 @@ impl DrawnLabels {
         visible_runs: &[[f64; 4]],
         whole: impl FnOnce() -> Option<[f64; 4]>,
     ) {
-        // No secondary pass for ordinary drawings or labels above the last mask.
-        if let Some(scope) = self.scopes.get_mut(&clip_id).filter(|s| s.remaining > 0) {
+        let order = self.seq;
+        self.seq = self.seq.saturating_add(1);
+        // No secondary pass for ordinary drawings or labels above every covering mask.
+        if self.needs_coverage(clip_id) {
             let runs = if visible_runs.is_empty() {
                 whole().into_iter().collect()
             } else {
                 visible_runs.to_vec()
             };
             if !runs.is_empty() {
-                scope.labels.push(DrawnLabel {
+                self.labels.push(DrawnLabel {
                     item: self.items.len(),
-                    masks_below: scope.masks.len(),
+                    order,
+                    clip_id,
                     runs,
                 });
             }
@@ -96,15 +124,22 @@ impl DrawnLabels {
     }
 
     fn push_mask(&mut self, ring: Vec<(f64, f64)>, clip_id: Option<u32>) {
-        let Some(scope) = self.scopes.get_mut(&clip_id) else {
+        let order = self.seq;
+        self.seq = self.seq.saturating_add(1);
+        if let Some(rem) = self.remaining_by_clip.get_mut(&clip_id) {
+            *rem = rem.saturating_sub(1);
+        } else {
             return;
-        };
-        scope.remaining = scope.remaining.saturating_sub(1);
-        // A mask below every label hides none of them. A ring with a
+        }
+        // A mask below every covering label hides none of them. A ring with a
         // non-finite vertex has no exact shape to certify coverage with.
         // Self-overlapping rings are kept verbatim: `run_covered` reads each
         // ring by the even-odd rule the renderers fill it with.
-        if scope.labels.is_empty()
+        let has_target = self
+            .labels
+            .iter()
+            .any(|l| mask_clip_covers_label(&self.clips, clip_id, l.clip_id));
+        if !has_target
             || ring.len() < 3
             || !ring.iter().all(|p| p.0.is_finite() && p.1.is_finite())
         {
@@ -114,18 +149,18 @@ impl DrawnLabels {
             [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
             |[x0, y0, x1, y1], &(x, y)| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
         );
-        scope.masks.push(Mask { ring, bbox });
+        self.masks.push(Mask {
+            order,
+            clip_id,
+            ring,
+            bbox,
+        });
     }
 
     pub(super) fn visible(mut self) -> Vec<PixelLabelItem> {
-        let mut hidden = vec![false; self.items.len()];
-        for scope in self.scopes.values() {
-            if scope.masks.is_empty() {
-                continue;
-            }
+        if !self.masks.is_empty() && !self.labels.is_empty() {
             let tree = RTree::bulk_load(
-                scope
-                    .masks
+                self.masks
                     .iter()
                     .enumerate()
                     .map(|(i, m)| {
@@ -134,8 +169,9 @@ impl DrawnLabels {
                     })
                     .collect(),
             );
+            let mut hidden = vec![false; self.items.len()];
             let mut above: Vec<&Mask> = Vec::new();
-            for label in &scope.labels {
+            for label in &self.labels {
                 // `push` records only labels with runs, so `all` is never vacuous.
                 // A partially visible group still exports its complete text and original bounds.
                 hidden[label.item] = label.runs.iter().all(|&[x0, y0, x1, y1]| {
@@ -143,15 +179,18 @@ impl DrawnLabels {
                     let env = AABB::from_corners([x0, y0], [x1, y1]);
                     above.extend(
                         tree.locate_in_envelope_intersecting(env)
-                            .filter(|hit| hit.data >= label.masks_below)
-                            .map(|hit| &scope.masks[hit.data]),
+                            .map(|hit| &self.masks[hit.data])
+                            .filter(|m| {
+                                m.order > label.order
+                                    && mask_clip_covers_label(&self.clips, m.clip_id, label.clip_id)
+                            }),
                     );
                     run_covered([x0, y0, x1, y1], &above)
                 });
             }
+            let mut flags = hidden.into_iter();
+            self.items.retain(|_| !flags.next().unwrap_or(false));
         }
-        let mut flags = hidden.into_iter();
-        self.items.retain(|_| !flags.next().unwrap_or(false));
         self.items
     }
 }
@@ -235,6 +274,8 @@ mod tests {
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Mask {
         Mask {
+            order: 0,
+            clip_id: None,
             ring: vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)],
             bbox: [x0, y0, x1, y1],
         }
@@ -257,6 +298,8 @@ mod tests {
         assert!(covered(RUN, &[rect(0., 0., 100., 10.)]));
         // A convex, non-rectangular mask containing the whole run.
         let diamond = Mask {
+            order: 0,
+            clip_id: None,
             ring: vec![(50., -60.), (160., 5.), (50., 70.), (-60., 5.)],
             bbox: [-60., -60., 160., 70.],
         };
@@ -290,6 +333,8 @@ mod tests {
         assert!(!covered(RUN, &[rect(-1., -1., 99.5, 11.)]));
         // A notch cut into an otherwise covering mask.
         let notched = Mask {
+            order: 0,
+            clip_id: None,
             ring: vec![
                 (-1., -1.),
                 (101., -1.),
@@ -319,7 +364,12 @@ mod tests {
             [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
             |[x0, y0, x1, y1], &(x, y)| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
         );
-        Mask { ring: points.to_vec(), bbox }
+        Mask {
+            order: 0,
+            clip_id: None,
+            ring: points.to_vec(),
+            bbox,
+        }
     }
 
     /// A pentagram around the run's centre; its core pentagon (winding 2)
@@ -393,12 +443,23 @@ mod tests {
         }
     }
 
-    fn labels(masks: &[(Option<u32>, usize)]) -> DrawnLabels {
-        let mut scopes = HashMap::<_, Scope>::new();
+    fn labels_with_clips(masks: &[(Option<u32>, usize)], clips: Vec<ClipRegion>) -> DrawnLabels {
+        let mut remaining_by_clip = HashMap::<Option<u32>, usize>::new();
         for &(clip_id, count) in masks {
-            scopes.entry(clip_id).or_default().remaining += count;
+            *remaining_by_clip.entry(clip_id).or_default() += count;
         }
-        DrawnLabels { items: Vec::new(), scopes }
+        DrawnLabels {
+            clips,
+            remaining_by_clip,
+            seq: 0,
+            items: Vec::new(),
+            masks: Vec::new(),
+            labels: Vec::new(),
+        }
+    }
+
+    fn labels(masks: &[(Option<u32>, usize)]) -> DrawnLabels {
+        labels_with_clips(masks, Vec::new())
     }
 
     fn texts(drawn: DrawnLabels) -> Vec<String> {
@@ -418,6 +479,23 @@ mod tests {
         drawn.push(item("above"), Some(1), &[RUN], || None);
         drawn.push_mask(vec![(-1., -1.), (101., -1.), (101., 11.)], Some(2));
         assert_eq!(texts(drawn), ["other view", "above"]);
+    }
+
+    #[test]
+    fn unclipped_and_ancestor_masks_cover_nested_clips_without_crossing_siblings() {
+        let region = |parent_clip: Option<u32>| ClipRegion {
+            polygon_world: vec![[0., 0.], [100., 0.], [100., 100.], [0., 100.]],
+            inverted: false,
+            parent_clip,
+        };
+        let clips = vec![region(None), region(Some(0)), region(None)];
+        let mut drawn = labels_with_clips(&[(None, 1), (Some(0), 1)], clips);
+        drawn.push(item("nested_under_none"), Some(1), &[RUN], || None);
+        drawn.push_mask(cover(), None);
+        drawn.push(item("drawn_after_none"), Some(1), &[RUN], || None);
+        drawn.push(item("sibling_after_none"), Some(2), &[RUN], || None);
+        drawn.push_mask(cover(), Some(0));
+        assert_eq!(texts(drawn), ["sibling_after_none"]);
     }
 
     #[test]

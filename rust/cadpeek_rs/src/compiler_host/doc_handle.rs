@@ -314,7 +314,8 @@ impl<'a> FastSummaryWalk<'a> {
     }
 
     fn layer_hidden(&self, raw: &str) -> bool {
-        self.layer_state(raw).is_some_and(|s| !s.visible)
+        self.layer_state(raw)
+            .is_some_and(cad_kernel::expander::layer_hides_leaf)
     }
 
     fn visit_top_level(&mut self, e: &acadrust::EntityType) {
@@ -364,11 +365,9 @@ impl<'a> FastSummaryWalk<'a> {
         if c.invisible {
             return out;
         }
-        let eff_layer = if c.layer.is_empty() || c.layer == "0" {
-            parent_layer
-        } else {
-            c.layer.as_str()
-        };
+        let eff_layer =
+            cad_kernel::expander::effective_child_layer(&c.layer, parent_layer, depth);
+        let eff_layer = if eff_layer.is_empty() { "0" } else { eff_layer };
         let hidden = in_frozen_insert || self.layer_hidden(eff_layer);
         if let Some(ins) = cad_kernel::as_insert(e) {
             if depth >= SUMMARY_MAX_DEPTH || ins.block_name.is_empty() {
@@ -819,8 +818,9 @@ impl OpenDocHandle {
         &self,
         method: &str,
         args: &[Value],
-        resolve_path: impl Fn(&str) -> Result<PathBuf, String>,
+        workspace: Option<&Path>,
     ) -> Result<Value, String> {
+        let resolve_path = |raw: &str| resolve_relative(workspace, raw);
         let opts = args.first().and_then(Value::as_object);
         let include_hidden = opts
             .and_then(|o| o.get("include_hidden").or_else(|| o.get("include_hidden_layers")))
@@ -860,7 +860,9 @@ impl OpenDocHandle {
             "decompileIR" => self.method_decompile_ir(include_hidden),
             "inspect" => self.dispatch_in_view(opts, |o| super::call_inspect_in_process(&self.path_str, Some(o))),
             "query" => self.dispatch_in_view(opts, |o| super::call_query_in_process(&self.path_str, Some(o))),
-            "measure" => self.dispatch_in_view(opts, |o| super::call_measure_in_process(&self.path_str, Some(o))),
+            "measure" => self.dispatch_in_view(opts, |o| {
+                super::call_measure_in_process(&self.path_str, Some(o), workspace)
+            }),
             "audit" => self.dispatch_in_view(opts, |o| super::call_audit_in_process(&self.path_str, Some(o))),
             "render" => {
                 let out_raw = args
@@ -1386,14 +1388,12 @@ pub(super) fn resolve_relative(workspace: Option<&Path>, raw: &str) -> Result<Pa
             ws.display()
         )
     })?;
-    let joined = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        ws_canon.join(p)
-    };
-    // Canonicalize the deepest existing ancestor so both existing files and
-    // yet-to-be-created output paths are checked against symlinks and `..`.
-    let resolved = canonicalize_within_or_parent(&joined)?;
+    // The same resolver as the MCP output sandbox: every symbolic link, dangling or looping
+    // ones included, is followed before `..` applies, so both existing files and paths still
+    // to be written are checked where they really land.
+    let resolved = cad_runtime::path_policy::resolve_real_path(p, &ws_canon, 0).map_err(|e| {
+        format!("SecurityError: path '{raw}' cannot be resolved inside the workspace: {}", e.message())
+    })?;
     if !resolved.starts_with(&ws_canon) {
         return Err(format!(
             "SecurityError: path '{}' escapes workspace boundary",
@@ -1401,36 +1401,6 @@ pub(super) fn resolve_relative(workspace: Option<&Path>, raw: &str) -> Result<Pa
         ));
     }
     Ok(resolved)
-}
-
-fn canonicalize_within_or_parent(target: &Path) -> Result<PathBuf, String> {
-    if target.exists() {
-        return std::fs::canonicalize(target)
-            .map_err(|e| format!("InvalidArgs: failed to canonicalize '{}': {e}", target.display()));
-    }
-    let mut missing: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor = target;
-    while !cursor.exists() {
-        let Some(name) = cursor.file_name() else {
-            return Err(format!("InvalidArgs: invalid path '{}'", target.display()));
-        };
-        if name == std::ffi::OsStr::new("..") {
-            return Err(format!(
-                "SecurityError: path traversal '..' is not allowed in '{}'",
-                target.display()
-            ));
-        }
-        missing.push(name.to_os_string());
-        cursor = cursor
-            .parent()
-            .ok_or_else(|| format!("InvalidArgs: invalid path '{}'", target.display()))?;
-    }
-    let mut base = std::fs::canonicalize(cursor)
-        .map_err(|e| format!("InvalidArgs: failed to canonicalize '{}': {e}", cursor.display()))?;
-    for part in missing.into_iter().rev() {
-        base.push(part);
-    }
-    Ok(base)
 }
 
 #[cfg(test)]
@@ -1553,5 +1523,128 @@ mod region_opts_tests {
         let region = parse(json!({"norm": [0, 0, 0.5, 0.5]})).unwrap();
         assert!(region.resolve(NO_FILE, "Model", true).is_err());
         assert!(region.resolve_for_measure(NO_FILE, "auto", true).is_err());
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod workspace_path_tests {
+    use super::resolve_relative;
+    use crate::compiler_host::{eval_cad_script, CompilerEvalOpts};
+    use serde_json::json;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    /// `<tmp>/ws` is the workspace; `<tmp>/outside` and `<tmp>/.maiyulao-context.toml` are not.
+    fn sandbox() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let top = fs::canonicalize(dir.path()).expect("canonical tempdir");
+        let ws = top.join("ws");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::create_dir_all(top.join("outside")).unwrap();
+        (dir, top, ws)
+    }
+
+    #[test]
+    fn dangling_symlinks_out_of_the_workspace_are_refused() {
+        let (_dir, top, ws) = sandbox();
+        // Neither target exists, so `exists()` on either link is false.
+        symlink(top.join("outside/new.dxf"), ws.join("dangling.dxf")).unwrap();
+        symlink(top.join("outside/missing"), ws.join("dangling_dir")).unwrap();
+        for raw in ["dangling.dxf", "dangling_dir/out.dxf", "sub/../../outside/a.dxf", "../outside/a.dxf"] {
+            let err = resolve_relative(Some(ws.as_path()), raw).expect_err(raw);
+            assert!(err.starts_with("SecurityError:") && err.contains("escapes workspace"), "{raw}: {err}");
+        }
+        let abs = top.join("outside/a.dxf");
+        let err = resolve_relative(Some(ws.as_path()), &abs.to_string_lossy()).unwrap_err();
+        assert!(err.starts_with("SecurityError:"), "{err}");
+    }
+
+    #[test]
+    fn symlink_loops_are_refused() {
+        let (_dir, _top, ws) = sandbox();
+        symlink(ws.join("loop_b"), ws.join("loop_a")).unwrap();
+        symlink(ws.join("loop_a"), ws.join("loop_b")).unwrap();
+        let err = resolve_relative(Some(ws.as_path()), "loop_a/x.dxf").unwrap_err();
+        assert!(err.starts_with("SecurityError:") && err.contains("symbolic link"), "{err}");
+    }
+
+    #[test]
+    fn paths_inside_the_workspace_still_resolve() {
+        let (_dir, _top, ws) = sandbox();
+        fs::write(ws.join("sub/a.dxf"), b"x").unwrap();
+        symlink(ws.join("sub"), ws.join("alias")).unwrap();
+        symlink(ws.join("sub/later.dxf"), ws.join("dangling_inside.dxf")).unwrap();
+        let cases = [
+            ("sub/a.dxf", ws.join("sub/a.dxf")),
+            ("alias/a.dxf", ws.join("sub/a.dxf")),
+            ("sub/new/out.dxf", ws.join("sub/new/out.dxf")),
+            ("sub/missing/../b.dxf", ws.join("sub/b.dxf")),
+            ("dangling_inside.dxf", ws.join("sub/later.dxf")),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(resolve_relative(Some(ws.as_path()), raw).unwrap(), want, "{raw}");
+        }
+        // Without a workspace the path is passed through untouched.
+        assert_eq!(resolve_relative(None, "../x.dxf").unwrap(), PathBuf::from("../x.dxf"));
+        assert!(resolve_relative(Some(ws.as_path()), "  ").unwrap_err().starts_with("InvalidArgs:"));
+    }
+
+    /// `cad.measure` / `DrawingDoc.measure` (plain and rooms mode) read a `context` file only
+    /// inside the workspace, and never discover a `.maiyulao-context.toml` above it.
+    #[test]
+    fn measure_context_stays_inside_the_workspace() {
+        let (_dir, top, ws) = sandbox();
+        // Unreadable on purpose: reading either file would fail the call with a parse error.
+        let bad = "this is = not [ a rule pack";
+        fs::write(top.join(".maiyulao-context.toml"), bad).unwrap();
+        let outside = top.join("outside/ctx.toml");
+        fs::write(&outside, bad).unwrap();
+        symlink(&outside, ws.join("link.toml")).unwrap();
+        symlink(top.join("outside/none.toml"), ws.join("dangling.toml")).unwrap();
+        fs::write(ws.join("ctx.json"), r#"{"base_unit":"mm"}"#).unwrap();
+        let opts = CompilerEvalOpts { workspace: Some(ws.clone()), ..CompilerEvalOpts::default() };
+        let refused = [
+            outside.to_string_lossy().into_owned(),
+            "../outside/ctx.toml".to_owned(),
+            "link.toml".to_owned(),
+            "dangling.toml".to_owned(),
+        ];
+        let script = format!(
+            r#"
+const d = new cad.Drawing({{ units: "mm" }});
+d.line(0, 0, 100, 0); d.line(100, 0, 100, 50); d.line(100, 50, 0, 50); d.line(0, 50, 0, 0);
+d.save("plan.dxf");
+const err = (f) => {{ try {{ f(); return ""; }} catch (e) {{ return String(e.code) + ":" + String(e.message); }} }};
+const refused = {refused};
+const doc = cad.open("plan.dxf", {{ layout: "Model", auto_rotate: false }});
+const out = {{
+  plain: err(() => cad.measure("plan.dxf", {{ layout: "Model" }})),
+  inline: err(() => cad.measure("plan.dxf", {{ layout: "Model", context: {{ base_unit: "mm" }} }})),
+  inside: err(() => cad.measure("plan.dxf", {{ layout: "Model", context: "ctx.json" }})),
+  docInside: err(() => doc.measure({{ context: "ctx.json" }})),
+  module: refused.map((c) => err(() => cad.measure("plan.dxf", {{ layout: "Model", context: c }}))),
+  doc: refused.map((c) => err(() => doc.measure({{ context: c }}))),
+  rooms: refused.map((c) => err(() => cad.measure("plan.dxf", {{ layout: "Model", rooms: true, context: c }}))),
+}};
+doc.close();
+return out;
+"#,
+            refused = json!(refused)
+        );
+        let out = eval_cad_script(&script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let r = &out["result"];
+        for key in ["plain", "inline", "inside", "docInside"] {
+            assert_eq!(r[key], json!(""), "{key} must succeed without reading outside files: {r}");
+        }
+        for key in ["module", "doc", "rooms"] {
+            let errs = r[key].as_array().unwrap_or_else(|| panic!("{key}: {r}"));
+            assert_eq!(errs.len(), refused.len(), "{r}");
+            for (raw, e) in refused.iter().zip(errs) {
+                let e = e.as_str().unwrap_or_default();
+                assert!(e.contains("escapes workspace boundary"), "{key} {raw}: {e}");
+            }
+        }
     }
 }

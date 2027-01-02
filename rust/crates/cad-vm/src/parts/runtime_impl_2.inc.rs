@@ -684,8 +684,11 @@ impl Runtime {
                     if kind=="Error" {
                         let name=super::vm_eval::member(&self.heap,&receiver,&VmValue::String("name".into()))?;
                         let message=super::vm_eval::member(&self.heap,&receiver,&VmValue::String("message".into()))?;
-                        let name=if name==VmValue::Undefined{"Error".into()}else{super::js_value::to_string(&self.heap,&name)?};
-                        let message=if message==VmValue::Undefined{String::new()}else{super::js_value::to_string(&self.heap,&message)?};
+                        // Convert name and message as parts of the receiver, so an
+                        // error whose name or message leads back to itself ends.
+                        let part=|heap:&super::heap::Heap,value:&VmValue|match &receiver{VmValue::Reference(owner)=>super::js_value::to_string_within(heap,value,*owner),_=>super::js_value::to_string(heap,value)};
+                        let name=if name==VmValue::Undefined{"Error".into()}else{part(&self.heap,&name)?};
+                        let message=if message==VmValue::Undefined{String::new()}else{part(&self.heap,&message)?};
                         let text=if name.is_empty(){message}else if message.is_empty(){name}else{format!("{name}: {message}")};self.store(destination,VmValue::String(text))?;return Ok(None);
                     }
                     return self.invoke_method(receiver,method,args,destination,true);
