@@ -1702,7 +1702,11 @@ mod tests {
         if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
             ms.entity_handles.retain(|h| !inner.contains(h));
         }
-        doc.block_records.get_mut("PDF_PLACED_1").expect("block").entity_handles.extend(inner);
+        doc.block_records
+            .get_mut("PDF_PLACED_1")
+            .expect("block")
+            .entity_handles
+            .extend(inner);
 
         let plan = StrokedTextPlan::new(&doc, 1.0);
         assert_eq!(roi_handle_sets(&plan.rois(&doc)), vec![hex_set(&bars)]);
