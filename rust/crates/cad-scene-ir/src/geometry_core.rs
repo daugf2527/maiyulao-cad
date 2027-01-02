@@ -1508,6 +1508,27 @@ pub fn block_multileader_bounds(
     .map(Into::into)
 }
 
+/// Content block boxes a caller keeps between [`LeaderContentBounds`] built one leader at a
+/// time (Scene IR visits each MULTILEADER on its own), so every leader of the same block reuses
+/// the box measured for the first one instead of walking the block again. Only complete boxes
+/// are kept, so a leader measured with a carried memo frames exactly as with a fresh one. A memo
+/// belongs to one document, layer states, XCLIP index and text context: never carry it across.
+#[derive(Default)]
+pub struct LeaderContentMemo {
+    memo: HashMap<(String, bool), CachedBlockBbox>,
+}
+
+impl LeaderContentMemo {
+    /// How many content block boxes (with the blocks nested in them) are kept.
+    pub fn len(&self) -> usize {
+        self.memo.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.memo.is_empty()
+    }
+}
+
 /// Block MULTILEADERs met by one walk: their content blocks read the walk's own layer states
 /// and XCLIP index, and share one memo and step budget, so every leader of the same block is
 /// walked once.
@@ -1530,6 +1551,18 @@ impl<'a> LeaderContentBounds<'a> {
         xclip_index: Option<&'a crate::scene_ir::XClipIndex>,
     ) -> Self {
         Self { doc, leaf, layer_states, xclip_index, memo: HashMap::new(), steps: BLOCK_BBOX_STEPS }
+    }
+
+    /// Starts from the boxes `memo` kept for this same document, layer states, XCLIP index and
+    /// text context. The step budget stays this measurer's own, as with [`Self::new`].
+    pub fn with_memo(mut self, memo: LeaderContentMemo) -> Self {
+        self.memo = memo.memo;
+        self
+    }
+
+    /// The boxes measured so far, for the next measurer of the same walk.
+    pub fn into_memo(self) -> LeaderContentMemo {
+        LeaderContentMemo { memo: self.memo }
     }
 
     /// Frame of `ml`, whose content block is `content`, placed by `world`. `stack` is the

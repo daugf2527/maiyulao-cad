@@ -1784,6 +1784,7 @@ mod tests {
             layout_status: Ok(()),
             dim_samples: Vec::new(),
             hatch_overlay: None,
+            leader_memos: HashMap::new(),
         };
         f(&mut ctx)
     }

@@ -753,3 +753,136 @@ fn multileader_block_scene_row_frames_like_render_1375() {
         (rendered.0 + 100., rendered.1, rendered.2 + 100., rendered.3),
     );
 }
+
+/// Giant drawings (golden `giant_latency`): Scene IR measures each block MULTILEADER on its own
+/// (#1375), so the content block boxes carry over between leaders in a `LeaderContentMemo`.
+/// Positive: 500 leaders of one symbol keep one box, and every carried frame is the fresh frame.
+/// Negative: a box cut short by a cycle is never kept, so a carried memo cannot freeze it.
+#[test]
+fn multileader_block_memo_carries_only_complete_content_boxes() {
+    use crate::geometry_core::{BlockLeafBounds, LeaderContentBounds, LeaderContentMemo};
+    fn measure(
+        doc: &CadDocument,
+        ml: &MultiLeader,
+        content: &str,
+        memo: LeaderContentMemo,
+        world: &Mat4,
+    ) -> (Option<(f64, f64, f64, f64)>, LeaderContentMemo) {
+        let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+        let states = crate::build_layer_states(doc);
+        let xclip = crate::scene_ir::build_xclip_index(doc);
+        let leaf = BlockLeafBounds { decode: &decode, shown: None };
+        let mut bounds =
+            LeaderContentBounds::new(doc, leaf, Some(&states), Some(&xclip)).with_memo(memo);
+        let mut stack = Vec::new();
+        let frame = bounds.measure(ml, content, world, 0, &mut stack).expect("measure");
+        assert!(stack.is_empty(), "{stack:?}");
+        (frame, bounds.into_memo())
+    }
+
+    let mut doc = CadDocument::new();
+    let ml = valued_leader(&mut doc, "0");
+    let (fresh, first) = measure(&doc, &ml, "TAG", LeaderContentMemo::default(), &Mat4::IDENTITY);
+    let fresh = fresh.expect("fresh frame");
+    assert_eq!(first.len(), 1, "the complete TAG box is kept");
+    let mut memo = first;
+    for i in 1..=500 {
+        let dx = f64::from(i) * 50.;
+        let (carried, next) = measure(&doc, &ml, "TAG", memo, &Mat4::translation(dx, 0., 0.));
+        assert_box(carried, (fresh.0 + dx, fresh.1, fresh.2 + dx, fresh.3));
+        assert_eq!(next.len(), 1, "leader {i} walked TAG again");
+        memo = next;
+    }
+
+    let mut doc = CadDocument::new();
+    let mut looped = BlockRecord::new("LOOP");
+    looped.handle = doc.allocate_handle();
+    looped.entity_handles.push(
+        doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 1., 1., 0.)))
+            .expect("add line"),
+    );
+    let mut ml = MultiLeader::new();
+    ml.set_block_content(looped.handle, Vector3::ZERO);
+    looped.entity_handles.push(
+        doc.add_entity(EntityType::MultiLeader(Box::new(ml.clone())))
+            .expect("add leader"),
+    );
+    doc.block_records.add(looped).expect("add block");
+    let (cut, memo) = measure(&doc, &ml, "LOOP", LeaderContentMemo::default(), &Mat4::IDENTITY);
+    assert_box(cut, (0., 0., 1., 1.));
+    assert!(memo.is_empty(), "a box cut at the cycle must not be kept");
+    let (again, memo) = measure(&doc, &ml, "LOOP", memo, &Mat4::IDENTITY);
+    assert_eq!(again, cut);
+    assert!(memo.is_empty());
+}
+
+/// Giant drawings (golden `giant_latency`): with the content box carried between leaders, a
+/// drawing with many leaders on one symbol, at the top level and placed again by many INSERTs,
+/// still frames every scene row like render draws it (#1375).
+#[test]
+fn many_block_multileaders_keep_their_render_frames_in_the_scene() {
+    use acadrust::entities::multileader::{LeaderLine, LeaderRoot};
+    const COPIES: usize = 120;
+    let mut doc = CadDocument::new();
+    let mut ml = valued_leader(&mut doc, "0");
+    let members = doc.block_records.get("TAG").expect("TAG").entity_handles.clone();
+    for h in members {
+        out_of_model_space(&mut doc, h);
+    }
+    let mut line = LeaderLine::new(0);
+    line.points = vec![Vector3::new(-5., 1., 0.)];
+    let mut root = LeaderRoot::new(0);
+    root.connection_point = Vector3::new(8., 21., 0.);
+    root.direction = Vector3::new(1., 0., 0.);
+    root.landing_distance = 2.;
+    root.lines = vec![line];
+    ml.context.leader_roots = vec![root];
+
+    let top: Vec<_> = (0..COPIES)
+        .map(|_| {
+            doc.add_entity(EntityType::MultiLeader(Box::new(ml.clone())))
+                .expect("add leader")
+        })
+        .collect();
+    let mut host = BlockRecord::new("HOST");
+    host.handle = doc.allocate_handle();
+    let nested_h = doc
+        .add_entity(EntityType::MultiLeader(Box::new(ml.clone())))
+        .expect("add hosted leader");
+    out_of_model_space(&mut doc, nested_h);
+    host.entity_handles.push(nested_h);
+    doc.block_records.add(host).expect("add host");
+    for i in 1..=COPIES {
+        doc.add_entity(EntityType::Insert(Box::new(acadrust::entities::Insert::new(
+            "HOST",
+            Vector3::new(100. * i as f64, 0., 0.),
+        ))))
+        .expect("add insert");
+    }
+
+    let boxes = crate::geometry_core::compute_block_bboxes(&doc, &HashMap::new());
+    let rendered = frame(&doc, &ml, &boxes).expect("render frame");
+    let scene = crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+        .expect("scene");
+    let rows = |h: acadrust::Handle| -> Vec<(f64, f64, f64, f64)> {
+        let mut rows: Vec<_> = scene
+            .entities
+            .iter()
+            .filter(|e| e.etype == "MULTILEADER" && e.handle == h.value())
+            .map(|e| (e.bbox[0], e.bbox[1], e.bbox[2], e.bbox[3]))
+            .collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        rows
+    };
+    for h in top {
+        let row = rows(h);
+        assert_eq!(row.len(), 1, "one row for {h:?}");
+        assert_box(Some(row[0]), rendered);
+    }
+    let nested = rows(nested_h);
+    assert_eq!(nested.len(), COPIES, "one row per INSERT");
+    for (i, row) in nested.into_iter().enumerate() {
+        let dx = 100. * (i + 1) as f64;
+        assert_box(Some(row), (rendered.0 + dx, rendered.1, rendered.2 + dx, rendered.3));
+    }
+}

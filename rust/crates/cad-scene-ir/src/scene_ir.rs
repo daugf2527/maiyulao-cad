@@ -229,7 +229,15 @@ struct BuildCtx<'a> {
     layout_status: Result<(), crate::CadError>,
     dim_samples: Vec<crate::DimScaleSample>,
     hatch_overlay: Option<FloatOverlay<[f64; 2], i64>>,
+    /// Content block boxes of block MULTILEADERs, one memo per document, layer states and
+    /// XCLIP index the walk is in (the root drawing and each XREF), so a block shared by many
+    /// leaders is walked once per build instead of once per leader.
+    leader_memos: HashMap<LeaderMemoKey, crate::geometry_core::LeaderContentMemo>,
 }
+
+/// Addresses of the document, layer states and XCLIP index a [`BuildCtx`] measures with; each
+/// lives as long as the build, and the XREF switch swaps all three together.
+type LeaderMemoKey = (usize, usize, usize);
 
 pub fn attdef_value(
     def: &acadrust::entities::AttributeDefinition,
@@ -590,23 +598,35 @@ impl<'a> BuildCtx<'a> {
     /// [`crate::geometry_core::LeaderContentBounds`] frame render's extents read, with this
     /// walk's layer states and XCLIP index. `None` (not block content, a block that does not
     /// resolve, or nothing measurable) keeps the kernel box with the anchor as its stand-in.
+    ///
+    /// The content block boxes carry over between leaders of the same document, layer states
+    /// and XCLIP index (only complete boxes are kept, so each frame is the one a fresh walk
+    /// gives): a drawing with thousands of leaders on one symbol walks that symbol once.
     fn block_multileader_frame(
-        &self,
+        &mut self,
         ml: &acadrust::entities::MultiLeader,
         world: &Mat4,
     ) -> Option<[f64; 4]> {
         let (content, _) =
             crate::entity_geom::leader::block_content_placement(self.doc, ml).ok()?;
+        let key: LeaderMemoKey = (
+            std::ptr::from_ref(self.doc) as usize,
+            std::ptr::from_ref(self.layer_states) as usize,
+            std::ptr::from_ref(self.xclip) as usize,
+        );
+        let memo = self.leader_memos.remove(&key).unwrap_or_default();
         let leaf = crate::geometry_core::BlockLeafBounds { decode: &self.decode_ctx, shown: None };
         let mut stack = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
-        let frame = crate::geometry_core::LeaderContentBounds::new(
+        let mut bounds = crate::geometry_core::LeaderContentBounds::new(
             self.doc,
             leaf,
             Some(self.layer_states),
             Some(self.xclip),
         )
-        .measure(ml, content, world, 0, &mut stack)
-        .ok()??;
+        .with_memo(memo);
+        let frame = bounds.measure(ml, content, world, 0, &mut stack);
+        self.leader_memos.insert(key, bounds.into_memo());
+        let frame = frame.ok()??;
         Some([frame.0, frame.1, frame.2, frame.3])
     }
 
@@ -943,6 +963,7 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
             layout_status: Ok(()),
             dim_samples: Vec::new(),
             hatch_overlay: None,
+            leader_memos: HashMap::new(),
         };
         // `grid_points` refuses INSERTs with attached ATTRIBs, so it never has any to bound.
         let (points, attrib_points) = if parent_mat == Mat4::IDENTITY {
@@ -1337,6 +1358,7 @@ fn build_scene_with_diagnostics(
         layout_status: Ok(()),
         dim_samples: Vec::new(),
         hatch_overlay: None,
+        leader_memos: HashMap::new(),
     };
 
     let mut space_scales: HashMap<String, f64> = HashMap::new();
