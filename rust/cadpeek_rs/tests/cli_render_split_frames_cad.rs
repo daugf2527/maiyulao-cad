@@ -696,6 +696,12 @@ fn paper_space_split_keeps_annotative_mtext_in_dxf_and_dwg() {
             assert_dwg(&files[0]);
             DwgReader::from_file(&files[0]).unwrap().read().unwrap()
         };
+        // Every top-level MTEXT in the fixture's model space (`query
+        // --layout Model --type MTEXT` lists exactly these five: C25/C27 on
+        // `Dim`, 3454/3679/5D32 on `Mleader`). All carry `AcadAnnotative`
+        // XDATA, and the SECTIONS AND DETAILS viewports select each one, so
+        // each was refused as lost before the fix. Handles are fixed by the
+        // sample file; recheck them if the fixture is replaced.
         for id in [0xc25_u64, 0xc27, 0x3454, 0x3679, 0x5d32] {
             let h = Handle::new(id);
             let (Some(EntityType::MText(a)), Some(EntityType::MText(b))) =
