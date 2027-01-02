@@ -16,6 +16,33 @@ mod classes;
 mod generators;
 #[path = "compiler_ts.rs"]
 mod ts;
+pub(crate) use ts::{MAX_SOURCE_NESTING, nesting_overflow};
+
+/// Stack a compiler step must find left before it recurses into a deeper AST
+/// node, and the size of the heap-allocated segment it continues on when less
+/// remains.
+#[cfg(not(any(target_arch = "wasm32", target_arch = "arm")))]
+const STACK_RED_ZONE: usize = 256 * 1024;
+#[cfg(not(any(target_arch = "wasm32", target_arch = "arm")))]
+const STACK_SEGMENT: usize = 4 * 1024 * 1024;
+
+/// `f(arg)` run on a fresh heap-allocated stack segment when this thread has
+/// less than [`STACK_RED_ZONE`] left, else `arg` handed back so the caller goes
+/// on where it is. Lowering expressions, statements and nested functions
+/// recurses once per nesting level, and an unoptimised build spends tens of
+/// kilobytes of stack on each, so even the nesting [`MAX_SOURCE_NESTING`]
+/// admits would exhaust a 2 MiB thread. This is the same crate and platform
+/// gate SWC's parser uses for its own recursive descent; where stacks cannot
+/// grow, the source nesting limit is the only bound.
+#[inline]
+fn fresh_stack_if_low<T, R>(arg: T, f: impl FnOnce(T) -> R) -> std::result::Result<R, T> {
+    #[cfg(not(any(target_arch = "wasm32", target_arch = "arm")))]
+    if stacker::remaining_stack().is_some_and(|left| left < STACK_RED_ZONE) {
+        return Ok(stacker::grow(STACK_SEGMENT, || f(arg)));
+    }
+    let _ = f;
+    Err(arg)
+}
 
 struct Compiler {
     map: Lrc<SourceMap>,
@@ -181,6 +208,9 @@ pub fn required_libraries(source: &str) -> Vec<String> {
 pub fn probe_as_entry(source: &str, entry: &str, params: &[String]) -> Option<String> {
     let map: Lrc<SourceMap> = Default::default();
     let file = map.new_source_file(FileName::Custom("agent-program.js".into()).into(), source.to_owned());
+    if ts::nesting_overflow(source, ts::MAX_SOURCE_NESTING).is_some() {
+        return None;
+    }
     let syntax = Syntax::Es(EsSyntax { allow_return_outside_function: true, ..Default::default() });
     let mut parser = Parser::new_from(Lexer::new(syntax, Default::default(), StringInput::from(&*file), None));
     let module = parser.parse_module().ok()?;
@@ -1134,6 +1164,17 @@ fn compile_inner(
         };
         match ts::parse_module_ts_or_es(&file, !refinement, internal) {
             ts::ParseOutcome::Ok { module, comments } => break (map, file, comments, module),
+            ts::ParseOutcome::TooDeep { offset } => {
+                let p = map.lookup_char_pos(swc_common::BytePos(file.start_pos.0 + offset as u32));
+                let col = p.col.0 + 1;
+                bail!(
+                    "TS_PROGRAM {}:{}: SyntaxError: brackets nest deeper than {} levels here; the parser would exhaust its stack. Flatten the expression or move inner parts into named helpers{}",
+                    p.line,
+                    col,
+                    ts::MAX_SOURCE_NESTING,
+                    format_snippet(p.line, col)
+                );
+            }
             ts::ParseOutcome::Err { errors } => {
                 if repairs < 64 {
                     if let Some(repaired) = repair_template_legacy_octals(&active_source, base_pos, &errors) {

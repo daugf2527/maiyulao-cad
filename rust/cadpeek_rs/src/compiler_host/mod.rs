@@ -534,11 +534,13 @@ impl CadCompilerHost {
             "measure" => {
                 let raw = req_arg_str(args, 0, "measure(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                // One request snapshot, as in the CLI, `cad.query` and `DrawingDoc.measure`:
-                // rows, loops or stats and their native block fields come from one file
-                // version, and a PDF decodes only the requested page(s).
-                in_file_layout(&p, args.get(1).and_then(Value::as_object), call_measure_in_process)
-                    .map(HostReturn::Json)
+                // One request snapshot (as CLI, `cad.query`, `DrawingDoc.measure`): rows, loops or
+                // stats and their native block fields share one file version and PDF page(s).
+                let ws = self.workspace.as_deref();
+                in_file_layout(&p, args.get(1).and_then(Value::as_object), |p, o| {
+                    call_measure_in_process(p, o, ws)
+                })
+                .map(HostReturn::Json)
             }
             "audit" => {
                 let raw = req_arg_str(args, 0, "audit(path, opts?)")?;
@@ -1070,8 +1072,7 @@ impl CadVmHost for CadCompilerHost {
             Ok(HostReturn::Json(json!({ "ok": true, "closed": removed })))
         } else if let Some(doc) = self.docs.get(handle_id) {
             let ws = self.workspace.as_deref();
-            doc.call_method(method, &args, |raw| resolve_relative(ws, raw))
-                .map(HostReturn::Json)
+            doc.call_method(method, &args, ws).map(HostReturn::Json)
         } else {
             Err(format!(
                 "ReferenceError: DrawingDoc handle '{handle_id}' not found"
@@ -1459,16 +1460,22 @@ fn with_listed_dynamic_blocks(path: &str, page: &mut Value) -> Result<(), crate:
     Ok(())
 }
 
+/// With a `workspace`, a `context` file path and the `.maiyulao-context.toml` discovery are
+/// both confined to it before any rule pack is read.
 fn resolve_measure_priors_opt(
     path: &str,
     opts: Option<&Map<String, Value>>,
+    workspace: Option<&Path>,
 ) -> Result<(Option<String>, Option<f64>, bool), crate::CadError> {
     let context_arg = match opts {
         Some(o) => crate::rule_pack_ctx::extract_mcp_context_arg(&Value::Object(o.clone()))?,
         None => None,
     };
-    let (_source_file, pack) =
-        crate::rule_pack_ctx::resolve_rule_pack_readonly(Path::new(path), context_arg.as_deref())?;
+    let (_source_file, pack) = crate::rule_pack_ctx::resolve_rule_pack_readonly_bounded(
+        Path::new(path),
+        context_arg.as_deref(),
+        workspace,
+    )?;
     let explicit_unit = opts.and_then(|o| o.get("unit")).and_then(Value::as_str);
     let (eff_unit, eff_scale, unit_from_context) =
         crate::rule_pack_ctx::resolve_measure_priors(explicit_unit, explicit_scale(opts), &pack);
@@ -1621,15 +1628,18 @@ fn measure_all_layouts_in_process(
 /// Callers open the request snapshot (`cad.measure` through `in_file_layout`, `DrawingDoc.measure`),
 /// so every document read below, including the native block fields of
 /// [`crate::command_dispatch::PlacementScope`], is pinned to the same file version.
+/// `workspace` is the host's `--workspace`, which also bounds the rule pack `measure` reads.
 pub(super) fn call_measure_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
+    workspace: Option<&Path>,
 ) -> Result<Value, String> {
     let cursor = page_cursor(opts, DEFAULT_QUERY_LIMIT)?;
     if let Some(args) = opts {
         match args.get("rooms") {
             Some(Value::Bool(true)) => {
-                return room_measure::measure(path, args, cursor.limit).map_err(String::from)
+                return room_measure::measure(path, args, cursor.limit, workspace)
+                    .map_err(String::from)
             }
             None | Some(Value::Null | Value::Bool(false)) => {}
             _ => return Err("InvalidArgs: rooms must be a boolean".to_owned()),
@@ -1650,7 +1660,7 @@ pub(super) fn call_measure_in_process(
     let region = RegionOpts::parse(opts)?;
     let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
     let (eff_unit, eff_scale, unit_from_context) =
-        resolve_measure_priors_opt(path, opts).map_err(|e| e.to_string())?;
+        resolve_measure_priors_opt(path, opts, workspace).map_err(|e| e.to_string())?;
     if layout.eq_ignore_ascii_case("all") {
         return measure_all_layouts_in_process(
             path,
