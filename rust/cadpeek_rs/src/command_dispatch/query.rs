@@ -22,30 +22,21 @@ struct QueryMapExtra {
     context: ContextEnvelope,
 }
 
-/// Dynamic definitions describe the drawing, independently of the current
-/// instance page. Compiler payloads carry no query summary, so reuse the CLI's
-/// enrichment only when that layout and rotation already built it, and otherwise
-/// read the definitions from the request's document instead of building the summary.
-#[cfg(feature = "agent-compiler")]
-pub(crate) fn with_dynamic_blocks<T: Serialize>(
+/// `dynamic_blocks` of a JSON instance page (`query --layout all --instances`): the dynamic
+/// INSERTs its `instances` rows list, as [`crate::native_enablers_bridge::listed_dynamic_blocks`]
+/// reads them. Shared by the CLI/MCP multi-layout writer and the script host's `cad.query`.
+pub(crate) fn page_dynamic_blocks(
     file: &str,
-    layout: &str,
-    auto_rotate: bool,
-    page: T,
-) -> Result<impl Serialize, CadError> {
-    let cached = (!layout.eq_ignore_ascii_case("all"))
-        .then(|| crate::elicitation_eval::peek_cached_query_enrich(file, layout, auto_rotate))
-        .flatten();
-    let blocks = match cached {
-        Some(entry) => entry.dynamic_blocks.clone(),
-        None => cad_enablers::extract_all_dynamic_blocks(&load_cad_doc_cached(file)?.doc),
-    };
-    let extra = QueryMapExtra {
-        blocks: None,
-        dynamic_blocks: (!blocks.is_empty()).then_some(blocks),
-        context: ContextEnvelope::default(),
-    };
-    Ok(crate::response_envelope::Chain2 { a: page, b: extra })
+    page: &Value,
+) -> Option<Vec<cad_plugin_api::DynamicBlockInstanceInfo>> {
+    let rows = page.get("instances").and_then(Value::as_array).into_iter().flatten();
+    crate::native_enablers_bridge::listed_dynamic_blocks(
+        file,
+        rows.filter_map(|r| {
+            let document = r.get("source_document_id")?.as_u64()?;
+            Some((usize::try_from(document).ok()?, r.get("handle")?.as_u64()?))
+        }),
+    )
 }
 
 pub(super) fn instance_blocks(file: &str, rows: &[InstanceRow<'_>]) -> Option<Vec<BlockDefinitionOut>> {
@@ -160,7 +151,8 @@ impl QueryResponse<'_> {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
             .collect();
-        let (dynamic_blocks, context) = finalize_query_context_and_enrich(&missing, opts)?;
+        let context = finalize_query_context_and_enrich(&missing, opts)?;
+        let dynamic_blocks = if opts.instances { page_dynamic_blocks(opts.file, &val) } else { None };
         let extra = QueryMapExtra { blocks, dynamic_blocks, context };
         let env = TypedAgentEnvelope::with_doc_id(&val, Some(&id), extra).with_snapshot_version(Some(&id));
         output.write("multi-layout query", &env)
@@ -190,7 +182,11 @@ impl QueryResponse<'_> {
             let blocks =
                 self.include_blocks.then(|| instance_blocks(finalize.file, &res.instances)).flatten();
             let id = self.identity()?;
-            let (dynamic, context) = finalize_query_context_and_enrich(&[], finalize)?;
+            let context = finalize_query_context_and_enrich(&[], finalize)?;
+            let dynamic = crate::native_enablers_bridge::listed_dynamic_blocks(
+                finalize.file,
+                res.instances.iter().map(|r| (r.source_document_id, r.handle)),
+            );
             let grid = axes();
             let body = match grid {
                 Ok(Some(grid)) => {
@@ -229,7 +225,7 @@ impl QueryResponse<'_> {
         }
         let res = page.entities(opts.include_points, opts.filter.include_occluded)?;
         let id = self.identity()?;
-        let (_, context) = finalize_query_context_and_enrich(&res.missing_shx_fonts, finalize)?;
+        let context = finalize_query_context_and_enrich(&res.missing_shx_fonts, finalize)?;
         let pattern = opts.filter.text_filter.map(|(p, _)| p);
         let grid = axes();
         let mut body = QueryPageBody::from_query_result(&res, pattern);

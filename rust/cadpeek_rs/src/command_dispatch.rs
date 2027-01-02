@@ -16,7 +16,6 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use cad_plugin_api::DynamicBlockInstanceInfo;
 use cad_plugin_api::{RulePack, VerbKind};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -47,7 +46,7 @@ use crate::native_enablers_bridge::{
 };
 use crate::pdf_export::{validate_split_frame_pdf_crop, PdfExportOutcome};
 use crate::render::{
-    compute_robust_bbox_for_doc, overview_window, render_scene, RenderBackend, RenderOutcome,
+    compute_robust_bbox_with_shx_dir, overview_window, render_scene, RenderBackend, RenderOutcome,
     RenderSceneOpts,
 };
 use crate::scene_ir::{extract_closed_loops_rs_with_all_opts, ClosedLoopsResult};
@@ -69,6 +68,9 @@ use crate::{
 
 pub mod query;
 pub mod measure;
+mod measure_bom;
+pub(crate) use measure_bom::PlacementScope;
+pub(crate) mod unit_prior;
 
 /// CLI streams borrowed rows directly. MCP needs an owned JSON result for its transport.
 pub trait JsonOutput: Sized {
@@ -252,6 +254,28 @@ pub fn resolve_bbox_or_norm_coords(
     norm: Option<(f64, f64, f64, f64)>,
     full_norm_unbounded: bool,
 ) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
+    resolve_render_bbox_or_norm_coords(
+        file,
+        layout,
+        auto_rotate,
+        bbox,
+        norm,
+        full_norm_unbounded,
+        None,
+    )
+}
+
+/// [`resolve_bbox_or_norm_coords`] for a render: `norm` is a fraction of the sheet framed with the
+/// render's own `shx_dir`, the one its text is painted with.
+pub fn resolve_render_bbox_or_norm_coords(
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    bbox: Option<(f64, f64, f64, f64)>,
+    norm: Option<(f64, f64, f64, f64)>,
+    full_norm_unbounded: bool,
+    shx_dir: Option<&str>,
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
     if let Some((x0, y0, x1, y1)) = bbox {
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
             return Err(CadError::invalid_bbox("coordinates must be finite"));
@@ -260,23 +284,29 @@ pub fn resolve_bbox_or_norm_coords(
     }
     if let Some((u0, v0, u1, v1)) = norm {
         error_classify::validate_norm4_typed(u0, v0, u1, v1)?;
-        if full_norm_unbounded
-            && u0.min(u1) <= 0.0
-            && v0.min(v1) <= 0.0
-            && u0.max(u1) >= 1.0
-            && v0.max(v1) >= 1.0
-        {
+        if full_norm_unbounded && norm_covers_whole_sheet((u0, v0, u1, v1)) {
             return Ok(None);
         }
         let cached = load_cad_doc_cached(file)?;
-        let (xmin, ymin, xmax, ymax) =
-            compute_robust_bbox_for_doc(&cached.doc, Path::new(file), layout, auto_rotate)?;
+        let (xmin, ymin, xmax, ymax) = compute_robust_bbox_with_shx_dir(
+            &cached.doc,
+            Path::new(file),
+            layout,
+            auto_rotate,
+            shx_dir,
+        )?;
         return Ok(Some(overview_window(
             (xmin, ymin, xmax, ymax),
             [u0, v0, u1, v1],
         )));
     }
     Ok(None)
+}
+
+/// Whether a validated `norm` `(u0, v0, u1, v1)` spans the whole sheet on both axes, in either
+/// corner order, so it selects every entity and needs no projection onto any layout.
+pub fn norm_covers_whole_sheet((u0, v0, u1, v1): (f64, f64, f64, f64)) -> bool {
+    u0.min(u1) <= 0.0 && v0.min(v1) <= 0.0 && u0.max(u1) >= 1.0 && v0.max(v1) >= 1.0
 }
 
 /// Resolve `"auto"` layout for measure/audit `--norm` projection using the cached drawing's measure
@@ -341,6 +371,10 @@ pub fn parse_xy_str(pt_str: &str) -> Result<(f64, f64), CadError> {
 // Inspect: strongly-typed request & single-source layout/directory/dst helpers
 // ---------------------------------------------------------------------------
 
+/// JPEG size target of an `inspect --preview` overview when `max_kb` is not given. The Python
+/// `render_file` / `frames_file` bindings default to the same 98 KB target.
+pub const DEFAULT_INSPECT_PREVIEW_MAX_KB: usize = 98;
+
 #[derive(Debug, Clone, Copy)]
 pub struct InspectPreviewOpts<'a> {
     pub out: &'a str,
@@ -348,7 +382,6 @@ pub struct InspectPreviewOpts<'a> {
     pub ctb: Option<&'a str>,
     pub grid: bool,
     pub max_px: u32,
-    pub max_kb: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,6 +408,9 @@ pub struct InspectRequest<'a> {
     pub recursive: bool,
     pub max_files: Option<usize>,
     pub preview: Option<InspectPreviewOpts<'a>>,
+    /// Explicit JPEG size target. Only a `.jpg` preview reads it, so it lives on the request
+    /// (not the preview) to be refused when no preview is written at all.
+    pub max_kb: Option<usize>,
     pub ctx: ContextOpts<'a>,
 }
 
@@ -396,8 +432,39 @@ impl<'a> InspectRequest<'a> {
                 ));
             }
             error_classify::validate_theme_typed(preview.theme)?;
+            // Only the single-drawing branches render the overview; the `.dst` sheet-set and
+            // directory catalog branches never read `preview` (or `max_kb`), so the request is
+            // refused instead of exiting 0 with no image written (#1341, #1643).
+            if let Some(mode) = self.target_without_preview() {
+                return Err(CadError::invalid_args(format!(
+                    "--preview only applies to a single drawing; {mode} writes no preview, so omit --preview and --max-kb"
+                )));
+            }
         }
+        // The preview is written by `render::encode_pixmap` like a `render` raster, so the same
+        // rule applies: a `.png` preview is lossless and no preview writes no image (#1643).
+        let non_jpeg_output = match self.preview {
+            None => Some(self.target_without_preview().unwrap_or("inspect without --preview")),
+            Some(preview) if raster_out_is_png(preview.out, None) => Some(".png preview"),
+            Some(_) => None,
+        };
+        refuse_unused_max_kb(self.max_kb.is_some(), non_jpeg_output)?;
         Ok(())
+    }
+
+    /// The target modes that never render an overview, named for error messages; `None` for the
+    /// single-drawing modes (one layout or `--layout all`) that honour `--preview`.
+    fn target_without_preview(&self) -> Option<&'static str> {
+        match self.target_kind() {
+            InspectTarget::SheetSetDst => Some("a .dst sheet set inspect"),
+            InspectTarget::Directory => Some("a directory inspect"),
+            InspectTarget::FileAllLayouts | InspectTarget::FileSingleLayout => None,
+        }
+    }
+
+    /// JPEG size target the preview encoder uses: the explicit `max_kb` or the inspect default.
+    pub fn preview_max_kb(&self) -> usize {
+        self.max_kb.unwrap_or(DEFAULT_INSPECT_PREVIEW_MAX_KB)
     }
 
     /// Resolve the catalog output directory for directory mode (`out` or `<file>/.cadpeek_catalog`).
@@ -436,7 +503,7 @@ pub fn inspect_single_layout_enriched(
     pack: &RulePack,
 ) -> Result<Value, CadError> {
     let tb_aliases = rule_pack_ctx::compile_titleblock_aliases_arc(pack);
-    let (res, frames) = inspect_for_output_with_aliases(
+    let (res, mut frames) = inspect_for_output_with_aliases(
         req.file,
         cached,
         InspectOutputOpts {
@@ -446,6 +513,7 @@ pub fn inspect_single_layout_enriched(
             fields: req.fields,
             include_entities: req.include_entities,
             single_layout,
+            exact_raw_layout: false,
             tb_aliases,
         },
     )?;
@@ -474,6 +542,9 @@ pub fn inspect_single_layout_enriched(
         },
     )?;
 
+    if let Some(fr) = &mut frames {
+        fr.limit_inspect_notes(req.full, req.max_texts);
+    }
     let mut val = format_inspect_typed_value(
         &res,
         res.doc_id.clone(),
@@ -488,7 +559,13 @@ pub fn inspect_single_layout_enriched(
         envelope,
     );
     if let Some(bt) = req.budget_tokens.filter(|&n| n > 0) {
-        json_projection::apply_token_budget(&mut val, bt, req.file, false);
+        let recovery = json_projection::InspectRecoveryContext {
+            file_hint: req.file,
+            raw_layout: Some(&res.raw_layout),
+            layout_selection_reason: Some(&res.layout_selection_reason),
+            include_occluded: req.include_occluded,
+        };
+        json_projection::apply_token_budget_with_context(&mut val, bt, recovery, false);
     }
     Ok(val)
 }
@@ -499,7 +576,7 @@ fn inspect_single_layout_raw(
     lay: &str,
     tb_aliases: Option<std::sync::Arc<crate::cad_protocol::TitleBlockAliasMap>>,
 ) -> Result<(InspectOutput, Option<FramesOutput>, Box<serde_json::value::RawValue>), CadError> {
-    let (res, frames) = inspect_for_output_with_aliases(
+    let (res, mut frames) = inspect_for_output_with_aliases(
         req.file,
         cached,
         InspectOutputOpts {
@@ -509,9 +586,13 @@ fn inspect_single_layout_raw(
             fields: req.fields,
             include_entities: req.include_entities,
             single_layout: false,
+            exact_raw_layout: true,
             tb_aliases,
         },
     )?;
+    if let Some(fr) = &mut frames {
+        fr.limit_inspect_notes(req.full, req.max_texts);
+    }
     let obj_val = format_inspect_typed_value(
         &res,
         res.doc_id.clone(),
@@ -532,17 +613,30 @@ fn inspect_single_layout_raw(
     Ok((res, frames, raw))
 }
 
+struct LayoutRecoveryMeta {
+    raw_layout: String,
+    reason: String,
+}
+
+type AllLayoutsParts = (
+    InspectOutput,
+    Option<FramesOutput>,
+    Vec<Box<serde_json::value::RawValue>>,
+    Vec<LayoutRecoveryMeta>,
+);
+
 fn inspect_all_layouts_parts_raw(
     req: &InspectRequest<'_>,
     cached: &CachedCadDoc,
     pack: Option<&RulePack>,
-) -> Result<(InspectOutput, Option<FramesOutput>, Vec<Box<serde_json::value::RawValue>>), CadError> {
+) -> Result<AllLayoutsParts, CadError> {
     use rayon::prelude::*;
     let tb_aliases = pack.and_then(rule_pack_ctx::compile_titleblock_aliases_arc);
     let layout_names = list_target_layouts_for_all(&cached.doc, cached.layer_states());
     let mut primary_res: Option<InspectOutput> = None;
     let mut primary_frames: Option<FramesOutput> = None;
     let mut layouts_inspected = Vec::with_capacity(layout_names.len());
+    let mut layout_metas = Vec::with_capacity(layout_names.len());
     let request = cad_kernel::request_ctx::RequestContext::capture();
     let pool = if layout_names.len() >= 4 {
         crate::batch_frames::batch_rayon_pool()
@@ -554,7 +648,16 @@ fn inspect_all_layouts_parts_raw(
     while idx < layout_names.len() {
         crate::cache_version::check_cancelled_typed()?;
         let window = &layout_names[idx..layout_names.len().min(idx + batch_size)];
-        let batch_out: Vec<Result<(Option<(InspectOutput, Option<FramesOutput>)>, Box<serde_json::value::RawValue>), CadError>> =
+        let batch_out: Vec<
+            Result<
+                (
+                    Option<(InspectOutput, Option<FramesOutput>)>,
+                    LayoutRecoveryMeta,
+                    Box<serde_json::value::RawValue>,
+                ),
+                CadError,
+            >,
+        > =
             if let Some(pool) = pool.as_ref() {
                 pool.install(|| {
                     (0..window.len())
@@ -569,7 +672,11 @@ fn inspect_all_layouts_parts_raw(
                                     lay,
                                     tb_aliases.clone(),
                                 )?;
-                                Ok((need_primary.then_some((res, frames)), raw))
+                                let meta = LayoutRecoveryMeta {
+                                    raw_layout: res.raw_layout.clone(),
+                                    reason: res.layout_selection_reason.clone(),
+                                };
+                                Ok((need_primary.then_some((res, frames)), meta, raw))
                             })
                         })
                         .collect()
@@ -578,14 +685,19 @@ fn inspect_all_layouts_parts_raw(
                 let need_primary = idx == 0;
                 let (res, frames, raw) =
                     inspect_single_layout_raw(req, cached, &window[0], tb_aliases.clone())?;
-                vec![Ok((need_primary.then_some((res, frames)), raw))]
+                let meta = LayoutRecoveryMeta {
+                    raw_layout: res.raw_layout.clone(),
+                    reason: res.layout_selection_reason.clone(),
+                };
+                vec![Ok((need_primary.then_some((res, frames)), meta, raw))]
             };
         for item in batch_out {
-            let (maybe_primary, raw) = item?;
+            let (maybe_primary, meta, raw) = item?;
             if let Some((res, frames)) = maybe_primary {
                 primary_res = Some(res);
                 primary_frames = frames;
             }
+            layout_metas.push(meta);
             layouts_inspected.push(raw);
         }
         idx += window.len();
@@ -594,7 +706,7 @@ fn inspect_all_layouts_parts_raw(
         pool.broadcast(|_| crate::maybe_trim_heap(60_000));
     }
     let res0 = primary_res.ok_or_else(|| CadError::empty_drawing("no inspectable layouts found"))?;
-    Ok((res0, primary_frames, layouts_inspected))
+    Ok((res0, primary_frames, layouts_inspected, layout_metas))
 }
 
 /// Inspect every target layout and also retain the primary layout's [`FramesOutput`] so
@@ -604,7 +716,7 @@ pub fn inspect_all_layouts_with_frames_and_pack(
     cached: &CachedCadDoc,
     pack: Option<&RulePack>,
 ) -> Result<(InspectOutput, Option<FramesOutput>, Value), CadError> {
-    let (res0, primary_frames, layouts_inspected) =
+    let (res0, primary_frames, layouts_inspected, _metas) =
         inspect_all_layouts_parts_raw(req, cached, pack)?;
     let env = ResponseEnvelope::new(
         res0.doc_id.clone(),
@@ -637,7 +749,31 @@ pub fn inspect_all_layouts_streaming_envelope(
     ),
     CadError,
 > {
-    let (primary_res, primary_frames, layouts_inspected) =
+    let (primary_res, env, _metas) = inspect_all_layouts_envelope_with_meta(
+        req,
+        cached,
+        source_file,
+        pack,
+        include_json_enrichments,
+    )?;
+    Ok((primary_res, env))
+}
+
+fn inspect_all_layouts_envelope_with_meta(
+    req: &InspectRequest<'_>,
+    cached: &CachedCadDoc,
+    source_file: Option<&Path>,
+    pack: &RulePack,
+    include_json_enrichments: bool,
+) -> Result<
+    (
+        InspectOutput,
+        ResponseEnvelope<MultiLayoutInspectBody<Box<serde_json::value::RawValue>>>,
+        Vec<LayoutRecoveryMeta>,
+    ),
+    CadError,
+> {
+    let (primary_res, primary_frames, layouts_inspected, layout_metas) =
         inspect_all_layouts_parts_raw(req, cached, Some(pack))?;
     let file_path = Path::new(req.file);
     let fields_set = json_projection::parse_fields_set(req.fields);
@@ -686,7 +822,7 @@ pub fn inspect_all_layouts_streaming_envelope(
         },
         envelope,
     );
-    Ok((primary_res, env))
+    Ok((primary_res, env, layout_metas))
 }
 
 /// Inspect all layouts and enrich the top-level multi-layout object with strongly-typed
@@ -699,7 +835,7 @@ pub fn inspect_all_layouts_enriched(
     pack: &RulePack,
     include_json_enrichments: bool,
 ) -> Result<(InspectOutput, Value), CadError> {
-    let (primary_res, env) = inspect_all_layouts_streaming_envelope(
+    let (primary_res, env, layout_metas) = inspect_all_layouts_envelope_with_meta(
         req,
         cached,
         source_file,
@@ -709,7 +845,27 @@ pub fn inspect_all_layouts_enriched(
     let mut top_val = serde_json::to_value(&env)
         .map_err(|e| CadError::runtime(format!("Failed serializing multi-layout inspect: {e}")))?;
     if let Some(bt) = req.budget_tokens.filter(|&n| n > 0) {
-        json_projection::apply_token_budget(&mut top_val, bt, req.file, true);
+        let root_ctx = json_projection::InspectRecoveryContext {
+            file_hint: req.file,
+            raw_layout: None,
+            layout_selection_reason: None,
+            include_occluded: req.include_occluded,
+        };
+        let per_layout: Vec<json_projection::InspectRecoveryContext<'_>> = layout_metas
+            .iter()
+            .map(|m| json_projection::InspectRecoveryContext {
+                file_hint: req.file,
+                raw_layout: Some(&m.raw_layout),
+                layout_selection_reason: Some(&m.reason),
+                include_occluded: req.include_occluded,
+            })
+            .collect();
+        json_projection::apply_multi_layout_value_with_contexts(
+            &mut top_val,
+            bt,
+            root_ctx,
+            &per_layout,
+        );
     }
     Ok((primary_res, top_val))
 }
@@ -786,10 +942,14 @@ pub struct QueryFinalizeOpts<'a> {
 ///
 /// Always addresses [`SCENE_CACHE`] using the exact `(file, layout, auto_rotate)` key when
 /// querying a single layout so PaperSpace and ModelSpace enrichments never alias across layouts.
+///
+/// `dynamic_blocks` are not decided here: they describe the instance rows a response lists, so
+/// each caller derives them from its own rows with
+/// [`native_enablers_bridge::listed_dynamic_blocks`] (never by building another scene).
 pub fn finalize_query_context_and_enrich(
     extra_missing_shx_fonts: &[String],
     opts: &QueryFinalizeOpts<'_>,
-) -> Result<(Option<Vec<DynamicBlockInstanceInfo>>, ContextEnvelope), CadError> {
+) -> Result<ContextEnvelope, CadError> {
     let env_opts = EnvelopeFinalizeOpts {
         target_path: Path::new(opts.file),
         source_file: opts.source_file,
@@ -807,35 +967,24 @@ pub fn finalize_query_context_and_enrich(
         None
     };
     if let Some(qe) = cached_enrich {
-        let dyn_blocks =
-            (opts.instances && !qe.dynamic_blocks.is_empty()).then(|| qe.dynamic_blocks.clone());
-        let envelope = elicitation_eval::finalize_query_envelope_from_cache(
+        return Ok(elicitation_eval::finalize_query_envelope_from_cache(
             &qe,
             extra_missing_shx_fonts,
             &env_opts,
-        )?;
-        return Ok((dyn_blocks, envelope));
+        )?);
     }
     if let Ok(cached) = load_cad_doc_cached(opts.file) {
-        let dyn_blocks = if opts.instances {
-            let db = cad_enablers::extract_all_dynamic_blocks(&cached.doc);
-            (!db.is_empty()).then_some(db)
-        } else {
-            None
-        };
         let mut signals =
             SceneSummarySignals::from_file_and_layout(Some(Path::new(opts.file)), Some(opts.layout));
         signals.missing_shx_fonts = extra_missing_shx_fonts.to_vec();
-        let envelope = elicitation_eval::finalize_context_and_envelope(
+        return Ok(elicitation_eval::finalize_context_and_envelope(
             Some(VerbKind::Query),
             Some(&cached.doc),
             Some(&signals),
             &env_opts,
-        )?;
-        return Ok((dyn_blocks, envelope));
+        )?);
     }
-    let envelope = elicitation_eval::finalize_context_only(&env_opts)?;
-    Ok((None, envelope))
+    Ok(elicitation_eval::finalize_context_only(&env_opts)?)
 }
 
 /// Parameters for [`finalize_measure_enrichments`] and [`finalize_measure_value`].
@@ -844,6 +993,9 @@ pub struct MeasureFinalizeOpts<'a> {
     pub file: &'a str,
     pub active_layout: Option<&'a str>,
     pub unit_name: Option<&'a str>,
+    /// Metres per CAD unit this measure calibrated from *drawing evidence*; a `$INSUNITS = 0`
+    /// drawing with one is not asked for its base unit. Never a `--unit`/`--scale` override.
+    pub calibrated_m_per_unit: Option<f64>,
     pub region_bbox: Option<[f64; 4]>,
     pub skip_block_enrichments: bool,
     pub unit_from_context: bool,
@@ -852,45 +1004,64 @@ pub struct MeasureFinalizeOpts<'a> {
     pub save_context: bool,
 }
 
-/// Mark a typed [`StatsOutput`] with `units_source = "context_verified"` (and confidence)
-/// before serialization when physical units came from `ProjectContext`.
-pub fn apply_measure_context_verified_to_stats(res: &mut StatsOutput, unit_from_context: bool) {
-    if !unit_from_context {
+/// Only a unit actually used for the measurement can verify an area. Keep an
+/// unavailable area unavailable even when there is also a project-unit conflict.
+fn apply_unit_provenance(
+    from_context: bool,
+    reasons: &[String],
+    area: Option<f64>,
+    source: &mut String,
+    confidence: &mut String,
+) {
+    if !from_context {
         return;
     }
-    res.units_source = "context_verified".to_string();
-    if res.total_net_area_m2.is_some() {
-        res.area_m2_confidence = cad_plugin_api::CONFIDENCE_CONTEXT_VERIFIED.to_string();
+    let conflict = reasons.iter().any(|r| r == crate::scene_ir::UNIT_CONTEXT_CONFLICT);
+    if !conflict {
+        *source = "context_verified".into();
+    }
+    if area.is_some() {
+        *confidence = if conflict { "conflicted" } else { cad_plugin_api::CONFIDENCE_CONTEXT_VERIFIED }.into();
     }
 }
 
-/// Mark a typed [`ClosedLoopsResult`] with `units_source = "context_verified"` (and confidence)
-/// before serialization when physical units came from `ProjectContext`.
+pub fn apply_measure_context_verified_to_stats(res: &mut StatsOutput, unit_from_context: bool) {
+    apply_unit_provenance(
+        unit_from_context, &res.degraded_reasons, res.total_net_area_m2,
+        &mut res.units_source, &mut res.area_m2_confidence,
+    );
+}
+
 pub fn apply_measure_context_verified_to_loops(
     res: &mut ClosedLoopsResult,
     unit_from_context: bool,
 ) {
-    if !unit_from_context {
-        return;
-    }
-    res.units_source = "context_verified".to_string();
-    if res.total_net_area_m2.is_some() {
-        res.area_m2_confidence = cad_plugin_api::CONFIDENCE_CONTEXT_VERIFIED.to_string();
-    }
+    apply_unit_provenance(
+        unit_from_context, &res.degraded_reasons, res.total_net_area_m2,
+        &mut res.units_source, &mut res.area_m2_confidence,
+    );
 }
 
-/// Attach the same native fields as the CLI to data-only results, without
-/// adding interactive context or elicitation to compiler and SDK payloads.
+/// Attach the CLI's native block fields to a data-only single-layout stats or loops result,
+/// without adding interactive context or elicitation to compiler and SDK payloads: the
+/// placements `by_block` counts in `region` (the resolved layout and its bbox) under the same
+/// layer filter, exactly the [`PlacementScope`] CLI `measure` and PyO3 `stats_file` finalize with.
 #[cfg(feature = "agent-compiler")]
 pub(crate) fn with_measure_blocks<T: Serialize>(
     file: &str,
-    region_bbox: Option<[f64; 4]>,
+    region: (&str, Option<[f64; 4]>),
+    auto_rotate: bool,
+    layers: &[String],
     body: T,
 ) -> Result<Chain2<T, MeasureNativeEnrichments>, CadError> {
-    let cached = load_cad_doc_cached(file)?;
-    let native = native_enablers_bridge::build_measure_native_enrichments(
-        &cached.doc, region_bbox, false,
-    );
+    let native = PlacementScope {
+        layouts: &[region],
+        auto_rotate,
+        layers,
+        instances: false,
+        block: None,
+    }
+    .native_for(file)?;
     Ok(Chain2 { a: body, b: native })
 }
 
@@ -899,16 +1070,30 @@ pub(crate) fn with_measure_blocks<T: Serialize>(
 pub fn finalize_measure_enrichments(
     opts: &MeasureFinalizeOpts<'_>,
 ) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
+    finalize_scoped_measure(opts, None)
+}
+
+/// [`finalize_measure_enrichments`] for a response that counted block placements: the block
+/// enrichments describe exactly the placements `selection` names (see [`PlacementScope`]).
+/// Without a selection no placements were counted, so no `dynamic_bom_variants` are reported.
+fn finalize_scoped_measure(
+    opts: &MeasureFinalizeOpts<'_>,
+    selection: Option<&PlacementScope<'_>>,
+) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
     let cached = load_cad_doc_cached(opts.file)?;
-    let native = native_enablers_bridge::build_measure_native_enrichments(
-        &cached.doc,
-        opts.region_bbox,
-        opts.skip_block_enrichments,
-    );
+    let native = match selection {
+        Some(scope) if !opts.skip_block_enrichments => scope.native(opts.file, &cached.doc)?,
+        _ => native_enablers_bridge::build_measure_native_enrichments(
+            &cached.doc,
+            opts.region_bbox,
+            opts.skip_block_enrichments,
+        ),
+    };
     let signals = SceneSummarySignals::from_measure_units(
         Some(Path::new(opts.file)),
         opts.active_layout,
         opts.unit_name,
+        opts.calibrated_m_per_unit,
     );
     let envelope = elicitation_eval::finalize_context_and_envelope(
         Some(VerbKind::Measure),
@@ -977,6 +1162,25 @@ pub fn finalize_render_envelope(
     } else {
         Ok(elicitation_eval::finalize_context_only(&env_opts)?)
     }
+}
+
+/// The specification applies to the drawing, not to each sheet. Attach one report
+/// to the outer result while the caller still holds its request snapshot.
+#[derive(Serialize)]
+pub struct DrawingAudit<T> {
+    #[serde(flatten)]
+    body: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spec_audit: Option<crate::SpecAuditReport>,
+}
+
+pub fn with_drawing_spec<T: Serialize>(
+    body: T,
+    path: &Path,
+    requested: bool,
+) -> Result<DrawingAudit<T>, CadError> {
+    let spec_audit = requested.then(|| crate::audit_dxf_spec_path(path)).transpose()?;
+    Ok(DrawingAudit { body, spec_audit })
 }
 
 /// Options for [`prepare_audit_layout`] and [`build_audit_layout_value`].
@@ -1405,31 +1609,49 @@ fn pyo3_stats_in_request(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), Ca
     }
     let (eff_unit, eff_scale, unit_from_context) =
         rule_pack_ctx::resolve_measure_priors(opts.unit, opts.scale, &pack);
+    let decision = unit_prior::UnitScope {
+        file: opts.path,
+        layout: opts.layout,
+        auto_rotate: opts.auto_rotate,
+        bounds: opts.region_bbox.map(Into::into),
+        include_occluded: opts.include_occluded,
+    }.decide(eff_unit, unit_from_context, unit_prior::ScalePrior::new(opts.scale, eff_scale), false)?;
     let mut res = stats_impl_with_all_opts(
         opts.path,
         opts.layout,
         opts.auto_rotate,
         opts.layer_filter,
         opts.region_bbox,
-        eff_unit,
-        eff_scale,
+        decision.unit,
+        decision.scale,
         opts.include_nonplot_layers,
         opts.gap_tol,
         opts.include_occluded,
     )?;
+    decision.report(&mut res.degraded, &mut res.degraded_reasons);
     apply_measure_context_verified_to_stats(&mut res, unit_from_context);
     let vis = res.total_visible_entities;
-    let (native, envelope) = finalize_measure_enrichments(&MeasureFinalizeOpts {
+    let finalize = MeasureFinalizeOpts {
         file: opts.path,
         active_layout: Some(&res.active_layout),
         unit_name: Some(&res.units.name),
+        calibrated_m_per_unit: res.calibrated_m_per_unit(),
         region_bbox: opts.region_bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
         skip_block_enrichments: false,
-        unit_from_context,
+        unit_from_context: decision.from_context,
         source_file: source_file.as_deref(),
         pack: &pack,
         save_context: false,
-    })?;
+    };
+    let layers = crate::scene_ir::split_layer_filter_csv(opts.layer_filter);
+    let scope = measure_bom::PlacementScope {
+        layouts: &[(&res.active_layout, finalize.region_bbox)],
+        auto_rotate: opts.auto_rotate,
+        layers: &layers,
+        instances: false,
+        block: None,
+    };
+    let (native, envelope) = finalize_scoped_measure(&finalize, Some(&scope))?;
     let doc_id = crate::request_doc_id_or_derive(opts.path);
     let out = pyo3_agent_json(doc_id.as_deref(), &res, Chain2 { a: &native, b: &envelope })?;
     Ok((out, vis))
@@ -1494,6 +1716,7 @@ pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
 fn pyo3_query_flags<'a>(opts: &Pyo3QueryOpts<'a>, has_instances: bool) -> QueryFlagSpec<'a> {
     QueryFlagSpec {
         has_instances,
+        include_points: opts.include_points,
         include_blocks: opts.include_blocks,
         include_properties: opts.include_properties,
         all_layouts: opts.layout.eq_ignore_ascii_case("all"),
@@ -1548,14 +1771,15 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
         return pyo3_agent_json(value["snapshot_version"].as_str(), &value, &envelope);
     }
 
-    let instances = crate::scene_ir::instance_mode(opts.types, false, opts.group_by)?;
+    let group_hint = opts.group_by.and_then(canonical_query_group);
+    let instances = crate::scene_ir::instance_mode(opts.types, false, group_hint)?;
     if opts.include_blocks && (!instances || opts.count_only || opts.group_by.is_some()) {
         return Err(CadError::invalid_args(
             "include_blocks requires INSERT instance mode",
         ));
     }
-    pyo3_query_flags(opts, instances).validate()?;
-    if opts.count_only || opts.group_by.is_some() {
+    let group = pyo3_query_flags(opts, instances).validate()?;
+    if opts.count_only || group.is_some() {
         let value = crate::scene_ir::QueryPage::counts(
             opts.path,
             opts.layout,
@@ -1566,7 +1790,7 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             opts.block_name,
             instances,
             opts.include_occluded,
-            opts.group_by,
+            group,
         )?;
         let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
             target_path: file_path,
@@ -1597,7 +1821,7 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
         if opts.include_blocks {
             res.blocks = query::instance_blocks(opts.path, &res.instances);
         }
-        let (dyn_blocks, envelope) = finalize_query_context_and_enrich(
+        let envelope = finalize_query_context_and_enrich(
             &[],
             &QueryFinalizeOpts {
                 file: opts.path,
@@ -1609,12 +1833,15 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
                 save_context: false,
             },
         )?;
-        res.dynamic_blocks = dyn_blocks;
+        res.dynamic_blocks = native_enablers_bridge::listed_dynamic_blocks(
+            opts.path,
+            res.instances.iter().map(|r| (r.source_document_id, r.handle)),
+        );
         return pyo3_agent_json(res.snapshot_version.as_deref(), &res, &envelope);
     }
 
     let page = query.entities(opts.include_points, opts.include_occluded)?;
-    let (_dyn_blocks, envelope) = finalize_query_context_and_enrich(
+    let envelope = finalize_query_context_and_enrich(
         &page.missing_shx_fonts,
         &QueryFinalizeOpts {
             file: opts.path,
@@ -1657,7 +1884,7 @@ pub fn pyo3_block_instances_json(opts: &Pyo3BlockInstancesOpts<'_>) -> Result<St
         opts.offset,
         opts.limit,
     )?;
-    let (dyn_blocks, envelope) = finalize_query_context_and_enrich(
+    let envelope = finalize_query_context_and_enrich(
         &[],
         &QueryFinalizeOpts {
             file: opts.path,
@@ -1669,7 +1896,10 @@ pub fn pyo3_block_instances_json(opts: &Pyo3BlockInstancesOpts<'_>) -> Result<St
             save_context: false,
         },
     )?;
-    res.dynamic_blocks = dyn_blocks;
+    res.dynamic_blocks = native_enablers_bridge::listed_dynamic_blocks(
+        opts.path,
+        res.instances.iter().map(|r| (r.source_document_id, r.handle)),
+    );
     pyo3_agent_json(res.snapshot_version.as_deref(), &res, &envelope)
 }
 
@@ -1681,6 +1911,16 @@ pub fn pyo3_audit_json(
     layout: &str,
     auto_rotate: bool,
     gap_tol: Option<f64>,
+) -> Result<String, CadError> {
+    pyo3_audit_json_with_spec(path, layout, auto_rotate, gap_tol, false)
+}
+
+pub fn pyo3_audit_json_with_spec(
+    path: &str,
+    layout: &str,
+    auto_rotate: bool,
+    gap_tol: Option<f64>,
+    spec: bool,
 ) -> Result<String, CadError> {
     crate::with_request_layout_snapshot(path, layout, || -> Result<String, CadError> {
         let file_path = Path::new(path);
@@ -1744,9 +1984,10 @@ pub fn pyo3_audit_json(
             line_faces: None,
             spec_audit: None,
         });
+        let checked = with_drawing_spec(body, file_path, spec)?;
         serde_json::to_string(&ResponseEnvelope::new(
             crate::request_doc_id_or_derive(path),
-            body,
+            checked,
         ))
         .map_err(|e| CadError::runtime(e.to_string()))
     })
@@ -1855,7 +2096,8 @@ pub struct RenderRequest<'a> {
     pub norm: Option<(f64, f64, f64, f64)>,
     pub layers: &'a [String],
     pub max_px: u32,
-    pub max_kb: usize,
+    /// Preserve an explicit limit, even when it equals the raster default.
+    pub max_kb: Option<usize>,
     pub ctb: Option<&'a str>,
     pub grid: bool,
     pub font: Option<&'a str>,
@@ -1952,9 +2194,118 @@ pub fn validate_render_format_for_ext(
     }
 }
 
+/// Refuse `labels_json` / `grid` on a route that never consumes them, instead of exiting 0 with
+/// the option silently dropped (and a stale labels file from an earlier render left in place).
+///
+/// Only the single-image raster route exports pixel-space labels (`render_scene`), and the SVG
+/// writer, the tile pyramid and the native preview thumbnail never draw the coordinate grid.
+/// `export_cad_dir` without `--split-frames` draws it only on the combined PDF it writes for a
+/// `.pdf` / `--format pdf` output; otherwise it writes CAD sheets alone and has nothing to draw on.
+fn refuse_unconsumed_overlays(
+    route: RenderRoute,
+    labels_json: Option<&str>,
+    grid: bool,
+    export_cad_writes_pdf: bool,
+) -> Result<(), CadError> {
+    let mode = match route {
+        RenderRoute::Raster => return Ok(()),
+        RenderRoute::Source => "source",
+        RenderRoute::Preview => "preview",
+        RenderRoute::Tiles => "tiles",
+        RenderRoute::ExportCad => "export_cad_dir",
+        RenderRoute::SplitFrames { .. } => "split_frames",
+        RenderRoute::Pdf => ".pdf output",
+        RenderRoute::Svg => ".svg output",
+    };
+    if labels_json.is_some() {
+        return Err(CadError::invalid_args(format!(
+            "{mode} does not write labels_json; labels are exported only for a single .png/.jpg render, so render to .png/.jpg or omit labels_json"
+        )));
+    }
+    let draws_grid = match route {
+        RenderRoute::Pdf | RenderRoute::SplitFrames { .. } => true,
+        RenderRoute::ExportCad => export_cad_writes_pdf,
+        _ => false,
+    };
+    if grid && !draws_grid {
+        let hint = if route == RenderRoute::ExportCad {
+            " without a .pdf output (it writes CAD sheets only); add a .pdf output or --split-frames"
+        } else {
+            "; render a .png, .jpg or .pdf"
+        };
+        return Err(CadError::invalid_args(format!(
+            "{mode} does not draw the grid{hint}, or omit grid"
+        )));
+    }
+    Ok(())
+}
+
+/// Only the JPEG encoder (`render::encode_pixmap`) reads `max_kb`. PNG is written lossless, and
+/// the PDF/SVG writers, the tile pyramid, the embedded DWG preview, source highlights (PNG) and
+/// CAD-only exports never see it. `output` names the non-JPEG output of the request, or is `None`
+/// when JPEG files are written. An explicit limit on any other output is refused instead of being
+/// dropped (#1341, #1643). Scripts and the CLI share this rule and message.
+pub(crate) fn refuse_unused_max_kb(specified: bool, output: Option<&str>) -> Result<(), CadError> {
+    match output {
+        Some(output) if specified => Err(CadError::invalid_args(format!(
+            "max_kb only applies to JPEG output; {output} does not use it, so omit max_kb or render a .jpg"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a single raster render writes PNG bytes: the extension of the path
+/// `render::resolve_raster_out_path` returns decides, exactly as `encode_pixmap` does
+/// (`.jpg`, `.jpeg` and extensionless paths are JPEG).
+pub(crate) fn raster_out_is_png(out: &str, format: Option<&str>) -> bool {
+    crate::render::resolve_raster_out_path(out, format)
+        .ok()
+        .and_then(|p| Path::new(&p).extension().map(|e| e.eq_ignore_ascii_case("png")))
+        .unwrap_or(false)
+}
+
 impl<'a> RenderRequest<'a> {
     /// Fail-closed validation and polymorphic route resolution shared by CLI `render` and MCP `cad_render`.
+    ///
+    /// An option the resolved route would drop is refused rather than ignored (#1341).
     pub fn validate_and_route(&self) -> Result<RenderRoute, CadError> {
+        let route = self.resolve_route()?;
+        // Every split-frame plan writes one JPG per frame unless `--format png`; `--format pdf`
+        // adds the PDFs next to those JPGs. `export_cad_dir` without `--split-frames` writes no
+        // raster at all, whether or not it also writes a combined PDF.
+        let non_jpeg_output = match route {
+            RenderRoute::Raster if raster_out_is_png(self.out, self.format) => Some(".png output"),
+            RenderRoute::Raster
+            | RenderRoute::SplitFrames { format: SplitFramesFormat::Jpg | SplitFramesFormat::Pdf } => None,
+            RenderRoute::SplitFrames { format: SplitFramesFormat::Png } => Some("split_frames --format png"),
+            RenderRoute::Pdf => Some(".pdf output"),
+            RenderRoute::Svg => Some(".svg output"),
+            RenderRoute::Tiles => Some("tiles"),
+            RenderRoute::Preview => Some("preview"),
+            RenderRoute::Source => Some("source"),
+            RenderRoute::ExportCad => Some("export_cad_dir"),
+        };
+        refuse_unused_max_kb(self.max_kb.is_some(), non_jpeg_output)?;
+        refuse_unconsumed_overlays(
+            route,
+            self.labels_json,
+            self.grid,
+            self.export_cad_writes_pdf(),
+        )?;
+        Ok(route)
+    }
+
+    /// Whether the `ExportCad` route also writes a combined frames PDF: a `.pdf` output path or
+    /// `--format pdf`. The CLI dispatch and the route-time `--grid` check share this one rule.
+    pub fn export_cad_writes_pdf(&self) -> bool {
+        let ext_is_pdf = Path::new(self.out)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        ext_is_pdf || self.format.is_some_and(|f| f.eq_ignore_ascii_case("pdf"))
+    }
+
+    fn resolve_route(&self) -> Result<RenderRoute, CadError> {
         if self.file.trim().is_empty() {
             return Err(CadError::invalid_args(
                 "missing required string argument 'file'",
@@ -2240,13 +2591,14 @@ pub fn execute_raster_render(req: &RasterRenderRequest<'_>) -> Result<RasterRend
         check_split_render(&res)?;
         return Ok(RasterRenderOutput::SplitFrames(res));
     }
-    let resolved_bbox = resolve_bbox_or_norm_coords(
+    let resolved_bbox = resolve_render_bbox_or_norm_coords(
         req.file,
         req.layout,
         req.auto_rotate,
         req.bbox,
         req.norm,
         false,
+        req.shx_dir,
     )?;
     let (outcome, labels) = render_scene(&RenderSceneOpts {
         path: req.file,
@@ -2343,13 +2695,14 @@ pub fn execute_pdf_render(req: &PdfRenderRequest<'_>) -> Result<PdfRenderOutput,
         check_split_render(&res)?;
         return Ok(PdfRenderOutput::SplitFrames(res));
     }
-    let bb = resolve_bbox_or_norm_coords(
+    let bb = resolve_render_bbox_or_norm_coords(
         req.file,
         req.layout,
         req.auto_rotate,
         req.bbox,
         req.norm,
         req.full_norm_unbounded,
+        req.shx_dir,
     )?;
     let res = crate::pdf_export::export_pdf(&crate::pdf_export::PdfExportOpts {
         path: req.file,
@@ -2409,13 +2762,14 @@ impl<'a> SvgRenderRequest<'a> {
 
 pub fn execute_svg_render(req: &SvgRenderRequest<'_>) -> Result<SvgExportOutcome, CadError> {
     req.validate()?;
-    let resolved_bbox = resolve_bbox_or_norm_coords(
+    let resolved_bbox = resolve_render_bbox_or_norm_coords(
         req.file,
         req.layout,
         req.auto_rotate,
         req.bbox,
         req.norm,
         false,
+        req.shx_dir,
     )?;
     crate::svg_labels::export_svg(&crate::svg_labels::SvgExportOpts {
         path: req.file,
@@ -2514,6 +2868,7 @@ pub struct QueryFlagSpec<'a> {
     pub has_text: bool,
     pub has_like_bbox: bool,
     pub has_instances: bool,
+    pub include_points: bool,
     pub include_blocks: bool,
     pub include_properties: bool,
     pub all_layouts: bool,
@@ -2545,6 +2900,11 @@ impl<'a> QueryFlagSpec<'a> {
                 "counts cannot combine with text, source, like_bbox or offset",
             ));
         }
+        if self.has_like_bbox && (self.has_spatial_filter || self.has_type_filter) {
+            return Err(CadError::invalid_args(
+                "`like_bbox` cannot be combined with `bbox`, `norm`, or `type`",
+            ));
+        }
         if self.has_like_bbox && (self.has_text || self.has_instances || self.has_block) {
             return Err(CadError::invalid_args(
                 "`like_bbox` cannot be combined with `text`, `instances`, or `block`",
@@ -2553,6 +2913,19 @@ impl<'a> QueryFlagSpec<'a> {
         if self.has_instances && self.has_text {
             return Err(CadError::invalid_args(
                 "`instances` cannot be combined with `text`; omit `instances` to filter entities by both `block` and `text`",
+            ));
+        }
+        // `include_points` only feeds expanded entity rows. Counts never read points, and an
+        // INSERT instance row (`instances`, or `type: INSERT`, which `instance_mode` turns into
+        // instance mode) already carries its insertion point.
+        if self.include_points && aggregate {
+            return Err(CadError::invalid_args(
+                "`include_points` cannot be combined with `count_only` or `group_by`; counts carry no point data, so omit `include_points`",
+            ));
+        }
+        if self.include_points && self.has_instances {
+            return Err(CadError::invalid_args(
+                "`include_points` does not apply to INSERT instance rows (`instances` or `type: INSERT`); each row already carries its insertion point as `x`/`y`, so omit `include_points`",
             ));
         }
         if self.include_blocks && (!self.has_instances || aggregate) {
@@ -2733,6 +3106,7 @@ pub struct MeasureRoomsRequest<'a> {
     pub limit: usize,
     /// Unit given for this call; without one, the unit in the context of `pack` applies.
     pub unit: Option<&'a str>,
+    /// Scale given for this call; without one, the scale in the context of `pack` applies.
     pub scale: Option<f64>,
     pub pack: &'a RulePack,
 }
@@ -2767,6 +3141,7 @@ pub struct MeasureSymbolsRequest<'a> {
     pub limit: usize,
     /// Unit given for this call; without one, the unit in the context of `pack` applies.
     pub unit: Option<&'a str>,
+    /// Scale given for this call; without one, the scale in the context of `pack` applies.
     pub scale: Option<f64>,
     pub pack: &'a RulePack,
 }
@@ -2782,7 +3157,7 @@ fn execute_measure_symbols_at(
     req: &MeasureSymbolsRequest<'_>,
     offset: usize,
 ) -> Result<crate::response_envelope::MeasureSymbolsBody, CadError> {
-    let units = rule_pack_ctx::MeasureUnits::new(req.unit, req.scale)?;
+    let units = rule_pack_ctx::MeasureUnits::with_context(req.unit, req.scale, &req.pack.context)?;
     let cached = load_cad_doc_cached(req.file)?;
     let layer_states = crate::build_layer_states(&cached.doc);
     let (active_layout, _, _) =
@@ -2834,6 +3209,10 @@ fn execute_measure_symbols_at(
         total_field_instances: rep.total_field_instances,
         total_legend_excluded: rep.total_legend_excluded,
         symbols: rep.symbols,
+        calibrated_m_per_unit: crate::measure_search::drawing_calibrated_m_per_unit(
+            (!rep.unit_inferred).then_some(rep.unit_to_mm / 1000.0),
+            &rep.scale_source,
+        ),
         degraded,
         degraded_reasons,
         degraded_hints,
@@ -2880,8 +3259,17 @@ impl<'a> StatsRequest<'a> {
 }
 
 pub fn execute_stats(req: &StatsRequest<'_>) -> Result<StatsOutput, CadError> {
+    execute_stats_annotated(req, |_| {})
+}
+
+/// Like [`execute_stats`], but `annotate` runs before CSV/XLSX export so exported
+/// status and provenance match the returned result.
+pub fn execute_stats_annotated(
+    req: &StatsRequest<'_>,
+    annotate: impl FnOnce(&mut StatsOutput),
+) -> Result<StatsOutput, CadError> {
     req.validate()?;
-    let res = crate::measure_search::stats_impl_with_opts(
+    let mut res = crate::measure_search::stats_impl_with_opts(
         req.file,
         req.layout,
         &crate::measure_search::MeasureStatsOpts {
@@ -2896,6 +3284,7 @@ pub fn execute_stats(req: &StatsRequest<'_>) -> Result<StatsOutput, CadError> {
             skip_closed_loops: req.skip_closed_loops,
         },
     )?;
+    annotate(&mut res);
     if let Some(dir) = req.csv_dir {
         crate::batch_frames::write_stats_csv(Path::new(dir), &res)?;
     }
@@ -3022,7 +3411,7 @@ pub fn execute_diff(req: DiffRequest<'_>) -> Result<(DiffOutcome, Value), CadErr
             attach_axis_locations_to_json_with_pack(
                 &mut v,
                 req.file_b,
-                req.layout,
+                &res.target_layout,
                 req.auto_rotate,
                 Some(&pack),
             )?;
@@ -3123,20 +3512,13 @@ pub struct MultiLayoutMeasureAggregator {
     pub has_paper: bool,
     pub net_area_acc: Option<f64>,
     pub linear_length_acc: f64,
-}
-
-impl MeasureFinalizeOpts<'_> {
-    pub fn finish(
-        &self,
-        active_layout: Option<&str>,
-        unit_name: Option<&str>,
-        region_bbox: Option<[f64; 4]>,
-        skip_block_enrichments: bool,
-    ) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
-        finalize_measure_enrichments(&MeasureFinalizeOpts {
-            active_layout, unit_name, region_bbox, skip_block_enrichments, ..*self
-        })
-    }
+    /// Some layout set the saved project unit aside for its own calibration.
+    pub context_conflict: bool,
+    /// Every measured layout converted with the saved project unit.
+    pub layouts_used_context: bool,
+    /// Metres per CAD unit each measured layout resolved from drawing evidence
+    /// ([`crate::measure_search::drawing_calibrated_m_per_unit`]); PaperSpace layouts report none.
+    pub calibrated_scales: Vec<f64>,
 }
 
 pub struct LayoutMeasureRequest<'a> {
@@ -3153,7 +3535,31 @@ pub struct LayoutMeasureRequest<'a> {
     pub gap_tol: Option<f64>,
     pub include_occluded: bool,
     pub unit_from_context: bool,
+    /// `scale` is the one saved in the drawing context, not one the caller gave.
+    pub scale_from_context: bool,
     pub skip_closed_loops: bool,
+}
+
+impl<'a> LayoutMeasureRequest<'a> {
+    fn decide_unit(
+        &self,
+        layout: &str,
+        bbox: Option<(f64, f64, f64, f64)>,
+        lengths_only: bool,
+    ) -> Result<unit_prior::UnitDecision<'a>, CadError> {
+        unit_prior::UnitScope {
+            file: self.file,
+            layout,
+            auto_rotate: self.auto_rotate,
+            bounds: bbox.map(Into::into),
+            include_occluded: self.include_occluded,
+        }.decide(
+            self.unit,
+            self.unit_from_context,
+            unit_prior::ScalePrior { value: self.scale, from_context: self.scale_from_context },
+            lengths_only,
+        )
+    }
 }
 
 #[derive(Serialize)]
@@ -3170,23 +3576,35 @@ impl MultiLayoutMeasureAggregator {
         layout: &str,
         bbox: Option<(f64, f64, f64, f64)>,
     ) -> Result<impl Serialize + use<>, CadError> {
+        let decision = req.decide_unit(layout, bbox, false)?;
+        // Every transport builds its summary from these, so a per-layout conflict
+        // can never be hidden behind a summary that claims the saved unit.
+        self.context_conflict |= decision.conflicts();
+        self.layouts_used_context &= decision.from_context;
         let result = if self.is_loops_mode {
             let mut res = extract_closed_loops_rs_with_all_opts(
                 req.file, layout, req.auto_rotate, req.layers,
                 bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
-                req.min_area, req.include_vertices, req.limit, req.unit, req.scale,
+                req.min_area, req.include_vertices, req.limit, decision.unit, decision.scale,
                 req.include_nonplot_layers, req.gap_tol, req.include_occluded,
             )?;
+            decision.report(&mut res.degraded, &mut res.degraded_reasons);
             apply_measure_context_verified_to_loops(&mut res, req.unit_from_context);
             self.push_space(res.paper.is_none(), res.total_net_area, None);
+            self.push_calibration(crate::measure_search::drawing_calibrated_m_per_unit(
+                res.meters_per_scaled_unit,
+                &res.scale_source,
+            ));
             LayoutMeasurement::Loops(res)
         } else {
             let mut res = stats_impl_with_all_opts(
-                req.file, layout, req.auto_rotate, req.layer_csv, bbox, req.unit, req.scale,
+                req.file, layout, req.auto_rotate, req.layer_csv, bbox, decision.unit, decision.scale,
                 req.include_nonplot_layers, req.gap_tol, req.include_occluded,
             )?;
+            decision.report(&mut res.degraded, &mut res.degraded_reasons);
             apply_measure_context_verified_to_stats(&mut res, req.unit_from_context);
             self.push_space(res.paper.is_none(), res.total_net_area, Some(res.total_linear_length));
+            self.push_calibration(res.calibrated_m_per_unit());
             LayoutMeasurement::Stats(res)
         };
         Ok(TypedAgentEnvelope::hints_only(result, crate::response_envelope::EmptyExtra))
@@ -3199,7 +3617,23 @@ impl MultiLayoutMeasureAggregator {
             has_paper: false,
             net_area_acc: Some(0.0),
             linear_length_acc: 0.0,
+            context_conflict: false,
+            layouts_used_context: true,
+            calibrated_scales: Vec::new(),
         }
+    }
+
+    fn push_calibration(&mut self, m_per_unit: Option<f64>) {
+        self.calibrated_scales.extend(m_per_unit);
+    }
+
+    /// The one scale every calibrated layout agrees on, for the drawing-wide `base_unit`
+    /// question of `--layout all`. Layouts that disagree leave the base unit open (None), as
+    /// does a set with no calibrated layout at all.
+    pub fn calibrated_m_per_unit(&self) -> Option<f64> {
+        let (&first, rest) = self.calibrated_scales.split_first()?;
+        let key = crate::round_sig12(first);
+        rest.iter().all(|&m| crate::round_sig12(m) == key).then_some(first)
     }
 
     /// Compatibility entry point for callers with canonical space labels only.
@@ -3259,6 +3693,11 @@ impl MultiLayoutMeasureAggregator {
         let (total_net_area, total_net_area_unavailable_reason) = self.resolved_net_area();
         let (total_linear_length, total_linear_length_unavailable_reason) =
             self.resolved_linear_length();
+        let degraded_reasons: Vec<Value> = self
+            .context_conflict
+            .then(|| Value::from(crate::scene_ir::UNIT_CONTEXT_CONFLICT))
+            .into_iter()
+            .collect();
         MultiLayoutMeasureBody {
             multi_layout: true,
             active_layout: "all",
@@ -3268,6 +3707,8 @@ impl MultiLayoutMeasureAggregator {
             layouts_data,
             total_net_area_unavailable_reason,
             total_linear_length_unavailable_reason,
+            degraded_hints: crate::agent_hints::degraded_hints(&degraded_reasons),
+            degraded_reasons,
             units_source: None,
             native: None,
         }
@@ -3283,6 +3724,36 @@ impl MultiLayoutMeasureAggregator {
 mod tests {
     use super::*;
     use crate::error_classify::CadErrorCode;
+
+    #[test]
+    fn layout_all_feeds_base_unit_only_the_scale_every_calibrated_layout_agrees_on() {
+        let calibrated = |scales: &[Option<f64>]| {
+            let mut agg = MultiLayoutMeasureAggregator::new(false);
+            for &m in scales {
+                agg.push_calibration(m);
+            }
+            agg.calibrated_m_per_unit()
+        };
+        assert_eq!(calibrated(&[]), None);
+        // PaperSpace layouts resolve no scale and do not veto the ModelSpace calibration.
+        assert_eq!(calibrated(&[Some(0.01), None, None]), Some(0.01));
+        assert_eq!(calibrated(&[None, Some(0.01), Some(0.01)]), Some(0.01));
+        // Same scale up to 12 significant digits still agrees; a real difference leaves it open.
+        assert_eq!(calibrated(&[Some(0.01), Some(0.010_000_000_000_001)]), Some(0.01));
+        assert_eq!(calibrated(&[Some(0.01), Some(0.001)]), None);
+        assert_eq!(calibrated(&[None, None]), None);
+    }
+
+    #[test]
+    fn only_drawing_evidence_calibrates_the_base_unit() {
+        use crate::measure_search::drawing_calibrated_m_per_unit as cal;
+        assert_eq!(cal(Some(0.01), "dimlfac×area_label_corroborated"), Some(0.01));
+        assert_eq!(cal(Some(0.001), "insunits"), Some(0.001));
+        assert_eq!(cal(Some(0.001), "explicit_override"), None);
+        for bad in [None, Some(0.0), Some(-0.0), Some(-1e-12), Some(f64::NAN), Some(f64::INFINITY)] {
+            assert_eq!(cal(bad, "dimlfac×area_label_corroborated"), None, "{bad:?}");
+        }
+    }
 
     fn sample_inspect_req<'a>() -> InspectRequest<'a> {
         InspectRequest {
@@ -3300,6 +3771,7 @@ mod tests {
             recursive: true,
             max_files: None,
             preview: None,
+            max_kb: None,
             ctx: ContextOpts::default(),
         }
     }
@@ -3315,7 +3787,7 @@ mod tests {
             norm: None,
             layers: &[],
             max_px: DEFAULT_RENDER_MAX_PX,
-            max_kb: DEFAULT_RENDER_MAX_KB,
+            max_kb: None,
             ctb: None,
             grid: false,
             font: None,
@@ -3368,10 +3840,84 @@ mod tests {
             ctb: None,
             grid: false,
             max_px: 980,
-            max_kb: 98,
         });
         let err = bad_preview.validate().unwrap_err();
         assert_eq!(err.code(), CadErrorCode::InvalidArgs);
+    }
+
+    #[test]
+    fn inspect_max_kb_is_kept_only_for_a_jpeg_preview() {
+        let preview = |out| InspectPreviewOpts {
+            out,
+            theme: "color",
+            ctb: None,
+            grid: false,
+            max_px: 980,
+        };
+        // Refused: no preview at all, or a PNG preview in any extension case. `max_kb: 0` is an
+        // explicit value too, so it is refused rather than read as "unset".
+        for (p, kb) in [(None, 50), (None, 0), (Some("a.png"), 50), (Some("a.PNG"), 98), (Some("dir/a.Png"), 0)] {
+            let req = InspectRequest {
+                preview: p.map(preview),
+                max_kb: Some(kb),
+                ..sample_inspect_req()
+            };
+            let err = req.validate().expect_err("max_kb is unused");
+            assert_eq!(err.code(), CadErrorCode::InvalidArgs);
+            assert!(String::from(err).contains("max_kb only applies to JPEG"), "{p:?}");
+            // Leaving it unset keeps every one of these requests valid.
+            assert!(InspectRequest { max_kb: None, ..req }.validate().is_ok(), "{p:?}");
+        }
+        // Kept: JPEG previews (`.jpg`, `.jpeg`, no extension) read it, down to `max_kb: 0`.
+        for p in ["a.jpg", "a.JPEG", "a"] {
+            for kb in [0, 1, usize::MAX] {
+                let req = InspectRequest {
+                    preview: Some(preview(p)),
+                    max_kb: Some(kb),
+                    ..sample_inspect_req()
+                };
+                assert!(req.validate().is_ok(), "{p} {kb}");
+                assert_eq!(req.preview_max_kb(), kb);
+            }
+        }
+        assert_eq!(sample_inspect_req().preview_max_kb(), DEFAULT_INSPECT_PREVIEW_MAX_KB);
+    }
+
+    #[test]
+    fn inspect_preview_and_max_kb_are_refused_where_no_preview_is_written() {
+        let jpg = InspectPreviewOpts {
+            out: "a.jpg",
+            theme: "color",
+            ctb: None,
+            grid: false,
+            max_px: 980,
+        };
+        let dir = std::env::temp_dir();
+        let dir = dir.to_str().expect("utf-8 temp dir");
+        // `.dst` is matched case-insensitively by extension; the directory must exist.
+        for (file, mode) in [("set.dst", ".dst sheet set"), ("SET.DST", ".dst sheet set"), (dir, "directory")] {
+            for layout in ["auto", "all"] {
+                for (preview, max_kb, needle) in [
+                    (Some(jpg), Some(50), "--preview only applies to a single drawing"),
+                    (Some(jpg), Some(0), "--preview only applies to a single drawing"),
+                    (Some(jpg), None, "--preview only applies to a single drawing"),
+                    (None, Some(50), "max_kb only applies to JPEG"),
+                ] {
+                    let req = InspectRequest { file, layout, preview, max_kb, ..sample_inspect_req() };
+                    let err = req.validate().expect_err("nothing reads it");
+                    assert_eq!(err.code(), CadErrorCode::InvalidArgs);
+                    let msg = String::from(err);
+                    assert!(msg.contains(needle) && msg.contains(mode), "{file} {layout}: {msg}");
+                }
+                let plain = InspectRequest { file, layout, ..sample_inspect_req() };
+                assert!(plain.validate().is_ok(), "{file} {layout}");
+            }
+        }
+        // A single drawing keeps both, including `--layout all`.
+        for layout in ["auto", "all"] {
+            let req = InspectRequest { layout, preview: Some(jpg), max_kb: Some(50), ..sample_inspect_req() };
+            assert!(req.validate().is_ok(), "{layout}");
+        }
     }
 
     #[test]
@@ -3562,6 +4108,147 @@ mod tests {
         );
     }
 
+    /// #1341: `labels_json` is written only by the single-image raster route, and `grid` is never
+    /// drawn by SVG, tiles, preview or source; every other route refuses them instead of exiting 0
+    /// with the option dropped. Routes that do consume them keep accepting them.
+    #[test]
+    fn render_refuses_labels_json_and_grid_on_routes_that_drop_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let split_dir = dir.path().join("frames");
+        let tiles_dir = dir.path().join("tiles");
+        let cad_dir = dir.path().join("cad");
+        let split_s = split_dir.to_str().unwrap();
+        let tiles_s = tiles_dir.to_str().unwrap();
+        let cad_s = cad_dir.to_str().unwrap();
+        let route_req = |kind: &str| {
+            let mut req = sample_render_req();
+            match kind {
+                "png" => req.out = "sheet.png",
+                "jpg_ext_less" => req.out = "sheet",
+                "pdf" => req.out = "sheet.pdf",
+                "pdf_fmt" => {
+                    req.out = "sheet.png";
+                    req.format = Some("pdf");
+                }
+                "svg" => req.out = "sheet.svg",
+                "svg_fmt" => {
+                    req.out = "sheet";
+                    req.format = Some("svg");
+                }
+                "split_jpg" | "split_png" | "split_pdf" => {
+                    req.out = split_s;
+                    req.split_frames = true;
+                    req.format = Some(match kind {
+                        "split_png" => "png",
+                        "split_pdf" => "pdf",
+                        _ => "jpg",
+                    });
+                }
+                "tiles" => {
+                    req.out = tiles_s;
+                    req.tiles = true;
+                }
+                "preview" => {
+                    req.out = "thumb.png";
+                    req.preview = true;
+                }
+                "source" => req.source = Some("1A2B"),
+                "export_cad" => {
+                    req.out = "frames.pdf";
+                    req.export_cad_dir = Some(cad_s);
+                }
+                "export_cad_upper_pdf" => {
+                    req.out = "FRAMES.PDF";
+                    req.export_cad_dir = Some(cad_s);
+                }
+                "export_cad_fmt_pdf" => {
+                    req.out = "frames";
+                    req.format = Some("PDF");
+                    req.export_cad_dir = Some(cad_s);
+                }
+                "export_cad_no_pdf" => {
+                    req.out = "frames";
+                    req.export_cad_dir = Some(cad_s);
+                }
+                "export_cad_png" => {
+                    req.out = "frames.png";
+                    req.export_cad_dir = Some(cad_s);
+                }
+                other => unreachable!("{other}"),
+            }
+            req
+        };
+
+        // Positive: the raster route writes labels and draws the grid.
+        for kind in ["png", "jpg_ext_less"] {
+            let mut req = route_req(kind);
+            req.labels_json = Some("labels.json");
+            req.grid = true;
+            assert_eq!(req.validate_and_route().unwrap(), RenderRoute::Raster, "{kind}");
+        }
+        // Positive: PDF, split frames and frame export with a combined PDF keep drawing the grid.
+        for kind in [
+            "pdf", "pdf_fmt", "split_jpg", "split_png", "split_pdf", "export_cad",
+            "export_cad_upper_pdf", "export_cad_fmt_pdf",
+        ] {
+            let mut req = route_req(kind);
+            req.grid = true;
+            assert!(req.validate_and_route().is_ok(), "{kind} grid must stay accepted");
+        }
+        // Positive: no overlay option changes nothing on any route.
+        for kind in [
+            "svg", "svg_fmt", "tiles", "preview", "source", "export_cad_no_pdf", "export_cad_png",
+        ] {
+            assert!(route_req(kind).validate_and_route().is_ok(), "{kind}");
+        }
+
+        // Negative: every non-raster route refuses labels_json, with or without grid.
+        for kind in [
+            "pdf", "pdf_fmt", "svg", "svg_fmt", "split_jpg", "split_png", "split_pdf", "tiles",
+            "preview", "source", "export_cad", "export_cad_fmt_pdf", "export_cad_no_pdf",
+        ] {
+            for path in ["labels.json", ""] {
+                let mut req = route_req(kind);
+                req.labels_json = Some(path);
+                let err = req.validate_and_route().unwrap_err();
+                assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{kind}: {err}");
+                assert_eq!(err.classify().exit_code, 2, "{kind}");
+                assert!(err.to_string().contains("labels_json"), "{kind}: {err}");
+                assert!(err.to_string().contains(".png/.jpg"), "{kind}: {err}");
+            }
+        }
+        // Negative: SVG, tiles, preview and source refuse grid.
+        for kind in ["svg", "svg_fmt", "tiles", "preview", "source"] {
+            let mut req = route_req(kind);
+            req.grid = true;
+            let err = req.validate_and_route().unwrap_err();
+            assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{kind}: {err}");
+            assert!(err.to_string().contains("grid"), "{kind}: {err}");
+        }
+        // Negative: frame export without a combined PDF writes CAD sheets only, so grid is refused.
+        for kind in ["export_cad_no_pdf", "export_cad_png"] {
+            let mut req = route_req(kind);
+            req.grid = true;
+            let err = req.validate_and_route().unwrap_err();
+            assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{kind}: {err}");
+            assert_eq!(err.classify().exit_code, 2, "{kind}");
+            assert!(err.to_string().contains("grid"), "{kind}: {err}");
+            assert!(err.to_string().contains(".pdf"), "{kind}: {err}");
+        }
+        // The dispatch and the route check share one combined-PDF rule for frame export.
+        assert!(route_req("export_cad").export_cad_writes_pdf());
+        assert!(route_req("export_cad_upper_pdf").export_cad_writes_pdf());
+        assert!(route_req("export_cad_fmt_pdf").export_cad_writes_pdf());
+        assert!(!route_req("export_cad_no_pdf").export_cad_writes_pdf());
+        assert!(!route_req("export_cad_png").export_cad_writes_pdf());
+
+        // Route errors keep precedence over the overlay refusal.
+        let mut glb = route_req("png");
+        glb.out = "model.glb";
+        glb.labels_json = Some("labels.json");
+        assert_eq!(glb.validate_and_route().unwrap_err().code(), CadErrorCode::UnsupportedFormat);
+    }
+
     /// `--format pdf|svg` is the explicit vector selector that replaces the retired `pdf`/`svg`
     /// verbs: it may restate a matching `.pdf`/`.svg` extension or force a vector route for a
     /// raster/extension-less `-o`, but it must never contradict a vector extension.
@@ -3649,6 +4336,21 @@ mod tests {
             ..Default::default()
         };
         assert!(blocks_without_inst.validate().is_err());
+
+        let points = QueryFlagSpec {
+            include_points: true,
+            ..Default::default()
+        };
+        assert!(points.validate().is_ok());
+        for (conflict, want) in [
+            (QueryFlagSpec { count_only: true, ..points }, "counts carry no point data"),
+            (QueryFlagSpec { group_by: Some("layer"), ..points }, "counts carry no point data"),
+            (QueryFlagSpec { group_by: Some("block_name"), has_instances: true, ..points }, "counts carry no point data"),
+            (QueryFlagSpec { has_instances: true, ..points }, "already carries its insertion point"),
+        ] {
+            let err = conflict.validate().unwrap_err().to_string();
+            assert!(err.contains(want), "{conflict:?}: {err}");
+        }
 
         let properties = QueryFlagSpec {
             include_properties: true,
@@ -4002,5 +4704,31 @@ mod tests {
         let mut raster_req = sample_render_req();
         raster_req.out = regular_file.to_str().unwrap();
         assert_eq!(raster_req.validate_and_route().unwrap(), RenderRoute::Raster);
+    }
+
+    #[test]
+    fn multi_layout_summary_carries_unit_context_conflict_with_adjacent_hint() {
+        let clean = serde_json::to_value(
+            MultiLayoutMeasureAggregator::new(false).into_body::<Value>(vec![]),
+        )
+        .unwrap();
+        assert!(clean.get("degraded_reasons").is_none(), "{clean}");
+        assert!(clean.get("degraded_hints").is_none(), "{clean}");
+
+        let mut agg = MultiLayoutMeasureAggregator::new(false);
+        agg.push_layout("Model", Some(1.0), Some(2.0));
+        agg.context_conflict = true;
+        let val = serde_json::to_value(agg.into_body::<Value>(vec![])).unwrap();
+        assert_eq!(
+            val["degraded_reasons"],
+            json!([crate::scene_ir::UNIT_CONTEXT_CONFLICT]),
+            "{val}"
+        );
+        let hints = val["degraded_hints"].as_array().expect("hints mirror reasons");
+        assert_eq!(hints.len(), 1, "{val}");
+        assert_eq!(hints[0]["reason_code"], crate::scene_ir::UNIT_CONTEXT_CONFLICT, "{val}");
+        let keys: Vec<&str> = val.as_object().unwrap().keys().map(String::as_str).collect();
+        let at = |k: &str| keys.iter().position(|x| *x == k).unwrap();
+        assert_eq!(at("degraded_hints"), at("degraded_reasons") + 1, "{keys:?}");
     }
 }

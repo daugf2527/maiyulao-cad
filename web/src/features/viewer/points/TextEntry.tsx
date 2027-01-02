@@ -19,7 +19,8 @@ export type Writing = {
   /** Enter: the line is ready, and the next one starts below it. */
   onLine: (text: string) => void
   /** The last line, which may be empty. */
-  onFinish: (text: string) => void
+  /** Returns false when the text has to wait. */
+  onFinish: (text: string) => boolean
   /** The text was too long, and the rest was left out. */
   onRefused: (why: Refusal) => void
 }

@@ -15,19 +15,19 @@ fn render(masks: &[&[(f64, f64)]], draw_last: bool) -> image::RgbImage {
     let mut doc = CadDocument::new();
     let point = |x, y| Vector3::new(x, y, 0.);
     let solid = || {
-        EntityType::Solid(Solid::new(
+        EntityType::Solid(Box::new(Solid::new(
             point(20., 20.),
             point(80., 20.),
             point(20., 80.),
             point(80., 80.),
-        ))
+        )))
     };
     if !draw_last {
         doc.add_entity(solid()).unwrap();
     }
     for mask in masks {
         let points: Vec<_> = mask.iter().map(|&(x, y)| Vector2::new(x, y)).collect();
-        doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&points, 0.)))
+        doc.add_entity(EntityType::Wipeout(Box::new(Wipeout::polygonal(&points, 0.))))
             .unwrap();
     }
     if draw_last {

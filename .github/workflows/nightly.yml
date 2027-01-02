@@ -238,7 +238,10 @@ jobs:
           fi
       - name: Open baseline ratchet PR (never auto-merged)
         if: steps.propose.outputs.has_changes == 'true'
-        uses: peter-evans/create-pull-request@v7
+        # Third-party action in a job holding contents/pull-requests write: pinned to the reviewed
+        # immutable v8.1.5 release commit (v8 runs on Node 24; GitHub-hosted runners satisfy the
+        # Actions Runner >= 2.327.1 requirement, so keep this job off self-hosted runners).
+        uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8.1.5
         with:
           branch: chore/eval-ratchet-nightly
           delete-branch: true

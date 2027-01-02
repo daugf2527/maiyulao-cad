@@ -20,7 +20,7 @@ fn is_visible_plottable_entity(doc: &CadDocument, e: &EntityType) -> bool {
         return false;
     }
     let layer_name = &e.common().layer;
-    !layer_name.eq_ignore_ascii_case("defpoints")
+    !cad_kernel::is_never_plotted_layer(layer_name)
         && doc
             .layers
             .get(layer_name)
@@ -466,12 +466,12 @@ mod tests {
         let low = build_box([0.0, 0.0, 0.0], 100.0, 100.0, 10.0);
         let mut low_ent = Solid3D::from_sat(&low.to_sat_string());
         low_ent.common.color = acadrust::Color::Rgb { r: 220, g: 40, b: 40 };
-        doc.add_entity(EntityType::Solid3D(low_ent)).unwrap();
+        doc.add_entity(EntityType::Solid3D(Box::new(low_ent))).unwrap();
 
         let high = build_box([25.0, 25.0, 20.0], 50.0, 50.0, 10.0);
         let mut high_ent = Solid3D::from_sat(&high.to_sat_string());
         high_ent.common.color = acadrust::Color::Rgb { r: 40, g: 120, b: 220 };
-        doc.add_entity(EntityType::Solid3D(high_ent)).unwrap();
+        doc.add_entity(EntityType::Solid3D(Box::new(high_ent))).unwrap();
 
         let vp = Viewport::new((-10.0, -10.0, 110.0, 110.0), 120, 0.0);
         let (pw, ph) = vp.dims();

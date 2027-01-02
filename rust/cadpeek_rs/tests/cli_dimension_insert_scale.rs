@@ -58,7 +58,7 @@ fn inspect_and_query_measure_dimensions_along_their_inserted_axes() {
         if case == "turn" {
             insert.rotation = std::f64::consts::PI;
         }
-        doc.add_entity(EntityType::Insert(insert)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
         let path = ws.path().join(format!("{case}.dxf"));
         DxfWriter::new(&doc).write_to_file(&path).unwrap();
         let input = path_str(&path);
