@@ -90,7 +90,7 @@ pub fn preflight_source(
     };
     // Sources nested past the parser's stack budget are left to the compiler,
     // which reports the same limit as a SyntaxError without parsing them.
-    if crate::compiler::nesting_overflow(&preprocessed, crate::compiler::MAX_SOURCE_NESTING).is_some() {
+    if crate::compiler::source_depth_overflow(&preprocessed).is_some() {
         return Ok(PreflightReport {
             ast_nodes: 0,
             preflight_us: elapsed_us(start),
@@ -103,49 +103,59 @@ pub fn preflight_source(
         tsx: false,
         ..Default::default()
     });
-    let lexer = Lexer::new(syntax, Default::default(), StringInput::from(&*file), None);
-    let mut parser = Parser::new_from(lexer);
-    let Ok(module) = parser.parse_module() else {
-        return Ok(PreflightReport {
+    crate::compiler::with_parse_stack(|| {
+        let lexer = Lexer::new(syntax, Default::default(), StringInput::from(&*file), None);
+        let mut parser = Parser::new_from(lexer);
+        let Ok(module) = parser.parse_module() else {
+            return Ok(PreflightReport {
+                ast_nodes: 0,
+                preflight_us: elapsed_us(start),
+                errors: Vec::new(),
+                warnings: Vec::new(),
+            });
+        };
+        if crate::compiler::ast_depth_overflow(&module, file.start_pos.0, crate::compiler::MAX_AST_DEPTH).is_some() {
+            return Ok(PreflightReport {
+                ast_nodes: 0,
+                preflight_us: elapsed_us(start),
+                errors: Vec::new(),
+                warnings: Vec::new(),
+            });
+        }
+
+        let mut parse_errors = parser.take_errors();
+        parse_errors.retain(|e| {
+            !matches!(
+                e.kind(),
+                swc_ecma_parser::error::SyntaxError::ReturnNotAllowed
+            )
+        });
+        if !parse_errors.is_empty() {
+            return Ok(PreflightReport {
+                ast_nodes: 0,
+                preflight_us: elapsed_us(start),
+                errors: Vec::new(),
+                warnings: Vec::new(),
+            });
+        }
+
+        let mut visitor = PreflightVisitor {
+            map: &map,
+            known_globals,
+            registered_modules,
+            scopes: Vec::new(),
             ast_nodes: 0,
-            preflight_us: elapsed_us(start),
             errors: Vec::new(),
             warnings: Vec::new(),
-        });
-    };
+        };
+        crate::compiler::with_compiler_stack(|| module.visit_with(&mut visitor));
 
-    let mut parse_errors = parser.take_errors();
-    parse_errors.retain(|e| {
-        !matches!(
-            e.kind(),
-            swc_ecma_parser::error::SyntaxError::ReturnNotAllowed
-        )
-    });
-    if !parse_errors.is_empty() {
-        return Ok(PreflightReport {
-            ast_nodes: 0,
+        Ok(PreflightReport {
+            ast_nodes: visitor.ast_nodes,
             preflight_us: elapsed_us(start),
-            errors: Vec::new(),
-            warnings: Vec::new(),
-        });
-    }
-
-    let mut visitor = PreflightVisitor {
-        map: &map,
-        known_globals,
-        registered_modules,
-        scopes: Vec::new(),
-        ast_nodes: 0,
-        errors: Vec::new(),
-        warnings: Vec::new(),
-    };
-    module.visit_with(&mut visitor);
-
-    Ok(PreflightReport {
-        ast_nodes: visitor.ast_nodes,
-        preflight_us: elapsed_us(start),
-        errors: visitor.errors,
-        warnings: visitor.warnings,
+            errors: visitor.errors,
+            warnings: visitor.warnings,
+        })
     })
 }
 
@@ -305,17 +315,17 @@ impl Visit for PreflightVisitor<'_> {
 
     fn visit_stmt(&mut self, stmt: &ast::Stmt) {
         self.ast_nodes += 1;
-        stmt.visit_children_with(self);
+        crate::compiler::with_compiler_stack(|| stmt.visit_children_with(self));
     }
 
     fn visit_decl(&mut self, decl: &ast::Decl) {
         self.ast_nodes += 1;
-        decl.visit_children_with(self);
+        crate::compiler::with_compiler_stack(|| decl.visit_children_with(self));
     }
 
     fn visit_expr(&mut self, expr: &ast::Expr) {
         self.ast_nodes += 1;
-        expr.visit_children_with(self);
+        crate::compiler::with_compiler_stack(|| expr.visit_children_with(self));
     }
 
     fn visit_pat(&mut self, pat: &ast::Pat) {

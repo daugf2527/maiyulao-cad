@@ -307,3 +307,113 @@ fn every_sheet_entry_after_opening_the_book_reports_that_sheet_scale() {
     assert_eq!(all.probe.pdf_scale_ratio, Some(100.));
     assert!(!all.probe.pdf_is_nts);
 }
+
+/// One sheet whose only scale evidence is two exploded `5000` dimensions drawn 50 mm long
+/// (`1:100`), plus a bare 50 mm line: no printed ratio and no scale bar (issue #1733).
+fn dimensioned_sheet() -> String {
+    let span = 50.0 * 72.0 / 25.4;
+    let dim = |y: f64| {
+        let (x0, x1) = (50.0, 50.0 + span);
+        format!(
+            "0 0 0 RG 0 0 0 rg 0.5 w {x0} {} m {x0} {} l S {x1} {} m {x1} {} l S \
+             {x0} {y} m {x1} {y} l S {x0} {y} m {} {} l {} {} l h f \
+             {x1} {y} m {} {} l {} {} l h f BT /F1 8 Tf {} {} Td (5000) Tj ET\n",
+            y - 35.0,
+            y + 3.0,
+            y - 35.0,
+            y + 3.0,
+            x0 + 6.0,
+            y + 1.2,
+            x0 + 6.0,
+            y - 1.2,
+            x1 - 6.0,
+            y + 1.2,
+            x1 - 6.0,
+            y - 1.2,
+            (x0 + x1) / 2.0 - 10.0,
+            y + 4.0,
+        )
+    };
+    format!("0.5 w 50 50 m {:.4} 50 l S\n{}{}", 50.0 + span, dim(90.0), dim(140.0))
+}
+
+#[test]
+fn later_sheet_is_calibrated_by_its_own_dimensions() {
+    crate::ensure_domain_hooks_registered();
+    let sheet = dimensioned_sheet();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("two_pages.pdf");
+    let pages = [(400., 300., sheet.as_str()), (400., 300., sheet.as_str())];
+    std::fs::write(&path, build_book_pdf(&pages, false)).unwrap();
+
+    let single = load_pdf_as_cad_document_scoped(&path, PdfLoadScope::SinglePage(1)).unwrap();
+    assert_eq!(single.scale_ratio, Some(100.));
+    assert_eq!(single.scale_source, "dimension_consensus");
+    assert_eq!(single.doc.header.insertion_units, 4);
+    let all = load_pdf_as_cad_document_scoped(&path, PdfLoadScope::AllPages).unwrap();
+    assert_eq!(all.scale_ratio, Some(100.));
+    assert_eq!(all.layout_scales.len(), 1);
+    assert_eq!(all.layout_scales[0].ratio, Some(100.));
+    assert_eq!(all.layout_scales[0].source, "dimension_consensus");
+
+    // A cold single-sheet request must measure Page 2 exactly like Model.
+    let path = path.to_str().unwrap();
+    let measure = |layout: &str| {
+        crate::with_request_layout_snapshot(path, layout, || {
+            crate::stats_impl(path, layout, false, None, None).unwrap()
+        })
+    };
+    let model = measure("Model");
+    let page2 = measure("Page 2");
+    assert_eq!(model.probe.pdf_scale_ratio, Some(100.));
+    assert!(model.total_linear_length > 20_000., "{}", model.total_linear_length);
+    for report in [&model, &page2] {
+        assert_eq!(report.probe.pdf_scale_ratio, Some(100.));
+        assert_eq!(report.probe.pdf_scale_source, Some("dimension_consensus"));
+        assert!(!report.degraded_reasons.iter().any(|r| r == "pdf_uncalibrated_scale"));
+    }
+    assert!(
+        (page2.total_linear_length - model.total_linear_length).abs() < 1e-6,
+        "Page 2 {} vs Model {}",
+        page2.total_linear_length,
+        model.total_linear_length
+    );
+}
+
+#[test]
+fn calibrating_a_later_sheet_leaves_other_sheets_alone() {
+    let sheet = dimensioned_sheet();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bare_then_dims.pdf");
+    let pages = [(400., 300., "10 10 m 82 10 l S"), (400., 300., sheet.as_str())];
+    std::fs::write(&path, build_book_pdf(&pages, false)).unwrap();
+    let all = load_pdf_as_cad_document_scoped(&path, PdfLoadScope::AllPages).unwrap();
+    // Page 1 has no evidence of its own, so it stays uncalibrated paper mm.
+    assert_eq!(all.scale_ratio, None);
+    assert_eq!(all.scale_source, "uncalibrated");
+    assert_eq!(all.doc.header.insertion_units, 0);
+    assert_eq!(all.layout_scales[0].ratio, Some(100.));
+    let ms = all.doc.header.model_space_block_handle;
+    let model_lines: Vec<f64> = all
+        .doc
+        .entities()
+        .filter(|e| e.common().owner_handle == ms)
+        .filter_map(|e| match e {
+            EntityType::Line(line) => Some(line.length()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(model_lines.len(), 1);
+    assert!((model_lines[0] - 25.4).abs() < 0.001, "{model_lines:?}");
+    let paper_max = all
+        .doc
+        .entities()
+        .filter(|e| e.common().owner_handle != ms)
+        .filter_map(|e| match e {
+            EntityType::Line(line) => Some(line.length()),
+            _ => None,
+        })
+        .fold(0.0_f64, f64::max);
+    // Page 2's 50 mm line now reads 5000 mm.
+    assert!((paper_max - 5000.).abs() < 0.5, "{paper_max}");
+}

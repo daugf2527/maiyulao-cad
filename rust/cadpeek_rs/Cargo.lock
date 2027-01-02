@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "cad-enablers"
-version = "14.0.0"
+version = "14.1.0"
 dependencies = [
  "acadrust",
  "cad-kernel",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "cad-json-projection"
-version = "14.0.0"
+version = "14.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "cad-kernel"
-version = "14.0.0"
+version = "14.1.0"
 dependencies = [
  "acadrust",
  "bnum",
@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "cad-plugin-api"
-version = "14.0.0"
+version = "14.1.0"
 dependencies = [
  "regex",
  "serde",
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "cad-render-assets"
-version = "14.0.0"
+version = "14.1.0"
 dependencies = [
  "acadrust",
  "adler2",
@@ -395,7 +395,7 @@ dependencies = [
 
 [[package]]
 name = "cad-runtime"
-version = "14.0.0"
+version = "14.1.0"
 dependencies = [
  "acadrust",
  "cad-kernel",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "cad-scene-ir"
-version = "14.0.0"
+version = "14.1.0"
 dependencies = [
  "acadrust",
  "cad-kernel",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "cad-shx"
-version = "14.0.0"
+version = "14.1.0"
 dependencies = [
  "acadrust",
  "encoding_rs",
@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "cad-sidecar"
-version = "14.0.0"
+version = "14.1.0"
 dependencies = [
  "acadrust",
  "cad-kernel",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "cad-standards"
-version = "14.0.0"
+version = "14.1.0"
 dependencies = [
  "acadrust",
  "encoding_rs",
@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "cad-vm"
-version = "14.0.0"
+version = "14.1.0"
 dependencies = [
  "acadrust",
  "anyhow",
@@ -491,7 +491,7 @@ dependencies = [
 
 [[package]]
 name = "cad-web"
-version = "14.0.0"
+version = "14.1.0"
 dependencies = [
  "cad-kernel",
  "cad-runtime",
@@ -2143,7 +2143,7 @@ dependencies = [
 
 [[package]]
 name = "maiyulao-cad"
-version = "14.0.0"
+version = "14.1.0"
 dependencies = [
  "acadrust",
  "base64 0.23.1",

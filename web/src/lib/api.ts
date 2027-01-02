@@ -1,7 +1,8 @@
-import type { AiSettings, AiStatus, ChatEvent, DraftResult, Question, Reply, SettingsChange, SignIn } from '../../shared/chat.ts'
+import type { AiSettings, AiStatus, ChatEvent, DraftResult, ProgramId, Question, Reply, SettingsChange, SignIn } from '../../shared/chat.ts'
 import type { Box, Drawing, EditRequest, EditResult, ExportKind, LayerInfo, NoteText, Properties, SnapGeometry } from '../../shared/types.ts'
 import type { NewUnits } from '../../shared/blankSheet.ts'
 import type { Messages } from '../i18n/en.ts'
+import { forProgram } from '../i18n/forProgram.ts'
 import { lookUp } from './format.ts'
 import { decodeInstancesBinary, decodeRoomsBinary } from './panelBinary.ts'
 import { canBinaryPick, loadPickScene, type PickSceneHandle } from './pickClient.ts'
@@ -10,6 +11,8 @@ import type { Audit, Diff, Doc, Inspect, Instances, Layers, Measure, Picked, Roo
 
 export class ApiError extends Error {
   readonly code: string
+  /** The AI program that it is about, when it is one. */
+  program?: ProgramId
   constructor(code: string, message: string) {
     super(message)
     this.code = code
@@ -343,10 +346,11 @@ export const api = {
     download(`/docs/${id}/export`, asJson(body)),
   edit: async (id: string, body: EditRequest) =>
     (await call(`/docs/${id}/edit`, asJson(body))).json() as Promise<EditResult>,
-  assistant: () => get<AiStatus>('/assistant'),
+  /** `program` is one that goes to its service for its status, so it is asked only by name. */
+  assistant: (program?: ProgramId) => get<AiStatus>(program ? `/assistant?program=${program}` : '/assistant'),
   /** Ends when the person is signed in. Stopping the signal stops the sign-in too. */
-  signIn: async (way: SignIn, signal: AbortSignal) => {
-    for await (const event of linesOf<ChatEvent>(await call('/assistant/sign-in', { ...asJson({ way }), signal }))) {
+  signIn: async (way: SignIn, signal: AbortSignal, program?: ProgramId) => {
+    for await (const event of linesOf<ChatEvent>(await call('/assistant/sign-in', { ...asJson({ way, ...(program && { program }) }), signal }))) {
       if (event.type !== 'end') continue
       if (event.problem) throw new ApiError(event.problem.code, event.problem.message)
       return
@@ -375,5 +379,5 @@ export const api = {
 /** What to tell the person about any error, in their language. */
 export function errorText(error: unknown, t: Messages): string {
   if (!(error instanceof ApiError)) return t.unknownError
-  return lookUp(t.errors, error.code) ?? t.otherError(error.message)
+  return lookUp(forProgram(t, error.program).errors, error.code) ?? t.otherError(error.message)
 }

@@ -3,6 +3,7 @@
 mod circles;
 mod clipped;
 mod closed;
+pub(super) use closed::validate_bulged_rings;
 mod identity;
 pub(super) mod lines;
 mod mixed;
