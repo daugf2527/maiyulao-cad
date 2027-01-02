@@ -121,6 +121,9 @@ pub(super) fn count_option(
 /// A pixel size such as `max_px`: absent or `null` means the default; otherwise an integer
 /// from 0 to `u32::MAX`, the type the renderer takes. Checked directly from `u64` (never via a
 /// saturating `usize`) so 32-bit/WASM targets refuse values past `u32::MAX` too (#1736).
+/// This only guards the type: the raster renderer still clamps the long edge to 8..=4096
+/// (`render.rs`, same range as the CLI's `--max-px`), so whether scripts should refuse values
+/// outside it instead is left to a follow-up issue rather than diverging from the CLI here.
 pub(super) fn pixel_option(
     opts: Option<&Map<String, Value>>,
     key: &'static str,

@@ -184,6 +184,7 @@ return {
   svg_wrap: attempt("w0.svg", { max_px: 4294967296 }),
   pdf: attempt("sized.pdf", { max_px: 500 }),
   format: attempt("fmt.png", { format: "jpg" }),
+  same_format: attempt("same_fmt.png", { format: "png" }),
   renderer: attempt("rend.jpg", { renderer: "invalid_backend" }),
   doc_renderer: attempt("doc_rend.jpg", { renderer: "tiny-skia" }, true),
   small: attempt("small.png", { max_px: 64.0 }),
@@ -198,8 +199,14 @@ return {
         );
     }
     assert!(got["pdf"].as_str().is_some_and(|m| m.contains("max_px") && m.contains(".pdf")), "{got}");
-    for (name, option) in [("format", "format"), ("renderer", "renderer"), ("doc_renderer", "renderer")] {
-        assert!(got[name].as_str().is_some_and(|m| m.contains(option)), "{name}: {got}");
+    // Refused even when the value matches what the script gets; the message says what decides it.
+    for (name, option, why) in [
+        ("format", "'format'", "extension"),
+        ("same_format", "'format'", "extension"),
+        ("renderer", "'renderer'", "built-in raster backend"),
+        ("doc_renderer", "'renderer'", "built-in raster backend"),
+    ] {
+        assert!(got[name].as_str().is_some_and(|m| m.contains(option) && m.contains(why)), "{name}: {got}");
     }
     assert_eq!(got["small"], "rendered", "{got}");
     assert_eq!(got["pdf_default"], "rendered", "{got}");
@@ -208,7 +215,7 @@ return {
     assert!(bytes(ws.path(), "plain.pdf").starts_with(b"%PDF"));
     for name in [
         "w0.jpg", "w10.jpg", "doc_w0.jpg", "neg.jpg", "str.jpg", "frac.png", "w0.svg", "sized.pdf",
-        "fmt.png", "rend.jpg", "doc_rend.jpg",
+        "fmt.png", "same_fmt.png", "rend.jpg", "doc_rend.jpg",
     ] {
         assert!(!ws.path().join(name).exists(), "{name} was written");
     }

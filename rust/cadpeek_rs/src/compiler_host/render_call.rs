@@ -1,6 +1,7 @@
 //! `cad.render(path, out, opts)` and `doc.render(out, opts)`: the options of the `render` command
 //! that draw one picture. An option that scripts cannot use is refused, because ignoring it would
-//! return another picture than the one asked for.
+//! return another picture than the one asked for. (`max_px` is still clamped to 8..=4096 by the
+//! renderer, the same range as the CLI's `--max-px`.)
 
 use super::doc_handle::{parse_region_opt, parse_string_list};
 use crate::command_dispatch::{
@@ -52,9 +53,14 @@ pub(super) fn call_render_in_process(
         .into_iter()
         .find(|name| get(name).is_some_and(|v| *v != Value::Bool(false)))
     {
-        return Err(format!(
-            "InvalidArgs: render in a script does not support '{name}'; use the render command for it"
-        ));
+        // `format`/`renderer` are refused even when they name what the script would get anyway
+        // (e.g. `format: "png"` with a `.png` path), so say what decides them instead.
+        let how = match name {
+            "format" => "the output extension (.png, .jpg, .svg, .pdf) picks the format",
+            "renderer" => "scripts always use the built-in raster backend",
+            _ => "use the render command for it",
+        };
+        return Err(format!("InvalidArgs: render in a script does not support '{name}'; {how}"));
     }
     let layout = get("layout").and_then(Value::as_str).unwrap_or("auto");
     let auto_rotate = !flag("no_rotate");
