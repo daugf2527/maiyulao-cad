@@ -36,7 +36,9 @@ fn test_diff_auto_align_45deg_rigid_keeps_hatch_and_dimension_boxes_tight() {
         disc.paths.push(ring);
         doc.add_entity(EntityType::Hatch(Box::new(disc))).unwrap();
         let mut tri = acadrust::entities::Hatch::new();
-        let mut loop3 = BoundaryPath::new();
+        // A polyline loop needs the POLYLINE flag, or the DXF writes it as an edge loop that
+        // reads back empty and the triangle hatch drops out of both drawings.
+        let mut loop3 = BoundaryPath::with_flags(acadrust::entities::BoundaryPathFlags::POLYLINE);
         loop3.edges.push(BoundaryEdge::Polyline(PolylineEdge::new(
             vec![v2(1000.0, 200.0), v2(1400.0, 200.0), v2(1000.0, 600.0)],
             true,
@@ -76,6 +78,7 @@ fn test_diff_auto_align_45deg_rigid_keeps_hatch_and_dimension_boxes_tight() {
         assert!((info.scale - 1.0).abs() < 1e-9, "{deg}°: scale={}", info.scale);
         let changes: Vec<_> =
             out.changes.iter().map(|c| (&c.status, &c.entity_type, &c.detail)).collect();
+        assert_eq!((out.total_a, out.total_b), (7, 7), "{deg}°: every fixture entity must load");
         assert_eq!((out.unchanged, out.modified, out.added, out.removed), (7, 0, 0, 0), "{deg}°: {changes:?}");
     }
 

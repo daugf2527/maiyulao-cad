@@ -4053,6 +4053,21 @@ fn att_offset_quantizer(
     }
 }
 
+/// Box `e` for the diff under the whole turn `(cos, sin)` (UCS, then alignment), then apply the
+/// alignment's scale and shift, which carry an axis-aligned box exactly. Boxing the unturned box
+/// again after a non-right-angle turn would grow it by up to √2 (#1723).
+fn turned_diff_bbox(
+    doc: &CadDocument,
+    e: &EntityType,
+    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    layer_states: &HashMap<String, crate::LayerState>,
+    (cos, sin, rot): (f64, f64, bool),
+    (scale, tx, ty): (f64, f64, f64),
+) -> Option<(f64, f64, f64, f64)> {
+    let bb = entity_bbox_rotated_indexed_with_layers(doc, e, blk_bboxes, Some(layer_states), None, cos, sin, rot)?;
+    Some((scale * bb.0 + tx, scale * bb.1 + ty, scale * bb.2 + tx, scale * bb.3 + ty))
+}
+
 fn extract_diff_entities_aligned(
     doc: &CadDocument,
     source_path: Option<&Path>,
@@ -4105,28 +4120,16 @@ fn extract_diff_entities_aligned(
 
     let q = |v: f64| quantize(v, q_step);
     let q_att = att_offset_quantizer(do_rot.then_some((cos_a, sin_a)), align, q_step);
+    let bb_turn = (wc, ws, do_rot || align.is_some());
     for &e in &ents {
         if blk_hashes.hides_top_level(doc, e, &layer_states) {
             continue;
         }
-        // Measure under the whole turn (UCS, then alignment) so the box stays tight: boxing the
-        // unturned box again after a non-right-angle turn grows it by up to √2. Scale and shift
-        // carry an axis-aligned box exactly.
-        let (bb_cos, bb_sin, bb_rot) = if align.is_some() { (wc, ws, true) } else { (cos_a, sin_a, do_rot) };
-        let Some(raw_bb) = entity_bbox_rotated_indexed_with_layers(doc, e, &blk_bboxes, Some(&layer_states), None, bb_cos, bb_sin, bb_rot) else {
+        let Some(bb) = turned_diff_bbox(doc, e, &blk_bboxes, &layer_states, bb_turn, (align_scale, wtx, wty)) else {
             if matches!(e, EntityType::Spline(_) | EntityType::Arc(_) | EntityType::Circle(_) | EntityType::Ellipse(_)) {
                 unresolved += 1;
             }
             continue;
-        };
-        let bb = match align {
-            Some(_) => (
-                align_scale * raw_bb.0 + wtx,
-                align_scale * raw_bb.1 + wty,
-                align_scale * raw_bb.2 + wtx,
-                align_scale * raw_bb.3 + wty,
-            ),
-            None => raw_bb,
         };
         let dt = dxftype_name(e);
         let raw_ly = cad_kernel::effective_child_layer(&e.common().layer, "", 0);
