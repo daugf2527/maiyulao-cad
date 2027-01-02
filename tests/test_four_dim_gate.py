@@ -18,6 +18,7 @@ from four_dim_gate import evaluate_ratchet, observed_limits, read_limits, struct
 from four_dim_takeoff_pdf_suite import _check_canteen_dimensions, _eval_corpus_pdf_roundtrip_fidelity
 from four_dim_metrics import (
     CorpusItem,
+    OdaDxfAuditError,
     Tally,
     added_handles_from_receipt,
     classify_cad_file,
@@ -308,6 +309,7 @@ class TestReforgedFourDimGate(unittest.TestCase):
             journal: str = "",
             nod: bool = False,
             lineage_code: int = 350,
+            nod_handle: str = "C",
         ) -> Path:
             made = [f"{first + i:X}" for i in range(5)]
             notes, record, spare, other, circle_notes = made
@@ -328,21 +330,21 @@ class TestReforgedFourDimGate(unittest.TestCase):
                 # The named objects dictionary lists its records, the export's own among them, and gains the
                 # journal's key when the edit adds one.
                 + (
-                    pairs(0, "DICTIONARY", 5, "C", 330, "0", 100, "AcDbDictionary", 281, 1, 3, "ACAD_GROUP", 350, "D")
+                    pairs(0, "DICTIONARY", 5, nod_handle, 330, "0", 100, "AcDbDictionary", 281, 1, 3, "ACAD_GROUP", 350, "D")
                     + pairs(3, "ACAD_SCALELIST", 350, other, 3, "SPARE", 350, spare)
                     + (pairs(3, "MAIYULAO_LINEAGE_V1", lineage_code, lineage) if lineage else "")
-                    + pairs(0, "DICTIONARY", 5, "D", 330, "C", 100, "AcDbDictionary", 281, 1)
+                    + pairs(0, "DICTIONARY", 5, "D", 330, nod_handle, 100, "AcDbDictionary", 281, 1)
                     if nod
                     else ""
                 )
-                + pairs(0, "DICTIONARY", 5, "60", 330, "C", 100, "AcDbDictionary", 3, "OWN", 360, "61")
+                + pairs(0, "DICTIONARY", 5, "60", 330, nod_handle, 100, "AcDbDictionary", 3, "OWN", 360, "61")
                 + pairs(0, "XRECORD", 5, "61", 330, "60", 100, "AcDbXrecord", 1, "own")
                 # The edit's lineage journal, owned by the named objects dictionary like the real one.
-                + (pairs(0, "XRECORD", 5, lineage, 330, "C", 100, "AcDbXrecord", 1, journal) if lineage else "")
+                + (pairs(0, "XRECORD", 5, lineage, 330, nod_handle, 100, "AcDbXrecord", 1, journal) if lineage else "")
                 + pairs(0, "DICTIONARY", 5, notes, 330, "50", 100, "AcDbDictionary", 3, "NOTES", 360, record)
                 + pairs(0, "XRECORD", 5, record, 330, notes, 100, "AcDbXrecord", 1, "notes")
-                + pairs(0, "XRECORD", 5, spare, 330, "C", 100, "AcDbXrecord", 1, "spare")
-                + pairs(0, "SCALE", 5, other, 330, "C", 100, "AcDbScale", 300, "1:1")
+                + pairs(0, "XRECORD", 5, spare, 330, nod_handle, 100, "AcDbXrecord", 1, "spare")
+                + pairs(0, "SCALE", 5, other, 330, nod_handle, 100, "AcDbScale", 300, "1:1")
                 + (pairs(0, "DICTIONARY", 5, circle_notes, 330, "100", 100, "AcDbDictionary") if circle_data else "")
                 + pairs(0, "ENDSEC", 0, "EOF"),
                 encoding="utf-8",
@@ -496,11 +498,42 @@ class TestReforgedFourDimGate(unittest.TestCase):
             bad_geom = oda_strict_compare_pair(before, geom, {"100", "101"})
             self.assertEqual((bad_geom["strict_clean"], bad_geom["untouched_geometry_drift"]), (False, 1), bad_geom)
 
-            # Bounded DXF stream read rejects oversized inputs before parsing (#1310).
+            # The named objects dictionary is read from the export, not assumed to be handle C (#1310).
+            nod_1a_before = export(root / "nod_1a_before.dxf", 0x100, nod=True, nod_handle="1A")
+            nod_1a_after = export(root / "nod_1a_after.dxf", 0x103, added=True, nod=True, nod_handle="1A", lineage="102", journal="j1")
+            moved_nod = oda_strict_compare_pair(nod_1a_before, nod_1a_after, {"100", "101"})
+            self.assertTrue(moved_nod["strict_clean"], moved_nod)
+            self.assertEqual((moved_nod["shared_handles_checked"], moved_nod["export_objects_left_in_place"]), (6, 0))
+            nod_1a_kept = export(root / "nod_1a_kept.dxf", 0x100, nod=True, nod_handle="1A", lineage="62", journal="j1")
+            nod_1a_next = export(root / "nod_1a_next.dxf", 0x102, added=True, nod=True, nod_handle="1A", lineage="62", journal="j2")
+            self.assertTrue(oda_strict_compare_pair(nod_1a_kept, nod_1a_next, {"100", "101"})["strict_clean"])
+            # An XRECORD the dictionary does not list is still unexpected under a dictionary that is not C,
+            # and one owned by a dictionary C that is not the root is no journal either.
+            for owner in ("1A", "C"):
+                with self.subTest(owner=owner):
+                    rogue = export(root / "nod_1a_rogue.dxf", 0x103, added=True, nod=True, nod_handle="1A")
+                    rtext = rogue.read_text(encoding="utf-8").replace(
+                        "0\nENDSEC\n0\nEOF\n",
+                        pairs(0, "XRECORD", 5, "102", 330, owner, 100, "AcDbXrecord", 1, "rogue") + "0\nENDSEC\n0\nEOF\n",
+                    )
+                    rogue.write_text(rtext, encoding="utf-8")
+                    bad_rogue = oda_strict_compare_pair(nod_1a_before, rogue, {"100", "101"})
+                    self.assertEqual((bad_rogue["strict_clean"], bad_rogue["unexpected_after_objects"]), (False, 1), bad_rogue)
+
+            # Bounded DXF read rejects oversized inputs by their size, before parsing (#1310).
             from four_dim_metrics import _snapshot_dxf_tags
 
-            with self.assertRaisesRegex(ValueError, "exceeds"):
+            with self.assertRaisesRegex(OdaDxfAuditError, "exceeds"):
                 _snapshot_dxf_tags(before, None, max_bytes=16)
+            self.assertEqual(_snapshot_dxf_tags(before, None, max_bytes=before.stat().st_size)["nod_handle"], "C")
+            # A cut-short, malformed or missing export is an audit error the suites can record, not a crash.
+            cut = root / "cut.dxf"
+            cut.write_text(before.read_text(encoding="utf-8").replace("0\nEOF\n", ""), encoding="utf-8")
+            malformed = root / "malformed.dxf"
+            malformed.write_text("0\nSECTION\nxx\nHEADER\n", encoding="utf-8")
+            for bad in (cut, malformed, root / "missing.dxf"):
+                with self.subTest(bad=bad.name), self.assertRaises(OdaDxfAuditError):
+                    oda_strict_compare_pair(bad, after, {"100", "101"})
             # Nor does the dictionary hide a record of the source DWG that kept its handle past the added ones.
             nod_stray_before = export(root / "nod_stray_before.dxf", 0x100, nod=True, stray=True)
             nod_stray = export(root / "nod_stray.dxf", 0x103, added=True, nod=True, stray=True, lineage="102", journal="j1")
@@ -552,6 +585,36 @@ class TestReforgedFourDimGate(unittest.TestCase):
         self.assertEqual(
             (by_id["strict_edit::one.dwg"]["status"], by_id["strict_edit::one.dwg"]["reason"]), ("fail", "receipt lists 1 of 2 added handles")
         )
+
+    def test_strict_edit_records_an_unreadable_oda_export_as_a_failed_audit_1310(self) -> None:
+        """An export the tag auditor refuses (too large, cut short) fails that drawing, not the suite (#1310)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            items = []
+            for name in ("big", "ok"):
+                src = root / f"{name}.dwg"
+                src.write_bytes(b"AC1032" + b"\0" * 32)
+                items.append(CorpusItem(src, f"{name}.dwg", ".dwg", "AC1032", "tier1_core", 1))
+
+            def runner(args: list[str]) -> tuple[int, dict, str]:
+                sub = Path(args[args.index("--workspace") + 1])
+                (sub / "edited.dwg").write_bytes(b"AC1032" + b"\1" * 32)
+                return 0, {"result": {"changes": [{"op": "add", "handle_hex": "a8071"}, {"op": "add", "handle_hex": "a8072"}]}}, ""
+
+            def audit(before: Path, _after: Path, _added: set[str]) -> dict:
+                if before.name == "b_0.dxf":
+                    raise OdaDxfAuditError(f"ODA DXF export exceeds 16 bytes: {before}")
+                return {"strict_clean": True}
+
+            convert = Mock(side_effect=lambda _bin, dwgs, timeout: {k: root / f"{k}.dxf" for k in dwgs})
+            tally = Tally()
+            with patch("four_dim_draw_suite.oda_batch_convert_to_dxf", convert), patch("four_dim_draw_suite.oda_strict_compare_pair", audit):
+                _eval_corpus_strict_edits(runner, items, "ODAFileConverter", lambda _p: None, root / "work", tally)
+
+        by_id = {r["id"]: r for r in tally.records}
+        self.assertEqual(by_id["strict_edit::big.dwg"]["status"], "fail")
+        self.assertTrue(by_id["strict_edit::big.dwg"]["reason"].startswith("ODA tag audit: ODA DXF export exceeds"))
+        self.assertEqual(by_id["strict_edit::ok.dwg"]["status"], "strict_pass")
 
     def test_sampler_excludes_libredwg_tokens_and_assigns_tiers(self) -> None:
         with tempfile.TemporaryDirectory() as td:

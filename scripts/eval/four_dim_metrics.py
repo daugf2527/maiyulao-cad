@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from ezdxf.lldxf.const import DXFStructureError
 from ezdxf.lldxf.tagger import ascii_tags_loader
 from ezdxf.lldxf.tags import group_tags
 from PIL import Image
@@ -465,8 +466,17 @@ def _is_handle_code(code: int) -> bool:
 
 # Bounded read limit for ODA-exported DXFs passed to the tag auditor.
 MAX_ODA_DXF_BYTES = 256 * 1024 * 1024
-_NOD_HANDLE = "C"
+# The handle ODA usually gives the named objects dictionary, used only when an export has no root
+# dictionary to read it from.
+_FALLBACK_NOD_HANDLE = "C"
 _LINEAGE_KEY = "MAIYULAO_LINEAGE_V1"
+
+
+class OdaDxfAuditError(ValueError):
+    """An ODA DXF export the tag auditor cannot read: too large, unreadable, malformed or cut short.
+
+    The callers record the audit as failed for that drawing instead of aborting the whole suite.
+    """
 
 
 def _dict_entries(grp: Any) -> dict[str, tuple[int, str]]:
@@ -513,52 +523,71 @@ def _snapshot_dxf_tags(
     raw_contents: dict[str, str] = {}
     dict_entries: dict[str, dict[str, tuple[int, str]]] = {}
     last = None
-    with dxf_path.open("rb") as raw_stream:
-        data = raw_stream.read(max_bytes + 1)
-    if len(data) > max_bytes:
-        raise ValueError(f"ODA DXF export exceeds {max_bytes} bytes: {dxf_path}")
-    stream = io.StringIO(data.decode("utf-8", errors="surrogateescape"))
-    for grp in group_tags(ascii_tags_loader(stream)):
-        last = grp[0].value
-        handle = str(grp.get_first_value(5, "") or "").upper()
-        if last == "LAYER":
-            layers.append((handle, str(grp.get_first_value(2, ""))))
-        elif last == "SEQEND":
-            seqends[(handle, str(grp.get_first_value(330, "")).upper())] += 1
-        if handle and last not in {"SECTION", "ENDSEC", "EOF", "TABLE", "ENDTAB"}:
-            types[handle] = str(last)
-            lw_370 = tuple(t.value for t in grp if t.code == 370)
-            dict_360 = tuple(str(t.value).upper() for t in grp if t.code == 360)
-            xdata_apps = tuple(str(t.value).upper() for t in grp if t.code == 1001)
-            # The owner is the last 330 before the first subclass; reactors come before it.
-            for t in grp:
-                if t.code == 100:
-                    break
-                if t.code == 330:
-                    owners[handle] = str(t.value).upper()
-            keys = sorted(str(t.value) for t in grp if t.code == 3)
-            raw_contents[handle] = _content_signature(grp)
-            contents[handle] = _content_signature(
-                grp,
-                drop_lineage_key=(last == "DICTIONARY" and handle == _NOD_HANDLE),
-            )
-            if last == "DICTIONARY":
-                dict_entries[handle] = _dict_entries(grp)
-                if "ACAD_XREC_ROUNDTRIP" in keys:
-                    round_trip[handle] = "+".join(keys)
-            has_dstyle = "ACAD" in xdata_apps and any(str(t.value) == "DSTYLE" for t in grp if t.code == 1000)
-            per_handle[handle] = {
-                "type": last,
-                "layer": grp.get_first_value(8, None),
-                "lw_370": lw_370,
-                "dict_360": dict_360,
-                "xdata_1001": xdata_apps,
-                "has_dstyle": has_dstyle,
-                "content": contents[handle],
-            }
+    section = None
+    # The named objects dictionary is the root dictionary: the first DICTIONARY of OBJECTS, owned by
+    # no object (330 is 0 or absent). ODA usually gives it handle C, but that is not guaranteed.
+    nod_handle: str | None = None
+    try:
+        with dxf_path.open("rb") as raw_stream:
+            # Check the size of the opened file, then stream it: the tags are read line by line.
+            size = os.fstat(raw_stream.fileno()).st_size
+            if size > max_bytes:
+                raise OdaDxfAuditError(f"ODA DXF export exceeds {max_bytes} bytes ({size}): {dxf_path}")
+            stream = io.TextIOWrapper(raw_stream, encoding="utf-8", errors="surrogateescape")
+            for grp in group_tags(ascii_tags_loader(stream)):
+                last = grp[0].value
+                if last == "SECTION":
+                    section = str(grp.get_first_value(2, ""))
+                handle = str(grp.get_first_value(5, "") or "").upper()
+                # The owner is the last 330 before the first subclass; reactors come before it.
+                owner = None
+                for t in grp:
+                    if t.code == 100:
+                        break
+                    if t.code == 330:
+                        owner = str(t.value).upper()
+                if nod_handle is None and handle and section == "OBJECTS" and last == "DICTIONARY" and owner in {None, "0"}:
+                    nod_handle = handle
+                if last == "LAYER":
+                    layers.append((handle, str(grp.get_first_value(2, ""))))
+                elif last == "SEQEND":
+                    seqends[(handle, str(grp.get_first_value(330, "")).upper())] += 1
+                if handle and last not in {"SECTION", "ENDSEC", "EOF", "TABLE", "ENDTAB"}:
+                    types[handle] = str(last)
+                    lw_370 = tuple(t.value for t in grp if t.code == 370)
+                    dict_360 = tuple(str(t.value).upper() for t in grp if t.code == 360)
+                    xdata_apps = tuple(str(t.value).upper() for t in grp if t.code == 1001)
+                    if owner is not None:
+                        owners[handle] = owner
+                    keys = sorted(str(t.value) for t in grp if t.code == 3)
+                    raw_contents[handle] = _content_signature(grp)
+                    contents[handle] = _content_signature(
+                        grp,
+                        drop_lineage_key=(last == "DICTIONARY" and handle == (nod_handle or _FALLBACK_NOD_HANDLE)),
+                    )
+                    if last == "DICTIONARY":
+                        dict_entries[handle] = _dict_entries(grp)
+                        if "ACAD_XREC_ROUNDTRIP" in keys:
+                            round_trip[handle] = "+".join(keys)
+                    has_dstyle = "ACAD" in xdata_apps and any(str(t.value) == "DSTYLE" for t in grp if t.code == 1000)
+                    per_handle[handle] = {
+                        "type": last,
+                        "layer": grp.get_first_value(8, None),
+                        "lw_370": lw_370,
+                        "dict_360": dict_360,
+                        "xdata_1001": xdata_apps,
+                        "has_dstyle": has_dstyle,
+                        "content": contents[handle],
+                    }
+    except OSError as exc:
+        raise OdaDxfAuditError(f"Cannot read ODA DXF export {dxf_path}: {exc}") from exc
+    except DXFStructureError as exc:
+        raise OdaDxfAuditError(f"Malformed ODA DXF export {dxf_path}: {exc}") from exc
     if last != "EOF" or not layers:
-        raise ValueError(f"Incomplete ODA DXF export: {dxf_path}")
-    nod_entry = dict_entries.get(_NOD_HANDLE, {}).get(_LINEAGE_KEY)
+        raise OdaDxfAuditError(f"Incomplete ODA DXF export: {dxf_path}")
+    if nod_handle is None:
+        nod_handle = _FALLBACK_NOD_HANDLE
+    nod_entry = dict_entries.get(nod_handle, {}).get(_LINEAGE_KEY)
     nod_lineage_targets = {nod_entry[1]} if nod_entry and nod_entry[0] == 350 else set()
     # The export writes objects the DWG lacks, such as the round-trip data of tables, view styles and
     # attributes. It numbers them with the next free handles, so they move with every object an edit
@@ -591,7 +620,8 @@ def _snapshot_dxf_tags(
         "types": types,
         "contents": raw_contents,
         "round_trip": round_trip,
-        "nod_present": _NOD_HANDLE in dict_entries,
+        "nod_handle": nod_handle,
+        "nod_present": nod_handle in dict_entries,
         "nod_lineage_targets": nod_lineage_targets,
     }
 
@@ -609,7 +639,7 @@ def _reconcile_export_objects(
       at a strictly higher handle with identical content.
     - `unexpected_after_objects`: how many unmatched `s1` objects from `first_new` up lack valid
       structural provenance (owned by an added entity, owned by an `ACAD_XREC_ROUNDTRIP` dictionary,
-      or a soft-pointed `MAIYULAO_LINEAGE_V1` XRECORD under the Named Objects Dictionary `C`).
+      or a soft-pointed `MAIYULAO_LINEAGE_V1` XRECORD under the named objects dictionary).
     """
 
     def past(snapshot: dict[str, Any]) -> list[tuple[int, str]]:
@@ -646,7 +676,7 @@ def _reconcile_export_objects(
             continue
         if has_ancestor(h, round_trip_roots, s1["owners"]):
             continue
-        is_lineage = s1["types"].get(h) == "XRECORD" and s1["owners"].get(h) == _NOD_HANDLE and (
+        is_lineage = s1["types"].get(h) == "XRECORD" and s1["owners"].get(h) == s1["nod_handle"] and (
             h in s1["nod_lineage_targets"] if s1["nod_present"] else True
         )
         if not is_lineage:

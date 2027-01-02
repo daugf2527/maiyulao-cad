@@ -30,6 +30,7 @@ from typing import Any
 import edit_fidelity_spike as spike
 from four_dim_metrics import (
     CorpusItem,
+    OdaDxfAuditError,
     Tally,
     added_handles_from_receipt,
     oda_batch_convert_to_dxf,
@@ -472,7 +473,11 @@ def _eval_corpus_strict_edits(
             if not bd or not ad:
                 tally.record("fail", f"strict_edit::{rel_id}", reason="ODA conversion failed")
                 continue
-            cmp_res = oda_strict_compare_pair(bd, ad, excl)
+            try:
+                cmp_res = oda_strict_compare_pair(bd, ad, excl)
+            except OdaDxfAuditError as exc:
+                tally.record("fail", f"strict_edit::{rel_id}", reason=f"ODA tag audit: {exc}"[:240])
+                continue
             status = "strict_pass" if cmp_res["strict_clean"] else "diff"
             tally.record(status, f"strict_edit::{rel_id}", oda_tag_audit=cmp_res)
 
@@ -840,16 +845,22 @@ def _eval_bricscad_reactor_and_pingpong(
         adt_txt = (t_dir / "r1_ours.adt").read_text(encoding="utf-8", errors="replace").lower() if (t_dir / "r1_ours.adt").is_file() else ""
         adt_clean = (not adt_txt) or ("errors found 0" in adt_txt) or ("errors: 0" in adt_txt) or ("0 error" in adt_txt)
         oda_ok = True
+        oda_error = None
         if oda_bin and r2_bc.is_file() and r3_p.is_file():
             dxfs = oda_batch_convert_to_dxf(oda_bin, {"r2": r2_bc, "r3": r3_p}, timeout=60)
             if dxfs.get("r2") and dxfs.get("r3"):
                 # Without the added point's handle the audit can't tell it from an untouched object.
-                oda_ok = len(added_handles) == 1 and oda_strict_compare_pair(dxfs["r2"], dxfs["r3"], added_handles)["strict_clean"]
+                try:
+                    oda_ok = len(added_handles) == 1 and oda_strict_compare_pair(dxfs["r2"], dxfs["r3"], added_handles)["strict_clean"]
+                except OdaDxfAuditError as exc:
+                    oda_ok, oda_error = False, str(exc)[:240]
         ok_bd = rc_s3 == 0 and r3_p.is_file() and hdr3 == ver_hdr and p3 == p0 + 3 and adt_clean and oda_ok
         row_bd = {"version": ver_hdr, "file": fname, "points_0_to_3": [p0, p3], "hdr": hdr3, "audit_clean": adt_clean, "oda_clean": oda_ok}
+        if oda_error:
+            row_bd["oda_error"] = oda_error
         tier1_bidir.append(row_bd)
         tally.record(
-            "strict_pass" if ok_bd else ("diff" if r3_p.is_file() else "fail"),
+            "strict_pass" if ok_bd else ("diff" if r3_p.is_file() and not oda_error else "fail"),
             f"draw::bricscad_tier1_bidir_{ver_hdr}",
             **row_bd,
             error=None if rc_s3 == 0 else err_s3[:160],
