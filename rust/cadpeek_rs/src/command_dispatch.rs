@@ -3108,6 +3108,7 @@ impl<'a> MeasureFlagSpec<'a> {
                 || self.line_faces
                 || self.mixed_faces
                 || has_stats_export
+                || self.has_gap_tol
                 || self.has_block
                 || self.has_source
                 || self.layout.eq_ignore_ascii_case("all"))
@@ -3129,6 +3130,18 @@ impl<'a> MeasureFlagSpec<'a> {
         {
             return Err(CadError::invalid_args(
                 "symbols requires a single layout without other measurement modes",
+            ));
+        }
+        // A route drops what it does not read, so an option it cannot honor changes the answer
+        // silently: `instances` would be lost to loops, `block` to whole-drawing totals (#1725).
+        if self.loops && self.instances {
+            return Err(CadError::invalid_args(
+                "loops and instances are separate measurement modes; choose one",
+            ));
+        }
+        if self.has_block && !self.instances {
+            return Err(CadError::invalid_args(
+                "block filters instances only; add instances or drop block",
             ));
         }
         validate_stats_csv_mode(self.has_csv_dir, self.layout, full_stats)?;
@@ -4591,6 +4604,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(bad_unit.validate().unwrap_err().code(), CadErrorCode::InvalidArgs);
+
+        // #1725: an option the chosen route would drop is refused, on one layout and on all.
+        for layout in ["Model", "all"] {
+            let loops_inst = MeasureFlagSpec { layout, loops: true, instances: true, ..Default::default() };
+            assert_eq!(loops_inst.validate().unwrap_err().code(), CadErrorCode::InvalidArgs, "{layout}");
+            for loops in [false, true] {
+                let stray_block = MeasureFlagSpec { layout, loops, has_block: true, ..Default::default() };
+                assert_eq!(stray_block.validate().unwrap_err().code(), CadErrorCode::InvalidArgs, "{layout}");
+            }
+            let inst_block = MeasureFlagSpec { layout, instances: true, has_block: true, ..Default::default() };
+            assert_eq!(inst_block.validate().unwrap(), None, "{layout}");
+        }
+        let rooms_gap = MeasureFlagSpec {
+            layout: "Model",
+            rooms: true,
+            has_gap_tol: true,
+            gap_tol: Some(5.0),
+            ..Default::default()
+        };
+        assert_eq!(rooms_gap.validate().unwrap_err().code(), CadErrorCode::InvalidArgs);
     }
 
     #[test]
