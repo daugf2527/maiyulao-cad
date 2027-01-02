@@ -47,6 +47,7 @@ use crate::{
     resolve_table_cell_text_with_ctx,
     rot_xy, text_anchor_ocs, LayerState, SmartBBoxResult,
 };
+use crate::geometry_core::raster::{ClippedPlaceholder, ImagePlane};
 use crate::geometry_core::{
     compute_smart_bbox_unrounded_with_kinds, compute_smart_bbox_with_stats_and_kinds,
     is_text_like_entity, OffInsertFrame,
@@ -2073,6 +2074,43 @@ fn layout_custom_text_span(
     }
 }
 
+/// The IMAGE placeholder's frame, diagonal cross and label box. An ordinary IMAGECLIP cuts all
+/// of them to the visible clip ∩ image, matching the bounds scene, query and auto-framing
+/// report for the entity; otherwise the whole `size × u/v` frame is drawn as before.
+fn placeholder_outline(
+    doc: &CadDocument,
+    img: &acadrust::entities::RasterImage,
+    mat: SceneMat2D,
+) -> Option<ClippedPlaceholder> {
+    let (w_px, h_px) = (img.size.x, img.size.y);
+    if !(w_px.is_finite() && h_px.is_finite() && w_px > 0.0 && h_px > 0.0) {
+        return None;
+    }
+    if let Some(clipped) = ImagePlane::new(doc, img, mat).and_then(|p| p.clipped_placeholder(img)) {
+        return Some(clipped);
+    }
+    let (ux, uy) = (img.u_vector.x * w_px, img.u_vector.y * w_px);
+    let (vx, vy) = (img.v_vector.x * h_px, img.v_vector.y * h_px);
+    let ip = img.insertion_point;
+    let at = |x: f64, y: f64| <[f64; 2]>::from(mat.apply(x, y));
+    let p0 = at(ip.x, ip.y);
+    let p1 = at(ip.x + ux, ip.y + uy);
+    let p2 = at(ip.x + ux + vx, ip.y + uy + vy);
+    let p3 = at(ip.x + vx, ip.y + vy);
+    Some(ClippedPlaceholder {
+        frame: vec![p0, p1, p2, p3],
+        cross: vec![[p0, p2], [p1, p3]],
+        centre: [
+            0.25 * (p0[0] + p1[0] + p2[0] + p3[0]),
+            0.25 * (p0[1] + p1[1] + p2[1] + p3[1]),
+        ],
+        span: [
+            (p1[0] - p0[0]).hypot(p1[1] - p0[1]),
+            (p3[0] - p0[0]).hypot(p3[1] - p0[1]),
+        ],
+    })
+}
+
 /// The exact spans of a spline. A closed spline with open ends also gets the line between them.
 fn spline_cubics(part: &cad_kernel::curves::SplinePart, closed: bool) -> Option<Vec<[[f64; 2]; 4]>> {
     let mut curve = part.cubics()?;
@@ -2450,29 +2488,18 @@ impl<'a> RichBuildCtx<'a> {
         }
 
         self.note_unsupported("IMAGE");
-        let w_px = img.size.x;
-        let h_px = img.size.y;
-        if !(w_px.is_finite() && h_px.is_finite() && w_px > 0.0 && h_px > 0.0) {
+        let Some(ClippedPlaceholder { frame, cross, centre: [cx, cy], span }) =
+            placeholder_outline(self.doc, img, mat)
+        else {
             return;
-        }
-        let ux = img.u_vector.x * w_px;
-        let uy = img.u_vector.y * w_px;
-        let vx = img.v_vector.x * h_px;
-        let vy = img.v_vector.y * h_px;
-        let p0 = mat.apply(img.insertion_point.x, img.insertion_point.y);
-        let p1 = mat.apply(img.insertion_point.x + ux, img.insertion_point.y + uy);
-        let p2 = mat.apply(
-            img.insertion_point.x + ux + vx,
-            img.insertion_point.y + uy + vy,
-        );
-        let p3 = mat.apply(img.insertion_point.x + vx, img.insertion_point.y + vy);
+        };
 
         let border_style = self.intern_fixed_style(eff_layer, [138, 152, 172]);
         let cross_style = self.intern_fixed_style(eff_layer, [206, 214, 224]);
         let label_style = self.intern_fixed_style(eff_layer, [110, 125, 145]);
 
         self.primitives.push(RichPrimitive::StrokePolyline {
-            pts: vec![[p0.0, p0.1], [p1.0, p1.1], [p2.0, p2.1], [p3.0, p3.1]],
+            pts: frame,
             closed: true,
             style: border_style,
             width_mul: 1.0,
@@ -2481,29 +2508,21 @@ impl<'a> RichBuildCtx<'a> {
             explicit_dash_px: Some([6.0, 4.0]),
             bezier_cubics: None, clip_id,
         });
-        self.primitives.push(RichPrimitive::StrokePolyline {
-            pts: vec![[p0.0, p0.1], [p2.0, p2.1]],
-            closed: false,
-            style: cross_style,
-            width_mul: 0.7,
-            constant_width_world: 0.0,
-            force_solid: true,
-            explicit_dash_px: None,
-            bezier_cubics: None, clip_id,
-        });
-        self.primitives.push(RichPrimitive::StrokePolyline {
-            pts: vec![[p1.0, p1.1], [p3.0, p3.1]],
-            closed: false,
-            style: cross_style,
-            width_mul: 0.7,
-            constant_width_world: 0.0,
-            force_solid: true,
-            explicit_dash_px: None,
-            bezier_cubics: None, clip_id,
-        });
+        for [p, q] in cross {
+            self.primitives.push(RichPrimitive::StrokePolyline {
+                pts: vec![p, q],
+                closed: false,
+                style: cross_style,
+                width_mul: 0.7,
+                constant_width_world: 0.0,
+                force_solid: true,
+                explicit_dash_px: None,
+                bezier_cubics: None, clip_id,
+            });
+        }
 
-        let sw = ((p1.0 - p0.0).hypot(p1.1 - p0.1) * self.px_per_unit) as f32;
-        let sh = ((p3.0 - p0.0).hypot(p3.1 - p0.1) * self.px_per_unit) as f32;
+        let sw = (span[0] * self.px_per_unit) as f32;
+        let sh = (span[1] * self.px_per_unit) as f32;
         if sw >= 44.0 && sh >= 22.0 {
             let mut fname = img.file_path.trim().to_string();
             if fname.is_empty() {
@@ -2521,8 +2540,6 @@ impl<'a> RichBuildCtx<'a> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("IMAGE");
             let label = format!("[IMAGE: {}]", base);
-            let cx = 0.25 * (p0.0 + p1.0 + p2.0 + p3.0);
-            let cy = 0.25 * (p0.1 + p1.1 + p2.1 + p3.1);
             let label_w = (crate::estimate_cad_text_width(&label, 1.0, 0.85) as f32).max(3.5);
             let target_px = (sw / (label_w * 1.25))
                 .clamp(8.0, 14.0)
@@ -8587,6 +8604,35 @@ mod tests {
         assert_eq!(quad.spec.origin, [31.0, 62.0]);
         assert_eq!(quad.clip_id, Some(4));
         assert_eq!(ctx.raster_decoded_bytes, 0);
+    }
+
+    #[test]
+    fn a_clipped_placeholder_stays_inside_the_clip_bounds() {
+        let doc = CadDocument::new();
+        let mut ctx = test_context(&doc);
+        let style = ctx.intern_fixed_style("0", [0, 0, 0]);
+        let mut img = acadrust::entities::RasterImage::new(
+            "missing.png",
+            Vector3::new(0.0, 0.0, 0.0),
+            100.0,
+            80.0,
+        );
+        img.set_clip_rect(acadrust::types::Vector2::new(-10.0, 70.0), acadrust::types::Vector2::new(20.0, 100.0));
+        ctx.emit_raster_image_or_placeholder(&img, SceneMat2D::identity(), 255, "0", style, None);
+        assert_eq!((ctx.raster_quads, ctx.unsupported_count), (0, 1));
+        let strokes: Vec<_> = ctx
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                RichPrimitive::StrokePolyline { pts, .. } => Some(pts),
+                _ => None,
+            })
+            .collect();
+        // The dashed frame and the one diagonal piece that reaches the clipped corner.
+        assert_eq!(strokes.len(), 2);
+        for [x, y] in strokes.into_iter().flatten() {
+            assert!((-1e-9..=20.5 + 1e-9).contains(x) && (-1e-9..=9.5 + 1e-9).contains(y), "{x} {y}");
+        }
     }
 
     #[test]

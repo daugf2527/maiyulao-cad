@@ -14,7 +14,8 @@
 //!   (matching `acadrust::entities::ClipBoundary::full_image`). Mapping `(px, py)` to world space:
 //!   `world = origin + u_vec * (px + 0.5) + v_vec * (height - 0.5 - py)`.
 
-use acadrust::entities::{ClipMode, ClipType, ImageDisplayFlags, RasterImage};
+use crate::geometry_core::raster::ImagePlane;
+use acadrust::entities::RasterImage;
 use acadrust::objects::ObjectType;
 use acadrust::CadDocument;
 use cad_kernel::KernelMat2D;
@@ -178,107 +179,20 @@ pub(crate) fn raster_quad_spec_at(
         return None;
     }
 
-    let (w_f, h_f) = if img.size.x.is_finite()
-        && img.size.y.is_finite()
-        && img.size.x > 0.0
-        && img.size.y > 0.0
-    {
-        (img.size.x, img.size.y)
-    } else if let Some(dh) = img.definition_handle {
-        match doc.objects.get(&dh) {
-            Some(ObjectType::ImageDefinition(def))
-                if def.size_in_pixels.0 > 0 && def.size_in_pixels.1 > 0 =>
-            {
-                (def.size_in_pixels.0 as f64, def.size_in_pixels.1 as f64)
-            }
-            _ => return None,
-        }
-    } else {
-        return None;
-    };
-
+    let plane = ImagePlane::new(doc, img, mat)?;
+    let [w_f, h_f] = plane.size;
     let pw = w_f.round().clamp(1.0, MAX_RASTER_DIM as f64) as u32;
     let ph = h_f.round().clamp(1.0, MAX_RASTER_DIM as f64) as u32;
     if (pw as u64).saturating_mul(ph as u64) > MAX_RASTER_PIXELS {
         return None;
     }
 
-    let (ox, oy) = mat.apply(img.insertion_point.x, img.insertion_point.y);
-    let origin = [ox, oy];
-    let (ux, uy) = mat.apply_vec(img.u_vector.x, img.u_vector.y);
-    let u_vec = [ux, uy];
-    let (vx, vy) = mat.apply_vec(img.v_vector.x, img.v_vector.y);
-    let v_vec = [vx, vy];
+    let ImagePlane { origin, u_vec, v_vec, .. } = plane;
     if u_vec[0].hypot(u_vec[1]) < 1e-15 || v_vec[0].hypot(v_vec[1]) < 1e-15 {
         return None;
     }
 
-    let use_clip = img.clipping_enabled
-        && img
-            .flags
-            .contains(ImageDisplayFlags::USE_CLIPPING_BOUNDARY)
-        && img.clip_boundary.vertices.len() >= 2;
-
-    let (clip_polygon, clip_inverted) = if use_clip {
-        let poly_px: Vec<[f64; 2]> = if img.clip_boundary.clip_type == ClipType::Rectangular
-            || img.clip_boundary.vertices.len() == 2
-        {
-            let p0 = img.clip_boundary.vertices[0];
-            let p1 = img.clip_boundary.vertices[1];
-            if !all_finite(&[p0.x, p0.y, p1.x, p1.y]) {
-                return None;
-            }
-            let min_x = p0.x.min(p1.x);
-            let max_x = p0.x.max(p1.x);
-            let min_y = p0.y.min(p1.y);
-            let max_y = p0.y.max(p1.y);
-            vec![
-                [min_x, min_y],
-                [max_x, min_y],
-                [max_x, max_y],
-                [min_x, max_y],
-            ]
-        } else {
-            let mut ring: Vec<[f64; 2]> = img
-                .clip_boundary
-                .vertices
-                .iter()
-                .filter(|v| v.x.is_finite() && v.y.is_finite())
-                .map(|v| [v.x, v.y])
-                .collect();
-            if ring.len() >= 4 {
-                if let (Some(first), Some(last)) = (ring.first().copied(), ring.last().copied()) {
-                    if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-9 {
-                        ring.pop();
-                    }
-                }
-            }
-            ring
-        };
-
-        if poly_px.len() >= 3 {
-            let world_poly: Vec<[f64; 2]> = poly_px
-                .into_iter()
-                .map(|[px, py]| {
-                    let sx = px + 0.5;
-                    let sy = h_f - 0.5 - py;
-                    [
-                        origin[0] + u_vec[0] * sx + v_vec[0] * sy,
-                        origin[1] + u_vec[1] * sx + v_vec[1] * sy,
-                    ]
-                })
-                .collect();
-            (
-                Some(world_poly),
-                img.clip_boundary.clip_mode == ClipMode::Inside,
-            )
-        } else {
-            (None, false)
-        }
-    } else {
-        (None, false)
-    };
-
+    let clip = plane.clip(img)?;
     let fade_factor = (100.0 - img.fade.min(100) as f64) / 100.0;
     let alpha = ((entity_alpha as f64) * fade_factor)
         .round()
@@ -290,8 +204,8 @@ pub(crate) fn raster_quad_spec_at(
         u_vec,
         v_vec,
         pixel_size: [pw, ph],
-        clip_polygon,
-        clip_inverted,
+        clip_polygon: clip.polygon,
+        clip_inverted: clip.inverted,
         alpha,
     })
 }
@@ -509,7 +423,7 @@ pub use crate::scene_ir::extract_viewport_clip_polygon;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acadrust::entities::{Circle, Ellipse, LwPolyline, LwVertex, Spline, Viewport};
+    use acadrust::entities::{Circle, ClipMode, Ellipse, LwPolyline, LwVertex, Spline, Viewport};
     use acadrust::objects::ImageDefinition;
     use acadrust::types::{Handle, Vector2, Vector3};
     use acadrust::EntityType;
@@ -603,6 +517,33 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imageclip_bounds_follow_pixel_axes_and_fall_back_for_empty_clips() {
+        use crate::geometry_core::{entity_raw_bbox_2d_in_doc, TextSource};
+        let doc = CadDocument::new();
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let bounds = |img: &RasterImage| {
+            let entity = EntityType::RasterImage(Box::new(img.clone()));
+            entity_raw_bbox_2d_in_doc(&entity, TextSource { doc: &doc, decode: &decode })
+                .expect("image bounds")
+        };
+        let mut img = RasterImage::new("", Vector3::new(10.0, 30.0, 0.0), 100.0, 80.0);
+        img.u_vector.x = 2.0;
+        img.v_vector.y = 3.0;
+        let full = Some((10.0, 30.0, 210.0, 270.0));
+        assert_eq!(bounds(&img), full);
+        img.set_clip_rect(Vector2::new(19.5, 69.5), Vector2::new(9.5, 39.5));
+        assert_eq!(bounds(&img), Some((30.0, 60.0, 50.0, 150.0)));
+        img.clip_boundary.clip_mode = ClipMode::Inside;
+        assert_eq!(bounds(&img), full);
+        img.set_clip_rect(Vector2::new(9.5, 69.5), Vector2::new(9.5, 39.5));
+        assert_eq!(bounds(&img), full);
+        img.set_clip_polygon(vec![
+            Vector2::new(0.0, 0.0), Vector2::new(1.0, 1.0), Vector2::new(2.0, 2.0),
+        ]);
+        assert_eq!(bounds(&img), full);
     }
 
     #[test]
