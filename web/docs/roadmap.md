@@ -152,7 +152,7 @@ The page starts your AI program and shows the chat beside the drawing. The helpe
 | DeepSeek Harness (`dsh`) | ACP. It is a developer preview, so it may still change |
 
 - [x] The AI answers questions about the open drawing with real numbers from the CLI
-- [ ] The AI selects objects and zooms to them
+- [x] The AI selects objects and zooms to them
 - [x] Say before the first use that names, texts and numbers from the drawing go to the AI company
 - [x] Claude Code
 - [ ] Codex
@@ -162,12 +162,14 @@ The page starts your AI program and shows the chat beside the drawing. The helpe
 
 The AI hands its steps to the page, which draws them live as a draft. The CLI makes the draft in a copy of the drawing. Your drawing only changes when you press Keep.
 
-- [ ] A cursor for the AI, with its name, that moves and draws each step as it comes
-- [ ] A region around the place where it draws. The view zooms to it, and lets go when you zoom or pan yourself
-- [ ] New shapes: lines, polylines, rectangles, circles, arcs and text
+- [x] A cursor for the AI, with its name, that moves and draws each step as it comes
+- [x] A region around the place where it draws. The view zooms to it, and lets go when you zoom or pan yourself
+- [x] New shapes: lines, polylines, rectangles, circles, arcs, text, dimensions and hatches
 - [ ] Changes to objects: move, copy, rotate, erase and change properties
-- [ ] Stop at any time, then Keep or Undo. What is kept is one undo step
-- [ ] Zoom and pan while the AI draws. Your own changes wait until it is done or stopped
+- [x] Stop at any time, then Keep or Undo. What is kept is one undo step
+- [x] Zoom and pan while the AI draws. Your own changes wait until it is done or stopped
+- [ ] Ready-made furniture: in the plus menu of the chat box, choose if the AI uses ready-made furniture or draws everything itself. The default is that it draws everything itself. People can also place a ready-made piece themselves
+- [ ] Drawing skills: short built-in instructions for each kind of drawing, so names and sizes do not overlap. The one for house plans is there
 
 **7d. A team of agents**
 

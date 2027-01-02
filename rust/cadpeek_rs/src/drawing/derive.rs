@@ -15,12 +15,16 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
+mod arc_corner;
+mod below;
 mod construction;
 pub(super) mod cut;
 mod endpoint;
 mod hatch_edit;
 pub(in crate::drawing) use hatch_edit::FILL_FIELDS;
 mod join;
+mod line_poly;
+pub(super) mod pedit;
 mod poly_corner;
 mod rect_edge;
 
@@ -191,6 +195,16 @@ fn target(doc: &CadDocument, h: Handle) -> Result<&EntityType, String> {
     Ok(e)
 }
 
+/// A source of a corner between two objects. One drawn seen from below (see `below`) passes the
+/// same checks as the object seen from above: only its object coordinates differ.
+fn corner_target(doc: &CadDocument, h: Handle) -> Result<&EntityType, crate::CadError> {
+    use crate::CadError;
+    let e = doc.get_entity(h).ok_or_else(|| CadError::invalid_args("unknown edit target"))?;
+    let Some(up) = below::from_above(e) else { return target(doc, h).map_err(CadError::invalid_args) };
+    validate(doc, &up, up.as_entity().entity_type(), None).map_err(CadError::invalid_args)?;
+    Ok(e)
+}
+
 pub(super) fn replace(doc: &mut CadDocument, h: Handle, mut e: EntityType) -> Result<(), String> {
     e.common_mut().raw_record = None;
     super::leaders::drop_stored_graphics(&mut e);
@@ -199,6 +213,30 @@ pub(super) fn replace(doc: &mut CadDocument, h: Handle, mut e: EntityType) -> Re
     }
     *doc.get_entity_mut(h).ok_or("lost edit target")? = e;
     Ok(())
+}
+
+/// The layer named by `layer` for an object a corner adds: it must exist. Returns its name as
+/// stored and its handle.
+pub(super) fn existing_layer(
+    doc: &CadDocument,
+    name: &str,
+) -> Result<(String, Handle), crate::CadError> {
+    let layer = doc
+        .layers
+        .get(name)
+        .ok_or_else(|| crate::CadError::invalid_args(format!("unknown layer {name}")))?;
+    Ok((layer.name.clone(), layer.handle))
+}
+
+/// As `existing_layer`, and the layer must also be unlocked, as the sources of the corner must be.
+pub(super) fn writable_layer(
+    doc: &CadDocument,
+    name: &str,
+) -> Result<(String, Handle), crate::CadError> {
+    if doc.layers.get(name).is_some_and(|l| l.is_locked()) {
+        return Err(crate::CadError::invalid_args(format!("locked layer {name}")));
+    }
+    existing_layer(doc, name)
 }
 
 /// The part of `set` that changes how an object looks, not where it is or what it says.
@@ -316,6 +354,44 @@ struct CornerRequest {
     layer: Option<String>,
 }
 
+/// What a corner between two objects does with them.
+enum CornerPair {
+    /// Two LINEs, or a fillet with an ARC: both stay and a connector is added.
+    Lines,
+    Arcs,
+    /// The polyline at this place in the request takes the LINE in.
+    Merge(usize),
+}
+
+fn corner_pair(doc: &CadDocument, ids: [Handle; 2], chamfer: bool) -> Result<CornerPair, crate::CadError> {
+    use EntityType::{Arc, Line, LwPolyline};
+    let refuse = |message: String| Err(crate::CadError::invalid_args(message));
+    let a = corner_target(doc, ids[0])?;
+    let b = corner_target(doc, ids[1])?;
+    if let Some(e) = [a, b].into_iter().find(|e| !matches!(e, Line(_) | Arc(_) | LwPolyline(_))) {
+        return refuse(format!(
+            "fillet/chamfer works on LINE, ARC and LWPOLYLINE objects, not on {}",
+            e.as_entity().entity_type()
+        ));
+    }
+    match (a, b) {
+        (Line(_), Line(_)) => Ok(CornerPair::Lines),
+        (LwPolyline(_), Line(_)) => Ok(CornerPair::Merge(0)),
+        (Line(_), LwPolyline(_)) => Ok(CornerPair::Merge(1)),
+        (LwPolyline(_), LwPolyline(_)) if ids[0] == ids[1] => {
+            refuse("name one LWPOLYLINE handle for a corner of a single polyline".into())
+        }
+        (LwPolyline(_), LwPolyline(_)) => {
+            refuse("fillet/chamfer cannot join two LWPOLYLINE objects; use join first".into())
+        }
+        (LwPolyline(_), _) | (_, LwPolyline(_)) => {
+            refuse("fillet/chamfer cannot join an ARC with an LWPOLYLINE".into())
+        }
+        _ if chamfer => refuse("chamfer needs straight objects; an ARC can only be filleted".into()),
+        _ => Ok(CornerPair::Arcs),
+    }
+}
+
 fn dispatch_corner(
     doc: &mut CadDocument,
     batch: &mut Batch,
@@ -350,18 +426,40 @@ fn dispatch_corner(
                 batch.reference(second).map_err(crate::CadError::invalid_args)?,
             ];
             result["source_handles"] = json!(ids.map(hex));
-            let connector = construction::corner(
-                doc,
-                batch,
-                ids,
-                construction::CornerOpts {
-                    picks: req.picks,
-                    radius: req.radius,
-                    bevel: req.bevel,
-                    layer: req.layer.as_deref(),
-                },
-            )
-            .map_err(crate::CadError::invalid_args)?;
+            let opts = construction::CornerOpts {
+                picks: req.picks,
+                radius: req.radius,
+                bevel: req.bevel,
+                layer: req.layer.as_deref(),
+            };
+            let pair = corner_pair(doc, ids, req.bevel.is_some())?;
+            // `layer` names the layer of the new connector, or of the polyline that takes a LINE in.
+            // A sharp corner between two objects that stay adds nothing. Two LINEs have always
+            // ignored `layer` there (unchecked, even an unknown name), so requests written for
+            // them keep working; a corner with an ARC is new and refuses it instead of ignoring it.
+            if req.radius == 0. && req.layer.is_some() && matches!(pair, CornerPair::Arcs) {
+                return Err(crate::CadError::invalid_args(
+                    "layer names the layer of the new ARC; a sharp corner (radius 0) adds none, so leave layer out",
+                ));
+            }
+            let connector = match pair {
+                CornerPair::Lines => construction::corner(doc, batch, ids, opts)
+                    .map_err(crate::CadError::invalid_args)?,
+                CornerPair::Arcs => arc_corner::fillet(doc, batch, ids, &opts)?,
+                CornerPair::Merge(poly) => {
+                    let h = line_poly::merge(doc, batch, ids, poly, &opts)?;
+                    let gone = ids[1 - poly];
+                    // Recorded as a join on purpose, not as `Fillet`/`Chamfer`: those events keep both
+                    // sources alive and name a new connector as their output (`Event::retires` is
+                    // false for them). Here the LINE ends, and the polyline goes on with its own handle,
+                    // which is exactly a join whose output is its first input; a `Fillet` event would
+                    // leave the removed LINE live in the lineage index.
+                    batch.record_lineage(Op::Join, &[h, gone], &[h]);
+                    result["handle_hex"] = json!(hex(h));
+                    result["removed_handles"] = json!([hex(gone)]);
+                    return Ok((1, vec![h]));
+                }
+            };
             if let Some(h) = connector {
                 let op = if req.bevel.is_some() { Op::Chamfer } else { Op::Fillet };
                 batch.record_lineage(op, &ids, &[h]);
@@ -372,7 +470,7 @@ fn dispatch_corner(
             }
         }
         _ => Err(crate::CadError::invalid_args(
-            "fillet/chamfer expects 1 LWPOLYLINE handle or 2 LINE handles",
+            "fillet/chamfer expects 1 LWPOLYLINE handle, or 2 handles: LINE with LINE, ARC or open LWPOLYLINE, or ARC with ARC",
         )),
     }
 }
@@ -434,8 +532,15 @@ pub(super) fn apply(
     mut raw: Value,
     single_edit: bool,
 ) -> Result<Applied, String> {
-    if hatch_edit::requested(&raw) {
-        return hatch_edit::apply(doc, batch, raw).map_err(|e| e.message().to_owned());
+    match (hatch_edit::requested(&raw), pedit::requested(&raw)) {
+        (true, true) => {
+            return Err("one set takes HATCH fields or polyline fields, not both".to_owned())
+        }
+        (true, false) => {
+            return hatch_edit::apply(doc, batch, raw).map_err(|e| e.message().to_owned());
+        }
+        (false, true) => return pedit::apply(doc, batch, raw).map_err(|e| e.message().to_owned()),
+        (false, false) => {}
     }
     let preserve = raw["on_association"] == "preserve";
     let mut driver = None;
@@ -856,7 +961,7 @@ mod tests {
     fn set_raw_value_rejects_text_entity() {
         let mut doc = CadDocument::new();
         let t = acadrust::entities::Text::with_value("Hello", acadrust::Vector3::ZERO);
-        let h = doc.add_entity(EntityType::Text(t)).unwrap();
+        let h = doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
         let mut batch = Batch::new();
         let bad = json!({"op":"set","handle_hex":hex(h),"raw_value":r"{\C1;Hello}"});
         assert!(apply(&mut doc, &mut batch, bad, true).is_err());

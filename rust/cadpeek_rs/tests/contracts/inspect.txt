@@ -45,6 +45,8 @@ inspect.degraded_reasons: array
 inspect.degraded_reasons[]: string
 inspect.depth_truncated_count: number
 inspect.design_notes: array
+inspect.design_notes_total: number
+inspect.design_notes_truncated: bool
 inspect.diagonal_headers: array
 inspect.dims: array
 inspect.dims[].aci: number

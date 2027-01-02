@@ -2932,7 +2932,7 @@ mod tests {
         ins.column_count = 20;
         ins.row_spacing = 30.0;
         ins.column_spacing = 30.0;
-        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
         // 2. Standalone table [1000..1040]x[0..40] whose diagonal is hidden behind a WIPEOUT.
         for (x0, y0, x1, y1) in [
@@ -2954,7 +2954,7 @@ mod tests {
             Vector2::new(995.0, 45.0),
             Vector2::new(995.0, -5.0),
         ];
-        doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&wipe_ring, 0.0)))
+        doc.add_entity(EntityType::Wipeout(Box::new(Wipeout::polygonal(&wipe_ring, 0.0))))
             .unwrap();
 
         let scene =
@@ -3320,7 +3320,7 @@ mod tests {
         doc.add_entity(EntityType::Ole2Frame(Box::new(ole))).unwrap();
 
         let ins = acadrust::entities::Insert::new("OLE_BLK", Vector3::new(100.0, 50.0, 0.0));
-        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
         let items = extract_ole_tables_for_layout_rs(&doc, "auto", &build_layer_states(&doc));
         assert_eq!(items.len(), 2);
@@ -3687,7 +3687,7 @@ mod tests {
 
         let mut ins = Insert::new("OLE_SCENE_BLK", Vector3::new(200.0, 100.0, 0.0));
         ins.common.layer = "A-SCHED".to_string();
-        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
         // 2. OLE on a frozen layer (must be excluded by NormalizedScene).
         let mut ole_hidden = Ole2Frame::new();

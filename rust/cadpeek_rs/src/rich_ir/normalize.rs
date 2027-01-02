@@ -16,6 +16,7 @@
 //! - `RasterImage` safe `image 0.25` decoding (cached per build) & placeholder fallback
 //! - `Wipeout`, `MultiLeader`, `Tolerance`, `Point`, `Ray`, `XLine`, `Extended`/`Unknown` proxy graphics
 
+mod leader_block;
 mod wide_dash;
 pub(crate) use wide_dash::WideDashFallbacks;
 
@@ -40,7 +41,6 @@ use crate::render::{
 use crate::scene_ir::SceneMat2D;
 use crate::{
     build_layer_states, build_text_style_map, cad_text_has_underline,
-    compute_block_bboxes_with_shown,
     detect_ucs_deg, entity_bbox_rotated_indexed, entity_is_visible,
     is_finite_box,
     resolve_active_layout, resolve_style_wf_h, resolve_table_cell_text,
@@ -48,7 +48,7 @@ use crate::{
 };
 use crate::geometry_core::{
     compute_smart_bbox_unrounded_with_kinds, compute_smart_bbox_with_stats_and_kinds,
-    is_text_like_entity,
+    is_text_like_entity, OffInsertFrame,
 };
 use acadrust::entities::attribute_definition::{
     HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign,
@@ -61,7 +61,6 @@ use acadrust::types::Vector3;
 use acadrust::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::tables::LineType;
 use acadrust::{CadDocument, Color, EntityType, Handle, LineWeight};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
@@ -113,6 +112,9 @@ struct CachedPreparedArtifact {
     path_key: String,
     layout_lower: String,
     auto_rotate: bool,
+    /// Active SHX registry identity (captures `CAD_SHX_DIR`, request `shx_dir`, local doc dirs,
+    /// and cache clears) without pinning the registry in memory against pressure trimming.
+    shx_registry: std::sync::Weak<cad_shx::ShxFontRegistry>,
     smart_bbox_computed: bool,
     raw_layout: String,
     decoded_layout: String,
@@ -134,6 +136,64 @@ static PREPARED_ARTIFACT_CACHE: std::sync::OnceLock<
     std::sync::Mutex<Vec<Arc<CachedPreparedArtifact>>>,
 > = std::sync::OnceLock::new();
 
+/// The same per-request search path is used for fitting and painting MTEXT.
+#[derive(Clone, Copy)]
+pub(crate) struct RenderFrame<'s> {
+    pub auto_rotate: bool,
+    pub need_bbox: bool,
+    pub shx_dir: Option<&'s str>,
+}
+
+impl<'s> RenderFrame<'s> {
+    /// The SHX search directory the text context actually uses: a blank one means none.
+    /// Trailing-slash normalization lives centrally in `cad-shx`.
+    fn shx_path(&self) -> Option<&'s Path> {
+        self.shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new)
+    }
+}
+
+/// One layout block, as `resolve_active_layout` or a multi-layout export picks it.
+pub(crate) struct LayoutBlock<'a> {
+    pub raw_layout: String,
+    pub block_record_handle: Handle,
+    pub ents: Vec<&'a EntityType>,
+}
+
+fn sheet_bounds(
+    boxes: &[(f64, f64, f64, f64)],
+    box_is_text: &[bool],
+    viewports: &[&acadrust::entities::Viewport],
+) -> Option<(f64, f64, f64, f64)> {
+    let mut sheet = compute_smart_bbox_unrounded_with_kinds(boxes, Some(box_is_text));
+    // PaperSpace viewports are the sheet, even when the outlier filter drops them.
+    for vp in viewports {
+        sheet = Some(union_box_opt(sheet, viewport_box_2d(vp)));
+    }
+    sheet
+}
+
+fn layout_xrefs(doc: &CadDocument, path: &Path) -> Result<Vec<ResolvedXref>, crate::CadError> {
+    let key = path.to_string_lossy();
+    let resolved_xrefs = if let Some(version) = crate::doc_loader::request_host_version(&key) {
+        let host = crate::scene_ir::scene_host_path(path);
+        let policy = crate::fidelity_ext::current_xref_sandbox_policy(&host);
+        let mut deps = crate::fidelity_ext::XrefDependencies::default();
+        let resolved = crate::fidelity_ext::resolve_xrefs_tracked(
+            doc,
+            &host,
+            crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH,
+            &policy,
+            Some(&mut deps),
+            None,
+        );
+        crate::doc_loader::derive_request_identity(&key, version, &deps, &policy, &host)?;
+        resolved
+    } else {
+        resolve_xrefs_rs(doc, path, 4)
+    };
+    Ok(resolved_xrefs)
+}
+
 impl<'a> PreparedLayout<'a> {
     /// Prepare the active layout using an in-process LRU cache keyed by live `Arc<CadDocument>`,
     /// sharing `blk_bboxes`, `xclip_index`, `smart_bbox`, and `rstar::RTree` spatial structures
@@ -145,20 +205,32 @@ impl<'a> PreparedLayout<'a> {
         auto_rotate: bool,
         need_bbox: bool,
     ) -> Result<Self, crate::CadError> {
+        Self::prepare_render_cached(doc, path, layout_arg, RenderFrame { auto_rotate, need_bbox, shx_dir: None })
+    }
+
+    /// [`Self::prepare_cached`] for a render that fits SHX text from `frame.shx_dir`: the cache
+    /// key holds that directory, so a cached frame is never measured with another one's fonts.
+    pub(crate) fn prepare_render_cached(
+        doc: &'a Arc<CadDocument>,
+        path: &Path,
+        layout_arg: &str,
+        frame: RenderFrame<'_>,
+    ) -> Result<Self, crate::CadError> {
+        let RenderFrame { auto_rotate, need_bbox, .. } = frame;
         let key_path = path.to_string_lossy();
         let req_pending = crate::doc_loader::request_host_version(&key_path).is_some()
             && crate::doc_loader::request_identity(&key_path).is_none();
         if req_pending {
-            return Self::prepare(doc.as_ref(), path, layout_arg, auto_rotate, need_bbox)
-                .map_err(crate::CadError::from);
+            return Self::prepare_render(doc.as_ref(), path, layout_arg, frame);
         }
         let path_key = key_path.into_owned();
         let layout_lower = layout_arg.trim().to_ascii_lowercase();
+        let shx_registry = crate::render::cached_shx_registry_for_drawing(frame.shx_path(), Some(path));
         let cache = PREPARED_ARTIFACT_CACHE
             .get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(PREPARED_CACHE_CAPACITY)));
         let hit = {
             let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
-            entries.retain(|e| e.doc_weak.strong_count() > 0);
+            entries.retain(|e| e.doc_weak.strong_count() > 0 && e.shx_registry.strong_count() > 0);
             let pos = entries.iter().position(|e| {
                 e.doc_weak
                     .upgrade()
@@ -166,6 +238,9 @@ impl<'a> PreparedLayout<'a> {
                     && e.path_key == path_key
                     && e.layout_lower == layout_lower
                     && e.auto_rotate == auto_rotate
+                    && e.shx_registry
+                        .upgrade()
+                        .is_some_and(|alive| Arc::ptr_eq(&alive, &shx_registry))
                     && (!need_bbox || e.smart_bbox_computed)
             });
             pos.map(|i| {
@@ -207,8 +282,13 @@ impl<'a> PreparedLayout<'a> {
                 });
             }
         }
-        let prep = Self::prepare(doc.as_ref(), path, layout_arg, auto_rotate, need_bbox)
-            .map_err(crate::CadError::from)?;
+        let prep = Self::prepare_render_with_registry(
+            doc.as_ref(),
+            path,
+            layout_arg,
+            frame,
+            Arc::clone(&shx_registry),
+        )?;
         if !prep.underlay_pages.is_empty() {
             // Attached files change without the drawing, or turn up later.
             return Ok(prep);
@@ -218,6 +298,7 @@ impl<'a> PreparedLayout<'a> {
             path_key,
             layout_lower,
             auto_rotate,
+            shx_registry: Arc::downgrade(&shx_registry),
             smart_bbox_computed: need_bbox,
             raw_layout: prep.raw_layout.clone(),
             decoded_layout: prep.decoded_layout.clone(),
@@ -234,7 +315,7 @@ impl<'a> PreparedLayout<'a> {
             spatial_cache: Arc::clone(&prep.spatial_cache),
         });
         let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
-        entries.retain(|e| e.doc_weak.strong_count() > 0);
+        entries.retain(|e| e.doc_weak.strong_count() > 0 && e.shx_registry.strong_count() > 0);
         if entries.len() >= PREPARED_CACHE_CAPACITY {
             entries.remove(0);
         }
@@ -250,20 +331,33 @@ impl<'a> PreparedLayout<'a> {
         auto_rotate: bool,
         need_bbox: bool,
     ) -> Result<Self, String> {
+        Self::prepare_render(doc, path, layout_arg, RenderFrame { auto_rotate, need_bbox, shx_dir: None })
+            .map_err(String::from)
+    }
+
+    pub(crate) fn prepare_render(
+        doc: &'a CadDocument,
+        path: &Path,
+        layout_arg: &str,
+        frame: RenderFrame<'_>,
+    ) -> Result<Self, crate::CadError> {
+        let shx_registry = crate::render::cached_shx_registry_for_drawing(frame.shx_path(), Some(path));
+        Self::prepare_render_with_registry(doc, path, layout_arg, frame, shx_registry)
+    }
+
+    fn prepare_render_with_registry(
+        doc: &'a CadDocument,
+        path: &Path,
+        layout_arg: &str,
+        frame: RenderFrame<'_>,
+        shx_registry: Arc<cad_shx::ShxFontRegistry>,
+    ) -> Result<Self, crate::CadError> {
         crate::ensure_domain_hooks_registered();
         let layer_states = build_layer_states(doc);
-        let (raw_layout, br_h, ents, _layouts) =
+        let (raw_layout, block_record_handle, ents, _layouts) =
             resolve_active_layout(doc, layout_arg, &layer_states)?;
-        Self::prepare_for_block(
-            doc,
-            path,
-            raw_layout,
-            br_h,
-            ents,
-            layer_states,
-            auto_rotate,
-            need_bbox,
-        )
+        let block = LayoutBlock { raw_layout, block_record_handle, ents };
+        Self::prepare_render_block_with_registry(doc, path, block, layer_states, (frame, shx_registry))
     }
 
     /// Prepare an explicitly chosen layout block (used by multi-layout `pdf --layout all`).
@@ -283,6 +377,32 @@ impl<'a> PreparedLayout<'a> {
         auto_rotate: bool,
         need_bbox: bool,
     ) -> Result<Self, String> {
+        Self::prepare_render_block(
+            doc, path, LayoutBlock { raw_layout, block_record_handle, ents }, layer_states,
+            RenderFrame { auto_rotate, need_bbox, shx_dir: None },
+        ).map_err(String::from)
+    }
+
+    pub(crate) fn prepare_render_block(
+        doc: &'a CadDocument,
+        path: &Path,
+        block: LayoutBlock<'a>,
+        layer_states: HashMap<String, LayerState>,
+        frame: RenderFrame<'_>,
+    ) -> Result<Self, crate::CadError> {
+        let shx_registry = crate::render::cached_shx_registry_for_drawing(frame.shx_path(), Some(path));
+        Self::prepare_render_block_with_registry(doc, path, block, layer_states, (frame, shx_registry))
+    }
+
+    fn prepare_render_block_with_registry(
+        doc: &'a CadDocument,
+        path: &Path,
+        block: LayoutBlock<'a>,
+        layer_states: HashMap<String, LayerState>,
+        (frame, shx_registry): (RenderFrame<'_>, Arc<cad_shx::ShxFontRegistry>),
+    ) -> Result<Self, crate::CadError> {
+        let LayoutBlock { raw_layout, block_record_handle, ents } = block;
+        let RenderFrame { auto_rotate, need_bbox, .. } = frame;
         let sort_index = SortOrderIndex::build(doc);
         let ucs_deg = if auto_rotate {
             detect_ucs_deg(doc, &raw_layout, &ents, &layer_states)
@@ -293,31 +413,22 @@ impl<'a> PreparedLayout<'a> {
         let do_rot = ucs_deg.abs() > 1.0;
         let rad = -ucs_deg.to_radians();
         let (cos_a, sin_a) = (rad.cos(), rad.sin());
+        let rot = Rotation2D { do_rot, cos_a, sin_a };
         let xclip_index = crate::scene_ir::build_xclip_index(doc);
-        let key = path.to_string_lossy();
-        let resolved_xrefs = if let Some(version) = crate::doc_loader::request_host_version(&key) {
-            let host = crate::scene_ir::scene_host_path(path);
-            let policy = crate::fidelity_ext::current_xref_sandbox_policy(&host);
-            let mut deps = crate::fidelity_ext::XrefDependencies::default();
-            let resolved = crate::fidelity_ext::resolve_xrefs_tracked(
-                doc,
-                &host,
-                crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH,
-                &policy,
-                Some(&mut deps),
-                None,
-            );
-            crate::doc_loader::derive_request_identity(&key, version, &deps, &policy, &host)?;
-            resolved
-        } else {
-            resolve_xrefs_rs(doc, path, 4)
-        };
+        let resolved_xrefs = layout_xrefs(doc, path)?;
         let underlay_pages = underlay::load_pages(doc, path, &layer_states, &resolved_xrefs);
         let local = underlay::LocalBounds::new(&underlay_pages, doc, path);
         let shown = |e: &EntityType| local.of(e);
-        let blk_bboxes = compute_block_bboxes_with_shown(doc, &layer_states, Some(&xclip_index), Some(&shown));
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc_with_shx_registry(
+            doc,
+            Some(path),
+            shx_registry,
+        );
+        let blk_bboxes = crate::geometry_core::compute_block_bboxes_with_decode(
+            doc, &layer_states, Some(&xclip_index), Some(&shown), &decode_ctx,
+        );
         let prepared_xref_boxes = if need_bbox && !resolved_xrefs.is_empty() {
-            PreparedXrefBboxNode::build_map(&layer_states, &resolved_xrefs, &underlay_pages)
+            PreparedXrefBboxNode::build_map(&layer_states, &resolved_xrefs, &underlay_pages, &decode_ctx.shx_registry)
         } else {
             HashMap::new()
         };
@@ -327,6 +438,7 @@ impl<'a> PreparedLayout<'a> {
             .collect();
 
         let mut visible_entities = 0usize;
+        let mut framing_entities = 0usize; // visible minus never-plotted constraints (#1329)
         let mut visible_texts = 0usize;
         let mut boxes = Vec::new();
         let mut box_is_text = Vec::new();
@@ -334,8 +446,26 @@ impl<'a> PreparedLayout<'a> {
         let mut has_image = false;
 
         let anno_scale = cad_enablers::document_annotation_scale(doc).name;
+        let off = OffInsertFrame::new(doc, &layer_states, Some(&xclip_index), (cos_a, sin_a, do_rot))
+            .with_decode(&decode_ctx);
+        let scan = VisibleBoxScan {
+            doc,
+            path,
+            layer_states: &layer_states,
+            xclip_index: &xclip_index,
+            blk_bboxes: &blk_bboxes,
+            decode: &decode_ctx,
+            underlay_pages: &underlay_pages,
+            xref_boxes: &prepared_xref_boxes,
+            rot,
+        };
         for &e in &ordered_ents {
             if !entity_is_visible(e, &layer_states) {
+                // Kernel rule: an OFF (unfrozen) INSERT still draws its visible-layer members.
+                if let Some(frame) = need_bbox.then(|| off.of_entity(e, &anno_scale)).flatten() {
+                    boxes.push(frame);
+                    box_is_text.push(false);
+                }
                 continue;
             }
             let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(doc, e, &anno_scale) else {
@@ -347,60 +477,18 @@ impl<'a> PreparedLayout<'a> {
                 EntityType::RasterImage(_) => has_image = true,
                 _ => {}
             }
-            if need_bbox {
-                if let Some(ins) = cad_kernel::as_insert(e) {
-                    if prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
-                        let rot = Rotation2D { do_rot, cos_a, sin_a };
-                        if let Some(att_bb) = xref_insert_attrib_only_bbox(
-                            doc,
-                            ins,
-                            &layer_states,
-                            &xclip_index,
-                            &anno,
-                            rot,
-                        ) {
-                            boxes.push(att_bb);
-                            box_is_text.push(false);
-                        }
-                        let mut xboxes = Vec::new();
-                        collect_prepared_xref_insert_boxes(
-                            &XrefBoxWalk {
-                                parent_doc: doc,
-                                parent_xclip_index: Some(&xclip_index),
-                                xref_map: &prepared_xref_boxes,
-                                rot,
-                            },
-                            ins,
-                            anno.embedded(),
-                            &[],
-                            0,
-                            &mut xboxes,
-                        );
-                        if !xboxes.is_empty() {
-                            box_is_text.resize(box_is_text.len() + xboxes.len(), false);
-                            boxes.extend(xboxes);
-                        }
-                        continue;
-                    }
-                }
-                let page_box = underlay::shown_bounds(&underlay_pages, doc, e, path, |x, y| {
-                    let (x, y) = anno.apply(x, y);
-                    if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
-                });
-                let eb_opt = page_box.map_or_else(|| crate::geometry_core::annotated_entity_bbox(
-                    doc, e, &blk_bboxes, &xclip_index, &anno, cos_a, sin_a, do_rot,
-                ), |b| Ok(Some(b))).map_err(|error| error.to_string())?;
-                if let Some(eb) = eb_opt {
-                    boxes.push(eb);
-                    box_is_text.push(is_text_like_entity(e));
-                }
+            // Constraints never reach a plotted sheet (#1329): no frame box, no sparse count.
+            let frames = !cad_kernel::is_dynamic_constraint_layer(&e.common().layer);
+            framing_entities += usize::from(frames);
+            if need_bbox && frames {
+                scan.push_visible(e, &anno, &mut boxes, &mut box_is_text)?;
             }
         }
 
         let is_ps = !raw_layout.eq_ignore_ascii_case("Model");
         if need_bbox {
             append_ps_viewport_boxes(is_ps, &ps_viewports, &mut boxes, &mut box_is_text);
-            if visible_entities <= 4 {
+            if framing_entities <= 4 {
                 expand_sparse_inserts_into_boxes(
                     &BboxScanCtx {
                         doc,
@@ -408,8 +496,9 @@ impl<'a> PreparedLayout<'a> {
                         xclip_index: &xclip_index,
                         blk_bboxes: &blk_bboxes,
                         xref_names_lower: &xref_names_lower,
-                        rot: Rotation2D { do_rot, cos_a, sin_a },
+                        rot,
                         shown: Some(&shown),
+                        decode: &decode_ctx,
                     },
                     &ordered_ents,
                     &mut boxes,
@@ -418,20 +507,9 @@ impl<'a> PreparedLayout<'a> {
             }
         }
 
-        let smart_bbox = if need_bbox {
-            let mut sb_opt = compute_smart_bbox_unrounded_with_kinds(&boxes, Some(&box_is_text));
-            // PaperSpace viewports ARE the drawing sheet — never let the P10..P90 outlier fence
-            // discard a renderable VIEWPORT just because a dense title block has more small boxes.
-            if is_ps {
-                for vpe in &ps_viewports {
-                    sb_opt = Some(union_box_opt(sb_opt, viewport_box_2d(vpe)));
-                }
-            }
-            sb_opt
-        } else {
-            None
-        };
-        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(path));
+        let smart_bbox = need_bbox.then(|| {
+            sheet_bounds(&boxes, &box_is_text, if is_ps { &ps_viewports } else { &[] })
+        }).flatten();
         let decoded_layout = decode_ctx.decode_text(&raw_layout, "");
 
         Ok(Self {
@@ -619,6 +697,7 @@ impl Rotation2D {
 
 #[derive(Clone, Copy)]
 struct BboxScanCtx<'a> {
+    decode: &'a crate::decode_ctx::DocDecodeCtx,
     doc: &'a CadDocument,
     layer_states: &'a HashMap<String, LayerState>,
     xclip_index: &'a crate::scene_ir::XClipIndex,
@@ -637,6 +716,79 @@ struct XrefBoxWalk<'a, 'b> {
     rot: Rotation2D,
 }
 
+/// What a prepared layout measures each visible top-level entity with when it frames the sheet.
+#[derive(Clone, Copy)]
+struct VisibleBoxScan<'a, 'b> {
+    doc: &'a CadDocument,
+    path: &'a Path,
+    layer_states: &'a HashMap<String, LayerState>,
+    xclip_index: &'a crate::scene_ir::XClipIndex,
+    blk_bboxes: &'a HashMap<String, (f64, f64, f64, f64)>,
+    /// The render's own text context, so framing and painting measure SHX text alike.
+    decode: &'a crate::decode_ctx::DocDecodeCtx,
+    underlay_pages: &'a UnderlayPages,
+    xref_boxes: &'a HashMap<String, PreparedXrefBboxNode<'b>>,
+    rot: Rotation2D,
+}
+
+impl VisibleBoxScan<'_, '_> {
+    /// Push the framing boxes of one visible entity placed by its annotation context `anno`.
+    fn push_visible(
+        &self,
+        e: &EntityType,
+        anno: &SceneMat2D,
+        boxes: &mut Vec<(f64, f64, f64, f64)>,
+        box_is_text: &mut Vec<bool>,
+    ) -> Result<(), crate::CadError> {
+        let Rotation2D { do_rot, cos_a, sin_a } = self.rot;
+        if let Some(ins) = cad_kernel::as_insert(e) {
+            if self.xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
+                let attribs = xref_insert_attrib_only_bbox(
+                    self.doc, ins, self.layer_states, self.xclip_index, anno, self.rot, self.decode,
+                );
+                if let Some(att_bb) = attribs {
+                    boxes.push(att_bb);
+                    box_is_text.push(false);
+                }
+                let walk = XrefBoxWalk {
+                    parent_doc: self.doc,
+                    parent_xclip_index: Some(self.xclip_index),
+                    xref_map: self.xref_boxes,
+                    rot: self.rot,
+                };
+                let mut xboxes = Vec::new();
+                collect_prepared_xref_insert_boxes(&walk, ins, anno.embedded(), &[], 0, &mut xboxes);
+                box_is_text.resize(box_is_text.len() + xboxes.len(), false);
+                boxes.extend(xboxes);
+                return Ok(());
+            }
+        }
+        let page_box = underlay::shown_bounds(self.underlay_pages, self.doc, e, self.path, |x, y| {
+            let (x, y) = anno.apply(x, y);
+            if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
+        });
+        let eb_opt = match page_box {
+            Some(b) => Some(b),
+            None => {
+                let view = crate::geometry_core::BboxViewCtx {
+                    doc: self.doc,
+                    blk_bboxes: self.blk_bboxes,
+                    layer_states: self.layer_states,
+                    xclip_index: self.xclip_index,
+                };
+                crate::geometry_core::annotated_entity_bbox_with_decode(
+                    &view, e, anno, (cos_a, sin_a, do_rot), Some(self.decode),
+                )?
+            }
+        };
+        if let Some(eb) = eb_opt {
+            boxes.push(eb);
+            box_is_text.push(is_text_like_entity(e));
+        }
+        Ok(())
+    }
+}
+
 fn expand_sparse_inserts_into_boxes(
     ctx: &BboxScanCtx<'_>,
     ents: &[&EntityType],
@@ -651,13 +803,19 @@ fn expand_sparse_inserts_into_boxes(
         xref_names_lower,
         rot: Rotation2D { do_rot, cos_a, sin_a },
         shown,
+        decode,
     } = *ctx;
-    let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
-    let leaf = crate::geometry_core::BlockLeafBounds { decode: &decode, shown };
+    let leaf = crate::geometry_core::BlockLeafBounds { decode, shown };
     let mut expanded = Vec::new();
     let mut replaced = Vec::new();
     let scale = cad_enablers::document_annotation_scale(doc).name;
     for &e in ents {
+        // A reference on a dimensional-constraint layer never plots (#1329): it framed nothing
+        // before expansion, so its expansion frames nothing either. Its whole subtree is dropped,
+        // unlike an OFF INSERT; see `geometry_core::block_entity_shown` for that trade-off.
+        if cad_kernel::is_dynamic_constraint_layer(&e.common().layer) {
+            continue;
+        }
         if cad_kernel::is_insert(e) {
             if crate::doc_loader::entity_blocks_container(e, layer_states) {
                 continue;
@@ -731,26 +889,14 @@ fn lwpolyline_filled_vertex_width(lp: &LwPolyline) -> Option<f64> {
     positive.then_some(max_width)
 }
 
-/// The polyline without the frame of its spline fit (vertex flag 16), which AutoCAD hides
-/// (`SPLFRAME` 0). Kept as it is when the frame is all there is.
-fn without_spline_frame(p: &acadrust::entities::Polyline2D) -> Cow<'_, acadrust::entities::Polyline2D> {
-    let frame = acadrust::entities::VertexFlags::SPLINE_CONTROL.bits();
-    let fitted = p.vertices.iter().filter(|v| v.flags.bits() & frame == 0).count();
-    if fitted == p.vertices.len() || fitted < 2 {
-        return Cow::Borrowed(p);
-    }
-    let mut shown = p.clone();
-    shown.vertices.retain(|v| v.flags.bits() & frame == 0);
-    Cow::Owned(shown)
-}
-
 /// A 2D `POLYLINE` with segment widths, as the `LWPOLYLINE` it draws like: each
 /// vertex keeps its own `[start, end]` width, or the polyline's default widths
 /// (groups 40/41 on the `POLYLINE`) when it sets none. `None` for a thin
 /// polyline, which keeps the plain stroke path.
 fn polyline2d_wide_view(p: &acadrust::entities::Polyline2D) -> Option<LwPolyline> {
     let mut lp = LwPolyline::new();
-    for v in &p.vertices {
+    // `None` for a corrupt hidden frame too: the plain path then skips the polyline.
+    for v in cad_kernel::entity_geom::polyline::checked_polyline2d_curve(p)?.iter() {
         let (start, end) = if v.start_width == 0.0 && v.end_width == 0.0 {
             (p.start_width, p.end_width)
         } else {
@@ -763,11 +909,18 @@ fn polyline2d_wide_view(p: &acadrust::entities::Polyline2D) -> Option<LwPolyline
         lp.vertices.push(lv);
     }
     lp.is_closed = p.flags.is_closed();
+    lp.plinegen = polyline2d_plinegen(p);
     lp.normal = p.normal;
     lp.elevation = p.elevation;
     lp.common = p.common.clone();
     lwpolyline_filled_vertex_width(&lp)?;
     Some(lp)
+}
+
+/// Linetype generation (PLINEGEN) of a 2D `POLYLINE`: group 70 bit 128, the bit an
+/// `LWPOLYLINE` keeps as `plinegen`.
+fn polyline2d_plinegen(p: &acadrust::entities::Polyline2D) -> bool {
+    p.flags.bits() & acadrust::entities::PolylineFlags::LINETYPE_CONTINUOUS.bits() != 0
 }
 
 /// The larger of the two stretches of a plane that is scaled unevenly or sheared, where a line
@@ -880,6 +1033,7 @@ struct InspectOverlayCtx<'a> {
     prepared_xref_boxes: &'a HashMap<String, PreparedXrefBboxNode<'a>>,
     anno_scale: &'a str,
     rot: Rotation2D,
+    decode: &'a crate::decode_ctx::DocDecodeCtx,
 }
 
 fn adjust_inspect_xref_and_underlay_boxes<'a>(
@@ -901,6 +1055,12 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
         if !entity_is_visible(e, ctx.layer_states) {
             continue;
         }
+        // A reference or underlay on a dimensional-constraint layer never plots (#1329):
+        // `PreparedLayout::prepare` frames none of it, so its page, attribute and XREF boxes
+        // must not come back here either. Paper-space viewports are collected above on purpose.
+        if cad_kernel::is_dynamic_constraint_layer(&e.common().layer) {
+            continue;
+        }
         let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(ctx.doc, e, ctx.anno_scale) else {
             continue;
         };
@@ -916,9 +1076,8 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
             continue;
         };
         if ctx.prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
-            if let Ok(Some(eb)) = crate::geometry_core::annotated_entity_bbox(
-                ctx.doc, e, ctx.eff_blk_bboxes, ctx.xclip_index, &anno, ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot,
-            ) {
+            let view = crate::geometry_core::BboxViewCtx { doc: ctx.doc, blk_bboxes: ctx.eff_blk_bboxes, layer_states: ctx.layer_states, xclip_index: ctx.xclip_index };
+            if let Ok(Some(eb)) = crate::geometry_core::annotated_entity_bbox_with_decode(&view, e, &anno, (ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot), Some(ctx.decode)) {
                 if let Some(pos) = boxes.iter().position(|&b| {
                     (b.0 - eb.0).abs() < 1e-9
                         && (b.1 - eb.1).abs() < 1e-9
@@ -932,7 +1091,7 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
                 }
             }
             if let Some(att_bb) = xref_insert_attrib_only_bbox(
-                ctx.doc, ins, ctx.layer_states, ctx.xclip_index, &anno, ctx.rot,
+                ctx.doc, ins, ctx.layer_states, ctx.xclip_index, &anno, ctx.rot, ctx.decode,
             ) {
                 boxes.push(att_bb);
                 box_is_text.push(false);
@@ -956,13 +1115,11 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
                 boxes.extend(xboxes);
             }
         } else if !ctx.underlay_pages.is_empty() {
+            let old_view = crate::geometry_core::BboxViewCtx { doc: ctx.doc, blk_bboxes: ctx.blk_bboxes, layer_states: ctx.layer_states, xclip_index: ctx.xclip_index };
+            let new_view = crate::geometry_core::BboxViewCtx { doc: ctx.doc, blk_bboxes: ctx.eff_blk_bboxes, layer_states: ctx.layer_states, xclip_index: ctx.xclip_index };
             if let (Ok(Some(old_eb)), Ok(Some(new_eb))) = (
-                crate::geometry_core::annotated_entity_bbox(
-                    ctx.doc, e, ctx.blk_bboxes, ctx.xclip_index, &anno, ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot,
-                ),
-                crate::geometry_core::annotated_entity_bbox(
-                    ctx.doc, e, ctx.eff_blk_bboxes, ctx.xclip_index, &anno, ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot,
-                ),
+                crate::geometry_core::annotated_entity_bbox_with_decode(&old_view, e, &anno, (ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot), Some(ctx.decode)),
+                crate::geometry_core::annotated_entity_bbox_with_decode(&new_view, e, &anno, (ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot), Some(ctx.decode)),
             ) {
                 if old_eb != new_eb {
                     boxes.push(new_eb);
@@ -975,11 +1132,17 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
 }
 
 /// Fast smart-bbox finalizer for `inspect_doc_rs` reusing already-collected entity `boxes`
-/// without allocating `SortOrderIndex` or duplicating `ordered_ents`.
+/// without allocating `SortOrderIndex` or duplicating `ordered_ents`. `framing_entities` counts
+/// the visible top-level entities that can frame the sheet (dimensional constraints excluded,
+/// #1329), as [`PreparedLayout`] counts them for the same sparse-drawing threshold.
+///
+/// `decode` is the inspect's own text context, so text inside recomputed blocks is measured with
+/// the same fonts that [`PreparedLayout::prepare`] frames the render with.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     doc: &'a CadDocument,
     path: &Path,
+    decode: &crate::decode_ctx::DocDecodeCtx,
     raw_layout: &str,
     ents: &[&'a EntityType],
     layer_states: &HashMap<String, LayerState>,
@@ -988,7 +1151,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
-    visible_entities: usize,
+    framing_entities: usize,
     boxes: &mut Vec<(f64, f64, f64, f64)>,
     box_is_text: &mut Vec<bool>,
 ) -> Option<SmartBBoxResult> {
@@ -998,18 +1161,19 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     let shown = |e: &EntityType| local.of(e);
     let owned_blk_bboxes;
     let eff_blk_bboxes = if !underlay_pages.is_empty() {
-        owned_blk_bboxes = compute_block_bboxes_with_shown(
+        owned_blk_bboxes = crate::geometry_core::compute_block_bboxes_with_decode(
             doc,
             layer_states,
             Some(xclip_index),
             Some(&shown),
+            decode,
         );
         &owned_blk_bboxes
     } else {
         blk_bboxes
     };
     let prepared_xref_boxes = if !resolved_xrefs.is_empty() {
-        PreparedXrefBboxNode::build_map(layer_states, &resolved_xrefs, &underlay_pages)
+        PreparedXrefBboxNode::build_map(layer_states, &resolved_xrefs, &underlay_pages, &decode.shx_registry)
     } else {
         HashMap::new()
     };
@@ -1034,6 +1198,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
                 prepared_xref_boxes: &prepared_xref_boxes,
                 anno_scale: &anno_scale,
                 rot,
+                decode,
             },
             ents,
             is_ps,
@@ -1044,7 +1209,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
         Vec::new()
     };
     append_ps_viewport_boxes(is_ps, &ps_viewports, boxes, box_is_text);
-    if visible_entities <= 4 {
+    if framing_entities <= 4 {
         expand_sparse_inserts_into_boxes(
             &BboxScanCtx {
                 doc,
@@ -1053,6 +1218,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
                 blk_bboxes: eff_blk_bboxes,
                 xref_names_lower: &xref_names_lower,
                 rot,
+                decode,
                 shown: (!underlay_pages.is_empty()).then_some(&shown),
             },
             ents,
@@ -1091,6 +1257,7 @@ fn xref_insert_attrib_only_bbox(
     xclip_index: &crate::scene_ir::XClipIndex,
     anno: &crate::scene_ir::SceneMat2D,
     rot: Rotation2D,
+    decode: &crate::decode_ctx::DocDecodeCtx,
 ) -> Option<(f64, f64, f64, f64)> {
     let Rotation2D { do_rot, cos_a, sin_a } = rot;
     if ins.attributes.is_empty() {
@@ -1106,6 +1273,8 @@ fn xref_insert_attrib_only_bbox(
             cos_a,
             sin_a,
             do_rot,
+            false,
+            Some(decode),
         );
     }
     let (l, b, r, t) = crate::geometry_core::transform_insert_local_box_rotated_with_layers(
@@ -1117,6 +1286,8 @@ fn xref_insert_attrib_only_bbox(
         1.0,
         0.0,
         false,
+        false,
+        Some(decode),
     )?;
     crate::geometry_core::visual_corners_aabb_xf(
         Some([(l, b), (r, b), (r, t), (l, t)]),
@@ -1141,6 +1312,9 @@ enum XrefModelBboxEntry<'a> {
 
 struct PreparedXrefBboxNode<'a> {
     xref: &'a ResolvedXref,
+    /// The XREF's own code page with the host's SHX registry, which the painter strokes
+    /// XREF text from (`text_shx_reg` is not swapped when it enters an XREF).
+    decode: Arc<crate::decode_ctx::DocDecodeCtx>,
     eff_layer_states: HashMap<String, LayerState>,
     xclip_index: crate::scene_ir::XClipIndex,
     local_entries: Vec<XrefModelBboxEntry<'a>>,
@@ -1149,11 +1323,13 @@ struct PreparedXrefBboxNode<'a> {
 
 impl<'a> PreparedXrefBboxNode<'a> {
     /// `pages` holds the attached PDF pages, so a page inside an external reference, or inside a
-    /// block of one, counts with its whole outline.
+    /// block of one, counts with its whole outline. `text_shx` is the host's SHX registry, the
+    /// one nested XREF text is painted with.
     fn build_map(
         parent_layer_states: &HashMap<String, LayerState>,
         resolved: &'a [ResolvedXref],
         pages: &UnderlayPages,
+        text_shx: &Arc<crate::shx_font::ShxFontRegistry>,
     ) -> HashMap<String, Self> {
         let mut out = HashMap::with_capacity(resolved.len());
         for xr in resolved {
@@ -1161,19 +1337,31 @@ impl<'a> PreparedXrefBboxNode<'a> {
             let xclip_index = crate::scene_ir::build_xclip_index(&xr.doc);
             let local = underlay::LocalBounds::new(pages, &xr.doc, &xr.resolved_path);
             let shown = |e: &EntityType| local.of(e);
-            let blk_bboxes = compute_block_bboxes_with_shown(
+            let decode = xr.decode_ctx.with_shx_registry(Arc::clone(text_shx));
+            let blk_bboxes = crate::geometry_core::compute_block_bboxes_with_decode(
                 &xr.doc,
                 &eff_layer_states,
                 Some(&xclip_index),
                 Some(&shown),
+                &decode,
             );
-            let children = Self::build_map(&eff_layer_states, &xr.children, pages);
+            let children = Self::build_map(&eff_layer_states, &xr.children, pages, text_shx);
             let anno_scale = cad_enablers::document_annotation_scale(&xr.doc).name;
             let mut local_entries = Vec::new();
             if let Some(model) = xr.doc.block_records.get("*Model_Space") {
                 for xe in model.entity_handles.iter().filter_map(|h| xr.doc.get_entity(*h)) {
-                    if !entity_is_visible(xe, &eff_layer_states) {
+                    if !entity_is_visible(xe, &eff_layer_states)
+                        || cad_kernel::is_dynamic_constraint_layer(&xe.common().layer)
+                    {
                         continue;
+                    }
+                    // XREF model space has instance semantics (SceneIR walks it with a
+                    // non-empty block path), while the bound helpers below treat an ATTDEF
+                    // as standalone. Drop templates here so both bound branches agree.
+                    if let EntityType::AttributeDefinition(def) = xe {
+                        if crate::scene_ir::attdef_instance_value(def).is_none() {
+                            continue;
+                        }
                     }
                     let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(
                         &xr.doc,
@@ -1189,15 +1377,14 @@ impl<'a> PreparedXrefBboxNode<'a> {
                         }
                         if anno.is_identity() {
                             let unclipped_box =
-                                crate::geometry_core::entity_bbox_rotated_indexed_with_layers(
+                                crate::geometry_core::entity_bbox_rotated_indexed_with_decode(
                                     &xr.doc,
                                     xe,
                                     &blk_bboxes,
                                     Some(&eff_layer_states),
                                     Some(&xclip_index),
-                                    1.0,
-                                    0.0,
-                                    false,
+                                    (1.0, 0.0, false),
+                                    Some(&*decode),
                                 );
                             local_entries.push(XrefModelBboxEntry::LocalInsert {
                                 ins: sub_ins,
@@ -1225,26 +1412,19 @@ impl<'a> PreparedXrefBboxNode<'a> {
                     let bb_opt = if page_box.is_some() {
                         page_box
                     } else if anno.is_identity() {
-                        crate::geometry_core::entity_bbox_rotated_indexed_with_layers(
+                        crate::geometry_core::entity_bbox_rotated_indexed_with_decode(
                             &xr.doc,
                             xe,
                             &blk_bboxes,
                             Some(&eff_layer_states),
                             Some(&xclip_index),
-                            1.0,
-                            0.0,
-                            false,
+                            (1.0, 0.0, false),
+                            Some(&*decode),
                         )
                     } else {
-                        crate::geometry_core::estimated_bounds(crate::geometry_core::annotated_entity_bbox(
-                            &xr.doc,
-                            xe,
-                            &blk_bboxes,
-                            &xclip_index,
-                            &anno,
-                            1.0,
-                            0.0,
-                            false,
+                        let view = crate::geometry_core::BboxViewCtx { doc: &xr.doc, blk_bboxes: &blk_bboxes, layer_states: &eff_layer_states, xclip_index: &xclip_index };
+                        crate::geometry_core::estimated_bounds(crate::geometry_core::annotated_entity_bbox_with_decode(
+                            &view, xe, &anno, (1.0, 0.0, false), Some(&*decode),
                         ))
                     };
                     if let Some(bb) = bb_opt {
@@ -1256,6 +1436,7 @@ impl<'a> PreparedXrefBboxNode<'a> {
                 xr.block_name.to_ascii_lowercase(),
                 Self {
                     xref: xr,
+                    decode,
                     eff_layer_states,
                     xclip_index,
                     local_entries,
@@ -1353,6 +1534,7 @@ fn collect_prepared_xref_insert_boxes(
                         &node.xclip_index,
                         &crate::scene_ir::SceneMat2D::identity(),
                         Rotation2D::IDENTITY,
+                        &node.decode,
                     ) {
                         let corners = [
                             (att_bb.0, att_bb.1),
@@ -1404,6 +1586,8 @@ fn collect_prepared_xref_insert_boxes(
                             &mut stack,
                             &mut budget,
                             depth + 1,
+                            false,
+                            Some(&*node.decode),
                         ) {
                             crate::geometry_core::ExactInsertBbox::Computed(Some(wb)) => {
                                 out.push(wb);
@@ -1478,12 +1662,18 @@ fn collect_prepared_xref_insert_boxes(
 // Helper Filters
 // ============================================================================
 
+/// `text_only` (labels-json) pre-filter. It must admit every entity `emit_placed_entity` can turn
+/// into a label, or labels-json silently drops text a full render draws (#1286); whether an ATTDEF
+/// actually emits is still decided by `attdef_value` (constant / visible).
 fn can_emit_text(e: &EntityType) -> bool {
     matches!(
         e,
-        EntityType::Text(_)
+        // Label-only exports still need the masks in draw order.
+        EntityType::Wipeout(_)
+            | EntityType::Text(_)
             | EntityType::MText(_)
             | EntityType::AttributeEntity(_)
+            | EntityType::AttributeDefinition(_)
             | EntityType::Dimension(_)
             | EntityType::Table(_)
             | EntityType::MultiLeader(_)
@@ -1691,6 +1881,8 @@ struct RichBuildCtx<'a> {
     in_underlay_page: bool,
     is_paper_space: bool,
     shx_reg: Option<Arc<crate::shx_font::ShxFontRegistry>>,
+    /// Where text is stroked from: the registry the backends draw SHX text with.
+    text_shx_reg: Arc<crate::shx_font::ShxFontRegistry>,
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
     global_lt_scale: f64,
     /// Extra linetype scale multiplier for PaperSpace viewports when `PSLTSCALE == 0`
@@ -1745,6 +1937,7 @@ struct RichBuildCtx<'a> {
     hatch_limits: super::HatchLimits,
     depth_truncated_count: usize,
     cycle_refs_count: usize,
+    unresolved_block_refs: usize,
     hidden_layer_entity_count: usize,
     hidden_by_layer: std::collections::BTreeMap<String, usize>,
     /// Cumulative non-solid HATCH pattern segments emitted across the entire sheet (OOM cap).
@@ -2080,6 +2273,37 @@ impl<'a> RichBuildCtx<'a> {
             let points = part.points.into_iter().map(|p| [p.x, p.y]).collect();
             self.emit_polyline_with_linetype(points, closed, style);
             self.attach_last_bezier_cubics(index, cubics);
+        }
+    }
+
+    /// Strokes a thin or evenly wide `LWPOLYLINE` / 2D `POLYLINE` with its linetype.
+    ///
+    /// With linetype generation off (PLINEGEN, group 70 bit 128 clear, AutoCAD's default for
+    /// new polylines) every segment starts and ends its own pattern at its vertices, a bulge arc
+    /// counting as one segment, exactly as the same segments drawn as separate lines. With it on,
+    /// one pattern runs on along the whole polyline. A linetype that can never draw a gap looks
+    /// the same either way, so it keeps one path and its joins: `CONTINUOUS` and its spellings,
+    /// but also an `LTYPE` pattern every backend strokes solid (no gap, no dash, or only
+    /// vanishing lengths). Zero-length segments draw nothing either way.
+    fn emit_planar_polyline(
+        &mut self,
+        spec: &crate::entity_geom::polyline::PlanarPolylineSpec,
+        px_scale: f64,
+        plinegen: bool,
+        style: PolylineStyle<'_>,
+    ) {
+        use crate::entity_geom::polyline::{sample_planar_bulge_world, sample_planar_bulge_world_segments};
+        let one_segment = spec.raw_vertices.len() < 3 && !spec.closed;
+        let can_dash = crate::render::linetype_can_dash(&self.merged_linetypes, style.lt_name);
+        if plinegen || one_segment || !can_dash {
+            let pts = sample_planar_bulge_world(spec, px_scale);
+            self.emit_polyline_with_linetype(pts, spec.closed, style);
+        } else {
+            for run in sample_planar_bulge_world_segments(spec, px_scale) {
+                if run.iter().any(|p| *p != run[0]) {
+                    self.emit_polyline_with_linetype(run, false, style);
+                }
+            }
         }
     }
 
@@ -3296,6 +3520,16 @@ impl<'a> RichBuildCtx<'a> {
         ctx: WalkCtx<'_>,
         stack: &mut Vec<String>,
     ) {
+        self.visit_block_with_values(bname, ctx, stack, &HashMap::new());
+    }
+
+    fn visit_block_with_values(
+        &mut self,
+        bname: &str,
+        ctx: WalkCtx<'_>,
+        stack: &mut Vec<String>,
+        values: &HashMap<Handle, &str>,
+    ) {
         let WalkCtx {
             mat,
             parent_color,
@@ -3340,6 +3574,7 @@ impl<'a> RichBuildCtx<'a> {
         }
 
         let Some(br) = br_opt else {
+            self.unresolved_block_refs += 1;
             return skip_block("unresolved_block");
         };
         if br.entity_handles.is_empty() {
@@ -3353,8 +3588,9 @@ impl<'a> RichBuildCtx<'a> {
         stack.push(bname.to_string());
         for &h in ordered.iter() {
             if let Some(be) = self.doc.get_entity(h) {
+                let attribute = values.get(&h).and_then(|v| leader_block::attribute_value(be, v));
                 self.visit_entity(
-                    be,
+                    attribute.as_deref().unwrap_or(be),
                     WalkCtx {
                         mat: &eff_mat,
                         parent_color,
@@ -3493,7 +3729,17 @@ impl<'a> RichBuildCtx<'a> {
             if !self
                 .layer_states
                 .get(&eff_layer_lower)
-                .map(|ls| ls.visible)
+                .map(|ls| {
+                    // The kernel `SceneWalker` rule for every INSERT, wherever it is reached from:
+                    // only FROZEN blocks the container. An OFF INSERT still expands; its Layer-"0"
+                    // children inherit OFF and are hidden below as leaves, while members on their
+                    // own ON layers stay visible (`expander::evaluate_entity_layer_visibility`).
+                    if cad_kernel::is_insert(e) {
+                        !cad_kernel::expander::layer_blocks_container(ls)
+                    } else {
+                        ls.visible
+                    }
+                })
                 .unwrap_or(true)
             {
                 self.record_hidden_layer_skip(eff_layer);
@@ -3661,7 +3907,7 @@ impl<'a> RichBuildCtx<'a> {
             | EntityType::Body(_) => self.emit_solid_or_surface(ctx),
             EntityType::Hatch(h) => self.emit_hatch_entity(h, ctx),
             EntityType::Leader(_) | EntityType::MultiLeader(_) => {
-                self.emit_leader_or_multileader(ctx)
+                self.emit_leader_or_multileader(ctx, stack)
             }
             EntityType::Dimension(_) => {
                 let parent = std::mem::replace(&mut self.in_dimension_graphics, true);
@@ -3839,11 +4085,6 @@ impl<'a> RichBuildCtx<'a> {
             label.height,
             0.88,
         );
-        let v_align = match label.vertical_alignment {
-            AttVAlign::Top => 1.0f32,
-            AttVAlign::Middle => 0.5f32,
-            _ => 0.0f32,
-        };
         // Aligned/Fit run from the insertion point over the baseline span, as TEXT does (#1165).
         let fit = crate::geometry_core::attrib_fit_span(
             label.horizontal_alignment,
@@ -3857,24 +4098,19 @@ impl<'a> RichBuildCtx<'a> {
             }
             None => (width_factor, height),
         };
-        let (align_x, align_y, use_ap) = match label.horizontal_alignment {
-            AttHAlign::Center => (0.5f32, v_align, true),
-            AttHAlign::Middle => (0.5f32, 0.5f32, true),
-            AttHAlign::Right => (1.0f32, v_align, true),
-            AttHAlign::Aligned | AttHAlign::Fit => (0.0f32, v_align, false),
-            _ => (
-                0.0f32,
-                v_align,
-                matches!(label.vertical_alignment, AttVAlign::Top | AttVAlign::Middle),
-            ),
-        };
-        let ap_ok = use_ap
-            && (label.alignment_point.x.abs() > 1e-6 || label.alignment_point.y.abs() > 1e-6);
-        let pt = if ap_ok {
-            label.alignment_point
-        } else {
-            label.insertion_point
-        };
+        // Share the exact DXF 72/74 justification and anchor rule with scene geometry,
+        // inspect, title-block join, and viewport culling (#1233, #980).
+        let justification = crate::geometry_core::attrib_justification(
+            label.horizontal_alignment,
+            label.vertical_alignment,
+        );
+        let (align_x, align_y) = (justification.align_x as f32, justification.align_y as f32);
+        let pt = crate::geometry_core::attribute_anchor_ocs_point(
+            label.horizontal_alignment,
+            label.vertical_alignment,
+            label.insertion_point,
+            label.alignment_point,
+        );
         let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(label.normal, pt.x, pt.y, pt.z);
         let (wx, wy) = mat.apply(ox, oy);
         let (primary_font, big_font) = self.style_font_pair(label.text_style);
@@ -4049,11 +4285,10 @@ impl<'a> RichBuildCtx<'a> {
                         }
                     }
                 }
-                let world_pts =
-                    crate::entity_geom::polyline::sample_planar_bulge_world(&spec, px_scale);
-                self.emit_polyline_with_linetype(
-                    world_pts,
-                    lp.is_closed,
+                self.emit_planar_polyline(
+                    &spec,
+                    px_scale,
+                    lp.plinegen,
                     PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id)
                         .with_constant_width(stroke_width * mat_scale),
                 );
@@ -4062,7 +4297,6 @@ impl<'a> RichBuildCtx<'a> {
                 if p.vertices.len() < 2 {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 }
-                let p = &*without_spline_frame(p);
                 if let Some(lp) = polyline2d_wide_view(p) {
                     let wide = EntityType::LwPolyline(lp);
                     let sub = EmitCtx {
@@ -4077,10 +4311,10 @@ impl<'a> RichBuildCtx<'a> {
                 else {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 };
-                let wpts = crate::entity_geom::polyline::sample_planar_bulge_world(&spec, px_scale);
-                self.emit_polyline_with_linetype(
-                    wpts,
-                    spec.closed,
+                self.emit_planar_polyline(
+                    &spec,
+                    px_scale,
+                    polyline2d_plinegen(p),
                     PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
                 );
             }
@@ -4663,7 +4897,7 @@ impl<'a> RichBuildCtx<'a> {
         });
     }
 
-    fn emit_leader_or_multileader(&mut self, ctx: &EmitCtx<'_>) {
+    fn emit_leader_or_multileader(&mut self, ctx: &EmitCtx<'_>, stack: &mut Vec<String>) {
         let &EmitCtx {
             e,
             world,
@@ -4706,6 +4940,7 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::MultiLeader(ml) => {
+                self.emit_leader_block(ml, ctx, stack);
                 if let Some(ex) = crate::entity_geom::leader::extract_multileader(
                     ml,
                     &self.decode_ctx,
@@ -4742,8 +4977,7 @@ impl<'a> RichBuildCtx<'a> {
                             }
                         }
                         for ah in &ex.geom.arrowheads {
-                            let nxt = [ah.tip[0] + ah.direction[0], ah.tip[1] + ah.direction[1]];
-                            self.emit_leader_head(ah.tip, nxt, ah.size, style_id, clip_id);
+                            self.emit_leader_head(ah.tip, ah.next, ah.size, style_id, clip_id);
                         }
                     }
                     if ex.has_text && !ex.text.is_empty() {
@@ -4754,34 +4988,71 @@ impl<'a> RichBuildCtx<'a> {
                             if mat.a * mat.d - mat.b * mat.c < 0.0 {
                                 align_y = 1.0 - align_y;
                             }
-                            self.primitives.push(RichPrimitive::PositionedText(Box::new(
-                                crate::rich_ir::PositionedTextData {
-                                    text: ex.text,
-                                    anchor_world,
-                                    height_world: ex.text_height,
-                                    width_factor: 0.78,
-                                    rotation_rad: turned,
-                                    align_x: align_x as f32,
-                                    align_y: align_y as f32,
-                                    underlined: false,
-                                    primary_font: String::new(),
-                                    big_font: String::new(),
-                                    etype: "MULTILEADER",
-                                    handle: handle_hex(),
-                                    is_label: true,
-                                    label_group: None,
-                                    group_full_text: None,
-                                    group_anchor_world: None,
-                                    style: style_id,
-                                    clip_id,
-                                },
-                            )));
+                            // Every backend draws a PositionedText as one line, so each line of
+                            // the note gets its own. They step down the text's up axis by the
+                            // leader's own MTEXT line pitch, which the query box counts too, and
+                            // the stored point keeps its place on the whole block, as it does on
+                            // a single line (#1353).
+                            let lines: Vec<&str> = ex.text.lines().collect();
+                            let offsets = cad_kernel::entity_geom::leader::leader_text_line_offsets(
+                                ml,
+                                align_y,
+                                lines.len(),
+                            );
+                            let h = ex.text_height.abs();
+                            let (up_x, up_y) = (-turned.sin(), turned.cos());
+                            let drawn = lines.iter().filter(|l| !l.trim().is_empty()).count();
+                            let grp = (drawn > 1).then(|| {
+                                self.next_label_group = self.next_label_group.wrapping_add(1);
+                                self.next_label_group
+                            });
+                            let mut head = grp.is_some();
+                            for (line, off) in lines.iter().zip(offsets) {
+                                if line.trim().is_empty() {
+                                    continue;
+                                }
+                                let up = off * h;
+                                self.primitives.push(RichPrimitive::PositionedText(Box::new(
+                                    crate::rich_ir::PositionedTextData {
+                                        text: (*line).to_string(),
+                                        anchor_world: [
+                                            anchor_world[0] + up * up_x,
+                                            anchor_world[1] + up * up_y,
+                                        ],
+                                        height_world: ex.text_height,
+                                        width_factor: 0.78,
+                                        rotation_rad: turned,
+                                        align_x: align_x as f32,
+                                        align_y: align_y as f32,
+                                        underlined: false,
+                                        primary_font: String::new(),
+                                        big_font: String::new(),
+                                        etype: "MULTILEADER",
+                                        handle: handle_hex(),
+                                        is_label: true,
+                                        label_group: grp,
+                                        group_full_text: head.then(|| ex.text.clone()),
+                                        group_anchor_world: head.then_some(anchor_world),
+                                        style: style_id,
+                                        clip_id,
+                                    },
+                                )));
+                                head = false;
+                            }
                         }
                     }
                 }
             }
             _ => {}
         }
+    }
+
+    /// The bounds refuse dimension graphics that exceed their walk budget, so the renderer never
+    /// draws a prefix in place of the whole dimension: `check_publish_limits` fails the render.
+    /// Inside an xref `self.doc` and `self.layer_states` are already the xref's document and its
+    /// effective layer states, so the same check holds there.
+    fn dimension_over_budget(&self, e: &EntityType, d: &acadrust::entities::Dimension) -> bool {
+        cad_scene_ir::dimension_graphics_budget(self.doc, &self.layer_states, e, d).is_err()
     }
 
     fn emit_dimension_or_table(&mut self, ctx: &EmitCtx<'_>, stack: &mut Vec<String>) {
@@ -4805,6 +5076,10 @@ impl<'a> RichBuildCtx<'a> {
                 let base = d.base();
                 let bname = base.block_name.trim();
                 if cad_scene_ir::explode::dimension_graphics_block(self.doc, bname).is_some() {
+                    if self.dimension_over_budget(e, d) {
+                        self.note_unsupported("DIMENSION_EXPANSION_LIMIT");
+                        return self.skip_entity(e, "dimension_expansion_limit");
+                    }
                     let placement = cad_kernel::entity_geom::dimension::dimension_block_placement(d);
                     let prev_alpha = self.parent_alpha;
                     self.parent_alpha = alpha_u8;
@@ -5034,11 +5309,9 @@ impl<'a> RichBuildCtx<'a> {
                     crate::decode_ctx::HostTextSyntax::SingleLine,
                 );
                 let underlined = cad_text_has_underline(field_txt.as_deref().unwrap_or(&t.value));
-                let txt = field_txt
-                    .unwrap_or_else(|| self.decode_ctx.decode_text(&t.value, sfont))
-                    .trim()
-                    .to_string();
-                if !txt.is_empty() {
+                let decoded = field_txt.unwrap_or_else(|| self.decode_ctx.decode_text(&t.value, sfont));
+                if let Some(txt) = crate::decode_ctx::single_line_visible_text(&decoded) {
+                    let txt = txt.to_string();
                     let v_align_default = match t.vertical_alignment {
                         TextVerticalAlignment::Top => 1.0f32,
                         TextVerticalAlignment::Middle => 0.5f32,
@@ -5095,7 +5368,7 @@ impl<'a> RichBuildCtx<'a> {
                 self.emit_mtext_entity(m, ctx);
             }
             EntityType::AttributeEntity(att) => {
-                if att.flags.invisible {
+                if !cad_kernel::attrib_display_visible(att, self.doc.header.attribute_visibility) {
                     return self.skip_entity(e, "attribute_hidden");
                 }
                 if let Some(label) = self.attribute_label(att) {
@@ -5179,9 +5452,17 @@ impl<'a> RichBuildCtx<'a> {
             super::text_layout::MTEXT_DEFAULT_WIDTH,
         );
         let decoded = self.decode_ctx.decode_mtext_spans(raw, &sfont);
+        let (pf, bf) = self.style_font_pair(&m.style);
+        // Runs are stroked from this registry, so their SHX advances also place and wrap them.
+        let shx = super::text_layout::StyleShx {
+            registry: &self.text_shx_reg,
+            primary: &pf,
+            big_font: &bf,
+        };
         let opts = super::text_layout::LayoutOpts::new(
             self.layout_font,
             self.linked_mtext_col_widths.get(&m.common.handle).copied(),
+            Some(shx),
         );
         let layout = super::text_layout::layout_with_opts(m, &decoded, base_h, base_wf, opts);
         if layout.incomplete {
@@ -5192,7 +5473,6 @@ impl<'a> RichBuildCtx<'a> {
         let (sr, cr) = rotation.sin_cos();
         // Use the same WCS baseline and parent transform as the run anchors below.
         let mrot = effective_text_rot(rotation, 1.0, &mat);
-        let (pf, bf) = self.style_font_pair(&m.style);
         let grp = (layout.runs.len() > 1).then(|| {
             self.next_label_group = self.next_label_group.wrapping_add(1);
             self.next_label_group
@@ -5337,79 +5617,29 @@ impl<'a> RichBuildCtx<'a> {
             ..
         } = ctx;
         let handle_hex = || ctx.handle_hex();
-                let gdt_rows = crate::protocol::parse_gdt_tolerance_text(&tol.text);
-                let base_rot = tol.direction.y.atan2(tol.direction.x);
-                let cr = base_rot.cos();
-                let sr = base_rot.sin();
-                let rot =
-                    effective_text_rot_wcs(base_rot, acadrust::types::Vector3::UNIT_Z, &mat);
-                // Scale-adaptive FCF text height from $DIMTXT * $DIMSCALE (zero hardcoded mm clamp)
-                let text_h = crate::tolerance_text_height_world(self.doc);
-                if !gdt_rows.is_empty() {
-                    let box_h = text_h * 1.95;
-                    let ix = tol.insertion_point.x;
-                    let iy = tol.insertion_point.y;
+                let frame = crate::geometry_core::tolerance::Layout::new(
+                    tol, crate::geometry_core::TextSource { doc: self.doc, decode: &self.decode_ctx },
+                );
+                let rot = effective_text_rot_wcs(frame.rotation, acadrust::types::Vector3::UNIT_Z, &mat);
+                let text_h = frame.text_h;
+                if !frame.rows.is_empty() {
                     let local_to_world = |lx: f64, ly: f64| -> [f64; 2] {
-                        let gx = ix + lx * cr - ly * sr;
-                        let gy = iy + lx * sr + ly * cr;
+                        let (gx, gy) = frame.to_owner(lx, ly);
                         let (wx, wy) = mat.apply(gx, gy);
                         [wx, wy]
                     };
-                    for (ri, row) in gdt_rows.iter().enumerate() {
-                        let y_top = -(ri as f64) * box_h + 0.5 * box_h;
-                        let y_bot = y_top - box_h;
+                    for (ri, row) in frame.rows.iter().enumerate() {
+                        let layout = frame.row(ri, row);
+                        let (y_top, y_bot) = (layout.y_top, layout.y_bot);
                         let y_mid = 0.5 * (y_top + y_bot);
-
-                        let mut cells: Vec<String> = Vec::with_capacity(2 + row.datums.len());
-                        cells.push(row.symbol.clone());
-                        let mut tol_str = String::new();
-                        if row.diameter_zone {
-                            tol_str.push('⌀');
-                        }
-                        if let Some(v) = row.tolerance_value {
-                            let s = format!("{v:.4}");
-                            tol_str.push_str(s.trim_end_matches('0').trim_end_matches('.'));
-                        } else if !row.raw_tolerance.is_empty() {
-                            tol_str.push_str(&row.raw_tolerance);
-                        }
-                        if let Some(ref mmod) = row.material_modifier {
-                            match mmod.as_str() {
-                                "MMC" => tol_str.push('Ⓜ'),
-                                "LMC" => tol_str.push('Ⓛ'),
-                                "RFS" => tol_str.push('Ⓢ'),
-                                "P" => tol_str.push('Ⓟ'),
-                                _ => {}
-                            }
-                        }
-                        cells.push(tol_str);
-                        for d in &row.datums {
-                            cells.push(d.clone());
-                        }
-
-                        // Compute cell widths: symbol box is square (~box_h), others sized to content
-                        let mut xs = Vec::with_capacity(cells.len() + 1);
-                        xs.push(0.0f64);
-                        for (ci, cell) in cells.iter().enumerate() {
-                            let w = if ci == 0 {
-                                box_h * 1.05
-                            } else {
-                                let cw = crate::estimate_cad_text_width(cell, text_h, 0.85)
-                                    .max(text_h * 0.5);
-                                (cw + text_h * 0.85).max(box_h * 0.95)
-                            };
-                            let prev = *xs.last().unwrap_or(&0.0);
-                            xs.push(prev + w);
-                        }
-                        let total_w = *xs.last().unwrap_or(&box_h);
+                        let cells = &layout.cells;
+                        let xs = &layout.xs;
 
                         // Outer rectangle + vertical compartment dividers
                         if !self.text_only {
-                            let p0 = local_to_world(0.0, y_bot);
-                            let p1 = local_to_world(total_w, y_bot);
-                            let p2 = local_to_world(total_w, y_top);
-                            let p3 = local_to_world(0.0, y_top);
+                            let corners = layout.corners().map(|(x, y)| local_to_world(x, y));
                             self.primitives.push(RichPrimitive::StrokePolyline {
-                                pts: vec![p0, p1, p2, p3],
+                                pts: corners.to_vec(),
                                 closed: true,
                                 style: style_id,
                                 width_mul: 0.95,
@@ -5630,11 +5860,7 @@ impl<'a> RichBuildCtx<'a> {
                         }
                     }
                 } else {
-                    let txt = self
-                        .decode_ctx
-                        .strip_tolerance(&tol.text)
-                        .replace("%%v", " | ")
-                        .replace("%%V", " | ");
+                    let txt = &frame.fallback;
                     if !txt.trim().is_empty() {
                         let (wx, wy) = mat.apply(tol.insertion_point.x, tol.insertion_point.y);
                         self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
@@ -5671,7 +5897,6 @@ impl<'a> RichBuildCtx<'a> {
             e,
             world,
             mat,
-            mat_scale,
             eff_layer,
             eff_color,
             alpha_u8,
@@ -5694,9 +5919,6 @@ impl<'a> RichBuildCtx<'a> {
                     self.skip_entity(e, "array_limit");
                 }
                 let tracing = crate::cad_trace::is_enabled();
-                let attr_cell = se3_cells.first().filter(|_| tracing && !ins.attributes.is_empty())
-                    .map(|cell| cell.instance_key(ins));
-                let mut attr_path = self.origin_path;
                 for cell in se3_cells {
                     let sub_mat = world.mul(&cell.mat4);
                     let child_clip = if let Some((clip, base)) = clip_base
@@ -5719,9 +5941,6 @@ impl<'a> RichBuildCtx<'a> {
                         self.trace_path.push(cell.instance_key(ins));
                     }
                     self.origin_path = parent.enter(&mut self.origins, ins, &cell, &mut self.sources);
-                    if cell.row == 0 && cell.col == 0 {
-                        attr_path = self.origin_path;
-                    }
                     self.visit_block(
                         &ins.block_name,
                         WalkCtx {
@@ -5735,20 +5954,42 @@ impl<'a> RichBuildCtx<'a> {
                         stack,
                     );
                     self.parent_alpha = prev_alpha;
+                    // Attached ATTRIBs are NOT clipped by block XCLIP (matching AutoCAD &
+                    // render.rs); a MINSERT shows them in every cell at its offset (#1371).
+                    if !ins.attributes.is_empty() {
+                        let cell_mat = if cell.row == 0 && cell.col == 0 {
+                            mat
+                        } else {
+                            SceneMat2D::projected(world.minsert_cell_attrib_matrix(ins, cell.row, cell.col))
+                        };
+                        self.emit_legacy_insert_attribs(ins, ctx, cell_mat);
+                    }
                     self.origin_path = parent;
                     if tracing {
                         self.trace_path.pop();
                     }
                 }
+    }
 
-                // Attached ATTRIBs are NOT clipped by block XCLIP (matching AutoCAD & render.rs)
-                let trace_attr = attr_cell.is_some();
-                if let Some(cell) = attr_cell {
-                    self.trace_path.push(cell);
-                }
-                let previous = std::mem::replace(&mut self.origin_path, attr_path);
+    /// Attached `ATTRIB`s of one displayed `INSERT` / `MINSERT` cell on the legacy emit path,
+    /// placed by `mat` (the parent matrix moved by the cell offset) in the parent clip.
+    fn emit_legacy_insert_attribs(
+        &mut self,
+        ins: &acadrust::entities::Insert,
+        ctx: &EmitCtx<'_>,
+        mat: SceneMat2D,
+    ) {
+        let &EmitCtx {
+            mat_scale,
+            eff_layer,
+            eff_color,
+            alpha_u8,
+            clip_id,
+            depth,
+            ..
+        } = ctx;
                 for att in &ins.attributes {
-                    if att.flags.invisible || att.common.invisible {
+                    if !cad_kernel::attrib_display_visible(att, self.doc.header.attribute_visibility) {
                         self.skipped(att.common.handle.value(), "ATTRIB", "attribute_hidden");
                         continue;
                     }
@@ -5796,10 +6037,6 @@ impl<'a> RichBuildCtx<'a> {
                     } else {
                         self.skipped(att.common.handle.value(), "ATTRIB", "empty_text");
                     }
-                }
-                self.origin_path = previous;
-                if trace_attr {
-                    self.trace_path.pop();
                 }
     }
 
@@ -6351,7 +6588,9 @@ fn normalize_layout<'a>(
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
     output: LayoutOutput,
 ) -> (RichSceneIR, PdfPrimitives) {
-    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(parent_path));
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc_with_shx_dir(
+        doc, Some(parent_path), opts.shx_dir.as_deref().filter(|s| !s.trim().is_empty()).map(Path::new),
+    );
     let used_draworder = prepared.sort_index.get(prepared.block_record_handle).is_some();
     let (mut linetypes, lt_by_handle) = build_linetype_tables(doc);
     let complex_linetypes = build_complex_linetype_map(doc);
@@ -6368,17 +6607,8 @@ fn normalize_layout<'a>(
     let (page_images, page_image_bytes) = underlay::images(&prepared.underlay_pages);
     let mut xref_by_id: Vec<Option<&Arc<PreparedRichXref<'_>>>> = Vec::new();
     PreparedRichXref::collect_flat(&xref_map, &mut xref_by_id);
-    let shx_reg = if opts.expand_complex_linetypes {
-        Some(crate::render::cached_shx_registry_for_drawing(
-            opts.shx_dir
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(Path::new),
-            Some(parent_path),
-        ))
-    } else {
-        None
-    };
+    let text_shx_reg = Arc::clone(&decode_ctx.shx_registry);
+    let shx_reg = opts.expand_complex_linetypes.then(|| Arc::clone(&text_shx_reg));
 
     let track_hidden_layers = !matches!(output, LayoutOutput::Paint | LayoutOutput::Pdf);
     let (sources, origin_path, pdf) = output.origins(doc, parent_path, prepared);
@@ -6403,6 +6633,7 @@ fn normalize_layout<'a>(
         in_underlay_page: false,
         is_paper_space: !prepared.decoded_layout.eq_ignore_ascii_case("Model"),
         shx_reg,
+        text_shx_reg,
         layout_font,
         global_lt_scale,
         vp_lt_scale: 1.0,
@@ -6458,6 +6689,7 @@ fn normalize_layout<'a>(
         hatch_limits: Default::default(),
         depth_truncated_count: 0,
         cycle_refs_count: 0,
+        unresolved_block_refs: 0,
         hidden_layer_entity_count: 0,
         hidden_by_layer: std::collections::BTreeMap::new(),
         hatch_segments_total: 0,
@@ -6554,6 +6786,7 @@ fn normalize_layout<'a>(
         hatch_limits: ctx.hatch_limits,
         depth_truncated_count: ctx.depth_truncated_count,
         cycle_refs_count: ctx.cycle_refs_count,
+        unresolved_block_refs: ctx.unresolved_block_refs,
         hidden_layer_entity_count: ctx.hidden_layer_entity_count,
         hidden_by_layer: ctx.hidden_by_layer,
         cached_canonical: Default::default(),
@@ -7303,6 +7536,30 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for RichWalkHooks<'a, '_> {
         )
     }
 
+    /// Prune one cell's attached ATTRIBs exactly where [`Self::should_visit_entity`] prunes that
+    /// cell's block children (PaperSpace viewports, outside XREFs), so a MINSERT another
+    /// viewport only grazes does not emit every cell's copy there (#1371).
+    fn should_visit_insert_attribs(
+        &mut self,
+        _doc: &'a CadDocument,
+        ins: &'a acadrust::entities::Insert,
+        cell_mat: &Mat4,
+        _depth: usize,
+        _space: &str,
+    ) -> bool {
+        if self.active_prep.get() != 0 || !self.cull_leaves_at_depth {
+            return true;
+        }
+        let (Some(idx), Some(boxes)) = (self.model_bbox_index, self.cull_boxes) else {
+            return true;
+        };
+        let eval_mat = match self.top_rot_mat {
+            Some(ref rot) => rot.mul(cell_mat),
+            None => *cell_mat,
+        };
+        idx.should_visit_attribs_under(ins, &eval_mat, boxes)
+    }
+
     #[inline]
     fn eval_annotative(
         &mut self,
@@ -7484,7 +7741,7 @@ impl<'a, 'b> RichWalkSink<'a, 'b> {
             || ins
                 .attributes
                 .iter()
-                .any(|a| !a.flags.invisible && !a.common.invisible)
+                .any(|a| cad_kernel::attrib_display_visible(a, visit.doc.header.attribute_visibility))
         {
             return false;
         }
@@ -7922,6 +8179,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
                 self.ctx.record_hidden_layer_skip(&attrib.common.layer);
                 "layer_hidden"
             }
+            WalkSkipReason::SpatialCulled => "outside_window",
             _ => "attribute_hidden",
         };
         self.ctx
@@ -7959,7 +8217,10 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
                 "block_cycle"
             }
             WalkSkipReason::EmptyBlockName => "empty_block_name",
-            WalkSkipReason::UnresolvedBlock => "unresolved_block",
+            WalkSkipReason::UnresolvedBlock => {
+                self.ctx.unresolved_block_refs += 1;
+                "unresolved_block"
+            }
             WalkSkipReason::BlockEntityCapExceeded
             | WalkSkipReason::VisitBudgetExhausted
             | WalkSkipReason::EntityBudgetExhausted => {
@@ -7989,12 +8250,17 @@ pub fn build_rich_scene_ir(
 mod wide_dash_tests;
 
 #[cfg(test)]
+mod plinegen_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{
         CustomEntityKind, CustomStroke, CustomTextSpan, DecodedCustomEntity,
         DecodedCustomRenderable,
     };
+
+    mod leader_block;
 
     #[test]
     fn hatch_limit_tracks_accepted_paths_and_whole_hatch_skips() {
@@ -8091,8 +8357,11 @@ mod tests {
         assert_eq!([closed[2][0], closed[2][3]], [[15., 3.], [0., 0.]]);
     }
 
+    mod leader_head;
+
     fn test_context(doc: &CadDocument) -> RichBuildCtx<'_> {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::default_western();
+        let text_shx_reg = Arc::clone(&decode_ctx.shx_registry);
         let parent_path = Path::new("test.dxf");
         let layer_states = Arc::new(build_layer_states(doc));
         let sort_index = Arc::new(SortOrderIndex::build(doc));
@@ -8121,6 +8390,7 @@ mod tests {
             in_underlay_page: false,
             is_paper_space: false,
             shx_reg: None,
+            text_shx_reg,
             layout_font: None,
             global_lt_scale: 1.0,
             vp_lt_scale: 1.0,
@@ -8165,6 +8435,7 @@ mod tests {
             hatch_limits: Default::default(),
             depth_truncated_count: 0,
             cycle_refs_count: 0,
+            unresolved_block_refs: 0,
             hidden_layer_entity_count: 0,
             hidden_by_layer: std::collections::BTreeMap::new(),
             hatch_segments_total: 0,
@@ -8309,6 +8580,7 @@ mod tests {
     }
 
     mod proxy_labels;
+    mod attdef_labels;
 
     #[test]
     fn attribute_definition_and_instance_share_placement_and_keep_visibility() {
@@ -8329,12 +8601,12 @@ mod tests {
         def.set_alignment(AttHAlign::Right, AttVAlign::Top);
         let mut att = AttributeEntity::from_definition(&def, Some("VALUE".into()));
         let mut stack = Vec::new();
-        ctx.visit_entity(&EntityType::AttributeDefinition(def), walk, &mut stack);
-        ctx.visit_entity(&EntityType::AttributeEntity(att.clone()), walk, &mut stack);
+        ctx.visit_entity(&EntityType::AttributeDefinition(Box::new(def)), walk, &mut stack);
+        ctx.visit_entity(&EntityType::AttributeEntity(Box::new(att.clone())), walk, &mut stack);
         att.alignment_point = Vector3::ZERO;
-        ctx.visit_entity(&EntityType::AttributeEntity(att.clone()), walk, &mut stack);
+        ctx.visit_entity(&EntityType::AttributeEntity(Box::new(att.clone())), walk, &mut stack);
         att.flags.invisible = true;
-        ctx.visit_entity(&EntityType::AttributeEntity(att), walk, &mut stack);
+        ctx.visit_entity(&EntityType::AttributeEntity(Box::new(att)), walk, &mut stack);
         assert_eq!(ctx.primitives.len(), 3);
         let labels: Vec<_> = ctx.primitives.iter().filter_map(|primitive| {
             if let RichPrimitive::PositionedText(label) = primitive {
@@ -8345,11 +8617,60 @@ mod tests {
                 None
             }
         }).collect();
+        // An explicit origin alignment point is still the anchor of a justified ATTRIB (#1233).
         assert_eq!(labels, [
             ("ATTDEF", "DEFAULT", [40.0, 320.0]),
             ("ATTRIB", "VALUE", [40.0, 320.0]),
-            ("ATTRIB", "VALUE", [98.0, 206.0]),
+            ("ATTRIB", "VALUE", [100.0, 200.0]),
         ]);
+    }
+
+    #[test]
+    fn attributes_draw_at_the_query_anchor_when_aligned_to_the_origin_1233() {
+        let doc = CadDocument::new();
+        let walk = WalkCtx {
+            mat: &Mat4::translation(100.0, 50.0, 0.0),
+            parent_color: ResolvedColor::Aci(7),
+            parent_lt: "continuous",
+            parent_layer: "0",
+            clip_id: None,
+            depth: 0,
+        };
+        let (ins, origin) = (Vector3::new(-1000.0, 0.0, 0.0), Vector3::ZERO);
+        for (h, v, want_x) in [
+            (AttHAlign::Center, AttVAlign::Baseline, 100.0),
+            (AttHAlign::Right, AttVAlign::Baseline, 100.0),
+            (AttHAlign::Middle, AttVAlign::Middle, 100.0),
+            (AttHAlign::Left, AttVAlign::Top, 100.0),
+            (AttHAlign::Left, AttVAlign::Baseline, -900.0),
+        ] {
+            let mut att = AttributeEntity::default();
+            att.value = "HHH".into();
+            att.height = 10.0;
+            att.width_factor = 1.0;
+            att.horizontal_alignment = h;
+            att.vertical_alignment = v;
+            att.insertion_point = ins;
+            att.alignment_point = origin;
+            let (qx, qy) = crate::geometry_core::attrib_anchor_xy(&att);
+            let mut def = acadrust::entities::AttributeDefinition::new("TAG".into(), "TAG".into(), "HHH".into());
+            def.height = 10.0;
+            def.width_factor = 1.0;
+            def.horizontal_alignment = h;
+            def.vertical_alignment = v;
+            def.insertion_point = ins;
+            def.alignment_point = origin;
+            let mut ctx = test_context(&doc);
+            let mut stack = Vec::new();
+            ctx.visit_entity(&EntityType::AttributeEntity(Box::new(att)), walk, &mut stack);
+            ctx.visit_entity(&EntityType::AttributeDefinition(Box::new(def)), walk, &mut stack);
+            let anchors: Vec<_> = ctx.primitives.iter().filter_map(|p| match p {
+                RichPrimitive::PositionedText(l) => Some((l.etype, l.anchor_world)),
+                _ => None,
+            }).collect();
+            assert_eq!(anchors, [("ATTRIB", [want_x, 50.0]), ("ATTDEF", [want_x, 50.0])], "{h:?}/{v:?}");
+            assert_eq!([qx + 100.0, qy + 50.0], [want_x, 50.0], "{h:?}/{v:?}: render == query");
+        }
     }
 
     #[test]
@@ -8390,8 +8711,8 @@ mod tests {
             t.alignment_point = Some(p1);
             t.normal = normal;
             let mut stack = Vec::new();
-            ctx.visit_entity(&EntityType::AttributeEntity(att), walk, &mut stack);
-            ctx.visit_entity(&EntityType::Text(t), walk, &mut stack);
+            ctx.visit_entity(&EntityType::AttributeEntity(Box::new(att)), walk, &mut stack);
+            ctx.visit_entity(&EntityType::Text(Box::new(t)), walk, &mut stack);
             let drawn: Vec<_> = ctx.primitives.iter().filter_map(|p| match p {
                 RichPrimitive::PositionedText(l) => {
                     Some((l.anchor_world, l.align_x, l.width_factor, l.height_world, l.rotation_rad))
@@ -8589,7 +8910,7 @@ mod tests {
             ins.set_x_scale(sx);
             ins.set_y_scale(sy);
             ins.rotation = deg.to_radians();
-            inner = EntityType::Insert(ins);
+            inner = EntityType::Insert(Box::new(ins));
             let (sin, cos) = deg.to_radians().sin_cos();
             corners = corners.map(|[x, y]| {
                 let (x, y) = (x * sx, y * sy);
@@ -8680,16 +9001,16 @@ mod tests {
 
         let mut sub_far = Insert::new("INNER_SUB", Vector3::new(0.0, 0.0, 0.0));
         sub_far.common.owner_handle = outer_h;
-        doc.add_entity(EntityType::Insert(sub_far)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(sub_far))).unwrap();
 
         let mut sub_pt = Insert::new("PT_SUB", Vector3::new(0.0, 0.0, 0.0));
         sub_pt.common.owner_handle = outer_h;
-        doc.add_entity(EntityType::Insert(sub_pt)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(sub_pt))).unwrap();
 
-        doc.add_entity(EntityType::Insert(Insert::new(
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new(
             "OUTER_WRAP",
             Vector3::new(0.0, 0.0, 0.0),
-        )))
+        ))))
         .unwrap();
 
         // 1. Crop bbox covering only [0..100, 0..100]: OUTER_WRAP intersects at depth 0,
@@ -8728,10 +9049,10 @@ mod tests {
         out_ln.common.owner_handle = fbh;
         far_leaf_doc.add_entity(EntityType::Line(out_ln)).unwrap();
         far_leaf_doc
-            .add_entity(EntityType::Insert(Insert::new(
+            .add_entity(EntityType::Insert(Box::new(Insert::new(
                 "XCLIP_SUB",
                 Vector3::new(0.0, 0.0, 0.0),
-            )))
+            ))))
             .unwrap();
         let fprep = PreparedLayout::prepare(&far_leaf_doc, Path::new("leaf.dxf"), "Model", false, true)
             .expect("leaf prep");
@@ -8751,12 +9072,44 @@ mod tests {
         // 3. Point protection under aggressive subpixel culling (`px_per_unit = 0.001`)
         let sc = prepared.spatial_cache(&doc);
         assert!(
-            !sc.bbox_index.entity_subpixel_safe(&EntityType::Insert(Insert::new(
+            !sc.bbox_index.entity_subpixel_safe(&EntityType::Insert(Box::new(Insert::new(
                 "OUTER_WRAP",
                 Vector3::new(0.0, 0.0, 0.0),
-            ))),
+            )))),
             "block containing a nested POINT must not be marked subpixel_safe"
         );
+    }
+
+    #[test]
+    fn prepared_cache_keys_on_the_render_shx_dir() {
+        let mut doc = CadDocument::new();
+        let line = acadrust::entities::Line::from_coords(0.0, 0.0, 0.0, 10.0, 5.0, 0.0);
+        doc.add_entity(EntityType::Line(line)).unwrap();
+        let doc = Arc::new(doc);
+        let path = Path::new("prepared_cache_shx_key.dxf");
+        let prepare = |shx_dir: Option<&str>| {
+            let frame = RenderFrame { auto_rotate: false, need_bbox: true, shx_dir };
+            PreparedLayout::prepare_render_cached(&doc, path, "Model", frame).expect("prepare")
+        };
+        let fonts = prepare(Some("shx_key_fonts"));
+        // A zoom or crop with the same directory reuses the entry, however the path is spelled.
+        assert!(Arc::ptr_eq(&fonts.spatial_cache, &prepare(Some("shx_key_fonts")).spatial_cache));
+        assert!(Arc::ptr_eq(&fonts.spatial_cache, &prepare(Some("shx_key_fonts/")).spatial_cache));
+        // Another directory, or none, measures text with other fonts and gets its own entry.
+        let other = prepare(Some("shx_key_other"));
+        assert!(!Arc::ptr_eq(&fonts.spatial_cache, &other.spatial_cache));
+        let plain = prepare(None);
+        assert!(!Arc::ptr_eq(&fonts.spatial_cache, &plain.spatial_cache));
+        // A blank directory is no directory, as in the text context it builds.
+        assert!(Arc::ptr_eq(&plain.spatial_cache, &prepare(Some("  ")).spatial_cache));
+        assert!(Arc::ptr_eq(
+            &plain.spatial_cache,
+            &PreparedLayout::prepare_cached(&doc, path, "Model", false, true).unwrap().spatial_cache,
+        ));
+        // Clearing the SHX registry cache invalidates prepared layouts without retaining the old registry.
+        cad_shx::clear_shx_registry_cache();
+        let refreshed = prepare(None);
+        assert!(!Arc::ptr_eq(&plain.spatial_cache, &refreshed.spatial_cache));
     }
 
     #[test]
@@ -8796,7 +9149,7 @@ mod tests {
             let mut ins = Insert::new("WIDGET_20", Vector3::new((k as f64) * 100.0, 0.0, 0.0));
             ins.common.layer = "A-SYM".into();
             ins.common.color = Color::from_index(1);
-            doc.add_entity(EntityType::Insert(ins)).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         }
 
         let arc_doc = Arc::new(doc);
@@ -8852,10 +9205,10 @@ mod tests {
             hlod_doc.add_entity(EntityType::Line(ln)).unwrap();
         }
         hlod_doc
-            .add_entity(EntityType::Insert(Insert::new(
+            .add_entity(EntityType::Insert(Box::new(Insert::new(
                 "WIDGET_20",
                 Vector3::new(0.0, 0.0, 0.0),
-            )))
+            ))))
             .unwrap();
         for _ in 0..60_010 {
             hlod_doc
@@ -8897,7 +9250,7 @@ mod tests {
             depth: 3,
         };
         let mut stack = Vec::new();
-        ctx.visit_entity(&EntityType::RasterImage(img), walk, &mut stack);
+        ctx.visit_entity(&EntityType::RasterImage(Box::new(img)), walk, &mut stack);
     }
 
     /// `(pixel world size, pixel count)` spanning micro (sub-nanometre) to mega (1e9 unit) images.
@@ -9004,7 +9357,7 @@ mod tests {
             shp.style_handle = Some(style.handle);
             shp.normal = normal;
             doc.text_styles.add(style).unwrap();
-            doc.add_entity(EntityType::Shape(shp)).unwrap();
+            doc.add_entity(EntityType::Shape(Box::new(shp))).unwrap();
             let path = dir.path().join("shape.dxf");
             let prepared = PreparedLayout::prepare(&doc, &path, "Model", false, true).unwrap();
             let opts = RichBuildOptions {
@@ -9035,10 +9388,10 @@ mod tests {
         let (nx0, nx1) = x_bounds(&neg);
         assert!(x0 > 0.0 && x1 > x0, "+Z glyph extends right: [{x0}, {x1}]");
         assert!(nx1 < 0.0 && nx0 < nx1, "-Z glyph mirrors left: [{nx0}, {nx1}]");
-        assert!(
-            (x0 + nx1).abs() < 1e-6 && (x1 + nx0).abs() < 1e-6,
-            "mirror mismatch: [{x0}, {x1}] vs [{nx0}, {nx1}]"
-        );
+        // N = (0,0,-1) has the exact arbitrary-axis basis Ax = (-1,0,0), Ay = (0,1,0), so every
+        // stroke vertex must be the bit-exact mirror of its +Z counterpart: no tolerance needed.
+        let mirrored: Vec<[f64; 2]> = pos.iter().map(|p| [-p[0], p[1]]).collect();
+        assert_eq!(neg, mirrored, "-Z SHAPE strokes must mirror +Z exactly about the anchor");
         // Oblique normal: strokes must land on the canonical OCS arbitrary-axis projection,
         // not on the old WCS-plane rotation of the same offsets.
         let oblique = Vector3::new(0.6, 0.0, 0.8);

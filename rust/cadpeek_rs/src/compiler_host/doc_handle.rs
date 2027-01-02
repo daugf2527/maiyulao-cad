@@ -3,7 +3,7 @@
 use super::decompiler::{decompile_document, decompile_document_with_opts, DecompileOpts};
 use super::geometry_audit::{
     entity_to_rich_json, extract_dimensions, extract_inserts, extract_segments,
-    find_duplicate_segments, point_in_polygon, scene_bbox,
+    find_duplicate_segments, layout_placements, point_in_polygon, scene_bbox, InsertFilter,
 };
 use crate::doc_loader::CachedCadDoc;
 use crate::drawing::lineage::Index;
@@ -12,7 +12,7 @@ use crate::scene_ir::{
     PageCursor, SceneQueryFilter,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -26,6 +26,23 @@ pub(super) struct OpenDocHandle {
     pub snapshot: String,
     pub version: crate::cache_version::FileVersion,
     lineage: std::sync::OnceLock<Result<Index, crate::CadError>>,
+    layout_block_handle: std::sync::OnceLock<acadrust::Handle>,
+    /// Layout each policy picks for each `layout` argument, resolved once per handle.
+    picked_layouts: std::sync::Mutex<HashMap<(LayoutPolicy, String), PickedLayout>>,
+}
+
+/// Raw layout name, `layout_selection_reason`, and the layout `$TILEMODE` would pick.
+type PickedLayout = (String, String, Option<String>);
+
+/// How a scene method picks its layout when the call gives none of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum LayoutPolicy {
+    /// The handle's own view, as `texts`, `entities`, `dimensions` and `summary` read it: methods
+    /// whose coordinates go in or come out (`loops`, `pointInLoop`) must share that frame, or a
+    /// point taken from `texts` is tested against another layout's geometry.
+    View,
+    /// The layout `measure` takes off (Scheme A): `auto` is Model unless Model is empty (#1333).
+    Measure,
 }
 
 pub(super) fn parse_string_list(v: Option<&Value>) -> Vec<String> {
@@ -65,6 +82,105 @@ pub(super) fn parse_bbox_opt(v: Option<&Value>) -> Result<Option<[f64; 4]>, Stri
             Ok(Some(out))
         }
         _ => Err("InvalidArgs: bbox must be a 4-number array or 'xmin,ymin,xmax,ymax'".to_owned()),
+    }
+}
+
+/// [`parse_bbox_opt`] for any 4-number region option (`bbox`, `norm`), its errors naming it.
+pub(super) fn parse_region_opt(
+    opts: Option<&serde_json::Map<String, Value>>,
+    name: &str,
+) -> Result<Option<[f64; 4]>, crate::CadError> {
+    parse_named_region(opts.and_then(|o| o.get(name)), name)
+}
+
+fn parse_named_region(v: Option<&Value>, name: &str) -> Result<Option<[f64; 4]>, crate::CadError> {
+    parse_bbox_opt(v).map_err(|e| crate::CadError::from(e.replace("bbox", name)))
+}
+
+/// The `bbox` / `norm` region of `cad.query`, `cad.measure` and `cad.audit`.
+///
+/// Resolved by the CLI's `command_dispatch::resolve_bbox_or_norm_coords`, so a script gets the
+/// same `[u0,v0,u1,v1]` validation, whole-sheet handling and projection as `--norm`, and an
+/// explicit `bbox` wins as it does there. A `norm` the script asked for is never dropped in
+/// favour of the whole drawing (#1408).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RegionOpts {
+    bbox: Option<[f64; 4]>,
+    norm: Option<[f64; 4]>,
+}
+
+impl RegionOpts {
+    pub(super) fn parse(
+        opts: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<Self, crate::CadError> {
+        Self::from_values(
+            opts.and_then(|o| o.get("bbox")),
+            opts.and_then(|o| o.get("norm")),
+        )
+    }
+
+    pub(super) fn from_values(
+        bbox: Option<&Value>,
+        norm: Option<&Value>,
+    ) -> Result<Self, crate::CadError> {
+        Ok(Self {
+            bbox: parse_named_region(bbox, "bbox")?,
+            norm: parse_named_region(norm, "norm")?,
+        })
+    }
+
+    pub(super) fn is_some(&self) -> bool {
+        self.bbox.is_some() || self.norm.is_some()
+    }
+
+    /// The world box on `layout`: `norm` is projected onto that layout's robust extent.
+    pub(super) fn resolve(
+        &self,
+        path: &str,
+        layout: &str,
+        auto_rotate: bool,
+    ) -> Result<Option<[f64; 4]>, crate::CadError> {
+        let tuple = |[a, b, c, d]: [f64; 4]| (a, b, c, d);
+        crate::command_dispatch::resolve_bbox_or_norm_coords(
+            path,
+            layout,
+            auto_rotate,
+            self.bbox.map(tuple),
+            self.norm.map(tuple),
+            true,
+        )
+        .map(|r| r.map(|(a, b, c, d)| [a, b, c, d]))
+    }
+
+    /// Measure and audit project `norm` onto the layout measure picks for `"auto"`, as the
+    /// CLI does; a `bbox` or a named layout needs no extra lookup.
+    ///
+    /// One box can only be projected from one layout's extent. A partial `norm` with
+    /// `layout: "all"` is refused here: the CLI projects it onto each layout separately
+    /// (`audit_all_layouts`), and projecting it once onto the combined extent would silently
+    /// filter another region than the one asked for (#1408). Callers that do go layout by
+    /// layout (`query` / `measure` with `"all"`) call [`Self::resolve`] per layout instead.
+    pub(super) fn resolve_for_measure(
+        &self,
+        path: &str,
+        layout: &str,
+        auto_rotate: bool,
+    ) -> Result<Option<[f64; 4]>, crate::CadError> {
+        let Some([u0, v0, u1, v1]) = self.norm.filter(|_| self.bbox.is_none()) else {
+            return self.resolve(path, layout, auto_rotate);
+        };
+        if layout.eq_ignore_ascii_case("all") {
+            crate::error_classify::validate_norm4_typed(u0, v0, u1, v1)?;
+            if crate::command_dispatch::norm_covers_whole_sheet((u0, v0, u1, v1)) {
+                return Ok(None);
+            }
+            return Err(crate::CadError::invalid_args(
+                "norm with layout \"all\" requires a single layout in a script; \
+                 name one layout or pass a world bbox",
+            ));
+        }
+        let (active, _) = crate::command_dispatch::resolve_measure_norm_layout(path, layout)?;
+        self.resolve(path, &active, auto_rotate)
     }
 }
 
@@ -357,6 +473,69 @@ fn build_summary_layers(
     layers_out
 }
 
+/// The scene a scene method read, with the layout choice `measure` also reports.
+struct LayoutScene {
+    scene: Arc<NormalizedScene>,
+    reason: String,
+    per_tilemode: Option<String>,
+}
+
+impl LayoutScene {
+    fn space(&self) -> &'static str {
+        if self.scene.is_model_space {
+            "model"
+        } else {
+            "paper"
+        }
+    }
+
+    /// Name the layout on an object result, as `measure` does, so a sheet's viewport-projected
+    /// coordinates, lengths and areas are never mistaken for model ones.
+    fn stamp(&self, out: &mut Value) {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("active_layout".into(), json!(self.scene.active_layout));
+            obj.insert("layout_selection_reason".into(), json!(self.reason));
+            obj.insert("active_layout_per_tilemode".into(), json!(self.per_tilemode));
+            obj.insert("space".into(), json!(self.space()));
+        }
+    }
+
+    /// Name the layout on every row of an array result, whose array itself has no room for it.
+    fn stamp_rows(&self, rows: Vec<Value>) -> Value {
+        let space = self.space();
+        Value::Array(
+            rows.into_iter()
+                .map(|mut row| {
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.insert("active_layout".into(), json!(self.scene.active_layout));
+                        obj.insert("space".into(), json!(space));
+                    }
+                    row
+                })
+                .collect(),
+        )
+    }
+}
+
+/// The layout the view of `cad.open` (and so `texts`, `entities`, `summary`) resolves
+/// `layout_arg` to, in the shape `resolve_measure_layout_with_reason` returns.
+fn view_layout_with_reason(
+    doc: &acadrust::CadDocument,
+    layout_arg: &str,
+    states: &HashMap<String, crate::LayerState>,
+) -> Result<PickedLayout, crate::CadError> {
+    let (raw, _, _, summaries, reason) =
+        crate::resolve_active_layout_with_reason(doc, layout_arg, states)
+            .map_err(crate::CadError::runtime)?;
+    let (tilemode_raw, ..) = crate::resolve_active_layout_with_reason(doc, "auto", states)
+        .map_err(crate::CadError::runtime)?;
+    let per_tilemode = summaries
+        .iter()
+        .find(|s| s.raw_name == tilemode_raw)
+        .map(|s| s.name.clone());
+    Ok((raw, reason, per_tilemode))
+}
+
 impl OpenDocHandle {
     pub(super) fn open(
         path: PathBuf,
@@ -387,6 +566,8 @@ impl OpenDocHandle {
             cached,
             version,
             lineage: Default::default(),
+            picked_layouts: Default::default(),
+            layout_block_handle: Default::default(),
         })
     }
 
@@ -398,6 +579,85 @@ impl OpenDocHandle {
             Some((&self.cached, self.version)),
             include_hidden,
         )
+    }
+
+    /// Scene for a method that takes its own `layout`, which wins over the one passed to
+    /// `cad.open` (`null` counts as unset; any other non-string fails with `InvalidArgs`). With no
+    /// `layout` of its own, `policy` decides what the open layout means:
+    /// - `Measure` (`segments`, `duplicateSegments`, `segmentRelations`) takes off quantities like
+    ///   `measure`, so `auto` picks Model whenever Model has visible entities instead of the
+    ///   `$TILEMODE` sheet, whose viewports project one model line once per viewport at each
+    ///   viewport's own scale (#1333, Scheme A, `resolve_measure_layout_with_reason`).
+    /// - `View` (`loops`, `pointInLoop`) reads exactly the scene `texts`/`entities`/`dimensions`
+    ///   read, so coordinates passed in (`bbox`, `x`/`y`) and returned (`vertices`, `bbox`,
+    ///   `centroid`, `loop_index`) stay in one frame across methods of the same handle.
+    ///
+    /// Both name the layout they read on the result (`LayoutScene::stamp`).
+    fn layout_scene(
+        &self,
+        opts: Option<&serde_json::Map<String, Value>>,
+        include_hidden: bool,
+        policy: LayoutPolicy,
+    ) -> Result<LayoutScene, crate::CadError> {
+        let layout_arg = match opts.and_then(|o| o.get("layout")) {
+            None | Some(Value::Null) => self.layout.as_str(),
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => {
+                return Err(crate::CadError::invalid_args(
+                    "layout must be a string or null",
+                ));
+            }
+        };
+        let other_view;
+        let cached = if layout_arg == self.layout {
+            &self.cached
+        } else {
+            // A multi-page PDF decodes only the page its layout names, so another layout needs its
+            // own load; a DWG or DXF hits the document cache. Both must be this handle's version.
+            let (loaded, _, version) = crate::doc_loader::load_versioned_doc_for_layout(
+                &self.path_str,
+                layout_arg,
+                Some(self.version),
+            )?;
+            if version != self.version {
+                return Err(crate::CadError::input_changed("drawing changed since cad.open"));
+            }
+            other_view = loaded;
+            &other_view
+        };
+        let key = (policy, layout_arg.to_owned());
+        let memo = self.picked_layouts.lock().ok().and_then(|m| m.get(&key).cloned());
+        let (layout, reason, per_tilemode) = match memo {
+            Some(hit) => hit,
+            None => {
+                let states = cached.layer_states();
+                let picked = match policy {
+                    LayoutPolicy::Measure => {
+                        crate::resolve_measure_layout_with_reason(&cached.doc, layout_arg, states)
+                            .map_err(crate::CadError::runtime)?
+                    }
+                    LayoutPolicy::View => view_layout_with_reason(&cached.doc, layout_arg, states)?,
+                };
+                if let Ok(mut m) = self.picked_layouts.lock() {
+                    m.insert(key, picked.clone());
+                }
+                picked
+            }
+        };
+        crate::ensure_domain_hooks_registered();
+        // `View` loads by the very argument `scene()` loads by, so it shares that scene's frame.
+        let load_as = match policy {
+            LayoutPolicy::Measure => layout.as_str(),
+            LayoutPolicy::View => layout_arg,
+        };
+        let scene = cad_scene_ir::scene_ir::load_scene_snapshot_with_hidden(
+            &self.path_str,
+            load_as,
+            self.auto_rotate,
+            Some((cached, self.version)),
+            include_hidden,
+        )?;
+        Ok(LayoutScene { scene, reason, per_tilemode })
     }
 
     /// Fill the view chosen in `cad.open(path, opts)` into a method's own options. An option given
@@ -436,14 +696,21 @@ impl OpenDocHandle {
     }
 
     pub(super) fn open_trace_summary(&self) -> String {
-        let raw_cnt = self
+        let layer_states = self.cached.layer_states();
+        let (vis_cnt, raw_cnt) = self
             .top_level_space_entities()
-            .map(|v| v.len())
-            .unwrap_or(0);
+            .map(|v| {
+                let vis = v
+                    .iter()
+                    .filter(|e| cad_scene_ir::doc_loader::entity_is_visible(e, layer_states))
+                    .count();
+                (vis, v.len())
+            })
+            .unwrap_or((0, 0));
         format!(
             "{} vis={} layers={} raw={}",
             self.layout,
-            raw_cnt,
+            vis_cnt,
             self.cached.doc.layers.len(),
             raw_cnt
         )
@@ -461,10 +728,25 @@ impl OpenDocHandle {
                 .map(|s| s.to_ascii_lowercase())
                 .collect();
         match method {
+            // Both list what the active layout shows, by the same top-level entities as
+            // `entities()` and `summary()`, never the whole drawing database.
             "dimensions" => {
                 let sc = self.scene(include_hidden).map_err(crate::CadError::runtime)?;
+                let own = self
+                    .top_level_space_entities()
+                    .map_err(crate::CadError::runtime)?;
+                let placements = layout_placements(
+                    &self.cached.doc,
+                    &own,
+                    &sc,
+                    sc.entities
+                        .iter()
+                        .filter(|e| e.etype.eq_ignore_ascii_case("DIMENSION"))
+                        .map(|e| (e.source_document_id, e.handle, e.space.as_str(), e.bbox)),
+                );
                 Ok(Value::Array(extract_dimensions(
                     &self.cached.doc,
+                    &placements,
                     &sc,
                     &layers,
                     include_hidden,
@@ -475,33 +757,49 @@ impl OpenDocHandle {
                 let block = opts
                     .and_then(|o| o.get("block").or_else(|| o.get("block_name")))
                     .and_then(Value::as_str);
+                let own = self
+                    .top_level_space_entities()
+                    .map_err(crate::CadError::runtime)?;
+                let placements = layout_placements(
+                    &self.cached.doc,
+                    &own,
+                    &sc,
+                    sc.block_instances
+                        .iter()
+                        .map(|r| (r.source_document_id, r.handle, r.space.as_str(), r.bbox)),
+                );
                 Ok(Value::Array(extract_inserts(
                     &self.cached.doc,
                     &self.path,
+                    &placements,
                     &sc,
-                    block,
-                    &layers,
-                    include_hidden,
+                    &InsertFilter {
+                        block,
+                        layers: &layers,
+                        include_hidden,
+                    },
                 )))
             }
             "segments" => {
-                let sc = self.scene(include_hidden).map_err(crate::CadError::runtime)?;
-                let segs = extract_segments(&sc, &layers);
-                Ok(Value::Array(segs.iter().map(|s| s.to_json()).collect()))
+                let view = self.layout_scene(opts, include_hidden, LayoutPolicy::Measure)?;
+                let segs = extract_segments(&view.scene, &layers);
+                Ok(view.stamp_rows(segs.iter().map(|s| s.to_json()).collect()))
             }
             "duplicateSegments" => {
-                let sc = self.scene(include_hidden).map_err(crate::CadError::runtime)?;
+                let view = self.layout_scene(opts, include_hidden, LayoutPolicy::Measure)?;
                 let tol = opts.and_then(|o| o.get("tol")).and_then(Value::as_f64);
-                let segs = extract_segments(&sc, &layers);
-                Ok(Value::Array(find_duplicate_segments(
+                let segs = extract_segments(&view.scene, &layers);
+                Ok(view.stamp_rows(find_duplicate_segments(
                     &segs,
                     tol,
-                    scene_bbox(&sc),
+                    scene_bbox(&view.scene),
                 )))
             }
             "segmentRelations" => {
-                let sc = self.scene(include_hidden).map_err(crate::CadError::runtime)?;
-                super::segment_relations::eval_segment_relations(&sc, opts)
+                let view = self.layout_scene(opts, include_hidden, LayoutPolicy::Measure)?;
+                let mut out = super::segment_relations::eval_segment_relations(&view.scene, opts)?;
+                view.stamp(&mut out);
+                Ok(out)
             }
             "viewports" => {
                 let lay = opts
@@ -643,9 +941,15 @@ impl OpenDocHandle {
     }
 
     fn top_level_space_entities(&self) -> Result<Vec<&acadrust::EntityType>, String> {
-        let layer_states = self.cached.layer_states();
-        let (_raw_layout, _br_h, ents, _summaries) =
-            crate::resolve_active_layout(&self.cached.doc, &self.layout, layer_states)?;
+        let ents = if let Some(&br_h) = self.layout_block_handle.get() {
+            crate::layout_entities(&self.cached.doc, br_h)
+        } else {
+            let layer_states = self.cached.layer_states();
+            let (_raw_layout, br_h, ents, _summaries) =
+                crate::resolve_active_layout(&self.cached.doc, &self.layout, layer_states)?;
+            let _ = self.layout_block_handle.set(br_h);
+            ents
+        };
         Ok(ents
             .into_iter()
             .filter(|e| {
@@ -698,6 +1002,7 @@ impl OpenDocHandle {
         let (bbox, bbox_unavailable_reason) =
             match crate::drawing::session::fast_visible_layout_extents(
                 &self.cached.doc,
+                &active_layout,
                 &top_ents,
                 layer_states,
             ) {
@@ -766,11 +1071,12 @@ impl OpenDocHandle {
         .into_iter()
         .map(|s| s.to_ascii_uppercase())
         .collect();
-        let block_pat = opts
+        // One filter, so one index, for the whole listing: each unindexed lookup of an
+        // INSERT without an extension dictionary walked every object of the drawing.
+        let block_filter = opts
             .and_then(|o| o.get("block").or_else(|| o.get("block_name")))
             .and_then(Value::as_str)
-            .map(str::to_ascii_lowercase);
-
+            .map(crate::BlockNameFilter::new);
         let mut rows = Vec::new();
         for e in self.top_level_space_entities()? {
             let c = e.common();
@@ -797,11 +1103,11 @@ impl OpenDocHandle {
                 }
             }
             let ins_opt = cad_kernel::as_insert(e);
-            if let Some(ref pat) = block_pat {
+            if let Some(filter) = &block_filter {
                 let Some(ins) = ins_opt else {
                     continue;
                 };
-                if !ins.block_name.to_ascii_lowercase().contains(pat.as_str()) {
+                if !filter.matches(&self.cached.doc, ins) {
                     continue;
                 }
             }
@@ -829,10 +1135,9 @@ impl OpenDocHandle {
             }
             let text_opt = match e {
                 acadrust::EntityType::Text(t) => Some(decode_ctx.decode_text(&t.value, "")),
-                acadrust::EntityType::MText(m) => Some(crate::strip_mtext_formatting_with_font(
-                    &decode_ctx.decode_text(&m.value, ""),
-                    "",
-                )),
+                // Tokenize the MTEXT first: decoding `\U+` over the raw string would turn the
+                // `U+0041` after an escaped backslash into a format code (#1032).
+                acadrust::EntityType::MText(m) => Some(decode_ctx.strip_mtext(&m.value, "")),
                 acadrust::EntityType::AttributeDefinition(a) => {
                     Some(decode_ctx.decode_text(&a.default_value, ""))
                 }
@@ -955,7 +1260,8 @@ impl OpenDocHandle {
     }
 
     fn method_loops(&self, opts: Option<&serde_json::Map<String, Value>>) -> Result<Value, String> {
-        let sc = self.scene(false)?;
+        // `bbox` and every returned coordinate are in the frame of `texts` on this handle.
+        let view = self.layout_scene(opts, false, LayoutPolicy::View).map_err(String::from)?;
         let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
         let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?;
         let gap_tol = opts.and_then(|o| o.get("gap_tol")).and_then(Value::as_f64);
@@ -964,7 +1270,7 @@ impl OpenDocHandle {
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
         let res = extract_closed_loops_in_scene_with_all_opts(
-            &sc,
+            &view.scene,
             &layers,
             bbox,
             min_area,
@@ -974,24 +1280,33 @@ impl OpenDocHandle {
             gap_tol,
             false,
         );
+        let confidence = res.area_m2_confidence;
+        let scale_source = res.scale_source;
+        let unavailable_reason = res.area_m2_unavailable_reason;
         let rows: Vec<Value> = res
             .loops
             .into_iter()
             .enumerate()
             .map(|(index, lp)| {
-                json!({
+                let mut row = json!({
                     "index": index,
                     "layer": lp.layer,
                     "area": lp.area,
                     "area_m2": lp.area_m2,
+                    "area_m2_confidence": confidence,
+                    "scale_source": scale_source,
                     "perimeter": lp.perimeter,
                     "bbox": lp.bbox,
                     "centroid": lp.centroid,
                     "vertices": lp.vertices,
-                })
+                });
+                if let (Some(reason), Some(obj)) = (&unavailable_reason, row.as_object_mut()) {
+                    obj.insert("area_m2_unavailable_reason".into(), json!(reason));
+                }
+                row
             })
             .collect();
-        Ok(Value::Array(rows))
+        Ok(view.stamp_rows(rows))
     }
 
     fn method_point_in_loop(&self, args: &[Value]) -> Result<Value, String> {
@@ -1008,9 +1323,11 @@ impl OpenDocHandle {
         let opts = args.get(2).and_then(Value::as_object);
         let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
         let gap_tol = opts.and_then(|o| o.get("gap_tol")).and_then(Value::as_f64);
-        let sc = self.scene(false)?;
+        // Same scene as `loops` and `texts`, so a point read off `texts` is tested in its own
+        // frame and `loop_index` points into what `loops` returns.
+        let view = self.layout_scene(opts, false, LayoutPolicy::View).map_err(String::from)?;
         let res = extract_closed_loops_in_scene_with_all_opts(
-            &sc,
+            &view.scene,
             &layers,
             None,
             0.0,
@@ -1038,18 +1355,20 @@ impl OpenDocHandle {
                 }
             }
         }
-        match best {
-            Some((idx, area)) => Ok(json!({
+        let mut out = match best {
+            Some((idx, area)) => json!({
                 "inside": true,
                 "loop_index": idx,
                 "area": area,
-            })),
-            None => Ok(json!({
+            }),
+            None => json!({
                 "inside": false,
                 "loop_index": Value::Null,
                 "area": Value::Null,
-            })),
-        }
+            }),
+        };
+        view.stamp(&mut out);
+        Ok(out)
     }
 }
 
@@ -1112,4 +1431,127 @@ fn canonicalize_within_or_parent(target: &Path) -> Result<PathBuf, String> {
         base.push(part);
     }
     Ok(base)
+}
+
+#[cfg(test)]
+mod region_opts_tests {
+    use super::RegionOpts;
+    use serde_json::{json, Map, Value};
+
+    /// None of these cases may read a drawing: any lookup of this path fails.
+    const NO_FILE: &str = "/nonexistent/issue-1408/drawing.dwg";
+
+    fn parse(v: Value) -> Result<RegionOpts, crate::CadError> {
+        let map: Map<String, Value> = v.as_object().cloned().expect("object");
+        RegionOpts::parse(Some(&map))
+    }
+
+    #[test]
+    fn absent_or_null_region_is_no_filter() {
+        for region in [RegionOpts::parse(None).unwrap(), parse(json!({})).unwrap(),
+            parse(json!({"bbox": null, "norm": null})).unwrap()]
+        {
+            assert!(!region.is_some(), "{region:?}");
+            assert_eq!(region.resolve(NO_FILE, "auto", true).unwrap(), None);
+            assert_eq!(region.resolve_for_measure(NO_FILE, "auto", true).unwrap(), None);
+        }
+    }
+
+    /// #1408: `norm` is read, not dropped; a malformed one is refused and named.
+    #[test]
+    fn malformed_norm_is_refused_and_named() {
+        for bad in [json!([0, 0, 1]), json!([0, 0, 1, 1, 1]), json!([0, 0, "1", 1]), json!(true),
+            json!({"u0": 0})]
+        {
+            let err = parse(json!({"norm": bad.clone()}))
+                .expect_err("malformed norm accepted")
+                .to_string();
+            assert!(err.contains("norm") && !err.contains("bbox"), "{bad}: {err}");
+        }
+        assert!(parse(json!({"norm": "0,0,x,1"})).is_err());
+        assert!(parse(json!({"norm": "0,0,1"})).is_err());
+        let region = parse(json!({"norm": "0, 0, 0.5, 0.5"})).unwrap();
+        assert!(region.is_some());
+        assert_eq!(region.norm, Some([0.0, 0.0, 0.5, 0.5]));
+    }
+
+    /// Out-of-range and degenerate fractions fail the CLI's `--norm` check before any drawing
+    /// is opened, instead of falling back to the whole sheet.
+    #[test]
+    fn out_of_range_or_degenerate_norm_is_refused_before_reading() {
+        for bad in [[0.0, 0.0, 2.0, 0.5], [-0.1, 0.0, 0.5, 0.5], [0.5, 0.5, 0.5, 0.9],
+            [0.1, 0.4, 0.9, 0.4]]
+        {
+            let region = parse(json!({ "norm": bad })).unwrap();
+            let err = region.resolve(NO_FILE, "Model", true).expect_err("bad norm accepted");
+            assert!(err.to_string().contains("norm"), "{bad:?}: {err}");
+        }
+    }
+
+    /// A norm covering the whole sheet is no filter, as `--norm 0,0,1,1` is on the CLI.
+    #[test]
+    fn whole_sheet_norm_is_no_filter() {
+        for whole in [[0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.0]] {
+            let region = parse(json!({ "norm": whole })).unwrap();
+            assert!(region.is_some());
+            assert_eq!(region.resolve(NO_FILE, "Model", true).unwrap(), None, "{whole:?}");
+        }
+    }
+
+    /// An explicit world `bbox` wins over `norm`, as it does for `--bbox` with `--norm`.
+    #[test]
+    fn explicit_bbox_wins_over_norm() {
+        let region = parse(json!({"bbox": [-5, 2, 30.5, 40], "norm": [0, 0, 0.5, 0.5]})).unwrap();
+        let expected = Some([-5.0, 2.0, 30.5, 40.0]);
+        assert_eq!(region.resolve(NO_FILE, "auto", true).unwrap(), expected);
+        assert_eq!(region.resolve_for_measure(NO_FILE, "auto", true).unwrap(), expected);
+    }
+
+    /// Review of #1484: one box cannot be projected from every layout at once. A partial norm
+    /// with `layout: "all"` is refused before any drawing is read (in any letter case); a
+    /// whole-sheet one stays no filter, a bad one keeps its own error, and a bbox still wins.
+    #[test]
+    fn partial_norm_on_all_layouts_is_refused_for_measure_and_audit() {
+        for layout in ["all", "ALL", "All"] {
+            for partial in [json!([0, 0, 0.5, 0.5]), json!("0.25,0,1,1"), json!([1, 1, 0, 0.5])] {
+                let region = parse(json!({ "norm": partial })).unwrap();
+                let err = region
+                    .resolve_for_measure(NO_FILE, layout, true)
+                    .expect_err("partial norm projected onto every layout at once")
+                    .to_string();
+                assert!(err.contains("norm") && err.contains("single layout"), "{layout}: {err}");
+            }
+            for whole in [json!([0, 0, 1, 1]), json!([1, 1, 0, 0]), json!([-0.0, 0, 1, 1])] {
+                let region = parse(json!({ "norm": whole })).unwrap();
+                assert_eq!(region.resolve_for_measure(NO_FILE, layout, true).unwrap(), None);
+            }
+            let bad = parse(json!({ "norm": [0, 0, 2, 0.5] })).unwrap();
+            let err = bad.resolve_for_measure(NO_FILE, layout, true).unwrap_err().to_string();
+            assert!(err.contains("norm") && !err.contains("single layout"), "{err}");
+            let both = parse(json!({"bbox": [1, 2, 3, 4], "norm": [0, 0, 0.5, 0.5]})).unwrap();
+            assert_eq!(
+                both.resolve_for_measure(NO_FILE, layout, true).unwrap(),
+                Some([1.0, 2.0, 3.0, 4.0])
+            );
+        }
+    }
+
+    /// `cad.audit(path, {layout: "all", norm})` fails with that refusal instead of auditing
+    /// a region projected from the combined extent.
+    #[test]
+    fn script_audit_refuses_partial_norm_on_all_layouts() {
+        let opts = json!({"layout": "all", "norm": [0, 0, 0.5, 0.5]});
+        let err = super::super::call_audit_in_process(NO_FILE, opts.as_object())
+            .expect_err("audit projected a norm onto every layout at once");
+        assert!(err.contains("norm") && err.contains("single layout"), "{err}");
+    }
+
+    /// A partial norm has to be projected onto the drawing, so it can never resolve to "no
+    /// filter" without reading one.
+    #[test]
+    fn partial_norm_needs_the_drawing() {
+        let region = parse(json!({"norm": [0, 0, 0.5, 0.5]})).unwrap();
+        assert!(region.resolve(NO_FILE, "Model", true).is_err());
+        assert!(region.resolve_for_measure(NO_FILE, "auto", true).is_err());
+    }
 }

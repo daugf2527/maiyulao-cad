@@ -859,7 +859,7 @@ mod tests {
                 s.degree = 1;
                 s.knots = vec![0., 0., 1., 1.];
                 s.control_points = vec![Vector3::new(0., y, 0.), Vector3::new(10., y, 0.)];
-                doc.add_entity(EntityType::Spline(s)).unwrap();
+                doc.add_entity(EntityType::Spline(Box::new(s))).unwrap();
             }
             for (x, y, u, v) in [(0., -1., 0., 4.), (10., -1., 10., 4.), (0., 4., 10., 4.)] {
                 doc.add_entity(EntityType::Line(Line::from_coords(x, y, 0., u, v, 0.)))

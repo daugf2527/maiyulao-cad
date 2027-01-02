@@ -86,7 +86,7 @@ fn dwg_axis_wins_and_the_parent_can_still_mirror_and_rotate() {
     let insert = Insert::new("NOTE", Vector3::new(100.0, 0.0, 0.0))
         .with_scale(-1.0, 1.0, 1.0)
         .with_rotation(45_f64.to_radians());
-    doc.add_entity(EntityType::Insert(insert)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     check_views(&doc, 180.0 - 30.0 + 45.0);
 }
 
@@ -115,7 +115,7 @@ fn single_line_text_still_uses_ocs() {
     t.height = 5.0;
     t.rotation = 10_f64.to_radians();
     t.normal = Vector3::new(0.0, 0.0, -1.0);
-    doc.add_entity(EntityType::Text(t)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
     let scene = scene_ir::build_normalized_scene(&doc, "Model", &[]).unwrap();
     let item = scene
         .entities

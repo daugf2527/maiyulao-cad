@@ -134,7 +134,19 @@ impl QueryResponse<'_> {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string)
             .collect();
-        let (dynamic_blocks, context) = finalize_query_context_and_enrich(&missing, opts)?;
+        let context = finalize_query_context_and_enrich(&missing, opts)?;
+        let dynamic_blocks = if opts.instances {
+            let rows = val.get("instances").and_then(Value::as_array).into_iter().flatten();
+            crate::native_enablers_bridge::listed_dynamic_blocks(
+                opts.file,
+                rows.filter_map(|r| {
+                    let document = r.get("source_document_id")?.as_u64()?;
+                    Some((usize::try_from(document).ok()?, r.get("handle")?.as_u64()?))
+                }),
+            )
+        } else {
+            None
+        };
         let extra = QueryMapExtra { blocks, dynamic_blocks, context };
         let env = TypedAgentEnvelope::with_doc_id(&val, Some(&id), extra).with_snapshot_version(Some(&id));
         output.write("multi-layout query", &env)
@@ -164,7 +176,11 @@ impl QueryResponse<'_> {
             let blocks =
                 self.include_blocks.then(|| instance_blocks(finalize.file, &res.instances)).flatten();
             let id = self.identity()?;
-            let (dynamic, context) = finalize_query_context_and_enrich(&[], finalize)?;
+            let context = finalize_query_context_and_enrich(&[], finalize)?;
+            let dynamic = crate::native_enablers_bridge::listed_dynamic_blocks(
+                finalize.file,
+                res.instances.iter().map(|r| (r.source_document_id, r.handle)),
+            );
             let grid = axes();
             let body = match grid {
                 Ok(Some(grid)) => {
@@ -203,7 +219,7 @@ impl QueryResponse<'_> {
         }
         let res = page.entities(opts.include_points, opts.filter.include_occluded)?;
         let id = self.identity()?;
-        let (_, context) = finalize_query_context_and_enrich(&res.missing_shx_fonts, finalize)?;
+        let context = finalize_query_context_and_enrich(&res.missing_shx_fonts, finalize)?;
         let pattern = opts.filter.text_filter.map(|(p, _)| p);
         let grid = axes();
         let mut body = QueryPageBody::from_query_result(&res, pattern);
