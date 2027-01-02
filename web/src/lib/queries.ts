@@ -1,4 +1,5 @@
 import { keepPreviousData, queryOptions, type Query, type QueryClient } from '@tanstack/react-query'
+import type { ProgramId } from '../../shared/chat.ts'
 import { api } from './api.ts'
 import type { Theme } from './types.ts'
 
@@ -32,10 +33,10 @@ export const queries = {
    * Whether there is an AI that can answer. The person may install it or sign in somewhere else, so it asks again when
    * they come back to the page.
    */
-  assistant: () =>
+  assistant: (program?: ProgramId) =>
     queryOptions({
-      queryKey: ['assistant'],
-      queryFn: api.assistant,
+      queryKey: program ? ['assistant', program] : ['assistant'],
+      queryFn: () => api.assistant(program),
       staleTime: AI_MS,
       refetchOnWindowFocus: ({ state }) => (state.data?.state === 'ready' ? false : 'always'),
     }),

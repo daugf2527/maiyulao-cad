@@ -709,7 +709,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                         0.5 * (ent.bbox[0] + ent.bbox[2]),
                         0.5 * (ent.bbox[1] + ent.bbox[3]),
                     ]);
-                    let is_angular = matches!(dim.dimension_type, "angular_2ln" | "angular_3pt");
+                    let is_angular = dim.is_angular();
                     let ov = dim.override_text.clone().unwrap_or_default();
                     let ov_clean = if ov.is_empty() {
                         String::new()
