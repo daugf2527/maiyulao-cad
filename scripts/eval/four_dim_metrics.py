@@ -464,11 +464,11 @@ def _is_handle_code(code: int) -> bool:
     return code in {5, 105, 1005} or 320 <= code <= 369 or 390 <= code <= 399 or 480 <= code <= 481
 
 
-# Bounded read limit for ODA-exported DXFs passed to the tag auditor.
+# Default size limit for an ODA-exported DXF the tag auditor reads; a larger export is recorded as a
+# failed audit. The read streams, so the limit bounds the time and snapshot memory of one audit.
+# `MAIYULAO_ODA_DXF_MAX_BYTES` overrides it for a run (a byte count; 0 turns the limit off).
 MAX_ODA_DXF_BYTES = 256 * 1024 * 1024
-# The handle ODA usually gives the named objects dictionary, used only when an export has no root
-# dictionary to read it from.
-_FALLBACK_NOD_HANDLE = "C"
+ODA_DXF_MAX_BYTES_ENV = "MAIYULAO_ODA_DXF_MAX_BYTES"
 _LINEAGE_KEY = "MAIYULAO_LINEAGE_V1"
 
 
@@ -477,6 +477,24 @@ class OdaDxfAuditError(ValueError):
 
     The callers record the audit as failed for that drawing instead of aborting the whole suite.
     """
+
+
+def oda_dxf_max_bytes() -> int | None:
+    """The size limit for one ODA DXF export: `MAIYULAO_ODA_DXF_MAX_BYTES` when set, else the default.
+
+    0 means no limit (returns None). A value that is not a non-negative integer is an audit error,
+    so a typo fails the audit instead of silently falling back to some other limit.
+    """
+    raw = os.environ.get(ODA_DXF_MAX_BYTES_ENV, "").strip()
+    if not raw:
+        return MAX_ODA_DXF_BYTES
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        raise OdaDxfAuditError(f"{ODA_DXF_MAX_BYTES_ENV} must be a non-negative byte count, got {raw!r}")
+    return value or None
 
 
 def _dict_entries(grp: Any) -> dict[str, tuple[int, str]]:
@@ -511,7 +529,7 @@ def _snapshot_dxf_tags(
     dxf_path: Path,
     first_new_handle: int | None = None,
     *,
-    max_bytes: int = MAX_ODA_DXF_BYTES,
+    max_bytes: int | None = MAX_ODA_DXF_BYTES,
 ) -> dict[str, Any]:
     layers: list[tuple[str | None, str | None]] = []
     seqends: Counter[tuple[str | None, str | None]] = Counter()
@@ -519,19 +537,19 @@ def _snapshot_dxf_tags(
     owners: dict[str, str] = {}
     types: dict[str, str] = {}
     round_trip: dict[str, str] = {}
-    contents: dict[str, str] = {}
     raw_contents: dict[str, str] = {}
     dict_entries: dict[str, dict[str, tuple[int, str]]] = {}
     last = None
     section = None
     # The named objects dictionary is the root dictionary: the first DICTIONARY of OBJECTS, owned by
-    # no object (330 is 0 or absent). ODA usually gives it handle C, but that is not guaranteed.
+    # no object (330 is 0 or absent). ODA usually gives it handle C, but that is not guaranteed, and an
+    # export without one has no journal key to trust: nothing in it is accepted as a lineage journal.
     nod_handle: str | None = None
     try:
         with dxf_path.open("rb") as raw_stream:
             # Check the size of the opened file, then stream it: the tags are read line by line.
             size = os.fstat(raw_stream.fileno()).st_size
-            if size > max_bytes:
+            if max_bytes is not None and size > max_bytes:
                 raise OdaDxfAuditError(f"ODA DXF export exceeds {max_bytes} bytes ({size}): {dxf_path}")
             stream = io.TextIOWrapper(raw_stream, encoding="utf-8", errors="surrogateescape")
             for grp in group_tags(ascii_tags_loader(stream)):
@@ -561,9 +579,12 @@ def _snapshot_dxf_tags(
                         owners[handle] = owner
                     keys = sorted(str(t.value) for t in grp if t.code == 3)
                     raw_contents[handle] = _content_signature(grp)
-                    contents[handle] = _content_signature(
-                        grp,
-                        drop_lineage_key=(last == "DICTIONARY" and handle == (nod_handle or _FALLBACK_NOD_HANDLE)),
+                    # Only the named objects dictionary compares without its journal key (the edit may add
+                    # it; losing it is checked on its own); every other object reuses the one signature.
+                    content = (
+                        _content_signature(grp, drop_lineage_key=True)
+                        if last == "DICTIONARY" and handle == nod_handle
+                        else raw_contents[handle]
                     )
                     if last == "DICTIONARY":
                         dict_entries[handle] = _dict_entries(grp)
@@ -577,7 +598,7 @@ def _snapshot_dxf_tags(
                         "dict_360": dict_360,
                         "xdata_1001": xdata_apps,
                         "has_dstyle": has_dstyle,
-                        "content": contents[handle],
+                        "content": content,
                     }
     except OSError as exc:
         raise OdaDxfAuditError(f"Cannot read ODA DXF export {dxf_path}: {exc}") from exc
@@ -585,9 +606,7 @@ def _snapshot_dxf_tags(
         raise OdaDxfAuditError(f"Malformed ODA DXF export {dxf_path}: {exc}") from exc
     if last != "EOF" or not layers:
         raise OdaDxfAuditError(f"Incomplete ODA DXF export: {dxf_path}")
-    if nod_handle is None:
-        nod_handle = _FALLBACK_NOD_HANDLE
-    nod_entry = dict_entries.get(nod_handle, {}).get(_LINEAGE_KEY)
+    nod_entry = dict_entries.get(nod_handle, {}).get(_LINEAGE_KEY) if nod_handle is not None else None
     nod_lineage_targets = {nod_entry[1]} if nod_entry and nod_entry[0] == 350 else set()
     # The export writes objects the DWG lacks, such as the round-trip data of tables, view styles and
     # attributes. It numbers them with the next free handles, so they move with every object an edit
@@ -621,7 +640,7 @@ def _snapshot_dxf_tags(
         "contents": raw_contents,
         "round_trip": round_trip,
         "nod_handle": nod_handle,
-        "nod_present": nod_handle in dict_entries,
+        "nod_lineage_entry": nod_entry,
         "nod_lineage_targets": nod_lineage_targets,
     }
 
@@ -639,7 +658,8 @@ def _reconcile_export_objects(
       at a strictly higher handle with identical content.
     - `unexpected_after_objects`: how many unmatched `s1` objects from `first_new` up lack valid
       structural provenance (owned by an added entity, owned by an `ACAD_XREC_ROUNDTRIP` dictionary,
-      or a soft-pointed `MAIYULAO_LINEAGE_V1` XRECORD under the named objects dictionary).
+      or a soft-pointed `MAIYULAO_LINEAGE_V1` XRECORD under the named objects dictionary; an export
+      with no named objects dictionary has no such XRECORD).
     """
 
     def past(snapshot: dict[str, Any]) -> list[tuple[int, str]]:
@@ -676,8 +696,11 @@ def _reconcile_export_objects(
             continue
         if has_ancestor(h, round_trip_roots, s1["owners"]):
             continue
-        is_lineage = s1["types"].get(h) == "XRECORD" and s1["owners"].get(h) == s1["nod_handle"] and (
-            h in s1["nod_lineage_targets"] if s1["nod_present"] else True
+        is_lineage = (
+            s1["nod_handle"] is not None
+            and s1["types"].get(h) == "XRECORD"
+            and s1["owners"].get(h) == s1["nod_handle"]
+            and h in s1["nod_lineage_targets"]
         )
         if not is_lineage:
             unexpected += 1
@@ -712,18 +735,24 @@ def oda_strict_compare_pair(
     allocates past every handle of the source DWG, so the first of them also bounds which handles
     in either export belong to objects the export made itself. `export_objects_left_in_place`
     counts the objects past it that kept their handle or changed, and `unexpected_after_objects`
-    counts extra `after` objects that lack verified structural provenance.
+    counts extra `after` objects that lack verified structural provenance. `nod_lineage_key_lost`
+    is 1 when the named objects dictionary listed `MAIYULAO_LINEAGE_V1` before and no longer does.
+    Each export's size is bounded by `oda_dxf_max_bytes()`.
     """
     excl = {h.upper() for h in added_handles}
     values = [v for v in map(_handle_value, excl) if v is not None]
     first_new = min(values) if values else None
-    s0 = _snapshot_dxf_tags(before_dxf, first_new)
-    s1 = _snapshot_dxf_tags(after_dxf, first_new)
+    limit = oda_dxf_max_bytes()
+    s0 = _snapshot_dxf_tags(before_dxf, first_new, max_bytes=limit)
+    s1 = _snapshot_dxf_tags(after_dxf, first_new, max_bytes=limit)
     before_handles = set(s0["handles"]) - excl
     after_handles = set(s1["handles"]) - excl
     shared = before_handles & after_handles
     deleted_handles = len(before_handles - after_handles)
     lineage_handles = s0["nod_lineage_targets"] & s1["nod_lineage_targets"]
+    # The dictionary's own content leaves the journal key out on both sides, so a key the edit dropped
+    # is reported here rather than passing as an unchanged dictionary.
+    nod_lineage_key_lost = int(s0["nod_lineage_entry"] is not None and s1["nod_lineage_entry"] is None)
 
     lw_370_drift = 0
     dict_360_drift = 0
@@ -759,6 +788,7 @@ def oda_strict_compare_pair(
         and deleted_handles == 0
         and left_in_place == 0
         and unexpected_after == 0
+        and nod_lineage_key_lost == 0
         and retyped_or_layer == 0
         and lw_370_drift == 0
         and dict_360_drift == 0
@@ -779,5 +809,6 @@ def oda_strict_compare_pair(
         "dim_dstyle_lost": dstyle_lost,
         "export_objects_left_in_place": left_in_place,
         "unexpected_after_objects": unexpected_after,
+        "nod_lineage_key_lost": nod_lineage_key_lost,
         "shared_handles_checked": len(shared),
     }

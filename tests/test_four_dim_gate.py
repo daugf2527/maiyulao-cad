@@ -1,6 +1,7 @@
 """Unit tests (with negative falsification cases) for the 4-state honest ledger, 8x8 grid parity & sampler."""
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
@@ -13,7 +14,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "eval"))
 
 from edit_fidelity_spike import ATTR_VALUE
-from four_dim_draw_suite import _STRICT_EDIT_ADDS, _check_apartment_move, _check_block_attributes, _eval_corpus_strict_edits
+from four_dim_draw_suite import (
+    _BIDIR_STEP3_ADDS,
+    _STRICT_EDIT_ADDS,
+    _check_apartment_move,
+    _check_block_attributes,
+    _eval_bricscad_reactor_and_pingpong,
+    _eval_corpus_strict_edits,
+)
 from four_dim_gate import evaluate_ratchet, observed_limits, read_limits, structure_summary_lines
 from four_dim_takeoff_pdf_suite import _check_canteen_dimensions, _eval_corpus_pdf_roundtrip_fidelity
 from four_dim_metrics import (
@@ -421,10 +429,15 @@ class TestReforgedFourDimGate(unittest.TestCase):
 
             # The first edit of an AC1021+ DWG with no journal allocates its lineage XRECORD after the added
             # entities and outside the receipt's changes, so the export's objects start one handle later.
+            # Without a named objects dictionary in the export nothing lists that XRECORD as the journal, so
+            # it is unexpected rather than waved through under an assumed handle C (fail-closed, #1310).
             first_journal = export(root / "first_journal.dxf", 0x103, added=True, lineage="102", journal="j1")
             journaled = oda_strict_compare_pair(before, first_journal, {"100", "101"})
-            self.assertTrue(journaled["strict_clean"], journaled)
-            self.assertEqual((journaled["shared_handles_checked"], journaled["export_objects_left_in_place"]), (4, 0))
+            self.assertEqual(
+                (journaled["strict_clean"], journaled["unexpected_after_objects"], journaled["export_objects_left_in_place"]),
+                (False, 1, 0),
+                journaled,
+            )
             # Without NOD identifying the journal key, an XRECORD rewritten in place is flagged as drift
             # instead of silently ignored; the `nod=True` case below proves real lineage updates pass.
             kept_journal = export(root / "kept_journal.dxf", 0x100, lineage="62", journal="j1")
@@ -449,10 +462,29 @@ class TestReforgedFourDimGate(unittest.TestCase):
             with_nod = oda_strict_compare_pair(nod_before, nod_after, {"100", "101"})
             self.assertTrue(with_nod["strict_clean"], with_nod)
             self.assertEqual((with_nod["shared_handles_checked"], with_nod["export_objects_left_in_place"]), (6, 0))
+            self.assertEqual((with_nod["unexpected_after_objects"], with_nod["nod_lineage_key_lost"]), (0, 0))
             # A later edit rewrites the journal the dictionary already lists.
             nod_kept = export(root / "nod_kept.dxf", 0x100, nod=True, lineage="62", journal="j1")
             nod_next = export(root / "nod_next.dxf", 0x102, added=True, nod=True, lineage="62", journal="j2")
             self.assertTrue(oda_strict_compare_pair(nod_kept, nod_next, {"100", "101"})["strict_clean"])
+            # The dictionary compares without its journal key on both sides, so a key the edit dropped is
+            # reported on its own, even with the journal XRECORD itself left exactly as it was (#1310).
+            nod_keyless = export(root / "nod_keyless.dxf", 0x102, added=True, nod=True, lineage="62", journal="j1")
+            ktext = nod_keyless.read_text(encoding="utf-8")
+            nod_keyless.write_text(ktext.replace(pairs(3, "MAIYULAO_LINEAGE_V1", 350, "62"), ""), encoding="utf-8")
+            keyless = oda_strict_compare_pair(nod_kept, nod_keyless, {"100", "101"})
+            self.assertEqual(
+                (
+                    keyless["strict_clean"],
+                    keyless["nod_lineage_key_lost"],
+                    keyless["untouched_geometry_drift"],
+                    keyless["deleted_handles"],
+                ),
+                (False, 1, 0, 0),
+                keyless,
+            )
+            # Gaining the key is the edit's first journal, not a loss.
+            self.assertEqual(oda_strict_compare_pair(nod_before, nod_after, {"100", "101"})["nod_lineage_key_lost"], 0)
             # The journal's key is no blind spot for the dictionary's hard pointers: one the edit added is reported.
             nod_hard = export(root / "nod_hard.dxf", 0x103, added=True, nod=True, lineage="102", journal="j1", lineage_code=360)
             hard = oda_strict_compare_pair(nod_before, nod_hard, {"100", "101"})
@@ -525,7 +557,22 @@ class TestReforgedFourDimGate(unittest.TestCase):
 
             with self.assertRaisesRegex(OdaDxfAuditError, "exceeds"):
                 _snapshot_dxf_tags(before, None, max_bytes=16)
-            self.assertEqual(_snapshot_dxf_tags(before, None, max_bytes=before.stat().st_size)["nod_handle"], "C")
+            # An export without a root dictionary has no named objects dictionary: no handle is assumed.
+            self.assertIsNone(_snapshot_dxf_tags(before, None, max_bytes=before.stat().st_size)["nod_handle"])
+            self.assertEqual(_snapshot_dxf_tags(nod_before, None, max_bytes=None)["nod_handle"], "C")
+            # Only the named objects dictionary keeps a second signature; every other object reuses the raw one.
+            snap = _snapshot_dxf_tags(nod_after, 0x100)
+            self.assertTrue(all(row["content"] is snap["contents"][h] for h, row in snap["handles"].items() if h != "C"))
+            self.assertNotEqual(snap["handles"]["C"]["content"], snap["contents"]["C"])
+            # The size limit is configurable per run: a byte count, 0 for none; a bad value fails the audit.
+            biggest = max(before.stat().st_size, after.stat().st_size)
+            for value, ok in (("", True), ("0", True), (str(biggest), True), (str(biggest - 1), False), ("-1", False), ("256MB", False)):
+                with self.subTest(limit=value), patch.dict(os.environ, {"MAIYULAO_ODA_DXF_MAX_BYTES": value}):
+                    if ok:
+                        self.assertTrue(oda_strict_compare_pair(before, after, {"100", "101"})["strict_clean"])
+                    else:
+                        with self.assertRaises(OdaDxfAuditError):
+                            oda_strict_compare_pair(before, after, {"100", "101"})
             # A cut-short, malformed or missing export is an audit error the suites can record, not a crash.
             cut = root / "cut.dxf"
             cut.write_text(before.read_text(encoding="utf-8").replace("0\nEOF\n", ""), encoding="utf-8")
@@ -615,6 +662,60 @@ class TestReforgedFourDimGate(unittest.TestCase):
         self.assertEqual(by_id["strict_edit::big.dwg"]["status"], "fail")
         self.assertTrue(by_id["strict_edit::big.dwg"]["reason"].startswith("ODA tag audit: ODA DXF export exceeds"))
         self.assertEqual(by_id["strict_edit::ok.dwg"]["status"], "strict_pass")
+
+    def test_bricscad_bidir_audits_with_one_handle_per_step3_add_1310(self) -> None:
+        """The BricsCAD round trip derives its expected added handles and points from its step-3 adds (#1310)."""
+        receipts = {
+            "one": {"changes": [{"op": "add", "handle_hex": "a1"}]},
+            "two": {"changes": [{"op": "add", "handle_hex": "a1"}, {"op": "add", "handle_hex": "a2"}]},
+            "none": {"entities_created": 1},
+        }
+        self.assertEqual(len(_BIDIR_STEP3_ADDS), 1)
+        for name, receipt in receipts.items():
+            with self.subTest(receipt=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                fixture = root / "repo" / "tests" / "fixtures" / "public_dwgs" / "title-block.dwg"
+                fixture.parent.mkdir(parents=True)
+                fixture.write_bytes(b"AC1032" + b"\0" * 32)
+                apt = root / "apt.dwg"
+                apt.write_bytes(b"AC1032" + b"\0" * 32)
+                step3_codes: list[str] = []
+
+                def runner(args: list[str], receipt: dict = receipt, step3_codes: list[str] = step3_codes) -> tuple[int, dict, str]:
+                    code, ws = args[args.index("--code") + 1], Path(args[args.index("--workspace") + 1])
+                    if "orig.dwg" in code:
+                        (ws / "r1_ours.dwg").write_bytes(b"AC1032" + b"\1" * 32)
+                        return 0, {"result": {"p0": 4, "p1": 5}}, ""
+                    if 'cad.open("r2_bc.dwg"' in code:
+                        step3_codes.append(code)
+                        (ws / "r3_ours.dwg").write_bytes(b"AC1032" + b"\3" * 32)
+                        return 0, {"result": {"p2": 5 + 1, "p3": 4 + 2 + len(_BIDIR_STEP3_ADDS), "receipt": receipt}}, ""
+                    return 0, {"result": {}}, ""
+
+                def bricscad(lines: list[str], _cwd: Path) -> tuple[int, str]:
+                    for line in lines:
+                        if "_.SAVEAS" in line:
+                            Path(line.rsplit(" ", 1)[1].strip('")')).write_bytes(b"AC1032" + b"\2" * 32)
+                    return 0, ""
+
+                audit = Mock(return_value={"strict_clean": True})
+                convert = Mock(side_effect=lambda _bin, dwgs, timeout: {k: v.with_suffix(".dxf") for k, v in dwgs.items()})
+                tally = Tally()
+                with patch("four_dim_draw_suite.oda_batch_convert_to_dxf", convert), patch("four_dim_draw_suite.oda_strict_compare_pair", audit):
+                    _eval_bricscad_reactor_and_pingpong(
+                        runner, bricscad, "ODAFileConverter", root / "repo", apt, root / "none.dwg", root / "work", tally
+                    )
+                row = {r["id"]: r for r in tally.records}["draw::bricscad_tier1_bidir_AC1032"]
+                self.assertTrue(step3_codes and all(op in c for c in step3_codes for op in _BIDIR_STEP3_ADDS))
+                self.assertTrue(all("include_changes: true" in c for c in step3_codes))
+                if name == "one":
+                    self.assertEqual(row["status"], "strict_pass", row)
+                    self.assertEqual(audit.call_args.args[2], {"A1"})
+                else:
+                    count = len(added_handles_from_receipt(receipt))
+                    self.assertEqual((row["status"], row["oda_clean"]), ("fail", False), row)
+                    self.assertEqual(row["oda_error"], f"receipt lists {count} of {len(_BIDIR_STEP3_ADDS)} added handles")
+                    audit.assert_not_called()
 
     def test_sampler_excludes_libredwg_tokens_and_assigns_tiers(self) -> None:
         with tempfile.TemporaryDirectory() as td:

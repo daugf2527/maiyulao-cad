@@ -353,6 +353,11 @@ _STRICT_EDIT_ADDS = (
 )
 
 
+# The adds step 3 of the BricsCAD round trip makes in its one edit. As with `_STRICT_EDIT_ADDS`, the ODA
+# audit expects one added handle per entry and the point count one more point per entry.
+_BIDIR_STEP3_ADDS = ('.add({ type: "point", at: [37.5, 37.5] })',)
+
+
 def _eval_corpus_strict_edits(
     runner: Any,
     items: list[CorpusItem],
@@ -829,12 +834,12 @@ def _eval_bricscad_reactor_and_pingpong(
         if not r2_bc.is_file():
             tally.record("fail", f"draw::bricscad_tier1_bidir_{ver_hdr}", stage="step2_bricscad")
             continue
-        step3_js = """
-        const doc = cad.open("r2_bc.dwg", { layout: "Model" });
-        const p2 = doc.query({ type: "POINT", layout: "Model" }).total;
-        const rec = doc.beginEdit().add({ type: "point", at: [37.5, 37.5] }).commit("r3_ours.dwg", { allow_lossy: false, include_changes: true });
+        step3_js = f"""
+        const doc = cad.open("r2_bc.dwg", {{ layout: "Model" }});
+        const p2 = doc.query({{ type: "POINT", layout: "Model" }}).total;
+        const rec = doc.beginEdit(){"".join(_BIDIR_STEP3_ADDS)}.commit("r3_ours.dwg", {{ allow_lossy: false, include_changes: true }});
         doc.close();
-        return { p2, p3: cad.query("r3_ours.dwg", { type: "POINT", layout: "Model" }).total, receipt: rec };
+        return {{ p2, p3: cad.query("r3_ours.dwg", {{ type: "POINT", layout: "Model" }}).total, receipt: rec }};
         """
         rc_s3, s3_res, err_s3 = run_eval(runner, t_dir, step3_js)
         r3_p = t_dir / "r3_ours.dwg"
@@ -850,11 +855,16 @@ def _eval_bricscad_reactor_and_pingpong(
             dxfs = oda_batch_convert_to_dxf(oda_bin, {"r2": r2_bc, "r3": r3_p}, timeout=60)
             if dxfs.get("r2") and dxfs.get("r3"):
                 # Without the added point's handle the audit can't tell it from an untouched object.
-                try:
-                    oda_ok = len(added_handles) == 1 and oda_strict_compare_pair(dxfs["r2"], dxfs["r3"], added_handles)["strict_clean"]
-                except OdaDxfAuditError as exc:
-                    oda_ok, oda_error = False, str(exc)[:240]
-        ok_bd = rc_s3 == 0 and r3_p.is_file() and hdr3 == ver_hdr and p3 == p0 + 3 and adt_clean and oda_ok
+                if len(added_handles) != len(_BIDIR_STEP3_ADDS):
+                    oda_ok = False
+                    oda_error = f"receipt lists {len(added_handles)} of {len(_BIDIR_STEP3_ADDS)} added handles"
+                else:
+                    try:
+                        oda_ok = oda_strict_compare_pair(dxfs["r2"], dxfs["r3"], added_handles)["strict_clean"]
+                    except OdaDxfAuditError as exc:
+                        oda_ok, oda_error = False, str(exc)[:240]
+        # One point from step 1, one from BricsCAD, then one per step-3 add.
+        ok_bd = rc_s3 == 0 and r3_p.is_file() and hdr3 == ver_hdr and p3 == p0 + 2 + len(_BIDIR_STEP3_ADDS) and adt_clean and oda_ok
         row_bd = {"version": ver_hdr, "file": fname, "points_0_to_3": [p0, p3], "hdr": hdr3, "audit_clean": adt_clean, "oda_clean": oda_ok}
         if oda_error:
             row_bd["oda_error"] = oda_error
