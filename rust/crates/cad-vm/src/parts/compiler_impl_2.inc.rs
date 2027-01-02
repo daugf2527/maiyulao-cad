@@ -833,6 +833,7 @@ impl Compiler {
     }
 
     fn stmt(&mut self, s: &ast::Stmt) -> Result<()> {
+        let s = match fresh_stack_if_low(s, |s| self.stmt(s)) { Ok(result) => return result, Err(s) => s };
         use ast::Stmt as S;
         match s {
             S::Block(b) => {
