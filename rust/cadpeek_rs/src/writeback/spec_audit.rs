@@ -26,7 +26,8 @@ const MAX_SPEC_FINDINGS: usize = 256;
 pub(crate) const ILLEGAL_SYMBOL_CHARS: &str = r#"<>/\":;?*|,=`"#;
 /// Extended symbol-name length limit, counted in UTF-16 code units.
 pub(crate) const SYMBOL_LEN_EXTNAMES: usize = 255;
-const SYMBOL_LEN_LEGACY: usize = 31;
+/// Legacy (R14 and older, or `$EXTNAMES` off) symbol-name length limit.
+pub(crate) const SYMBOL_LEN_LEGACY: usize = 31;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -111,10 +112,93 @@ fn is_reserved_block_name(name: &str, anonymous: bool) -> bool {
     bytes.len() >= 2 && bytes[0] == b'*' && bytes[1].is_ascii_alphabetic()
 }
 
-#[derive(Clone, Copy)]
-struct NameRule {
+/// The symbol-table naming rule `audit --spec` checks a record's name against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NameRule {
     legacy: bool,
     allow_pipe: bool,
+}
+
+/// The first reason `audit --spec` flags a symbol-table name under a [`NameRule`], in the
+/// order `check_symbol_name` reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SymbolNameViolation {
+    /// `symbol_name_control_or_empty`.
+    ControlOrEmpty,
+    /// `symbol_name_too_long`, with the limit in UTF-16 code units.
+    TooLong(usize),
+    /// `symbol_name_illegal_char`, with the first offending character.
+    IllegalChar(char),
+}
+
+impl std::fmt::Display for SymbolNameViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ControlOrEmpty => f.write_str("it is empty or contains control characters"),
+            Self::TooLong(max_len) => write!(f, "it exceeds {max_len} UTF-16 code units"),
+            Self::IllegalChar(ch) => write!(f, "it contains illegal character '{ch}'"),
+        }
+    }
+}
+
+impl NameRule {
+    /// The extended (R2000+, `$EXTNAMES` on) rule for a record that is not xref-dependent.
+    pub(crate) const EXTENDED: Self = Self {
+        legacy: false,
+        allow_pipe: false,
+    };
+
+    /// The rule `audit --spec` applies to `doc`'s records that are not xref-dependent.
+    pub(crate) fn for_doc(doc: &CadDocument) -> Self {
+        Self {
+            legacy: uses_legacy_symbol_names(doc),
+            allow_pipe: false,
+        }
+    }
+
+    /// Whether this is the legacy rule: at most [`SYMBOL_LEN_LEGACY`] of `[A-Za-z0-9$_-]`.
+    pub(crate) fn is_legacy(self) -> bool {
+        self.legacy
+    }
+
+    fn max_len(self) -> usize {
+        if self.legacy {
+            SYMBOL_LEN_LEGACY
+        } else {
+            SYMBOL_LEN_EXTNAMES
+        }
+    }
+
+    fn illegal_char(self, name: &str) -> Option<char> {
+        name.chars().find(|&c| {
+            if self.allow_pipe && c == '|' {
+                return false;
+            }
+            if self.legacy {
+                !(c.is_ascii_alphanumeric() || matches!(c, '$' | '_' | '-'))
+            } else {
+                ILLEGAL_SYMBOL_CHARS.contains(c)
+            }
+        })
+    }
+
+    /// The first finding `audit --spec` reports for a record named `name`, or `None` when it
+    /// passes.
+    pub(crate) fn violation(self, name: &str) -> Option<SymbolNameViolation> {
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Some(SymbolNameViolation::ControlOrEmpty);
+        }
+        let max_len = self.max_len();
+        if name.encode_utf16().count() > max_len {
+            return Some(SymbolNameViolation::TooLong(max_len));
+        }
+        self.illegal_char(name).map(SymbolNameViolation::IllegalChar)
+    }
+}
+
+/// R14 and older drawings, and newer ones with `$EXTNAMES` off, keep legacy symbol names.
+fn uses_legacy_symbol_names(doc: &CadDocument) -> bool {
+    doc.version <= DxfVersion::AC1014 || !doc.header.extended_names
 }
 
 fn check_symbol_name(
@@ -124,11 +208,7 @@ fn check_symbol_name(
     rule: NameRule,
     report: &mut SpecAuditReport,
 ) {
-    let max_len = if rule.legacy {
-        SYMBOL_LEN_LEGACY
-    } else {
-        SYMBOL_LEN_EXTNAMES
-    };
+    let max_len = rule.max_len();
     if name.is_empty() || name.chars().any(char::is_control) {
         report.push(SpecFinding {
             code: "symbol_name_control_or_empty",
@@ -150,17 +230,7 @@ fn check_symbol_name(
             message: format!("{section} name '{name}' exceeds {max_len} UTF-16 code units"),
         });
     }
-    let bad_char = name.chars().find(|&c| {
-        if rule.allow_pipe && c == '|' {
-            return false;
-        }
-        if rule.legacy {
-            !(c.is_ascii_alphanumeric() || matches!(c, '$' | '_' | '-'))
-        } else {
-            ILLEGAL_SYMBOL_CHARS.contains(c)
-        }
-    });
-    if let Some(ch) = bad_char {
+    if let Some(ch) = rule.illegal_char(name) {
         report.push(SpecFinding {
             code: "symbol_name_illegal_char",
             severity: SpecSeverity::Error,
@@ -182,7 +252,7 @@ fn has_name_ci<'a>(mut iter: impl Iterator<Item = &'a str>, target: &str) -> boo
 }
 
 fn check_symbol_tables(doc: &CadDocument, report: &mut SpecAuditReport) {
-    let legacy = doc.version <= DxfVersion::AC1014 || !doc.header.extended_names;
+    let legacy = uses_legacy_symbol_names(doc);
     if !has_name_ci(doc.app_ids.iter().map(|a| a.name.as_str()), "ACAD") {
         report.push(SpecFinding {
             code: "table_required_entry_missing",
@@ -866,6 +936,43 @@ mod tests {
         }
         for bad in [lo.next_down(), hi.next_up(), 0.0, -1.0, 1e300, f64::NAN, f64::INFINITY] {
             assert!(flagged(bad), "{bad} is outside [0.25, 4.00]");
+        }
+    }
+
+    /// `NameRule::for_doc(doc).violation` reports the first LAYER name finding `audit --spec`
+    /// reports on `doc`, under both the extended and the legacy rule (#1730).
+    #[test]
+    fn name_rule_violation_agrees_with_the_layer_audit() {
+        let (long_ext, long_legacy, max_legacy) = ("x".repeat(256), "L".repeat(32), "L".repeat(31));
+        let names = [
+            "AI_REVIEW_NOTES", "REV-2027", "$PLAN_01", "REV 2027", "Owner's notes", "REV.1", "墙 REV",
+            "A/B", "A,B", "A\nB", long_ext.as_str(), long_legacy.as_str(), max_legacy.as_str(),
+        ];
+        for (version, extended_names) in [
+            (DxfVersion::AC1032, true),
+            (DxfVersion::AC1014, true),
+            (DxfVersion::AC1032, false),
+        ] {
+            for name in names {
+                let mut doc = CadDocument::with_version(version);
+                doc.header.extended_names = extended_names;
+                let rule = NameRule::for_doc(&doc);
+                assert_eq!(rule.is_legacy(), version <= DxfVersion::AC1014 || !extended_names);
+                let mut layer = Layer::new(name);
+                layer.handle = doc.allocate_handle();
+                doc.layers.add(layer).expect("add layer");
+                let first = audit_dxf_spec(&doc)
+                    .findings
+                    .into_iter()
+                    .find(|f| f.section == "LAYER" && f.code.starts_with("symbol_name_"))
+                    .map(|f| f.code);
+                let expected = rule.violation(name).map(|v| match v {
+                    SymbolNameViolation::ControlOrEmpty => "symbol_name_control_or_empty",
+                    SymbolNameViolation::TooLong(_) => "symbol_name_too_long",
+                    SymbolNameViolation::IllegalChar(_) => "symbol_name_illegal_char",
+                });
+                assert_eq!(first, expected, "{name:?} {version:?} extnames={extended_names}");
+            }
         }
     }
 
