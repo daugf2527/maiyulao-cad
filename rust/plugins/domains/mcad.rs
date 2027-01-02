@@ -1400,8 +1400,8 @@ fn collect_mcad_space_from_scene(
                 continue;
             }
             // Skip AutoCAD parametric dynamic constraint dimensions (non-plotting expressions
-            // such as `BHtopLeft=BOLTHOLE` on `*LayerNameForDynamicConstraint`, #8.10).
-            if ent.layer.eq_ignore_ascii_case("*LayerNameForDynamicConstraint") {
+            // such as `BHtopLeft=BOLTHOLE` on `*LayerNameForDynamicConstraint`, #8.10, #1329).
+            if cad_kernel::is_dynamic_constraint_layer(&ent.layer) {
                 continue;
             }
             let cad_kernel::entity_geom::dimension::DimensionGeometry {
@@ -2360,6 +2360,12 @@ fn extract_pmi_from_scene_with_harvester(
             primary_scene.cycle_refs_count
         ));
     }
+    if primary_scene.unresolved_blocks.count > 0 {
+        degradation.push(
+            crate::DegradedReasonKind::UnresolvedBlockRefs
+                .format_with_count(primary_scene.unresolved_blocks.count),
+        );
+    }
     for hl in &harvested_layouts {
         degradation.push(format!("pmi_harvested_from_other_layout:{hl}"));
     }
@@ -2698,14 +2704,14 @@ mod tests {
         // Leader pointing from bore edge (120, 100) to FCF at (160, 130)
         let mut ld = Leader::new();
         ld.vertices = vec![Vector3::new(120.0, 100.0, 0.0), Vector3::new(160.0, 130.0, 0.0)];
-        doc.add_entity(EntityType::Leader(ld)).unwrap();
+        doc.add_entity(EntityType::Leader(Box::new(ld))).unwrap();
 
         // Composite GD&T Tolerance entity (Position Ø0.05 MMC | A | B | C ^J Perpendicularity 0.02 | A)
         let mut tol = Tolerance::new();
         tol.insertion_point = Vector3::new(160.0, 130.0, 0.0);
         tol.text = r"{\Fgdt;j}%%v{\Fgdt;n}0.05{\Fgdt;m}%%vA%%vB{\Fgdt;m}%%vC^J{\Fgdt;b}%%v0.02%%vA"
             .to_string();
-        doc.add_entity(EntityType::Tolerance(tol)).unwrap();
+        doc.add_entity(EntityType::Tolerance(Box::new(tol))).unwrap();
 
         // Process PMI texts
         for (txt, x, y) in [
@@ -2716,7 +2722,7 @@ mod tests {
             ("Ra 1.6", 100.0, 60.0),
         ] {
             doc.add_entity(EntityType::Text(
-                Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(3.5),
+                Box::new(Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(3.5)),
             ))
             .unwrap();
         }
@@ -2743,14 +2749,14 @@ mod tests {
         let mut doc = CadDocument::new();
         // Standalone chamfer callout label + geometry-bound leader chamfer
         doc.add_entity(EntityType::Text(
-            Text::with_value("C1.5/C2".to_string(), Vector3::new(10.0, 120.0, 0.0)).with_height(3.5),
+            Box::new(Text::with_value("C1.5/C2".to_string(), Vector3::new(10.0, 120.0, 0.0)).with_height(3.5)),
         ))
         .unwrap();
         let mut ld = Leader::new();
         ld.vertices = vec![Vector3::new(0.0, 0.0, 0.0), Vector3::new(30.0, 30.0, 0.0)];
-        doc.add_entity(EntityType::Leader(ld)).unwrap();
+        doc.add_entity(EntityType::Leader(Box::new(ld))).unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("C0.5".to_string(), Vector3::new(31.0, 30.0, 0.0)).with_height(3.5),
+            Box::new(Text::with_value("C0.5".to_string(), Vector3::new(31.0, 30.0, 0.0)).with_height(3.5)),
         ))
         .unwrap();
         // Narrative engineering notes containing steel/concrete grades (`C45`, `C30`, `C12`, `C4`)
@@ -2760,7 +2766,7 @@ mod tests {
             ("螺孔M8,M10,材料C45调质,感应加热C4,构件C12,基础混凝土C30", 80.0),
         ] {
             doc.add_entity(EntityType::Text(
-                Text::with_value(txt.to_string(), Vector3::new(0.0, y, 0.0)).with_height(3.5),
+                Box::new(Text::with_value(txt.to_string(), Vector3::new(0.0, y, 0.0)).with_height(3.5)),
             ))
             .unwrap();
         }
@@ -2834,7 +2840,7 @@ mod tests {
         doc.add_entity(EntityType::Line(Line::from_coords(30.0, 50.0, 0.0, 36.0, 60.0, 0.0))).unwrap();
         doc.add_entity(EntityType::Line(Line::from_coords(36.0, 60.0, 0.0, 44.0, 60.0, 0.0))).unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("1.6".to_string(), Vector3::new(29.5, 55.5, 0.0)).with_height(2.8),
+            Box::new(Text::with_value("1.6".to_string(), Vector3::new(29.5, 55.5, 0.0)).with_height(2.8)),
         ))
         .unwrap();
 
@@ -2842,7 +2848,7 @@ mod tests {
         doc.add_entity(EntityType::Line(Line::from_coords(105.0, 40.0, 0.0, 92.0, 40.0, 0.0))).unwrap();
         doc.add_entity(EntityType::Line(Line::from_coords(92.0, 40.0, 0.0, 80.0, 25.0, 0.0))).unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("淬火HRC45".to_string(), Vector3::new(93.0, 41.5, 0.0)).with_height(3.0),
+            Box::new(Text::with_value("淬火HRC45".to_string(), Vector3::new(93.0, 41.5, 0.0)).with_height(3.0)),
         ))
         .unwrap();
 
@@ -2943,7 +2949,7 @@ mod tests {
 
         // Live PMI outside WIPEOUT
         doc.add_entity(EntityType::Text(
-            Text::with_value("M12".to_string(), Vector3::new(10.0, 10.0, 0.0)).with_height(3.5),
+            Box::new(Text::with_value("M12".to_string(), Vector3::new(10.0, 10.0, 0.0)).with_height(3.5)),
         ))
         .unwrap();
 
@@ -2954,7 +2960,7 @@ mod tests {
             ("Ra 1.6", 220.0, 8.0),
         ] {
             doc.add_entity(EntityType::Text(
-                Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(3.5),
+                Box::new(Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(3.5)),
             ))
             .unwrap();
         }
@@ -2967,7 +2973,7 @@ mod tests {
             Vector2::new(195.0, -5.0),
         ];
         doc.add_entity(EntityType::Wipeout(
-            acadrust::entities::Wipeout::polygonal(&wipe_ring, 0.0),
+            Box::new(acadrust::entities::Wipeout::polygonal(&wipe_ring, 0.0)),
         ))
         .unwrap();
 
@@ -3005,7 +3011,7 @@ mod tests {
             let mut t =
                 Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(3.0);
             t.common.owner_handle = br_h;
-            doc.add_entity(EntityType::Text(t)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
         }
 
         // Outside XCLIP boundary — must never leak into MCAD PMI output
@@ -3017,16 +3023,16 @@ mod tests {
             let mut t =
                 Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(3.0);
             t.common.owner_handle = br_h;
-            doc.add_entity(EntityType::Text(t)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
         }
         let mut clipped_tol = Tolerance::new();
         clipped_tol.insertion_point = Vector3::new(155.0, 35.0, 0.0);
         clipped_tol.text = r"{\Fgdt;j}%%v{\Fgdt;n}0.05%%vA".to_string();
         clipped_tol.common.owner_handle = br_h;
-        doc.add_entity(EntityType::Tolerance(clipped_tol)).unwrap();
+        doc.add_entity(EntityType::Tolerance(Box::new(clipped_tol))).unwrap();
 
         let ins = acadrust::entities::Insert::new("PMI_CLIP_BLK", Vector3::new(0.0, 0.0, 0.0));
-        let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let ins_h = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         crate::scene_ir::add_xclip_to_insert(
             &mut doc,
             ins_h,
@@ -3055,7 +3061,7 @@ mod tests {
 
         let mut t = Text::with_value("M8".to_string(), Vector3::new(0.0, 0.0, 0.0)).with_height(2.5);
         t.common.owner_handle = br_h;
-        doc.add_entity(EntityType::Text(t)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
 
         // 20 x 20 = 400 MINSERT cells (> old 256 truncation ceiling).
         let mut ins = acadrust::entities::Insert::new("M_THREAD_CELL", Vector3::new(0.0, 0.0, 0.0));
@@ -3063,7 +3069,7 @@ mod tests {
         ins.column_count = 20;
         ins.row_spacing = 20.0;
         ins.column_spacing = 20.0;
-        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
         let pmi = extract_pmi_from_doc(&doc, "minsert400_pmi.dxf", "Model", false).unwrap();
         assert_eq!(pmi.thread_count, 400, "expected all 400 MINSERT cells");
@@ -3071,6 +3077,37 @@ mod tests {
             !pmi.degradation.degraded,
             "unexpected degradation: {:?}",
             pmi.degradation
+        );
+    }
+
+    #[test]
+    fn test_pmi_degradation_reports_unresolved_block_refs_without_truncation() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let t = Text::with_value("M8".to_string(), Vector3::new(0.0, 0.0, 0.0)).with_height(2.5);
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
+        for name in ["MISSING_PMI_BLOCK", "missing_pmi_block"] {
+            let ins = acadrust::entities::Insert::new(name, Vector3::new(50.0, 0.0, 0.0));
+            doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
+        }
+
+        let pmi = extract_pmi_from_doc(&doc, "missing_block_pmi.dxf", "Model", false).unwrap();
+        assert_eq!(pmi.thread_count, 1, "resolvable PMI must still be extracted");
+        let reasons = pmi.degradation.reasons();
+        assert!(pmi.degradation.degraded, "{reasons:?}");
+        assert_eq!(
+            reasons
+                .iter()
+                .filter(|r| r.starts_with("unresolved_block_refs("))
+                .collect::<Vec<_>>(),
+            ["unresolved_block_refs(2)"],
+            "each dangling INSERT counts once"
+        );
+        assert!(
+            !reasons.iter().any(|r| r == "scene_entity_limit_truncated"
+                || r.starts_with("block_depth_truncated(")
+                || r.starts_with("block_cycle_refs(")),
+            "missing definitions are not traversal limits: {reasons:?}"
         );
     }
 }

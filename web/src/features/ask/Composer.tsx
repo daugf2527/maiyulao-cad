@@ -4,7 +4,7 @@ import { MAX_QUESTION } from '../../../shared/chat'
 import { useI18n } from '../../i18n/useI18n'
 import { count, lookUp } from '../../lib/format'
 import { IconButton } from '../../ui/Buttons'
-import { fluidHeight } from '../../ui/fluidHeight'
+import { fluidHeight } from '../../ui/fluidSize'
 import { joinRefs } from '../../ui/joinRefs'
 import { tip } from '../../ui/tip'
 import { DropHint } from './DropHint'
@@ -57,11 +57,15 @@ type Props = {
   onNew?: () => void
   /** Escape, when there is nothing to stop. */
   onLeave: () => void
+  /** The AI drew something, and the person has not decided about it. Enter and Escape are for that while nothing is written. */
+  undecided?: { onKeep: () => void }
+  /** Escape for what the AI draws. False when there is nothing of it. */
+  onEscape: () => boolean
 }
 
 /** Where the person writes a question, with everything that they can set for it. */
 export function Composer({
-  ref, floats, docId, layout, draft, onDraft, mentions, onMentions, files, onPickFiles, isOver, choice, running, ready, canSend, asked, selected, onSend, onStop, onNew, onLeave,
+  ref, floats, docId, layout, draft, onDraft, mentions, onMentions, files, onPickFiles, isOver, choice, running, ready, canSend, asked, selected, onSend, onStop, onNew, onLeave, undecided, onEscape,
 }: Props) {
   const { ask } = useI18n().t
   const { models, model, effort, search } = choice
@@ -175,9 +179,11 @@ export function Composer({
     const { key } = event
     if (key === 'Escape') {
       event.stopPropagation()
+      // A key that is held down is one press.
+      if (event.repeat) return
       if (opened) setOpened(null)
       else if (list) setDismissed(draft)
-      else (running ? onStop : onLeave)()
+      else if (!((running || draft === '') && onEscape())) (running ? onStop : onLeave)()
       return
     }
     if (list && list !== 'effort' && items.length > 0) {
@@ -195,7 +201,10 @@ export function Composer({
     }
     if (key !== 'Enter' || event.shiftKey || event.target !== box.current) return
     event.preventDefault()
-    if (isComplete) onSend()
+    if (undecided && draft === '') {
+      // A key that is still down from the question is no decision.
+      if (!event.repeat) undecided.onKeep()
+    } else if (isComplete) onSend()
   }
 
   /** A list of a button opens just above that button, and the list of a sign above the text, so it never covers what is written. */

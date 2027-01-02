@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, type Ref } from 'react'
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react'
 import type { AddAction, Box, DimStyle, Drawing, Entity, Point } from '../../../shared/types'
 import { boxSize } from '../../../shared/box'
 import { useI18n } from '../../i18n/useI18n'
@@ -10,6 +10,9 @@ import { useGestures, type Press } from './canvas/useGestures'
 import { canOffscreenPaint, usePaint } from './canvas/usePaint'
 import { useViewport } from './canvas/useViewport'
 import { fromScreen, sheetToWorld, toScreen, worldPerPixel, worldToSheet } from './canvas/view'
+import { LiveDraft, type DraftOnSheet } from './live/LiveDraft'
+import { boxOfSteps } from './live/pen'
+import { useDraftView } from './live/useDraftView'
 import { NotePins } from './notes/NotePins'
 import type { Notes } from './notes/useNotes'
 import { Measurement } from './points/Measurement'
@@ -31,12 +34,22 @@ export type ViewerHandle = {
   /** Zooms to a multiple of the size that fits the whole drawing. */
   zoomTo: (scale: number) => void
   focus: (box: Box) => void
+  /** The same as `focus`, but it is the AI that goes there. */
+  follow: (box: Box) => void
+  /** How often the person moved the view. */
+  moves: () => number
+  /** The person drags something now, or a selection box waits for its second click. */
+  isBusy: () => boolean
   zoomInto: (box: Box) => void
   /** Goes back to the view before this one. */
   previous: () => void
   typePoint: (text: string) => boolean
   /** Puts away a half-finished selection box. Returns false when there was none. */
   dropArea: () => boolean
+  /** Goes to what the AI draws, and follows it from then on. */
+  toDraft: () => void
+  /** Gives the drawing the keyboard, so Tab goes on from here. */
+  focusView: () => void
 }
 
 type Props = {
@@ -57,6 +70,9 @@ type Props = {
   leaving: boolean
   /** Changes that the picture does not show yet. */
   pending: { edit: Edit | { action: AddAction }; entities: Entity[] }[]
+  /** What the AI draws, as long as it is not in the drawing. */
+  draft: DraftOnSheet | null
+  onDraftSeen: (id: string, last: number) => void
   /** The colour of new objects. */
   paint: (action: AddAction) => string
   dimStyles: DimStyle[]
@@ -91,12 +107,15 @@ const isAdded = (edit: Edit | { action: AddAction }): edit is { action: AddActio
 /** The drawing with everything on top of it. It decides what the pointer does; each folder beside it does one job. */
 export function Viewer(props: Props) {
   const { t } = useI18n()
-  const { ref, drawing, svg, rawSvg = null, drawBin = null, theme, hidden, mode, units, marks, room, notes, selection, leaving, pending, paint, dimStyles, points, picks, picked, measured, writing, onZoom, onRightClick, onRenderError } = props
-  const { rootRef, screen, view, way, setView, limits, percent, fit, zoomBy, zoomTo, focus, zoomInto, previous } = useViewport(drawing, units)
+  const { ref, drawing, svg, rawSvg = null, drawBin = null, theme, hidden, mode, units, marks, room, notes, selection, leaving, pending, draft, onDraftSeen, paint, dimStyles, points, picks, picked, measured, writing, onZoom, onRightClick, onRenderError } = props
+  const { rootRef, screen, view, way, setView, limits, percent, fit, zoomBy, zoomTo, focus, follow, shareOf, zoomInto, previous, moves } = useViewport(drawing, units)
   const hostRef = usePaint({ svg, rawSvg, drawBin, theme, showWeights: points.aids.has('lineWeights'), elements: drawing.elements, view, way, screen, hidden, onWorkerError: onRenderError })
+  const [draftBack, setDraftBack] = useState<HTMLDivElement | null>(null)
   const crossRef = useRef<SVGSVGElement>(null)
   const readoutRef = useRef<HTMLParagraphElement>(null)
   const areaRectRef = useRef<SVGRectElement>(null)
+  /** How often a selection box changed. The page is not drawn again for one, so the view of the draft counts them. */
+  const stretched = useRef(0)
   const pointRef = useRef<PointHandle>(null)
   /** Where the pointer is now, or null when it is not over the drawing. */
   const pointer = useRef<{ world: Point; reach: number; shift: boolean } | null>(null)
@@ -120,7 +139,10 @@ export function Viewer(props: Props) {
     strokes: mode === 'pick' && picks.fence !== null,
     onStroke: (world, { shift }) => pointRef.current?.drag?.over(world, shift),
     onStrokeEnd: ({ shift }, done) => pointRef.current?.drag?.end(shift, done),
-    onArea: (next) => writeSelectArea(areaRectRef.current, next, place),
+    onArea: (next) => {
+      if (next) stretched.current += 1
+      writeSelectArea(areaRectRef.current, next, place)
+    },
     limits,
     setView,
     toWorld,
@@ -148,6 +170,8 @@ export function Viewer(props: Props) {
       else if (boxSize(box) > 0) props.onZoomArea(box)
     },
   })
+  const draftBox = useMemo(() => boxOfSteps(draft?.steps ?? []), [draft?.steps])
+  const toDraft = useDraftView({ id: draft?.id, box: draftBox, isDrawing: draft?.isDrawing === true, isBusy: (mode !== 'select' && mode !== 'pan') || dragging, follow, moves: () => moves() + stretched.current, shareOf })
   const onSheet = view && { sheet: drawing, view, hidden, place }
   /** The change so far, while the command only wants something typed. */
   const waiting = mode === 'wait' ? points.changed?.preview(null) : null
@@ -158,10 +182,15 @@ export function Viewer(props: Props) {
     zoomBy,
     zoomTo,
     focus,
+    follow,
+    moves,
+    isBusy: () => dragging || areaRef.current !== null,
     zoomInto,
     previous,
     typePoint: (text) => pointRef.current?.type(text) ?? false,
     dropArea,
+    toDraft,
+    focusView: () => rootRef.current?.focus({ preventScroll: true }),
   }))
   // A command that starts from the keyboard already knows where the pointer is.
   useLayoutEffect(() => {
@@ -174,7 +203,7 @@ export function Viewer(props: Props) {
   return (
     <div
       ref={rootRef}
-      className="absolute inset-0 touch-none overflow-hidden bg-canvas select-none"
+      className="absolute inset-0 touch-none overflow-hidden bg-canvas outline-none select-none"
       style={{ cursor }}
       {...handlers}
       onPointerLeave={() => {
@@ -191,9 +220,11 @@ export function Viewer(props: Props) {
       }}
       role="img"
       data-viewer
+      tabIndex={-1}
       aria-label={t.viewer.label}
     >
       {view && points.aids.has('grid') && <Grid sheet={drawing} view={view} screen={screen} />}
+      <div ref={setDraftBack} data-draft-back className="pointer-events-none absolute inset-0" />
       <div ref={hostRef} className={`drawing pointer-events-none absolute inset-0 origin-top-left ${points.aids.has('lineWeights') ? 'with-weights' : ''}`} />
       {view && onSheet && (
         <>
@@ -206,6 +237,7 @@ export function Viewer(props: Props) {
           {canOffscreenPaint() && (marks.length > 0 || room !== null) && (
             <HighlightsCanvas marks={marks} room={room} sheet={drawing} view={view} />
           )}
+          {draft && <LiveDraft key={draft.id} {...draft} onSeen={onDraftSeen} sheet={drawing} view={view} dimStyles={dimStyles} under={draftBack} />}
           <svg className="pointer-events-none absolute inset-0 size-full" aria-hidden="true">
             {pending.map(({ edit }, i) =>
               isAdded(edit) ? <NewShapes key={i} shapes={edit.action.shapes} color={paint(edit.action)} dimStyles={dimStyles} place={place} /> : null,

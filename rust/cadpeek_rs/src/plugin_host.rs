@@ -216,6 +216,17 @@ pub struct DomainAuditResult {
     pub extra_degraded_reasons: Vec<String>,
 }
 
+/// The `measure` scope forwarded to the AEC rebar-mark plugin, so annotation-level rebar marks
+/// honour exactly the layer / bbox / visibility filters that the quantity totals use (#1241).
+#[derive(Debug, Clone, Copy)]
+pub struct RebarMarkScope<'a> {
+    /// Lower-case layer names; empty selects every layer.
+    pub layer_set: &'a HashSet<String>,
+    pub bbox: Option<[f64; 4]>,
+    pub include_nonplot: bool,
+    pub include_occluded: bool,
+}
+
 /// Typed arguments forwarded to the rooms-takeoff plugin handler.
 pub struct MeasureRoomsArgs<'a> {
     pub file: &'a str,
@@ -271,6 +282,7 @@ pub struct DomainPluginHost {
     pub new_project_facts: fn() -> OpaqueProjectFacts,
     pub collect_member_facts:
         fn(&str, &CadDocument, &InspectOutput, &[SheetTitleCandidate]) -> OpaqueProjectFacts,
+    pub measure_rebar_marks: fn(&NormalizedScene, &RebarMarkScope<'_>) -> Option<Value>,
 }
 
 static DOMAIN_PLUGIN_HOST: OnceLock<DomainPluginHost> = OnceLock::new();
@@ -347,6 +359,15 @@ pub fn compute_audit_domain_payload(
 pub fn execute_measure_rooms(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRoomsBody, CadError> {
     let h = plugin_host().ok_or_else(|| missing_domain_pack("aec"))?;
     (h.execute_measure_rooms)(args)
+}
+
+/// Annotation-level rebar marks for a ModelSpace `measure` scope (#1241). `None` when the AEC
+/// pack is not compiled in, domain lexicons are ablated, or the scope holds no rebar mark.
+pub fn measure_rebar_marks(
+    scene: &NormalizedScene,
+    scope: &RebarMarkScope<'_>,
+) -> Option<Value> {
+    plugin_host().and_then(|h| (h.measure_rebar_marks)(scene, scope))
 }
 
 /// Execute `axes` via the registered AEC plugin host; returns `(human_summary, json_value)`.

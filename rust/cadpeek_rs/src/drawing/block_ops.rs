@@ -84,7 +84,7 @@ fn apply_rename_block(
         || old_br.is_paper_space()
         || old_br.is_anonymous()
         || is_xref_block(old_br)
-        || doc.is_dynamic_block(old_br.handle)
+        || super::is_dynamic_block_record(doc, old_br.handle)
     {
         return Err(CadError::invalid_args(format!(
             "rename_block refuses system, anonymous, xref, or dynamic block '{}'",
@@ -168,6 +168,9 @@ fn validate_blockify_targets(
     }
     let mut seen = HashSet::with_capacity(raw_handles.len());
     let mut resolved = Vec::with_capacity(raw_handles.len());
+    // One index for every target: each unindexed dynamic-record test of a nested
+    // INSERT walked every object of the drawing.
+    let dynamic_blocks = cad_kernel::DynamicBlockIndex::default();
     for s in raw_handles {
         let h = batch.reference(s).map_err(CadError::invalid_args)?;
         if !seen.insert(h) {
@@ -191,16 +194,19 @@ fn validate_blockify_targets(
                 hex(h)
             )));
         }
-        ensure_blockifiable_entity(doc, ent, h)?;
+        ensure_blockifiable_entity(doc, ent, h, &dynamic_blocks)?;
         resolved.push(h);
     }
     Ok(resolved)
 }
 
-fn ensure_blockifiable_entity(
+/// Refuses what blockify cannot wrap; a nested INSERT's record is tested for being
+/// dynamic through `dynamic_blocks`, the one index of `doc` shared by every target.
+pub(super) fn ensure_blockifiable_entity(
     doc: &CadDocument,
     ent: &EntityType,
     h: Handle,
+    dynamic_blocks: &cad_kernel::DynamicBlockIndex,
 ) -> Result<(), CadError> {
     if matches!(ent, EntityType::Viewport(_) | EntityType::Dimension(_)) {
         return Err(CadError::invalid_args(format!(
@@ -224,7 +230,10 @@ fn ensure_blockifiable_entity(
         let br = cad_kernel::resolve_insert_block(doc, ins).ok_or_else(|| {
             CadError::invalid_args(format!("unknown nested block '{}'", ins.block_name))
         })?;
-        if br.is_anonymous() || is_xref_block(br) || doc.is_dynamic_block(br.handle) {
+        if br.is_anonymous()
+            || is_xref_block(br)
+            || super::is_dynamic_block_record_in(doc, br.handle, Some(dynamic_blocks))
+        {
             return Err(CadError::invalid_args(format!(
                 "blockify refuses dynamic, anonymous, or xref insert '{}'",
                 ins.block_name

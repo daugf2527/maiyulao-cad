@@ -4,6 +4,7 @@
 //! Kept strictly inside the kernel layer so `lib.rs`, `scene_ir.rs`, and `rich_ir/`
 //! never import back into vertical `domains/*` modules (preserving one-way dependency flow).
 
+use crate::decode_ctx::DocDecodeCtx;
 use acadrust::entities::ExtendedEntityData;
 use acadrust::EntityType;
 use serde::{Deserialize, Serialize};
@@ -705,6 +706,31 @@ pub struct GdtRow {
     pub datums: Vec<String>,
 }
 
+impl GdtRow {
+    /// Tolerance compartment text, shared by every view of the frame so each diameter and
+    /// material modifier is rendered exactly once (#1458).
+    pub fn value_cell(&self) -> String {
+        let Some(v) = self.tolerance_value else {
+            // A compound value already includes its diameter and modifier.
+            return self.raw_tolerance.clone();
+        };
+        let mut value = String::new();
+        if self.diameter_zone {
+            value.push('⌀');
+        }
+        let s = format!("{v:.4}");
+        value.push_str(s.trim_end_matches('0').trim_end_matches('.'));
+        match self.material_modifier.as_deref() {
+            Some("MMC") => value.push('Ⓜ'),
+            Some("LMC") => value.push('Ⓛ'),
+            Some("RFS") => value.push('Ⓢ'),
+            Some("P") => value.push('Ⓟ'),
+            _ => {}
+        }
+        value
+    }
+}
+
 fn map_gdt_char_symbol(ch: char) -> Option<(&'static str, &'static str)> {
     match ch {
         'a' | '∠' => Some(("angularity", "∠")),
@@ -742,7 +768,7 @@ fn next_gdt_span(raw: &str, from: usize) -> Option<(usize, usize, &str)> {
     }
 }
 
-fn decode_gdt_modifiers(raw: &str) -> (String, bool, Option<String>) {
+fn decode_gdt_modifiers(ctx: &DocDecodeCtx, raw: &str) -> (String, bool, Option<String>) {
     let mut diameter = false;
     let mut modifier: Option<String> = None;
     let decoded = {
@@ -789,11 +815,14 @@ fn decode_gdt_modifiers(raw: &str) -> (String, bool, Option<String>) {
         decoded
     };
 
-    if decoded.contains('⌀')
-        || decoded.contains('Ø')
-        || decoded.contains('Φ')
-        || decoded.contains("%%c")
-    {
+    // Decode only after splitting the frame and expanding its GDT font runs.
+    // An escaped bar is a literal datum, and a decoded percent is not a new command.
+    let decoded = if decoded.contains(['%', '\\']) {
+        ctx.decode_gdt_cell(&decoded)
+    } else {
+        decoded
+    };
+    if decoded.contains(['⌀', 'Ø', 'Φ']) {
         diameter = true;
     }
     if modifier.is_none() {
@@ -810,6 +839,11 @@ fn decode_gdt_modifiers(raw: &str) -> (String, bool, Option<String>) {
 
 /// Parse an AutoCAD `TOLERANCE` feature control frame string (`{\Fgdt;j}%%v{\Fgdt;n}0.05{\Fgdt;m}%%vA%%vB%%vC^J...`).
 pub fn parse_gdt_tolerance_text(raw: &str) -> Vec<GdtRow> {
+    parse_gdt_tolerance_with_ctx(&DocDecodeCtx::default_western(), raw)
+}
+
+/// Decode value and datum cells using the owning drawing's code page.
+pub fn parse_gdt_tolerance_with_ctx(ctx: &DocDecodeCtx, raw: &str) -> Vec<GdtRow> {
     let mut rows: Vec<GdtRow> = Vec::new();
     let normalized = raw.replace("^J", "\n").replace("\\P", "\n");
     for line in normalized.lines() {
@@ -856,7 +890,7 @@ pub fn parse_gdt_tolerance_text(raw: &str) -> Vec<GdtRow> {
         };
 
         let tol_raw = parts.get(1).copied().unwrap_or("").trim();
-        let (tol_decoded, diameter_zone, material_modifier) = decode_gdt_modifiers(tol_raw);
+        let (tol_decoded, diameter_zone, material_modifier) = decode_gdt_modifiers(ctx, tol_raw);
         // Only parse a single numeric tolerance token (with optional leading diameter symbol and
         // trailing material modifier). Compound per-unit tolerances like `0.01/100` MUST return
         // `None` rather than concatenating digits into `0.011` (#5.7).
@@ -868,8 +902,6 @@ pub fn parse_gdt_tolerance_text(raw: &str) -> Vec<GdtRow> {
                     .strip_prefix("S⌀")
                     .or_else(|| t.strip_prefix("SØ"))
                     .or_else(|| t.strip_prefix("SΦ"))
-                    .or_else(|| t.strip_prefix("%%c"))
-                    .or_else(|| t.strip_prefix("%%C"))
                     .or_else(|| t.strip_prefix('⌀'))
                     .or_else(|| t.strip_prefix('Ø'))
                     .or_else(|| t.strip_prefix('ø'))
@@ -911,7 +943,7 @@ pub fn parse_gdt_tolerance_text(raw: &str) -> Vec<GdtRow> {
 
         let mut datums = Vec::new();
         for &d_part in parts.iter().skip(2) {
-            let (d_dec, _, _) = decode_gdt_modifiers(d_part.trim());
+            let (d_dec, _, _) = decode_gdt_modifiers(ctx, d_part.trim());
             let clean = d_dec.trim();
             if !clean.is_empty() {
                 datums.push(clean.to_string());
@@ -941,7 +973,7 @@ pub fn anchor_order(
 }
 
 pub fn tolerance_display(ctx: &crate::decode_ctx::DocDecodeCtx, raw: &str) -> String {
-    let rows = crate::protocol::parse_gdt_tolerance_text(raw);
+    let rows = parse_gdt_tolerance_with_ctx(ctx, raw);
     let txt = if !rows.is_empty() {
         rows.iter()
             .map(|r| {

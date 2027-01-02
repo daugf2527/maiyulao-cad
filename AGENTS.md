@@ -1,6 +1,6 @@
 # Maiyulao CAD (`maiyulao-cad`) Engineering Guidelines
 
-## 1. Architecture Boundaries (v13.5.0)
+## 1. Architecture Boundaries (v14.0.0)
 - **Industrial Rust Engineering Constitution**: All human and AI contributors MUST follow [docs/RUST_ENGINEERING_STANDARDS.md](docs/RUST_ENGINEERING_STANDARDS.md) and [docs/WORKSPACE_ARCHITECTURE.md](docs/WORKSPACE_ARCHITECTURE.md) (workspace lints `warnings = "deny"`, zero prod panics, `<= 150`-line functions, `<= 5` params, typed `CadError`, NaN-safe `total_cmp`, zero new `thread_local!`/scattered `env::var`/broad `#![allow(...)]`). All rules are mechanically enforced by `scripts/ci/verify_architecture_gates.py --phase p2`.
 - **Single-Binary Pure-Rust Core**: The runtime core lives in `rust/cadpeek_rs/` and `rust/crates/*` (13 workspace members + `geo-compat`/`rstar-compat` shims, using `acadrust`, `hayro-interpret`, `tiny-skia`, `krilla`, `rstar`, `i_overlay`, `cad-vm`, `cad-web`). Python (`src/cadpeek/__init__.py`) is strictly a thin PyO3 JSON forwarding layer (`<= 200` lines); do NOT reintroduce legacy Python parsers (`ezdxf`/`PyMuPDF`/`Shapely` runtime fallbacks) or `cadpeek-mcp`/`cadpeek-serve` Python daemons.
 - **Four Core API Modules & Four Entry Surfaces** (aligned with `CAD_PUBLIC_EXPORTS` = 37, `enum Commands` = 12, and `cad.dts()` / progressive `cad.help()`):

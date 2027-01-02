@@ -31,6 +31,34 @@ pub fn is_api_path(path: &str) -> bool {
     path == "/api" || path.starts_with("/api/")
 }
 
+/// Only stable operation names are safe to log. Never emit ids, raw paths or query strings.
+pub(crate) fn trace_verb(path: &str) -> &str {
+    match path {
+        "/api/session" => "session",
+        "/api/assistant" => "assistant",
+        "/api/samples" => "samples",
+        "/api/docs" => "upload",
+        "/api/docs/new" => "new",
+        "/api/diff" => "diff",
+        "/api/diff/pdf" => "diff.pdf",
+        _ => {
+            let Some(rest) = path.strip_prefix("/api/docs/") else {
+                return "unknown";
+            };
+            let Some((_, endpoint)) = rest.split_once('/') else {
+                return "doc";
+            };
+            match endpoint {
+                "inspect" | "layers" | "layer-table" | "properties" | "measure" | "rooms"
+                | "rooms.bin" | "audit" | "instances" | "instances.bin" | "search" | "at"
+                | "objects" | "pick.bin" | "snap" | "snap.bin" | "drawing" | "drawing.svg"
+                | "drawing.bin" | "edit" | "export" | "ask" => endpoint,
+                _ => "unknown",
+            }
+        }
+    }
+}
+
 /// Dispatch an authenticated HTTP request to `/api/*` or static assets.
 pub fn dispatch(
     app: &AppState,
@@ -112,16 +140,22 @@ fn dispatch_chat_subpath(method: &str, rest: &str) -> Result<HttpResponse, WebEr
     }
     match rest.split_once('/') {
         None if method == "DELETE" => Err(api::assistant_unavailable()),
-        Some((chat, tail)) if !chat.is_empty() && method == "POST" => {
-            if tail == "rest" {
-                return Err(api::assistant_unavailable());
+        Some((chat, tail)) if !chat.is_empty() => {
+            // Same routes as `web/server/routes/assistant.ts`: one id after the prefix, nothing more.
+            let one = |prefix: &str| {
+                tail.strip_prefix(prefix)
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+            };
+            let known = match method {
+                "POST" => tail == "rest" || one("requests/") || one("drafts/"),
+                "DELETE" => one("drafts/"),
+                _ => false,
+            };
+            if known {
+                Err(api::assistant_unavailable())
+            } else {
+                Err(WebError::not_found("Route not found."))
             }
-            if let Some(req_id) = tail.strip_prefix("requests/") {
-                if !req_id.is_empty() && !req_id.contains('/') {
-                    return Err(api::assistant_unavailable());
-                }
-            }
-            Err(WebError::not_found("Route not found."))
         }
         _ => Err(WebError::not_found("Route not found.")),
     }

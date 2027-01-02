@@ -139,7 +139,7 @@ def _write_pack(dist_dir: Path, pack_path: Path) -> int:
     return 0
 
 
-def _check_pack(dist_dir: Path, pack_path: Path) -> int:
+def _check_pack(dist_dir: Path, pack_path: Path, *, require_dist: bool = False) -> int:
     if not pack_path.is_file():
         print(f"ERROR: Missing asset pack {pack_path}", file=sys.stderr)
         return 1
@@ -148,7 +148,8 @@ def _check_pack(dist_dir: Path, pack_path: Path) -> int:
     if "/index.html" not in paths:
         print("ERROR: web-ui.pack missing /index.html", file=sys.stderr)
         return 1
-    if (dist_dir / "index.html").is_file():
+    dist_index = dist_dir / "index.html"
+    if dist_index.is_file():
         expected = _collect_dist_entries(dist_dir)
         actual_cmp = [(p, m, e, gz, raw) for (p, m, e, gz, _pl, raw) in packed]
         expect_cmp = [(p, m, e, gz, raw) for (p, m, e, gz, _pl, raw) in expected]
@@ -158,6 +159,9 @@ def _check_pack(dist_dir: Path, pack_path: Path) -> int:
                 file=sys.stderr,
             )
             return 1
+    elif require_dist:
+        print(f"ERROR: Missing built dist directory ({dist_index}) required by --require-dist", file=sys.stderr)
+        return 1
     print(f"OK: {pack_path} verified ({len(packed)} entries)")
     return 0
 
@@ -169,10 +173,17 @@ def main() -> int:
     mode.add_argument("--check", action="store_true", help="Verify web-ui.pack integrity and parity")
     parser.add_argument("--dist", type=Path, default=DEFAULT_DIST_DIR)
     parser.add_argument("--pack", type=Path, default=DEFAULT_PACK_PATH)
+    parser.add_argument(
+        "--require-dist",
+        action="store_true",
+        help="Fail --check if dist/index.html is missing instead of checking pack integrity only",
+    )
     args = parser.parse_args()
     if args.write:
+        if args.require_dist:
+            parser.error("--require-dist is only valid with --check")
         return _write_pack(args.dist, args.pack)
-    return _check_pack(args.dist, args.pack)
+    return _check_pack(args.dist, args.pack, require_dist=args.require_dist)
 
 
 if __name__ == "__main__":

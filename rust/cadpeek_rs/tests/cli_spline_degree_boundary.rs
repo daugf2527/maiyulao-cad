@@ -66,7 +66,7 @@ fn write_fixture(tmp: &Path, degree: i32) -> PathBuf {
     spline.degree = degree;
     spline.knots = knots.clone();
     spline.control_points = pts.iter().map(|p| Vector3::new(p.x, p.y, 0.0)).collect();
-    doc.add_entity(EntityType::Spline(spline)).expect("add SPLINE");
+    doc.add_entity(EntityType::Spline(Box::new(spline))).expect("add SPLINE");
 
     let mut hatch = Hatch::new();
     hatch.common.layer = "FILL".to_string();

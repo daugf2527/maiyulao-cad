@@ -111,13 +111,13 @@ fn add_text(
 ) {
     let mut t = Text::with_value(value.to_string(), Vector3::new(x, y, 0.0)).with_height(height);
     if paper_space {
-        doc.add_paper_space_entity(EntityType::Text(t))
+        doc.add_paper_space_entity(EntityType::Text(Box::new(t)))
             .expect("add paper text");
     } else {
         if let Some(bh) = owner {
             t.common.owner_handle = bh;
         }
-        doc.add_entity(EntityType::Text(t))
+        doc.add_entity(EntityType::Text(Box::new(t)))
             .expect("add model/block text");
     }
 }
@@ -202,7 +202,7 @@ fn wave5_adversarial_xclip_blocks_outside_pmi_and_rooms() {
     add_text(&mut doc, "Ra 3.2", 13000.0, 1500.0, 100.0, Some(bh), false);
 
     let ins = Insert::new("XCLIP_UNIT", Vector3::new(0.0, 0.0, 0.0));
-    let ins_h = doc.add_entity(EntityType::Insert(ins)).expect("add insert");
+    let ins_h = doc.add_entity(EntityType::Insert(Box::new(ins))).expect("add insert");
     attach_xclip(
         &mut doc,
         ins_h,
@@ -263,7 +263,7 @@ fn wave5_adversarial_wipeout_blocks_occluded_pmi_and_texts() {
         Vector2::new(275.0, 40.0),
         Vector2::new(195.0, 40.0),
     ];
-    doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&wipe_ring, 0.0)))
+    doc.add_entity(EntityType::Wipeout(Box::new(Wipeout::polygonal(&wipe_ring, 0.0))))
         .expect("add wipeout");
 
     DxfWriter::new(&doc).write_to_file(&dxf).expect("write wipeout dxf");
@@ -388,7 +388,7 @@ fn wave5_adversarial_minsert_400_cells_no_silent_truncation() {
         ins.column_count = 20;
         ins.row_spacing = 20.0;
         ins.column_spacing = 20.0;
-        doc.add_entity(EntityType::Insert(ins)).expect("add 20x20 minsert");
+        doc.add_entity(EntityType::Insert(Box::new(ins))).expect("add 20x20 minsert");
 
         DxfWriter::new(&doc)
             .write_to_file(&dxf_400)
@@ -444,7 +444,7 @@ fn wave5_adversarial_minsert_400_cells_no_silent_truncation() {
         ins.column_count = 2;
         ins.row_spacing = 20.0;
         ins.column_spacing = 20.0;
-        doc.add_entity(EntityType::Insert(ins))
+        doc.add_entity(EntityType::Insert(Box::new(ins)))
             .expect("add oversized minsert");
 
         DxfWriter::new(&doc)

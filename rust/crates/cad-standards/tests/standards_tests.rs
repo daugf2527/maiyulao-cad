@@ -78,8 +78,8 @@ fn build_standard_template_doc() -> CadDocument {
     att1.common.owner_handle = tb_handle;
     let mut att2 = AttributeDefinition::new("DWG_TITLE".into(), "Drawing Title".into(), "Plan".into());
     att2.common.owner_handle = tb_handle;
-    doc.add_entity(EntityType::AttributeDefinition(att1)).unwrap();
-    doc.add_entity(EntityType::AttributeDefinition(att2)).unwrap();
+    doc.add_entity(EntityType::AttributeDefinition(Box::new(att1))).unwrap();
+    doc.add_entity(EntityType::AttributeDefinition(Box::new(att2))).unwrap();
 
     doc
 }

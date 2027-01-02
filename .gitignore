@@ -9,6 +9,7 @@ vendor/
 .ruff_cache/
 .venv/
 .cache_public_dwgs/
+/target/
 rust/cadpeek_rs/target/
 rust/crates/*/target/
 src/cadpeek/_rust_core*.so

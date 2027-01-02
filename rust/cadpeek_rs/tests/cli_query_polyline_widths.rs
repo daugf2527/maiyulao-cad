@@ -35,7 +35,7 @@ fn classic_dwg_widths_use_stored_segment_endpoints() {
                 vertex.end_width = end;
                 polyline.vertices.push(vertex);
             }
-            doc.add_entity(EntityType::Polyline2D(polyline))
+            doc.add_entity(EntityType::Polyline2D(Box::new(polyline)))
                 .expect("insert classic polyline")
         })
         .collect();

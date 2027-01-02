@@ -1355,7 +1355,7 @@ mod tests {
         let mut t = Text::with_value("CAD-310", Vector3::new(15.0, 20.0, 0.0));
         t.height = 8.0;
         t.common.color = Color::Index(7);
-        doc.add_entity(EntityType::Text(t)).expect("add text");
+        doc.add_entity(EntityType::Text(Box::new(t))).expect("add text");
 
         let syn_dxf = tmp.path().join("synthetic.dxf");
         DxfWriter::new(&doc)
