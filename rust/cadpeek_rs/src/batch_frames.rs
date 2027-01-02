@@ -252,6 +252,12 @@ pub struct UnifiedFramesOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_outputs: Option<PreviousOutputs>,
     pub items: Vec<SplitFrameExportItem>,
+    /// The combined PDF the split exporter wrote into `out_dir` (`frames_all.pdf`), which the
+    /// `out_dir` manifest keeps as its owner record. `combined_pdf_path` may instead name a
+    /// caller-chosen `export_pdf_path`; a rewrite of that manifest must not record it there, or
+    /// the next export can no longer retire `frames_all.pdf` (#1447).
+    #[serde(skip)]
+    pub(crate) manifest_combined_pdf_path: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -3570,6 +3576,7 @@ struct SplitFrameJpgBatchOpts<'a> {
 
 const MAX_KEPT_FRAMES: usize = 256;
 mod stale_outputs;
+pub(crate) use stale_outputs::write_json_atomic;
 
 fn frame_padded_and_stem(frame: &FrameInfo) -> ((f64, f64, f64, f64), String) {
     let [x0, y0, x1, y1] = frame.bbox;
@@ -3842,6 +3849,7 @@ pub fn export_frames_unified_rs(
             pdf_degraded_reasons,
             previous_outputs: split.previous_outputs,
             items: split.items,
+            manifest_combined_pdf_path: split.combined_pdf_path,
         });
     }
 
@@ -3893,6 +3901,7 @@ pub fn export_frames_unified_rs(
         pdf_degraded_reasons,
         previous_outputs: None,
         items: Vec::new(),
+        manifest_combined_pdf_path: None,
     })
 }
 
@@ -4381,25 +4390,37 @@ pub fn export_frames_unified_with_cad_rs(
         .iter()
         .all(|item| item.cad_path.is_some() && item.error.is_none());
     let cad_manifest = Path::new(cad_dir_str).join("frames.json");
-    let json_text = serde_json::to_string_pretty(&outcome)
-        .map_err(|e| format!("Failed serializing frames.json: {e}"))?;
-    fs::write(&cad_manifest, &json_text)
-        .map_err(|e| format!("Failed writing frames.json: {e}"))?;
-    if let Some(ref primary_manifest) = outcome.frames_json_path {
-        let primary_path = Path::new(primary_manifest);
-        let write_primary = match (
+    let serialize = |value: &UnifiedFramesOutcome| {
+        serde_json::to_string_pretty(value)
+            .map_err(|e| format!("Failed serializing frames.json: {e}"))
+    };
+    // Both manifests are replaced atomically: `publish` already retired superseded outputs, so a
+    // torn out_dir manifest would orphan every file listed in `previous_outputs.retained`.
+    if let Some(primary_manifest) = outcome.frames_json_path.clone() {
+        let primary_path = Path::new(&primary_manifest);
+        let same_manifest = match (
             std::fs::canonicalize(primary_path),
             std::fs::canonicalize(cad_dir_str),
         ) {
-            (Ok(a), Ok(b)) => a != b.join("frames.json"),
-            _ => primary_path != cad_manifest.as_path(),
+            (Ok(a), Ok(b)) => a == b.join("frames.json"),
+            _ => primary_path == cad_manifest.as_path(),
         };
-        if write_primary {
-            fs::write(primary_path, &json_text)
-                .map_err(|e| format!("Failed updating frames.json: {e}"))?;
+        // The out_dir manifest keeps the split's own `frames_all.pdf` as the combined-PDF owner;
+        // a custom `export_pdf_path` stays in the returned outcome and the separate CAD manifest.
+        let mut primary = outcome.clone();
+        primary.combined_pdf_path = outcome.manifest_combined_pdf_path.clone();
+        write_json_atomic(primary_path, &serialize(&primary)?)
+            .map_err(|e| format!("Failed updating frames.json: {e}"))?;
+        if !same_manifest {
+            write_json_atomic(&cad_manifest, &serialize(&outcome)?)
+                .map_err(|e| format!("Failed writing frames.json: {e}"))?;
         }
     } else {
+        // Record the manifest's own path inside it, like every split manifest, so a later split
+        // export into this directory can parse it instead of reporting it `unverified`.
         outcome.frames_json_path = Some(cad_manifest.to_string_lossy().into_owned());
+        write_json_atomic(&cad_manifest, &serialize(&outcome)?)
+            .map_err(|e| format!("Failed writing frames.json: {e}"))?;
     }
 
     check_frame_cad_failures(&outcome.items, fmt, cad_dir_str).map_err(|e| e.to_string())?;

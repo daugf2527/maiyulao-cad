@@ -539,6 +539,61 @@ fn split_frames_reexport_retires_only_carried_names_the_exporter_writes() {
 }
 
 #[test]
+fn split_frames_cad_export_with_custom_pdf_keeps_frames_all_pdf_owned_for_the_next_reexport() {
+    use _rust_core::batch_frames::export_frames_unified_with_cad_rs;
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    let input = root.join("sheet.dxf");
+    build_sheet_row_fixture(&input, &[3]);
+    let out = root.join("sheets");
+    let custom = root.join("bundle.pdf");
+    // The CAD directory is the split directory, so the CAD sync rewrites the primary manifest.
+    let res = export_frames_unified_with_cad_rs(
+        input.to_str().unwrap(),
+        "Model",
+        false,
+        Some(out.to_str().unwrap()),
+        Some(custom.to_str().unwrap()),
+        Some(out.to_str().unwrap()),
+        "dxf",
+        "color",
+        300,
+        500,
+        None,
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let all_pdf = out.join("frames_all.pdf");
+    assert_eq!(res.combined_pdf_path.as_deref(), custom.to_str());
+    assert!(custom.is_file() && all_pdf.is_file());
+    let manifest = out.join("frames.json");
+    let saved: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    // The out_dir manifest still names the split's own combined PDF as its owner record.
+    assert_eq!(saved["combined_pdf_path"].as_str(), all_pdf.to_str(), "{saved}");
+    assert!(saved["items"][0]["cad_path"].is_string(), "{saved}");
+    let frame_pdf = Path::new(saved["items"][0]["pdf_path"].as_str().unwrap()).to_owned();
+    assert!(frame_pdf.is_file());
+    let leftovers: Vec<_> = fs::read_dir(&out)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "temp staging files leaked: {leftovers:?}");
+
+    // A raster-only re-export retires frames_all.pdf and never touches the caller's PDF.
+    let next = split_into(&input, &out, "jpg");
+    assert_eq!(next["ok"], true, "{next}");
+    assert!(next.get("previous_outputs").is_none(), "{next}");
+    assert!(!all_pdf.exists() && !frame_pdf.exists());
+    assert!(custom.is_file());
+}
+
+#[test]
 fn split_frames_rejects_directory_at_expected_file_before_writing_artifacts() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir(dir.path().join(".git")).expect("context discovery boundary");

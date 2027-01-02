@@ -174,7 +174,14 @@ fn reconcile_entries(
             }
         }
     }
-    if let Some(listed) = &old.combined_pdf_path {
+    // Only `<out_dir>/frames_all.pdf` is written by the split exporter. A combined PDF elsewhere
+    // is a caller-chosen `export_pdf_path` (older MCP/CAD manifests stored it here), which the
+    // split never owned: it is neither retired nor a reason to distrust the rest of the manifest.
+    if let Some(listed) = old
+        .combined_pdf_path
+        .as_ref()
+        .filter(|listed| **listed == old.out_dir.join(COMBINED_PDF))
+    {
         owned.push((listed.clone(), COMBINED_PDF.to_owned(), None));
     }
     for listed in old.previous_outputs.as_ref().map(|c| c.retained.as_slice()).unwrap_or(&[]) {
@@ -247,22 +254,35 @@ pub(super) fn publish(
 }
 
 fn write_manifest(outcome: &SplitFramesOutcome) -> Result<(), crate::CadError> {
-    use std::io::Write;
     let json_text = serde_json::to_string_pretty(outcome)
         .map_err(|e| crate::CadError::from(format!("Failed serializing frames.json: {e}")))?;
-    let target = Path::new(&outcome.frames_json_path);
+    write_json_atomic(Path::new(&outcome.frames_json_path), &json_text)
+        .map_err(|e| crate::CadError::from(format!("Failed writing frames.json: {e}")))
+}
+
+/// Replace `target` with `json_text` through a synced sibling temp file and a rename, so a crash
+/// or a full disk leaves either the previous manifest or the new one, never a truncated file that
+/// the next export could only report as `unverified`. Every rewrite of a split-frame manifest
+/// after [`publish`] (CAD export sync, MCP twin) goes through here.
+pub(crate) fn write_json_atomic(target: &Path, json_text: &str) -> io::Result<()> {
+    use std::io::Write;
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|e| crate::CadError::from(format!("Failed staging frames.json: {e}")))?;
-    tmp.write_all(json_text.as_bytes())
-        .and_then(|()| tmp.flush())
-        .and_then(|()| tmp.as_file().sync_all())
-        .map_err(|e| crate::CadError::from(format!("Failed writing frames.json: {e}")))?;
-    tmp.persist(target)
-        .map_err(|e| crate::CadError::from(format!("Failed persisting frames.json: {}", e.error)))?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = tempfile::Builder::new();
+    // Keep the mode `fs::write` gave the manifest (0o666 minus umask), not tempfile's 0o600.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut tmp = builder.tempfile_in(parent)?;
+    tmp.write_all(json_text.as_bytes())?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(target).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -382,6 +402,47 @@ mod tests {
         let saved_after: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("frames.json")).unwrap()).unwrap();
         assert!(saved_after.get("previous_outputs").is_none());
+    }
+
+    #[test]
+    fn combined_pdf_outside_out_dir_is_neither_owned_nor_unverified() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("out");
+        fs::create_dir(&root).unwrap();
+        let custom = dir.path().join("bundle.pdf");
+        let unclaimed = root.join(COMBINED_PDF);
+        let frame_pdf = root.join(format!("{}.pdf", frame_stem(1, Some("C1"), None)));
+        for path in [&custom, &unclaimed, &frame_pdf] {
+            fs::write(path, b"x").unwrap();
+        }
+        // An older CAD/MCP rewrite stored the caller's export_pdf_path as combined_pdf_path.
+        let mut legacy = sample_outcome(&root, true, None, "C1");
+        legacy.combined_pdf_path = Some(custom.to_string_lossy().into_owned());
+        fs::write(root.join("frames.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let mut next = sample_outcome(&root, true, None, "C1");
+        next.combined_pdf_path = None;
+        publish(&root, &mut next, false).unwrap();
+        assert!(next.previous_outputs.is_none(), "custom combined PDF must not mark unverified");
+        assert!(custom.is_file(), "a caller-chosen PDF is never retired");
+        assert!(unclaimed.is_file(), "no record owned frames_all.pdf, so it stays");
+        assert!(frame_pdf.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_manifest_write_keeps_the_mode_a_plain_write_gives() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let plain = dir.path().join("plain.json");
+        fs::write(&plain, b"{}").unwrap();
+        let target = dir.path().join("frames.json");
+        write_json_atomic(&target, "{}").unwrap();
+        assert_eq!(mode(target.as_path()), mode(plain.as_path()));
+        write_json_atomic(&target, "{\"a\":1}").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"{\"a\":1}");
+        assert_eq!(mode(target.as_path()), mode(plain.as_path()));
     }
 
     #[test]
