@@ -6,7 +6,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ### 新增
 
-- **原地编辑已有样条 (`#818`,SPLINEDIT 部分)**: 编辑操作 `set` 现在可按句柄修改 SPLINE:闭合/打开、反向、拟合点(`fit_point_edits`)、控制点与权重(`control_point_edits`)和拟合公差。编号从 0 起,按该操作执行前的顺序计数。两个已存储的点或权重只有完全相等时才视为同一个。反向精确翻转已存储的曲线;拟合样条重新拟合若替换了与拟合数据不完全一致的已存储曲线,记入 `degraded_reasons`(`spline_refit_replaced_stored_curve`,`strict` 拒绝);会丢失不均匀节点的闭合/打开,以及打开后两端仍相接的情况,直接拒绝。修改控制点会丢弃拟合数据(`fit_data_dropped`)。不含样条转多段线。
+- **原地编辑已有样条 (`#818`,SPLINEDIT 部分)**: 编辑操作 `set` 现在可按句柄修改 SPLINE:闭合/打开、反向、拟合点(`fit_point_edits`)、控制点与权重(`control_point_edits`)和拟合公差。编号从 0 起,按该操作执行前的顺序计数。两个已存储的点或权重只有完全相等时才视为同一个。反向直接翻转已存储的曲线,不重新计算(节点末位可能有舍入差异);拟合样条重新拟合若替换了与拟合数据不完全一致的已存储曲线,记入 `degraded_reasons`(`spline_refit_replaced_stored_curve`,`strict` 拒绝);会丢失不均匀节点的闭合/打开,以及打开后两端仍相接的情况,直接拒绝。修改控制点会丢弃拟合数据(`fit_data_dropped`)。不含样条转多段线。
 
 ## [14.1.0] - 2027-01-02
 
