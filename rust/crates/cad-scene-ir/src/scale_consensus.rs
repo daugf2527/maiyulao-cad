@@ -733,12 +733,37 @@ fn detect_override_dim_consensus(raw_pairs: &[(f64, f64)]) -> Option<OverrideDim
     })
 }
 
+/// Only a complete circular projection can supply a door radius. Tilted or
+/// non-uniformly scaled arcs can project to ellipses, and clipped fragments
+/// no longer carry the source conic.
+fn projected_door_radius(e: &SceneEntity) -> Option<f64> {
+    if e.etype != "ARC" || !e.length.is_finite() || e.length <= 0.0 {
+        return None;
+    }
+    let arc = e.projected_arc.as_deref()?;
+    // Keep the existing length/radius band, which is the sweep in radians.
+    if !(1.30..=1.85).contains(&arc.sweep.abs()) {
+        return None;
+    }
+    crate::scene_ir::projected_circle_radius(*arc)
+}
+
 impl SceneScaleEvidence {
     pub fn extract(
         entities: &[SceneEntity],
         norm_bbox: Option<[f64; 4]>,
         include_occluded: bool,
         host_only: bool,
+    ) -> Self {
+        Self::extract_with_space_scale(entities, norm_bbox, include_occluded, host_only, |_| 1.0)
+    }
+
+    pub(crate) fn extract_with_space_scale(
+        entities: &[SceneEntity],
+        norm_bbox: Option<[f64; 4]>,
+        include_occluded: bool,
+        host_only: bool,
+        space_scale: impl Fn(&str) -> f64,
     ) -> Self {
         let mut ev = Self::default();
         let mut ticks: Vec<ScaleTickToken> = Vec::new();
@@ -768,7 +793,7 @@ impl SceneScaleEvidence {
                 closed_polys.push((e.bbox, e.area));
             }
 
-            // 2. Detect 90-degree door-swing arcs (`ARC` with length ≈ (π/2) * r and w ≈ h).
+            // 2. Collect text heights, decoded lengths and door-swing radii.
             if (matches!(e.etype.as_str(), "TEXT" | "MTEXT") || e.custom_decoded_text)
                 && e.height.is_finite()
                 && e.height > 0.0
@@ -784,16 +809,10 @@ impl SceneScaleEvidence {
             {
                 ev.decoded_dim_lengths_cad.push(e.length);
             }
-            if e.etype == "ARC" && e.length.is_finite() && e.length > 1e-6 {
-                let w = (e.bbox[2] - e.bbox[0]).abs();
-                let h = (e.bbox[3] - e.bbox[1]).abs();
-                if w > 1e-6 && h > 1e-6 && (w - h).abs() / w.max(h) <= 0.15 {
-                    let r = 0.5 * (w + h);
-                    let arc_ratio = e.length / r;
-                    if (1.30..=1.85).contains(&arc_ratio) {
-                        ev.door_arc_radii_cad.push(r);
-                    }
-                }
+            if let Some(radius) = projected_door_radius(e) {
+                // Axes are in scene coordinates. Undo the viewport scale directly:
+                // dividing summed arc lengths by the sweep can move a width past a limit.
+                ev.door_arc_radii_cad.push(radius / space_scale(&e.space));
             }
 
             // 3. Inspect DIMENSION entities (override witness + imperial/metric format cues).
@@ -1723,6 +1742,36 @@ mod tests {
         assert!((m_ok.unwrap() - 0.10).abs() < 1e-9);
         assert_eq!(src_ok, "note×dimlfac_scale");
         assert!(rsn_ok.is_none());
+    }
+
+    #[test]
+    fn door_arc_evidence_uses_the_placed_circle_and_viewport_scale() {
+        use acadrust::{entities::Arc, CadDocument, EntityType};
+
+        let mut doc = CadDocument::new();
+        let arc = Arc::from_coords(0., 0., 0., 900., 315_f64.to_radians(), 45_f64.to_radians());
+        doc.add_entity(EntityType::Arc(arc)).unwrap();
+        let mut scene = crate::scene_ir::build_normalized_scene_with_opts(
+            &doc, None, "Model", false, &[],
+        ).unwrap();
+        let evidence = scene.host_scale_evidence(None, false);
+        assert_eq!(evidence.door_arc_radii_cad.len(), 1);
+        assert_eq!(round_sig12(evidence.door_arc_radii_cad[0]), 900.);
+
+        // A 36-unit door viewed at 25:1 has a paper radius of 900.
+        let row = scene.entities.iter_mut().find(|e| e.etype == "ARC").unwrap();
+        row.space = "Sheet:VP2".into();
+        scene.space_scales.insert(row.space.clone(), 25.);
+        row.length /= 25.;
+        let arc = row.projected_arc.as_deref_mut().unwrap();
+        arc.sweep = -arc.sweep;
+        assert_eq!(scene.host_scale_evidence(None, false).door_arc_radii_cad, vec![36.]);
+
+        let row = scene.entities.iter_mut().find(|e| e.etype == "ARC").unwrap();
+        row.projected_arc.as_deref_mut().unwrap().sweep = std::f64::consts::PI;
+        assert_eq!(projected_door_radius(row), None);
+        row.projected_arc = None;
+        assert_eq!(projected_door_radius(row), None);
     }
 
     #[test]
