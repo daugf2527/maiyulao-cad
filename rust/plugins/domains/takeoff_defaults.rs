@@ -608,7 +608,8 @@ mod tests {
             classify_entity_role(None, "S-COLU", None, None, Some("CENTER2"), None, false),
             EntityRole::AxisGridline
         );
-        let pack = RulePack::from_toml_str("[[semantic_layers.wall]]\nlayer = 'S-COLU'").unwrap();
+        let pack = RulePack::from_toml_str("[[semantic_layers.wall]]\nlayer = 'S-COLU'")
+            .expect("valid pack");
         assert_eq!(
             classify_entity_role(Some(&pack), "S-COLU", None, None, None, None, false),
             EntityRole::ExplicitWall

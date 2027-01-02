@@ -7444,8 +7444,17 @@ mod tests {
             assert_eq!(report.virtual_rooms.len(), 1, "{layer}");
             report.virtual_rooms.remove(0)
         };
+        // Only the 300 x 600 mm in-room part is deducted (the #1048 straddling case).
         let reference = extract("S-COLUMN");
         assert_eq!(reference.subtracted_islands, 1);
+        let net = reference.area_m2.expect("net area");
+        assert!((net - (80.0 - 0.18)).abs() < 0.005, "{reference:?}");
+        // Near-miss words stay ordinary linework: nothing is deducted from the gross area.
+        for layer in ["COLOR", "COLUMNIST", "MYCOLU"] {
+            let room = extract(layer);
+            assert_eq!(room.subtracted_islands, 0, "{layer}");
+            assert!((room.area_m2.expect("gross area") - 80.0).abs() < 0.005, "{layer}: {room:?}");
+        }
         for layer in ["COLU", "S-COLU", "COLU_HATCH"] {
             let room = extract(layer);
             assert_eq!(room.subtracted_islands, reference.subtracted_islands, "{layer}");
