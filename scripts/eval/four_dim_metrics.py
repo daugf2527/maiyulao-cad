@@ -479,16 +479,71 @@ class OdaDxfAuditError(ValueError):
     """
 
 
-def _dict_entries(grp: Any) -> dict[str, tuple[int, str]]:
-    entries: dict[str, tuple[int, str]] = {}
+def _dict_entries(grp: Any) -> list[tuple[str, int, str]]:
+    entries: list[tuple[str, int, str]] = []
     pending_key: str | None = None
     for t in grp:
         if t.code == 3:
             pending_key = str(t.value)
         elif pending_key is not None and t.code in {350, 360}:
-            entries[pending_key] = (t.code, str(t.value).upper())
+            entries.append((pending_key, t.code, str(t.value).upper()))
             pending_key = None
     return entries
+
+
+def _valid_round_trip_dicts(
+    candidate_dicts: dict[str, str],
+    dict_entries: dict[str, list[tuple[str, int, str]]],
+    types: dict[str, str],
+    owners: dict[str, str],
+) -> dict[str, str]:
+    valid: dict[str, str] = {}
+    for handle, label in candidate_dicts.items():
+        targets = [
+            target
+            for key, code, target in dict_entries.get(handle, ())
+            if key == "ACAD_XREC_ROUNDTRIP" and code in {350, 360}
+        ]
+        if targets and all(types.get(t) == "XRECORD" and owners.get(t) == handle for t in targets):
+            valid[handle] = label
+    return valid
+
+
+class _BoundedBinaryReader(io.BufferedIOBase):
+    """Wrap a binary stream so reads never consume past `limit` bytes even if the file grows."""
+
+    def __init__(self, stream: Any, limit: int, path: Path) -> None:
+        self._stream = stream
+        self._remaining = limit
+        self._limit = limit
+        self._path = path
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int | None = -1) -> bytes:
+        want = self._remaining + 1 if size is None or size < 0 else min(size, self._remaining + 1)
+        chunk = self._stream.read(want)
+        if len(chunk) > self._remaining:
+            raise OdaDxfAuditError(f"ODA DXF export exceeds {self._limit} bytes: {self._path}")
+        self._remaining -= len(chunk)
+        return chunk
+
+    def read1(self, size: int = -1) -> bytes:
+        want = self._remaining + 1 if size < 0 else min(size, self._remaining + 1)
+        chunk = self._stream.read1(want) if hasattr(self._stream, "read1") else self._stream.read(want)
+        if len(chunk) > self._remaining:
+            raise OdaDxfAuditError(f"ODA DXF export exceeds {self._limit} bytes: {self._path}")
+        self._remaining -= len(chunk)
+        return chunk
+
+    def readline(self, size: int | None = -1) -> bytes:
+        want = self._remaining + 1 if size is None or size < 0 else min(size, self._remaining + 1)
+        chunk = self._stream.readline(want)
+        if len(chunk) > self._remaining:
+            raise OdaDxfAuditError(f"ODA DXF export exceeds {self._limit} bytes: {self._path}")
+        self._remaining -= len(chunk)
+        return chunk
 
 
 def _content_signature(grp: Any, *, drop_lineage_key: bool = False) -> str:
@@ -518,10 +573,10 @@ def _snapshot_dxf_tags(
     per_handle: dict[str, dict[str, Any]] = {}
     owners: dict[str, str] = {}
     types: dict[str, str] = {}
-    round_trip: dict[str, str] = {}
+    round_trip_candidates: dict[str, str] = {}
     contents: dict[str, str] = {}
     raw_contents: dict[str, str] = {}
-    dict_entries: dict[str, dict[str, tuple[int, str]]] = {}
+    dict_entries: dict[str, list[tuple[str, int, str]]] = {}
     last = None
     section = None
     # The named objects dictionary is the root dictionary: the first DICTIONARY of OBJECTS, owned by
@@ -533,7 +588,8 @@ def _snapshot_dxf_tags(
             size = os.fstat(raw_stream.fileno()).st_size
             if size > max_bytes:
                 raise OdaDxfAuditError(f"ODA DXF export exceeds {max_bytes} bytes ({size}): {dxf_path}")
-            stream = io.TextIOWrapper(raw_stream, encoding="utf-8", errors="surrogateescape")
+            bounded = _BoundedBinaryReader(raw_stream, max_bytes, dxf_path)
+            stream = io.TextIOWrapper(bounded, encoding="utf-8", errors="surrogateescape")
             for grp in group_tags(ascii_tags_loader(stream)):
                 last = grp[0].value
                 if last == "SECTION":
@@ -568,7 +624,7 @@ def _snapshot_dxf_tags(
                     if last == "DICTIONARY":
                         dict_entries[handle] = _dict_entries(grp)
                         if "ACAD_XREC_ROUNDTRIP" in keys:
-                            round_trip[handle] = "+".join(keys)
+                            round_trip_candidates[handle] = "+".join(keys)
                     has_dstyle = "ACAD" in xdata_apps and any(str(t.value) == "DSTYLE" for t in grp if t.code == 1000)
                     per_handle[handle] = {
                         "type": last,
@@ -587,8 +643,15 @@ def _snapshot_dxf_tags(
         raise OdaDxfAuditError(f"Incomplete ODA DXF export: {dxf_path}")
     if nod_handle is None:
         nod_handle = _FALLBACK_NOD_HANDLE
-    nod_entry = dict_entries.get(nod_handle, {}).get(_LINEAGE_KEY)
-    nod_lineage_targets = {nod_entry[1]} if nod_entry and nod_entry[0] == 350 else set()
+    round_trip = _valid_round_trip_dicts(round_trip_candidates, dict_entries, types, owners)
+    nod_lineage_entries = [
+        (code, target)
+        for key, code, target in dict_entries.get(nod_handle, ())
+        if key == _LINEAGE_KEY
+    ]
+    nod_lineage_targets = {
+        target for code, target in nod_lineage_entries if len(nod_lineage_entries) == 1 and code == 350
+    }
     # The export writes objects the DWG lacks, such as the round-trip data of tables, view styles and
     # attributes. It numbers them with the next free handles, so they move with every object an edit
     # adds and an added entity can take the handle one of them had before. No handle from the first
@@ -622,6 +685,7 @@ def _snapshot_dxf_tags(
         "round_trip": round_trip,
         "nod_handle": nod_handle,
         "nod_present": nod_handle in dict_entries,
+        "nod_lineage_entries": nod_lineage_entries,
         "nod_lineage_targets": nod_lineage_targets,
     }
 
@@ -674,10 +738,16 @@ def _reconcile_export_objects(
     for _, h in after:
         if h in matched_after:
             continue
-        if has_ancestor(h, round_trip_roots, s1["owners"]):
+        in_round_trip = (h in round_trip_roots) or (
+            s1["types"].get(h) == "XRECORD" and has_ancestor(h, round_trip_roots, s1["owners"])
+        )
+        if in_round_trip:
             continue
-        is_lineage = s1["types"].get(h) == "XRECORD" and s1["owners"].get(h) == s1["nod_handle"] and (
-            h in s1["nod_lineage_targets"] if s1["nod_present"] else True
+        is_lineage = (
+            s1["nod_present"]
+            and s1["nod_lineage_entries"] == [(350, h)]
+            and s1["types"].get(h) == "XRECORD"
+            and s1["owners"].get(h) == s1["nod_handle"]
         )
         if not is_lineage:
             unexpected += 1
@@ -746,6 +816,13 @@ def oda_strict_compare_pair(
         if h not in lineage_handles and a["content"] != b["content"]:
             geometry_drift += 1
 
+    s0_lineage = s0["nod_lineage_entries"]
+    s1_lineage = s1["nod_lineage_entries"]
+    lineage_drift = int(
+        len(s1_lineage) > 1
+        or any(code != 350 for code, _ in s1_lineage)
+        or (bool(s0_lineage) and s0_lineage != s1_lineage)
+    )
     # Allow strictly newly added layers at the tail, but existing layer order/names must stay intact
     n0 = len(s0["layers"])
     layers_preserved = s1["layers"][:n0] == s0["layers"]
@@ -759,6 +836,7 @@ def oda_strict_compare_pair(
         and deleted_handles == 0
         and left_in_place == 0
         and unexpected_after == 0
+        and lineage_drift == 0
         and retyped_or_layer == 0
         and lw_370_drift == 0
         and dict_360_drift == 0
@@ -773,6 +851,7 @@ def oda_strict_compare_pair(
         "deleted_handles": deleted_handles,
         "untouched_retyped_or_layer_drift": retyped_or_layer,
         "untouched_geometry_drift": geometry_drift,
+        "lineage_entry_drift": lineage_drift,
         "code_370_lineweight_drift": lw_370_drift,
         "code_360_dict_drift": dict_360_drift,
         "xdata_1001_drift": xdata_drift,

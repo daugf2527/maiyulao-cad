@@ -419,12 +419,11 @@ class TestReforgedFourDimGate(unittest.TestCase):
             edited = oda_strict_compare_pair(before, changed, {"100", "101"})
             self.assertEqual((edited["strict_clean"], edited["export_objects_left_in_place"]), (False, 1), edited)
 
-            # The first edit of an AC1021+ DWG with no journal allocates its lineage XRECORD after the added
-            # entities and outside the receipt's changes, so the export's objects start one handle later.
+            # Without NOD identifying the journal key, an unreferenced XRECORD owned by C cannot be
+            # trusted as the lineage journal (`nod_before`/`nod_after` below covers the real case).
             first_journal = export(root / "first_journal.dxf", 0x103, added=True, lineage="102", journal="j1")
             journaled = oda_strict_compare_pair(before, first_journal, {"100", "101"})
-            self.assertTrue(journaled["strict_clean"], journaled)
-            self.assertEqual((journaled["shared_handles_checked"], journaled["export_objects_left_in_place"]), (4, 0))
+            self.assertEqual((journaled["strict_clean"], journaled["unexpected_after_objects"]), (False, 1), journaled)
             # Without NOD identifying the journal key, an XRECORD rewritten in place is flagged as drift
             # instead of silently ignored; the `nod=True` case below proves real lineage updates pass.
             kept_journal = export(root / "kept_journal.dxf", 0x100, lineage="62", journal="j1")
@@ -526,6 +525,45 @@ class TestReforgedFourDimGate(unittest.TestCase):
             with self.assertRaisesRegex(OdaDxfAuditError, "exceeds"):
                 _snapshot_dxf_tags(before, None, max_bytes=16)
             self.assertEqual(_snapshot_dxf_tags(before, None, max_bytes=before.stat().st_size)["nod_handle"], "C")
+
+            # Codex r1 counterexamples: forged ACAD_XREC_ROUNDTRIP dict owning UNKNOWN, duplicate
+            # MAIYULAO_LINEAGE_V1 entries, and soft-pointer redirection to an identical XRECORD must fail.
+            forged = export(root / "forged_rt.dxf", 0x104, added=True, nod=True)
+            ftext = forged.read_text(encoding="utf-8").replace(
+                "0\nENDSEC\n0\nEOF\n",
+                pairs(0, "DICTIONARY", 5, "102", 330, "C", 100, "AcDbDictionary", 281, 1, 3, "ACAD_XREC_ROUNDTRIP")
+                + pairs(0, "UNKNOWN", 5, "103", 330, "102", 1, "rogue")
+                + "0\nENDSEC\n0\nEOF\n",
+            )
+            forged.write_text(ftext, encoding="utf-8")
+            bad_rt = oda_strict_compare_pair(nod_before, forged, {"100", "101"})
+            self.assertEqual((bad_rt["strict_clean"], bad_rt["unexpected_after_objects"]), (False, 2), bad_rt)
+
+            dup_before = export(root / "dup_before.dxf", 0x100, nod=True, lineage="62", journal="same")
+            dup_after = export(root / "dup_after.dxf", 0x102, added=True, nod=True, lineage="62", journal="same")
+            extra_rec = pairs(0, "XRECORD", 5, "63", 330, "C", 100, "AcDbXrecord", 1, "same")
+            dup_before.write_text(dup_before.read_text(encoding="utf-8").replace("0\nENDSEC\n0\nEOF\n", extra_rec + "0\nENDSEC\n0\nEOF\n"), encoding="utf-8")
+            dup_after.write_text(
+                dup_after.read_text(encoding="utf-8")
+                .replace(
+                    pairs(3, "MAIYULAO_LINEAGE_V1", 350, "62"),
+                    pairs(3, "MAIYULAO_LINEAGE_V1", 350, "62", 3, "MAIYULAO_LINEAGE_V1", 350, "63"),
+                )
+                .replace("0\nENDSEC\n0\nEOF\n", extra_rec + "0\nENDSEC\n0\nEOF\n"),
+                encoding="utf-8",
+            )
+            bad_dup = oda_strict_compare_pair(dup_before, dup_after, {"100", "101"})
+            self.assertEqual((bad_dup["strict_clean"], bad_dup["lineage_entry_drift"]), (False, 1), bad_dup)
+
+            redir_after = export(root / "redir_after.dxf", 0x102, added=True, nod=True, lineage="62", journal="same")
+            redir_after.write_text(
+                redir_after.read_text(encoding="utf-8")
+                .replace(pairs(3, "MAIYULAO_LINEAGE_V1", 350, "62"), pairs(3, "MAIYULAO_LINEAGE_V1", 350, "63"))
+                .replace("0\nENDSEC\n0\nEOF\n", extra_rec + "0\nENDSEC\n0\nEOF\n"),
+                encoding="utf-8",
+            )
+            bad_redir = oda_strict_compare_pair(dup_before, redir_after, {"100", "101"})
+            self.assertEqual((bad_redir["strict_clean"], bad_redir["lineage_entry_drift"]), (False, 1), bad_redir)
             # A cut-short, malformed or missing export is an audit error the suites can record, not a crash.
             cut = root / "cut.dxf"
             cut.write_text(before.read_text(encoding="utf-8").replace("0\nEOF\n", ""), encoding="utf-8")
