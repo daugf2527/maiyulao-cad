@@ -2439,13 +2439,13 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         };
         let record = |p: Polyline2D| {
             let mut rec = json!({});
-            decompiler_ext::record_stroke(&acadrust::EntityType::Polyline2D(p), &mut rec);
+            decompiler_ext::record_stroke(&acadrust::EntityType::Polyline2D(Box::new(p)), &mut rec);
             rec
         };
         let (frame, fit, plain) = (Some(VertexFlags::SPLINE_CONTROL), Some(VertexFlags::SPLINE_VERTEX), None);
         let emit = |p: Polyline2D| {
             let mut code = String::new();
-            let done = decompiler::emit_curve_js(&acadrust::EntityType::Polyline2D(p), "d", "0", "", &mut code);
+            let done = decompiler::emit_curve_js(&acadrust::EntityType::Polyline2D(Box::new(p)), "d", "0", "", &mut code);
             (done, code)
         };
 

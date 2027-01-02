@@ -85,34 +85,34 @@ fn decompile_keeps_classic_polyline2d_widths_and_replays_them() {
     let mut doc = CadDocument::new();
     // Order is the emission order; every polyline sits on layer 0. Classic POLYLINEs follow
     // the reader's model: each vertex carries its effective width, the parent its default.
-    doc.add_entity(EntityType::Polyline2D(classic(
+    doc.add_entity(EntityType::Polyline2D(Box::new(classic(
         (50., 50.),
         &[(0., 0., 50., 50.), (40., 0., 50., 50.), (40., 30., 50., 50.)],
-    )))
+    ))))
     .unwrap();
-    doc.add_entity(EntityType::Polyline2D(classic(
+    doc.add_entity(EntityType::Polyline2D(Box::new(classic(
         (0., 0.),
         &[(0., 100., 20., 120.), (40., 100., 120., 0.), (40., 130., 0., 0.)],
-    )))
+    ))))
     .unwrap();
-    doc.add_entity(EntityType::Polyline2D(classic(
+    doc.add_entity(EntityType::Polyline2D(Box::new(classic(
         (0., 0.),
         &[(0., 200., 25., 25.), (40., 200., 25., 25.), (40., 230., 25., 25.)],
-    )))
+    ))))
     .unwrap();
-    doc.add_entity(EntityType::Polyline2D(classic(
+    doc.add_entity(EntityType::Polyline2D(Box::new(classic(
         (0., 0.),
         &[(0., 300., 0., 0.), (40., 300., 0., 0.), (40., 330., 0., 0.)],
-    )))
+    ))))
     .unwrap();
     doc.add_entity(EntityType::LwPolyline(lwpolyline(
         50.,
         &[(0., 400.), (40., 400.), (40., 430.)],
     )))
     .unwrap();
-    doc.add_entity(EntityType::Polyline2D(spline_framed())).unwrap();
+    doc.add_entity(EntityType::Polyline2D(Box::new(spline_framed()))).unwrap();
     // Consecutive duplicate vertices `polyline` merges: the widths no longer line up.
-    doc.add_entity(EntityType::Polyline2D(classic(
+    doc.add_entity(EntityType::Polyline2D(Box::new(classic(
         (0., 0.),
         &[
             (0., 700., 10., 20.),
@@ -120,7 +120,7 @@ fn decompile_keeps_classic_polyline2d_widths_and_replays_them() {
             (40., 700., 0., 0.),
             (40., 730., 5., 5.),
         ],
-    )))
+    ))))
     .unwrap();
     let source = ws.join("source.dwg");
     DwgWriter::write_to_file(&source, &doc).expect("write fixture");
@@ -207,7 +207,7 @@ fn decompile_counts_a_refused_wide_polyline_once() {
     let misaligned = [(0., 0., 10., 20.), (0., 0., 30., 40.), (40., 0., 5., 5.)];
     let mut tilted = classic((0., 0.), &misaligned);
     tilted.normal = Vector3::new(1., 0., 0.);
-    doc.add_entity(EntityType::Polyline2D(tilted)).unwrap();
+    doc.add_entity(EntityType::Polyline2D(Box::new(tilted))).unwrap();
     let mut lw = lwpolyline(0., &[(0., 0.), (0., 0.), (40., 0.)]);
     for v in &mut lw.vertices {
         (v.start_width, v.end_width) = (5., 5.);
@@ -252,25 +252,25 @@ fn decompile_keeps_polyline2d_widths_inside_blocks() {
     tilted.normal = Vector3::new(1., 0., 0.);
     let members = [
         // Default 40/41 as the reader models it: each vertex carries its effective width.
-        EntityType::Polyline2D(classic((50., 50.), &[(0., 0., 50., 50.), (40., 0., 50., 50.), (40., 30., 50., 50.)])),
-        EntityType::Polyline2D(classic(
+        EntityType::Polyline2D(Box::new(classic((50., 50.), &[(0., 0., 50., 50.), (40., 0., 50., 50.), (40., 30., 50., 50.)]))),
+        EntityType::Polyline2D(Box::new(classic(
             (0., 0.),
             &[(0., 100., 20., 120.), (40., 100., 120., 0.), (40., 130., 0., 0.)],
-        )),
+        ))),
         // Consecutive duplicate vertices `polyline` merges: the widths no longer line up.
-        EntityType::Polyline2D(classic(
+        EntityType::Polyline2D(Box::new(classic(
             (0., 0.),
             &[(0., 200., 10., 20.), (0., 200., 30., 40.), (40., 200., 0., 0.), (40., 230., 5., 5.)],
-        )),
+        ))),
         EntityType::LwPolyline(lwpolyline(50., &[(0., 300.), (40., 300.), (40., 330.)])),
         // Refused for its plane; its misaligned widths add no second count.
-        EntityType::Polyline2D(tilted),
+        EntityType::Polyline2D(Box::new(tilted)),
     ];
     for mut member in members {
         member.common_mut().owner_handle = owner;
         doc.add_entity(member).unwrap();
     }
-    doc.add_entity(EntityType::Insert(Insert::new("WIDE", Vector3::new(1000., 0., 0.)))).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("WIDE", Vector3::new(1000., 0., 0.))))).unwrap();
     let source = ws.join("source.dwg");
     DwgWriter::write_to_file(&source, &doc).expect("write fixture");
 
@@ -347,11 +347,11 @@ fn decompile_refuses_a_corrupt_spline_frame_once() {
 
     // Model space: the corrupt polyline is wide, beside a written control.
     let mut doc = CadDocument::new();
-    doc.add_entity(EntityType::Polyline2D(corrupt_framed(30.))).unwrap();
-    doc.add_entity(EntityType::Polyline2D(classic(
+    doc.add_entity(EntityType::Polyline2D(Box::new(corrupt_framed(30.)))).unwrap();
+    doc.add_entity(EntityType::Polyline2D(Box::new(classic(
         (0., 0.),
         &[(0., 0., 25., 25.), (40., 0., 25., 25.), (40., 30., 25., 25.)],
-    )))
+    ))))
     .unwrap();
     DwgWriter::write_to_file(&ws.join("model.dwg"), &doc).expect("write fixture");
     let dec = eval(
@@ -386,14 +386,14 @@ return { code: dec.code, loss: dec.loss_report, entities: dec.entities };"#,
     let owner = block.handle;
     doc.block_records.add(block).unwrap();
     let members = [
-        EntityType::Polyline2D(corrupt_framed(0.)),
-        EntityType::Polyline2D(classic((0., 0.), &[(0., 0., 0., 0.), (40., 0., 0., 0.), (40., 30., 0., 0.)])),
+        EntityType::Polyline2D(Box::new(corrupt_framed(0.))),
+        EntityType::Polyline2D(Box::new(classic((0., 0.), &[(0., 0., 0., 0.), (40., 0., 0., 0.), (40., 30., 0., 0.)]))),
     ];
     for mut member in members {
         member.common_mut().owner_handle = owner;
         doc.add_entity(member).unwrap();
     }
-    doc.add_entity(EntityType::Insert(Insert::new("FRAMED", Vector3::new(1000., 0., 0.)))).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("FRAMED", Vector3::new(1000., 0., 0.))))).unwrap();
     DwgWriter::write_to_file(&ws.join("block.dwg"), &doc).expect("write fixture");
     let dec = eval(
         ws,
