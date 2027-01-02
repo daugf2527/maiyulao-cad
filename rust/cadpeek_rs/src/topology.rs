@@ -2054,27 +2054,6 @@ impl Similarity2D {
         (self.a * x - self.b * y, self.b * x + self.a * y)
     }
 
-    #[inline]
-    fn apply_bbox(&self, bb: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
-        let corners = [
-            self.apply_pt(bb.0, bb.1),
-            self.apply_pt(bb.2, bb.1),
-            self.apply_pt(bb.2, bb.3),
-            self.apply_pt(bb.0, bb.3),
-        ];
-        let mut x0 = f64::INFINITY;
-        let mut y0 = f64::INFINITY;
-        let mut x1 = f64::NEG_INFINITY;
-        let mut y1 = f64::NEG_INFINITY;
-        for (cx, cy) in corners {
-            x0 = x0.min(cx);
-            y0 = y0.min(cy);
-            x1 = x1.max(cx);
-            y1 = y1.max(cy);
-        }
-        (x0, y0, x1, y1)
-    }
-
     fn is_near_identity(&self, span_ref: f64, unchanged_tol: f64) -> bool {
         let scale = cad_kernel::ScaleContext::new(span_ref, span_ref, &[], 0, None);
         let trans_tol = scale.near_identity_trans_tol(unchanged_tol).value();
@@ -4130,14 +4109,23 @@ fn extract_diff_entities_aligned(
         if blk_hashes.hides_top_level(doc, e, &layer_states) {
             continue;
         }
-        let Some(raw_bb) = entity_bbox_rotated_indexed_with_layers(doc, e, &blk_bboxes, Some(&layer_states), None, cos_a, sin_a, do_rot) else {
+        // Measure under the whole turn (UCS, then alignment) so the box stays tight: boxing the
+        // unturned box again after a non-right-angle turn grows it by up to √2. Scale and shift
+        // carry an axis-aligned box exactly.
+        let (bb_cos, bb_sin, bb_rot) = if align.is_some() { (wc, ws, true) } else { (cos_a, sin_a, do_rot) };
+        let Some(raw_bb) = entity_bbox_rotated_indexed_with_layers(doc, e, &blk_bboxes, Some(&layer_states), None, bb_cos, bb_sin, bb_rot) else {
             if matches!(e, EntityType::Spline(_) | EntityType::Arc(_) | EntityType::Circle(_) | EntityType::Ellipse(_)) {
                 unresolved += 1;
             }
             continue;
         };
         let bb = match align {
-            Some(sim) => sim.apply_bbox(raw_bb),
+            Some(_) => (
+                align_scale * raw_bb.0 + wtx,
+                align_scale * raw_bb.1 + wty,
+                align_scale * raw_bb.2 + wtx,
+                align_scale * raw_bb.3 + wty,
+            ),
             None => raw_bb,
         };
         let dt = dxftype_name(e);
@@ -5127,6 +5115,7 @@ pub fn diff_impl_opts_with_theme(
 mod tests {
     use super::*;
 
+    mod auto_align_turn;
     mod redundant_vertices;
 
     #[test]
