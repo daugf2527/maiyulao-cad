@@ -127,6 +127,7 @@ const NATIVE_METHODS: &[&str] = &[
     "help",
     "sourceLine",
     "checkHatch",
+    "readsOtherObjects",
     "checkLineweight",
 ];
 
@@ -648,7 +649,7 @@ impl CadCompilerHost {
                 ))))
             }
             "sourceLine" => Ok(HostReturn::Json(json!(self.user_line))),
-            "checkHatch" | "checkLineweight" => {
+            "checkHatch" | "checkLineweight" | "readsOtherObjects" => {
                 Self::check_drawing_argument(method, args).map_err(String::from)
             }
             _ => match dispatch_geometry_kernel(method, args) {
@@ -662,6 +663,11 @@ impl CadCompilerHost {
 
     fn check_drawing_argument(method: &str, args: &[Value]) -> Result<HostReturn, crate::CadError> {
         let raw = args.first().ok_or_else(|| crate::CadError::invalid_args("missing drawing argument"))?;
+        if method == "readsOtherObjects" {
+            return Ok(HostReturn::Json(Value::Bool(
+                crate::drawing::session::reads_other_objects_raw(raw),
+            )));
+        }
         if method == "checkHatch" {
             crate::drawing::check_hatch_boundary(raw)?;
         } else {
@@ -1002,7 +1008,10 @@ impl CadVmHost for CadCompilerHost {
             ),
             Err(e) => (None, None, Some(e.as_str())),
         };
-        if !matches!(method, "drawingCreate" | "drawingUsage" | "sourceLine" | "checkHatch" | "checkLineweight") {
+        if !matches!(
+            method,
+            "drawingCreate" | "drawingUsage" | "sourceLine" | "checkHatch" | "checkLineweight" | "readsOtherObjects"
+        ) {
             let step = build_module_trace(method, &args, json_out, open_summary, err_str);
             self.checkpoints.record_step(step);
         }
