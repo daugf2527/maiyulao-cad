@@ -600,10 +600,11 @@ struct RenderArgs {
     /// When omitted, the -o extension decides (.png -> PNG, .jpg/.jpeg -> JPEG).
     #[arg(long)]
     format: Option<String>,
-    /// Optional EPSG code override (when --tiles is set)
+    /// Optional EPSG code override (when --tiles is set; mutually exclusive with --gcp)
     #[arg(long)]
     epsg: Option<u32>,
-    /// Ground Control Point 'cad_x,cad_y,lon,lat' (repeat >=2x to georeference unprojected CAD onto satellite maps)
+    /// Ground Control Point 'cad_x,cad_y,lon,lat' (repeat >=2x to georeference unprojected CAD onto satellite maps;
+    /// always fits into EPSG:3857, so it cannot be combined with --epsg)
     #[arg(long, allow_hyphen_values = true)]
     gcp: Vec<String>,
     /// Raster backend: tiny-skia (default) | auto ('vello' requires feature 'vello-experimental')

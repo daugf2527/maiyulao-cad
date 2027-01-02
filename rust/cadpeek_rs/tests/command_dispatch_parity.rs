@@ -58,6 +58,7 @@ fn typed_error_enum_matches_legacy_prefix_classification() {
         ("InvalidScale: 0", CadErrorCode::InvalidArgs, 2),
         ("InvalidGapTol: -1", CadErrorCode::InvalidArgs, 2),
         ("InvalidPoint: abc", CadErrorCode::InvalidArgs, 2),
+        ("InvalidGCP: control points are mirrored", CadErrorCode::InvalidArgs, 2),
         ("InvalidBBox: nan", CadErrorCode::InvalidBBox, 2),
         ("Expected 4 comma-separated numbers, got: '1,2'", CadErrorCode::InvalidBBox, 2),
         ("RulePackError: bad toml", CadErrorCode::RulePackError, 2),
@@ -317,6 +318,20 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
     let tile_err = bad_tile.validate().unwrap_err();
     assert_eq!(tile_err.code(), CadErrorCode::UnsupportedFormat);
     assert_eq!(tile_err.classify().exit_code, 2);
+
+    // #1777: --gcp fits into EPSG:3857 on its own, so a co-passed --epsg (valid or not) is refused.
+    let gcps = [
+        _rust_core::tiles::parse_gcp_arg("0,0,120.0,30.0").unwrap(),
+        _rust_core::tiles::parse_gcp_arg("100,0,120.001,30.0").unwrap(),
+    ];
+    for epsg in [Some(99999u32), Some(3857)] {
+        let gcp_epsg = TileRenderRequest { format: "geojson", epsg, gcps: &gcps, ..bad_tile.clone() };
+        let err = gcp_epsg.validate().unwrap_err();
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{epsg:?}");
+        assert_eq!(err.classify().exit_code, 2, "{epsg:?}");
+    }
+    let gcp_only = TileRenderRequest { format: "geojson", gcps: &gcps, ..bad_tile.clone() };
+    assert!(gcp_only.validate().is_ok());
 
     // Query / Measure / Stats / Loops / MatchSymbol / Audit checks
     assert!(QueryFlagSpec {
