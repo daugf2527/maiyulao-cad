@@ -758,13 +758,13 @@ pub(crate) fn match_bbox_in_index(
 /// Avoids heuristic radius-fraction cutoffs that collapse small real offsets between large rings.
 fn circles_share_center(a: &Circ2, b: &Circ2) -> bool {
     let distance = (b.c[0] - a.c[0]).hypot(b.c[1] - a.c[1]);
+    // Only the subtracted center coordinates contribute rounding error to `distance`;
+    // excluding radii ensures huge rings near the origin never hide small real offsets.
     let coord_scale = a.c[0]
         .abs()
         .max(a.c[1].abs())
         .max(b.c[0].abs())
-        .max(b.c[1].abs())
-        .max(a.r.abs())
-        .max(b.r.abs());
+        .max(b.c[1].abs());
     let rounding_floor = 4.0 * f64::EPSILON * coord_scale;
     let tol = if rounding_floor.is_finite() {
         rounding_floor.max(Sim2D::MIN_PAIR_LEN)
@@ -994,9 +994,13 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
                             if let Some(sim) =
                                 Sim2D::from_segment_pair(anchor_c.c, c1.c, dc.c, dc1.c, mir)
                             {
+                                // Only suppress the zero-angle fallback when the pair's scale
+                                // agrees with the anchor-circle radius scale `s` (same 12% ratio
+                                // tolerance used on `dc1.r` above) as well as `scale_min..=scale_max`.
                                 if sim.scale.is_finite()
                                     && sim.scale >= scale_min
                                     && sim.scale <= scale_max
+                                    && (sim.scale - s).abs() <= s * 0.12
                                 {
                                     paired_for_dc = true;
                                     if !push_hyp(sim) { break 'propose true; }
@@ -1642,6 +1646,8 @@ mod tests {
         assert!(circles_share_center(&circle(0., 10.), &circle(1e-10, 9.)));
         // Real small offsets are preserved even between two large rings (previously collapsed
         // when 1e-3 * min(r_a, r_b) = 0.999 > 0.5).
+        // Huge radii near the origin must not inflate the center-coordinate rounding floor.
+        assert!(!circles_share_center(&circle(0., 1e16), &circle(1., 1e16)));
         assert!(!circles_share_center(&circle(0., 1000.), &circle(0.5, 999.)));
         assert!(!circles_share_center(&circle(0., 10.), &circle(1e-5, 9.)));
         // Far from the origin, coordinate-scale IEEE-754 rounding still counts as coincident.
@@ -1725,6 +1731,39 @@ mod tests {
                 .matches
                 .iter()
                 .any(|m| (m.center[0] - 3000.).abs() < 1.0 && near_deg(m.rotation_deg, 90.) && m.score >= 0.99),
+            "{:?}",
+            result.matches
+        );
+    }
+
+    #[test]
+    fn wrong_distance_circle_within_scale_band_does_not_suppress_zero_angle_fallback() {
+        // With allow_scale=true (0.25..=4.0), a 3.5x drifted partner passes scale_min..=scale_max
+        // yet disagrees with the anchor-radius scale s=1.0; it must not suppress the 0° seed.
+        let mut doc = CadDocument::new();
+        for (x, dx, dy) in [(0., 1e-5, 0.), (100., 0., 3.5e-5)] {
+            doc.add_entity(EntityType::Circle(Circle::from_coords(x, 0., 0., 10.)))
+                .unwrap();
+            doc.add_entity(EntityType::Circle(Circle::from_coords(
+                x + dx,
+                dy,
+                0.,
+                9.,
+            )))
+            .unwrap();
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let result = match_symbol_in_ir(
+            &ir, [-11., -11., 11., 11.], 0.99, true, false, &[], 0,
+        )
+        .unwrap();
+        assert_eq!(result.total_matches, 2, "{:?}", result.matches);
+        assert!(
+            result
+                .matches
+                .iter()
+                .any(|m| (m.center[0] - 100.).abs() < 0.01 && near_deg(m.rotation_deg, 0.) && m.score >= 0.99),
             "{:?}",
             result.matches
         );
