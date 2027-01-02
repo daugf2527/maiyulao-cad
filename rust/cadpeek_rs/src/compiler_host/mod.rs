@@ -2439,13 +2439,13 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         };
         let record = |p: Polyline2D| {
             let mut rec = json!({});
-            decompiler_ext::record_stroke(&acadrust::EntityType::Polyline2D(p), &mut rec);
+            decompiler_ext::record_stroke(&acadrust::EntityType::Polyline2D(Box::new(p)), &mut rec);
             rec
         };
         let (frame, fit, plain) = (Some(VertexFlags::SPLINE_CONTROL), Some(VertexFlags::SPLINE_VERTEX), None);
         let emit = |p: Polyline2D| {
             let mut code = String::new();
-            let done = decompiler::emit_curve_js(&acadrust::EntityType::Polyline2D(p), "d", "0", "", &mut code);
+            let done = decompiler::emit_curve_js(&acadrust::EntityType::Polyline2D(Box::new(p)), "d", "0", "", &mut code);
             (done, code)
         };
 
@@ -2496,6 +2496,74 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
             assert_eq!(decompiler_ext::lwpolyline_width_opt(&lw).as_deref(), Ok(pairs), "closed={closed}");
         }
         assert_eq!(record(tail(false)), json!({"widths": [[5.0, 5.0], [5.0, 5.0], [9.0, 9.0]]}));
+        // Duplicate consecutive vertices collapse with `normalize_polyline`, preserving the
+        // outgoing segment's effective width instead of returning Err and dropping width (#1693).
+        let dup_open = classic(
+            false,
+            &[([0.0, 0.0, 0.0], 5.0, plain), ([0.0, 0.0, 0.0], 5.0, plain), ([10.0, 0.0, 0.0], 9.0, plain)],
+        );
+        assert_eq!(
+            decompiler_ext::polyline2d_width_opt(&dup_open).as_deref(),
+            Ok(", widths: [[5, 5], [9, 9]]")
+        );
+        assert_eq!(record(dup_open), json!({"widths": [[5.0, 5.0], [9.0, 9.0]]}));
+        let dup_override = classic(
+            false,
+            &[([0.0, 0.0, 0.0], 3.0, plain), ([0.0, 0.0, 0.0], 7.0, plain), ([10.0, 0.0, 0.0], 9.0, plain)],
+        );
+        assert_eq!(
+            decompiler_ext::polyline2d_width_opt(&dup_override).as_deref(),
+            Ok(", widths: [[7, 7], [9, 9]]")
+        );
+        // Non-finite vertex width is genuinely unrepresentable and still reports Err (`POLYLINE_WIDTH`).
+        let bad_width = classic(
+            false,
+            &[([0.0, 0.0, 0.0], f64::NAN, plain), ([10.0, 0.0, 0.0], 5.0, plain)],
+        );
+        assert!(decompiler_ext::polyline2d_width_opt(&bad_width).is_err());
+        // Closed duplicate closing vertex is dropped with its width to match `normalize_polyline`.
+        let closed_dup = classic(
+            true,
+            &[
+                ([0.0, 0.0, 0.0], 5.0, plain),
+                ([40.0, 0.0, 0.0], 5.0, plain),
+                ([40.0, 30.0, 0.0], 9.0, plain),
+                ([0.0, 0.0, 0.0], 12.0, plain),
+            ],
+        );
+        assert_eq!(
+            decompiler_ext::polyline2d_width_opt(&closed_dup).as_deref(),
+            Ok(", widths: [[5, 5], [5, 5], [9, 9]]")
+        );
+        // Triple consecutive duplicates and negative widths collapse/abs cleanly.
+        let triple_neg = classic(
+            false,
+            &[
+                ([0.0, 0.0, 0.0], 1.0, plain),
+                ([0.0, 0.0, 0.0], 2.0, plain),
+                ([0.0, 0.0, 0.0], -7.0, plain),
+                ([10.0, 0.0, 0.0], -9.0, plain),
+            ],
+        );
+        assert_eq!(
+            decompiler_ext::polyline2d_width_opt(&triple_neg).as_deref(),
+            Ok(", widths: [[7, 7], [9, 9]]")
+        );
+        // Real decompile loss-accounting path counts `POLYLINE_WIDTH: 1` for a drawable polyline
+        // whose vertex width is non-finite.
+        let mut doc = acadrust::CadDocument::new();
+        doc.add_entity(acadrust::EntityType::Polyline2D(Box::new(bad_width))).unwrap();
+        let scene = crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+            .expect("scene");
+        let out = super::decompiler::decompile_document_with_opts(
+            &doc,
+            &scene,
+            "v1",
+            super::decompiler::DecompileOpts::default(),
+        );
+        assert_eq!(out["loss_report"]["lossy"], json!(true), "{out}");
+        assert_eq!(out["loss_report"]["skipped_by_type"], json!({ "POLYLINE_WIDTH": 1 }), "{out}");
+        assert_eq!(out["loss_report"]["skipped_count"], json!(1), "{out}");
     }
 
     #[test]

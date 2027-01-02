@@ -431,9 +431,10 @@ fn fmt_polyline_width(width: &PolylineWidth) -> String {
 }
 
 /// Per-vertex `[start, end]` widths of a polyline, in the order its vertices are
-/// written. `Ok(None)` for a thin polyline. `Err` when they cannot be aligned
-/// with the written vertices: a non-finite width, or repeated vertices that
-/// `polyline` merges into one.
+/// written. `Ok(None)` for a thin polyline. Consecutive duplicate vertices are
+/// collapsed identically to `decompiler::normalize_polyline`, keeping the last
+/// vertex in each run (the outgoing segment's effective width). `Err` when
+/// geometry/widths are non-finite or cannot align with the normalized vertices.
 fn vertex_width_pairs(lp: &acadrust::entities::LwPolyline) -> Result<Option<Vec<[f64; 2]>>, ()> {
     const THIN: f64 = crate::rich_ir::THIN_WIDTH;
     if lp.vertices.iter().all(|v| v.start_width.abs() <= THIN && v.end_width.abs() <= THIN) {
@@ -442,14 +443,31 @@ fn vertex_width_pairs(lp: &acadrust::entities::LwPolyline) -> Result<Option<Vec<
     let pts: Vec<[f64; 2]> = lp.vertices.iter().map(|v| [v.location.x, v.location.y]).collect();
     let bulges: Vec<f64> = lp.vertices.iter().map(|v| v.bulge).collect();
     let kept = super::decompiler::normalize_polyline(&pts, &bulges, lp.is_closed).ok_or(())?;
-    if kept.0.len() != lp.vertices.len() {
-        return Err(());
-    }
-    let mut pairs = Vec::with_capacity(lp.vertices.len());
+    let mut out_pts: Vec<[f64; 2]> = Vec::with_capacity(lp.vertices.len());
+    let mut pairs: Vec<[f64; 2]> = Vec::with_capacity(lp.vertices.len());
     for v in &lp.vertices {
+        let qx = finite_parameter(v.location.x).ok_or(())?;
+        let qy = finite_parameter(v.location.y).ok_or(())?;
         let s = finite_parameter(v.start_width.abs()).ok_or(())?;
         let e = finite_parameter(v.end_width.abs()).ok_or(())?;
+        let qpt = [qx, qy];
+        if out_pts.last() == Some(&qpt) {
+            // Same rule as `normalize_polyline`'s bulge update: the last vertex in a
+            // consecutive duplicate run carries the outgoing segment's attributes.
+            if let Some(last) = pairs.last_mut() {
+                *last = [s, e];
+            }
+            continue;
+        }
+        out_pts.push(qpt);
         pairs.push([s, e]);
+    }
+    if lp.is_closed && out_pts.len() >= 2 && out_pts.first() == out_pts.last() {
+        out_pts.pop();
+        pairs.pop();
+    }
+    if out_pts.len() != kept.0.len() {
+        return Err(());
     }
     Ok(Some(pairs))
 }

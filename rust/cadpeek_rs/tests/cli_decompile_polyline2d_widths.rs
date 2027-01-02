@@ -85,34 +85,34 @@ fn decompile_keeps_classic_polyline2d_widths_and_replays_them() {
     let mut doc = CadDocument::new();
     // Order is the emission order; every polyline sits on layer 0. Classic POLYLINEs follow
     // the reader's model: each vertex carries its effective width, the parent its default.
-    doc.add_entity(EntityType::Polyline2D(classic(
+    doc.add_entity(EntityType::Polyline2D(Box::new(classic(
         (50., 50.),
         &[(0., 0., 50., 50.), (40., 0., 50., 50.), (40., 30., 50., 50.)],
-    )))
+    ))))
     .unwrap();
-    doc.add_entity(EntityType::Polyline2D(classic(
+    doc.add_entity(EntityType::Polyline2D(Box::new(classic(
         (0., 0.),
         &[(0., 100., 20., 120.), (40., 100., 120., 0.), (40., 130., 0., 0.)],
-    )))
+    ))))
     .unwrap();
-    doc.add_entity(EntityType::Polyline2D(classic(
+    doc.add_entity(EntityType::Polyline2D(Box::new(classic(
         (0., 0.),
         &[(0., 200., 25., 25.), (40., 200., 25., 25.), (40., 230., 25., 25.)],
-    )))
+    ))))
     .unwrap();
-    doc.add_entity(EntityType::Polyline2D(classic(
+    doc.add_entity(EntityType::Polyline2D(Box::new(classic(
         (0., 0.),
         &[(0., 300., 0., 0.), (40., 300., 0., 0.), (40., 330., 0., 0.)],
-    )))
+    ))))
     .unwrap();
     doc.add_entity(EntityType::LwPolyline(lwpolyline(
         50.,
         &[(0., 400.), (40., 400.), (40., 430.)],
     )))
     .unwrap();
-    doc.add_entity(EntityType::Polyline2D(spline_framed())).unwrap();
-    // Consecutive duplicate vertices `polyline` merges: the widths no longer line up.
-    doc.add_entity(EntityType::Polyline2D(classic(
+    doc.add_entity(EntityType::Polyline2D(Box::new(spline_framed()))).unwrap();
+    // Consecutive duplicate vertices collapse with `normalize_polyline`, keeping the outgoing segment's widths.
+    doc.add_entity(EntityType::Polyline2D(Box::new(classic(
         (0., 0.),
         &[
             (0., 700., 10., 20.),
@@ -120,7 +120,7 @@ fn decompile_keeps_classic_polyline2d_widths_and_replays_them() {
             (40., 700., 0., 0.),
             (40., 730., 5., 5.),
         ],
-    )))
+    ))))
     .unwrap();
     let source = ws.join("source.dwg");
     DwgWriter::write_to_file(&source, &doc).expect("write fixture");
@@ -148,8 +148,8 @@ return { code: dec.code, loss: dec.loss_report, entities: dec.entities };"#,
         lines[5]
     );
     assert!(
-        !lines[6].contains("width"),
-        "widths that cannot align with the written vertices are left out: {}",
+        lines[6].contains("widths: [[30, 40], [0, 0], [5, 5]]"),
+        "duplicate vertices collapse together keeping outgoing segment widths: {}",
         lines[6]
     );
 
@@ -162,12 +162,11 @@ return { code: dec.code, loss: dec.loss_report, entities: dec.entities };"#,
     assert!(polys[3].get("width").is_none() && polys[3].get("widths").is_none());
     assert_eq!(polys[4]["width"], json!(50));
     assert_eq!(polys[5]["width"], json!(30));
-    assert!(polys[6].get("width").is_none() && polys[6].get("widths").is_none());
+    assert_eq!(polys[6]["widths"], json!([[30, 40], [0, 0], [5, 5]]));
 
-    // Only the misaligned width of the last polyline is a loss.
-    assert_eq!(dec["loss"]["lossy"], json!(true), "loss={}", dec["loss"]);
-    assert_eq!(dec["loss"]["skipped_by_type"]["POLYLINE_WIDTH"], json!(1), "loss={}", dec["loss"]);
-    assert_eq!(dec["loss"]["skipped_count"], json!(1), "loss={}", dec["loss"]);
+    // Collapsing duplicate vertices together preserves every drawable polyline without width loss.
+    assert_eq!(dec["loss"]["lossy"], json!(false), "loss={}", dec["loss"]);
+    assert_eq!(dec["loss"]["skipped_count"], json!(0), "loss={}", dec["loss"]);
 
     let replay = format!("{code}\nd.save(\"replayed.dxf\");\nreturn true;");
     eval(ws, &replay);
@@ -191,8 +190,7 @@ return { code: dec.code, loss: dec.loss_report, entities: dec.entities };"#,
     assert_eq!(saved_polys[4].constant_width, 50.0);
     assert_eq!(saved_polys[5].constant_width, 30.0);
     assert_eq!(saved_polys[5].vertices.len(), 3, "only the fitted vertices are written");
-    assert_eq!(saved_polys[6].constant_width, 0.0);
-    assert!(saved_polys[6].vertices.iter().all(|v| v.start_width == 0. && v.end_width == 0.));
+    assert_eq!(pairs(saved_polys[6]), [[30., 40.], [0., 0.], [5., 5.]]);
 }
 
 /// A wide polyline that `cad.Drawing` cannot rebuild (a tilted plane) is counted once, under
@@ -207,7 +205,7 @@ fn decompile_counts_a_refused_wide_polyline_once() {
     let misaligned = [(0., 0., 10., 20.), (0., 0., 30., 40.), (40., 0., 5., 5.)];
     let mut tilted = classic((0., 0.), &misaligned);
     tilted.normal = Vector3::new(1., 0., 0.);
-    doc.add_entity(EntityType::Polyline2D(tilted)).unwrap();
+    doc.add_entity(EntityType::Polyline2D(Box::new(tilted))).unwrap();
     let mut lw = lwpolyline(0., &[(0., 0.), (0., 0.), (40., 0.)]);
     for v in &mut lw.vertices {
         (v.start_width, v.end_width) = (5., 5.);
@@ -235,8 +233,8 @@ return { code: dec.code, loss: dec.loss_report };"#,
 
 /// The block path (`emit_block_member`) writes and counts widths the same way as the
 /// model-space path: an inherited default 40/41 and tapered vertex widths reach the
-/// block body and replay, a misaligned width is one `POLYLINE_WIDTH`, and a refused
-/// wide polyline is counted once under its own reason.
+/// block body and replay, consecutive duplicate vertices keep their outgoing segment's
+/// widths, and a refused wide polyline is counted once under its own reason.
 #[test]
 fn decompile_keeps_polyline2d_widths_inside_blocks() {
     let td = tempfile::tempdir().unwrap();
@@ -252,25 +250,25 @@ fn decompile_keeps_polyline2d_widths_inside_blocks() {
     tilted.normal = Vector3::new(1., 0., 0.);
     let members = [
         // Default 40/41 as the reader models it: each vertex carries its effective width.
-        EntityType::Polyline2D(classic((50., 50.), &[(0., 0., 50., 50.), (40., 0., 50., 50.), (40., 30., 50., 50.)])),
-        EntityType::Polyline2D(classic(
+        EntityType::Polyline2D(Box::new(classic((50., 50.), &[(0., 0., 50., 50.), (40., 0., 50., 50.), (40., 30., 50., 50.)]))),
+        EntityType::Polyline2D(Box::new(classic(
             (0., 0.),
             &[(0., 100., 20., 120.), (40., 100., 120., 0.), (40., 130., 0., 0.)],
-        )),
-        // Consecutive duplicate vertices `polyline` merges: the widths no longer line up.
-        EntityType::Polyline2D(classic(
+        ))),
+        // Consecutive duplicate vertices collapse with `normalize_polyline`, keeping the outgoing segment's widths.
+        EntityType::Polyline2D(Box::new(classic(
             (0., 0.),
             &[(0., 200., 10., 20.), (0., 200., 30., 40.), (40., 200., 0., 0.), (40., 230., 5., 5.)],
-        )),
+        ))),
         EntityType::LwPolyline(lwpolyline(50., &[(0., 300.), (40., 300.), (40., 330.)])),
         // Refused for its plane; its misaligned widths add no second count.
-        EntityType::Polyline2D(tilted),
+        EntityType::Polyline2D(Box::new(tilted)),
     ];
     for mut member in members {
         member.common_mut().owner_handle = owner;
         doc.add_entity(member).unwrap();
     }
-    doc.add_entity(EntityType::Insert(Insert::new("WIDE", Vector3::new(1000., 0., 0.)))).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("WIDE", Vector3::new(1000., 0., 0.))))).unwrap();
     let source = ws.join("source.dwg");
     DwgWriter::write_to_file(&source, &doc).expect("write fixture");
 
@@ -290,17 +288,21 @@ return { code: dec.code, loss: dec.loss_report };"#,
         "vertex widths kept in order: {}",
         lines[1]
     );
-    assert!(!lines[2].contains("width"), "misaligned widths are left out: {}", lines[2]);
+    assert!(
+        lines[2].contains("widths: [[30, 40], [0, 0], [5, 5]]"),
+        "duplicate vertices collapse together keeping outgoing segment widths: {}",
+        lines[2]
+    );
     assert!(lines[3].contains("width: 50 }"), "LWPOLYLINE control: {}", lines[3]);
 
     let loss = &dec["loss"];
     assert_eq!(loss["lossy"], json!(true), "loss={loss}");
     assert_eq!(
         loss["skipped_by_type"],
-        json!({ "POLYLINE_WIDTH": 1, "Polyline2D(tilted_ocs)": 1 }),
+        json!({ "Polyline2D(tilted_ocs)": 1 }),
         "loss={loss}"
     );
-    assert_eq!(loss["skipped_count"], json!(2), "loss={loss}");
+    assert_eq!(loss["skipped_count"], json!(1), "loss={loss}");
 
     let replay = format!("{code}\nd.save(\"replayed.dxf\");\nreturn true;");
     eval(ws, &replay);
@@ -320,8 +322,7 @@ return { code: dec.code, loss: dec.loss_report };"#,
     };
     assert_eq!(polys[0].constant_width, 50.0);
     assert_eq!(pairs(polys[1]), [[20., 120.], [120., 0.], [0., 0.]]);
-    assert_eq!(polys[2].constant_width, 0.0);
-    assert!(polys[2].vertices.iter().all(|v| v.start_width == 0. && v.end_width == 0.));
+    assert_eq!(pairs(polys[2]), [[30., 40.], [0., 0.], [5., 5.]]);
     assert_eq!(polys[3].constant_width, 50.0);
 }
 
@@ -347,11 +348,11 @@ fn decompile_refuses_a_corrupt_spline_frame_once() {
 
     // Model space: the corrupt polyline is wide, beside a written control.
     let mut doc = CadDocument::new();
-    doc.add_entity(EntityType::Polyline2D(corrupt_framed(30.))).unwrap();
-    doc.add_entity(EntityType::Polyline2D(classic(
+    doc.add_entity(EntityType::Polyline2D(Box::new(corrupt_framed(30.)))).unwrap();
+    doc.add_entity(EntityType::Polyline2D(Box::new(classic(
         (0., 0.),
         &[(0., 0., 25., 25.), (40., 0., 25., 25.), (40., 30., 25., 25.)],
-    )))
+    ))))
     .unwrap();
     DwgWriter::write_to_file(&ws.join("model.dwg"), &doc).expect("write fixture");
     let dec = eval(
@@ -386,14 +387,14 @@ return { code: dec.code, loss: dec.loss_report, entities: dec.entities };"#,
     let owner = block.handle;
     doc.block_records.add(block).unwrap();
     let members = [
-        EntityType::Polyline2D(corrupt_framed(0.)),
-        EntityType::Polyline2D(classic((0., 0.), &[(0., 0., 0., 0.), (40., 0., 0., 0.), (40., 30., 0., 0.)])),
+        EntityType::Polyline2D(Box::new(corrupt_framed(0.))),
+        EntityType::Polyline2D(Box::new(classic((0., 0.), &[(0., 0., 0., 0.), (40., 0., 0., 0.), (40., 30., 0., 0.)]))),
     ];
     for mut member in members {
         member.common_mut().owner_handle = owner;
         doc.add_entity(member).unwrap();
     }
-    doc.add_entity(EntityType::Insert(Insert::new("FRAMED", Vector3::new(1000., 0., 0.)))).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("FRAMED", Vector3::new(1000., 0., 0.))))).unwrap();
     DwgWriter::write_to_file(&ws.join("block.dwg"), &doc).expect("write fixture");
     let dec = eval(
         ws,
