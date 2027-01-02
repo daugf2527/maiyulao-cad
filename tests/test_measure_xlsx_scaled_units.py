@@ -106,6 +106,14 @@ def _summary(xlsx: Path):
     return subtitle, metrics
 
 
+def _length_notes(xlsx: Path) -> str:
+    """Notes cell of the Summary ``Total Linear Length`` row."""
+    rows = _sheet_rows(xlsx, "Summary")
+    header = next(r for r, cells in rows.items() if cells.get("A") == "Metric")
+    notes_col = next(col for col, v in rows[header].items() if v == "Notes")
+    return str(next(cells.get(notes_col) for r, cells in rows.items() if r > header and cells.get("A") == _LENGTH))
+
+
 def test_1724_unit_and_scale_label_summary_in_metres(tmp_path: Path) -> None:
     data, xlsx = _measure(tmp_path, "--unit", "m", "--scale", "0.001")
     assert data["units"]["name"] == "Millimeters"
@@ -128,6 +136,7 @@ def test_1724_unit_and_scale_label_summary_in_metres(tmp_path: Path) -> None:
     for metric in (_LENGTH, *_AREAS):
         assert "Millimeters" not in str(metrics[metric][1]), (metric, metrics[metric])
     assert "Units: m (" in subtitle, subtitle
+    assert _length_notes(xlsx) == "m"
     for sheet in ("Layers", "Blocks"):
         sheet_subtitles = [c.get("A") for c in _sheet_rows(xlsx, sheet).values() if str(c.get("A", "")).startswith("File:")]
         assert sheet_subtitles == [subtitle], (sheet, sheet_subtitles)
@@ -142,6 +151,20 @@ def test_1724_scale_without_unit_states_the_factor(tmp_path: Path) -> None:
     for metric in _AREAS:
         area_unit = str(metrics[metric][1])
         assert area_unit != "Millimeters^2" and "0.001" in area_unit and area_unit.endswith("^2"), area_unit
+    # The length notes must not call scaled values plain drawing units (review on #1792).
+    notes = _length_notes(xlsx)
+    assert notes != "drawing units" and "0.001" in notes, notes
+
+
+def test_1724_extreme_scale_label_stays_short(tmp_path: Path) -> None:
+    """``{s}`` never uses exponent form; a legal tiny factor must not expand to 300+ digits."""
+    _, xlsx = _measure(tmp_path, "--scale", "1e-300")
+    subtitle, metrics = _summary(xlsx)
+    for metric in (_LENGTH, *_AREAS):
+        unit = str(metrics[metric][1])
+        assert "1e-300" in unit and len(unit) < 40, (metric, unit)
+    assert "1e-300" in subtitle and len(subtitle) < 250, subtitle
+    assert "1e-300" in _length_notes(xlsx)
 
 
 def test_1724_unscaled_measure_keeps_header_unit_labels(tmp_path: Path) -> None:
@@ -152,3 +175,4 @@ def test_1724_unscaled_measure_keeps_header_unit_labels(tmp_path: Path) -> None:
     for metric in _AREAS:
         assert metrics[metric][1] == "Millimeters^2"
     assert re.search(r"Units: Millimeters \([^)]*\) \|", subtitle), subtitle
+    assert _length_notes(xlsx) == "drawing units"
