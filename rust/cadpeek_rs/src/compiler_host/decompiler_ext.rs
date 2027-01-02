@@ -575,17 +575,14 @@ fn record_polyline_width(width: Result<PolylineWidth, ()>, rec: &mut Value) {
 }
 
 /// Write the stroke an object sets itself onto its `entities` record:
-/// `lineweight` (1/100 mm, or "ByBlock"), `linetype` (its stored name),
+/// `lineweight` (1/100 mm, "ByBlock" or "Default"), `linetype` (its stored name),
 /// `linetype_scale` when not 1, and a wide LWPOLYLINE or 2D POLYLINE's `width`
 /// or `widths`. ByLayer, a scale of 1 and a thin polyline add nothing, as in
 /// `code`.
 pub(super) fn record_stroke(e: &EntityType, rec: &mut Value) {
-    use acadrust::types::LineWeight;
     let c = e.common();
-    match c.line_weight {
-        LineWeight::Value(n) => rec["lineweight"] = json!(n),
-        LineWeight::ByBlock => rec["lineweight"] = json!("ByBlock"),
-        LineWeight::ByLayer | LineWeight::Default => {}
+    if let Some(weight) = super::decompiler::entity_lineweight(c.line_weight) {
+        rec["lineweight"] = json!(weight);
     }
     let name = c.linetype.trim();
     if !name.is_empty() && !name.eq_ignore_ascii_case("bylayer") {

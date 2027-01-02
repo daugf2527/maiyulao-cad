@@ -2,7 +2,7 @@
 //! `{ snapshot_version, units, layers, blocks, entities, code, structure, loss_report }` payload
 //! where `code` is an executable `new cad.Drawing(...)` JavaScript skeleton for round-trip editing.
 
-use crate::scene_ir::NormalizedScene;
+use crate::scene_ir::{NormalizedScene, OwnLineweight};
 use acadrust::{types::Transparency, CadDocument, Color, EntityType};
 use petgraph::unionfind::UnionFind;
 use rstar::primitives::GeomWithData;
@@ -77,13 +77,41 @@ pub(super) fn fmt_color_opt(color: Option<u8>) -> String {
     }
 }
 
-/// Format an explicit lineweight suffix for JS option object literals. ByLayer and Default are
-/// what `d.*` writes when the option is left out.
-pub(super) fn fmt_lineweight_opt(weight: acadrust::types::LineWeight) -> String {
+/// The lineweight an entity sets itself, or `None` for ByLayer.
+///
+/// Omitting an entity weight selects ByLayer. Default uses the drawing's
+/// default weight even when its layer has a different explicit width.
+pub(super) fn entity_lineweight(weight: acadrust::types::LineWeight) -> Option<OwnLineweight> {
     match weight {
-        acadrust::types::LineWeight::Value(n) => format!(", lineweight: {n}"),
-        acadrust::types::LineWeight::ByBlock => ", lineweight: \"ByBlock\"".to_owned(),
-        acadrust::types::LineWeight::ByLayer | acadrust::types::LineWeight::Default => String::new(),
+        acadrust::types::LineWeight::ByLayer => None,
+        other => Some(other.into()),
+    }
+}
+
+/// The `lineweight` suffix for an entity's JS option object literal, built on
+/// [`entity_lineweight`]: ByLayer is omitted, an explicit width is written in 1/100 mm,
+/// and ByBlock / Default are written by name. Not for `d.layer`, see
+/// [`fmt_layer_lineweight_opt`].
+pub(super) fn fmt_lineweight_opt(weight: acadrust::types::LineWeight) -> String {
+    match entity_lineweight(weight) {
+        Some(OwnLineweight::Hundredths(n)) => format!(", lineweight: {n}"),
+        Some(OwnLineweight::Named(name)) => format!(", lineweight: {}", js_str(name)),
+        None => String::new(),
+    }
+}
+
+/// The `lineweight` option of a generated `d.layer(...)`: only an explicit width.
+///
+/// Deliberately not built on [`entity_lineweight`]. `d.layer` refuses every named
+/// lineweight (`check_lineweight(_, true)`), and a layer has nothing to inherit from,
+/// so ByBlock and ByLayer have no meaning there and leaving the option out is exactly
+/// Default. Sharing the entity mapping would write `lineweight: "ByBlock"` or
+/// `"Default"` onto layers and make the generated code fail to replay.
+pub(super) fn fmt_layer_lineweight_opt(weight: acadrust::types::LineWeight) -> String {
+    use acadrust::types::LineWeight;
+    match weight {
+        LineWeight::Value(n) => format!(", lineweight: {n}"),
+        LineWeight::ByLayer | LineWeight::ByBlock | LineWeight::Default => String::new(),
     }
 }
 
@@ -1447,10 +1475,8 @@ fn emit_layers(doc: &CadDocument, scene: &NormalizedScene, code: &mut String, in
         // A layer mapped to "0" by the cap must never redefine layer zero.
         let custom_zero = ly.name == "0" && (rgb.is_some() || color != 7 || !tr.is_opaque());
         if include_code && (safe != "0" || custom_zero) {
-            let weight = match ly.line_weight {
-                acadrust::types::LineWeight::Value(n) => format!(", lineweight: {n}"),
-                _ => String::new(),
-            };
+            // Not `fmt_lineweight_opt`: layers take no named lineweight, see `fmt_layer_lineweight_opt`.
+            let weight = fmt_layer_lineweight_opt(ly.line_weight);
             let linetype = layer_linetype_opt(doc, &ly.line_type, &mut linetype_defs, &mut lost_linetypes);
             let plot = if ly.is_plottable { "" } else { ", plot: false" };
             let mut appearance = match rgb {
