@@ -50,6 +50,10 @@ fn r14_writeback_keeps_the_overall_viewport_of_every_layout() {
         assert_eq!(viewports, src_viewports, "{layout}: the overall viewport shows as a model viewport");
         assert_eq!(spaces, src_spaces, "{layout}");
         assert_eq!(spaces, vec![format!("{layout}:VP2")], "{layout}");
+        // The `+ 1` is the note: `annotate` adds it to Model (`target_layout`), and a layout lists
+        // a model entity once per model viewport whose view takes it in. On sample_AC1014 both
+        // layouts show it as one `AI_REVIEW_NOTES` row in `<layout>:VP2`. An overall viewport
+        // read as a model viewport would project the whole model again and add far more rows.
         assert!(total <= src_total + 1, "{layout}: {src_total} rows became {total}");
     }
 }
