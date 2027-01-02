@@ -1672,6 +1672,9 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
         Ok(Ok((mut doc, skipped, recovered, diag_count))) => {
             let unresolved_block_records =
                 reconcile_block_record_owners(&mut doc, dxf_preflight.as_ref());
+            if ext == "dwg" {
+                legacy_viewport_ids::restore_inactive_layout_viewport_ids(&mut doc);
+            }
             let mut markers = header_markers;
             // A class directory is not an active custom entity. Discard its zero-instance
             // name fields from signature evidence only after a complete, unambiguous ASCII
@@ -2869,6 +2872,8 @@ pub fn tolerance_text_height_world(doc: &CadDocument) -> f64 {
         .unwrap_or(2.5);
     (unit_default * dim_scale).max(1e-5)
 }
+
+mod legacy_viewport_ids;
 
 #[cfg(test)]
 mod probe_layout_tests;

@@ -139,8 +139,9 @@ def test_public_15_dwgs_writeback_matrix_and_source_hash_integrity(tmp_path: Pat
         "title_block-iso.dwg": "xdata_dangling_handle_zeroed",
         "new-office-layout-with-xref.dwg": "object_content(1:",
     }
+    # R14 layout viewports keep their per-layout IDs (#1837); the layer loss stays.
     expected_dwg_loss = {
-        "sample_AC1014.dwg": "entity_geometry(",
+        "sample_AC1014.dwg": "layer_props(",
     }
 
     dwgs = sorted(PUB_DIR.glob("*.dwg")) + sorted((PUB_DIR / "xref_office").glob("*.dwg"))
@@ -184,6 +185,7 @@ def test_public_15_dwgs_writeback_matrix_and_source_hash_integrity(tmp_path: Pat
             assert rc_w == 0 and out_dwg.is_file(), f"{dwg.name} default non-strict DWG failed: {err_w} {js_w}"
             assert js_w is not None and js_w["degraded"] is True, js_w
             assert any(token in warning for warning in js_w["write_warnings"]), js_w
+            assert not any("viewport changed" in warning for warning in js_w["write_warnings"]), js_w
             out_dwg_s = out_dir / f"{dwg.stem}_strict.dwg"
             out_dwg_s.write_bytes(b"PRE_DWG")
             rc_s, js_s, _ = _run_cli(
