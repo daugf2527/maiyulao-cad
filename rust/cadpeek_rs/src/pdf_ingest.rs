@@ -1986,6 +1986,8 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let glyph_bounds = Rect::from_points(origin, endpoint)
                 .union(Rect::from_points(origin + up, endpoint + up));
             // Test the glyph box itself against W/W* clips, not its axis-aligned bounds (#1720).
+            // Granularity is the whole glyph, as with rectangular clips: a glyph that only
+            // partly overlaps the exact region (e.g. straddling an oblique edge) is kept whole.
             let glyph_quad = [origin, endpoint, endpoint + up, origin + up].map(|p| [p.x, p.y]);
             if !clip.overlaps(glyph_bounds) || region.exact().is_some_and(|r| !r.ring_visible(&glyph_quad)) {
                 continue;

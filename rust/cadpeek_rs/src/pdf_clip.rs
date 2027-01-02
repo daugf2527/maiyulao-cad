@@ -175,7 +175,7 @@ impl ClipRegion {
     /// inclusive. Tests the ring itself rather than its bounding box, so a glyph beside an
     /// oblique clip edge is not kept just because its box reaches across that edge (#1720).
     pub(crate) fn ring_visible(&self, ring: &[[f64; 2]]) -> bool {
-        let Some(bb) = rings_bbox(&[&ring.to_vec()]) else {
+        let Some(bb) = points_bbox(ring) else {
             return false;
         };
         match self.rect_relation(bb) {
@@ -193,7 +193,7 @@ impl ClipRegion {
     /// exact intersection exceeds [`MAX_EXACT_CLIP_VERTICES`] (callers fall back and report).
     pub(crate) fn ring_visible_area(&self, ring: &[[f64; 2]]) -> Option<f64> {
         let shape = self.shape.as_deref()?;
-        let Some(bb) = rings_bbox(&[&ring.to_vec()]).filter(|_| ring.len() >= 3) else {
+        let Some(bb) = points_bbox(ring).filter(|_| ring.len() >= 3) else {
             return Some(0.0);
         };
         if self.rect_relation(bb) == RectRelation::Outside {
@@ -496,7 +496,15 @@ fn empty_rect(anchor: Rect) -> Rect {
 }
 
 fn rings_bbox(rings: &[&Vec<[f64; 2]>]) -> Option<Rect> {
-    let mut it = rings.iter().flat_map(|r| r.iter());
+    bbox_of(rings.iter().flat_map(|r| r.iter()))
+}
+
+/// Bounding box of one ring straight from the slice, without a per-glyph `Vec` allocation.
+fn points_bbox(ring: &[[f64; 2]]) -> Option<Rect> {
+    bbox_of(ring.iter())
+}
+
+fn bbox_of<'a>(mut it: impl Iterator<Item = &'a [f64; 2]>) -> Option<Rect> {
     let first = it.next()?;
     let mut bb = Rect::new(first[0], first[1], first[0], first[1]);
     for p in it {
@@ -510,7 +518,7 @@ fn axis_aligned_rect(ring: &[[f64; 2]]) -> Option<Rect> {
     if ring.len() != 4 {
         return None;
     }
-    let bb = rings_bbox(&[&ring.to_vec()])?;
+    let bb = points_bbox(ring)?;
     let tol = AXIS_RECT_REL_TOL * bb.width().hypot(bb.height());
     let side = |v: f64, lo: f64, hi: f64| {
         if (v - lo).abs() <= tol {
@@ -687,6 +695,15 @@ mod tests {
         assert!(t.ring_visible(&straddling));
         assert!(t.ring_visible(&[[200.0, 60.0], [260.0, 60.0], [260.0, 72.0], [200.0, 72.0]]));
         assert!(!t.ring_visible(&[[20.0, 240.0], [110.0, 240.0], [110.0, 252.0], [20.0, 252.0]]));
+    }
+
+    #[test]
+    fn points_bbox_matches_rings_bbox_without_allocating() {
+        let ring = vec![[3.0, -2.0], [-1.0, 5.0], [7.5, 4.0]];
+        assert_eq!(points_bbox(&ring), rings_bbox(&[&ring]));
+        assert_eq!(points_bbox(&ring), Some(Rect::new(-1.0, -2.0, 7.5, 5.0)));
+        assert_eq!(points_bbox(&[]), None);
+        assert_eq!(points_bbox(&[[2.0, 3.0]]), Some(Rect::new(2.0, 3.0, 2.0, 3.0)));
     }
 
     #[test]
