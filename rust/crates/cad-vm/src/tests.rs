@@ -2427,4 +2427,93 @@ fn nesting_scan_counts_code_brackets_only() {
     // Unbalanced closers never go below zero.
     assert_eq!(nesting_overflow(")))(((", 3), None);
     assert_eq!(nesting_overflow(")))((((", 3), Some(6));
+    // Carbon audit repros: TS non-null assertion division, member access keyword division,
+    // regex after `if (...)` / block `{ ... }`, and template `${` offset accuracy.
+    let parens = "(".repeat(260) + &")".repeat(260);
+    assert_eq!(nesting_overflow(&format!(r#"const a = w! / 2, label = "a/b {parens}";"#), 256), None);
+    assert_eq!(nesting_overflow(&format!(r#"const a = box.in / 2, s = "x/y {parens}";"#), 256), None);
+    assert_eq!(nesting_overflow(r#"if (ok) /\(/g.test(s);"#, 1), None);
+    assert_eq!(nesting_overflow("if (ok) {\n  foo;\n}\n/\\(/.test(s);", 1), None);
+    assert_eq!(nesting_overflow("`${`${`${x}`}`}`", 2), Some(6));
+    // Backtick inside a regex after `if (...)` must not enter template-text mode and hide real nesting.
+    let hidden_arrows = format!("if (false) /`/; const f = {}1{}; // `", "() => (".repeat(300), ")".repeat(300));
+    assert!(nesting_overflow(&hidden_arrows, 256).is_some(), "hidden arrows must still be caught");
+}
+
+#[test]
+fn zero_bracket_deep_syntax_and_shared_dag_to_string_fail_cleanly() {
+    let deep_sources = [
+        format!("const f = {}1;", "x => ".repeat(1500)),
+        format!("return {}1;", "1 + ".repeat(5000)),
+        format!("return {}x;", "!".repeat(5000)),
+        format!("const f = {}1;", "() => ".repeat(1500)),
+        format!("{}let y = 1;", "if (true) ".repeat(500)),
+    ];
+    for source in &deep_sources {
+        let err = CadVm::default()
+            .eval(source, &mut NoopHost)
+            .expect_err("deep zero-bracket syntax must fail cleanly");
+        assert_eq!(err.code, "SYNTAX_ERROR", "{}: {}", &source[..source.len().min(40)], err.message);
+    }
+    let big_array = format!("return [{}].length;", vec!["1"; 2000].join(","));
+    assert_eq!(CadVm::default().eval(&big_array, &mut NoopHost).expect("big array").value, json!(2000));
+    let asi_stmts = format!("let acc = 0\n{}return acc", "acc += 1\n".repeat(400));
+    assert_eq!(CadVm::default().eval(&asi_stmts, &mut NoopHost).expect("asi stmts").value, json!(400));
+    let block_arrows = (0..400)
+        .map(|i| format!("const f{i} = () => {{ return 1 }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let block_arrows_src = format!("{block_arrows}\nreturn f0() + f399()");
+    assert_eq!(CadVm::default().eval(&block_arrows_src, &mut NoopHost).expect("block arrows").value, json!(2));
+    let valid_ts_and_regex = format!(
+        "const w: number | null = 10; const box = {{ in: 6 }}; const ok = true; const s = \"(\"; \
+         const a = w! / 2, b = box.in / 2, label = \"a/b {p}\"; \
+         const m = ok ? /\\(/.test(s) : false; \
+         return [a, b, label.length, m];",
+        p = "(".repeat(260),
+    );
+    let out = CadVm::default()
+        .eval(&valid_ts_and_regex, &mut NoopHost)
+        .expect("valid TS division and regex must not be rejected");
+    assert_eq!(out.value, json!([5, 3, 264, true]));
+
+    let dag_bomb = r#"
+let x = ["a"];
+for (let i = 0; i < 30; i++) x = [x, x];
+let byString = "";
+try { String(x); byString = "returned"; } catch (e) { byString = e.name; }
+let byJoin = "";
+try { x.join(","); byJoin = "returned"; } catch (e) { byJoin = e.name; }
+// Carbon Round 2 repro A: shared DAG repeated across top-level array elements.
+let x14 = ["a"];
+for (let i = 0; i < 14; i++) x14 = [x14, x14];
+let byFillJoin = "";
+try { new Array(200000).fill(x14).join(","); byFillJoin = "returned"; } catch (e) { byFillJoin = e.name; }
+let byFillStr = "";
+try { new Array(200000).fill(x14).toString(); byFillStr = "returned"; } catch (e) { byFillStr = e.name; }
+// Carbon Round 2 repro B: repeated 4 MiB string (kept below 64 MiB heap cap so .join runs)
+// and oversized separator must both trip the limit before allocating the full joined result.
+const big = "x".repeat(4000000);
+let byBigJoin = "";
+try { new Array(10).fill(big).join(","); byBigJoin = "returned"; } catch (e) { byBigJoin = e.name; }
+let bySepJoin = "";
+try { new Array(10).fill(null).join("x".repeat(500000)); bySepJoin = "returned"; } catch (e) { bySepJoin = e.name; }
+const err = new Error("dag");
+err.message = x;
+console.dir(err);
+return [byString, byJoin, byFillJoin, byFillStr, byBigJoin, bySepJoin];
+"#;
+    let dag = CadVm::default()
+        .eval(dag_bomb, &mut NoopHost)
+        .expect("shared DAG ToString must not hang or OOM");
+    assert_eq!(dag.value, json!(["RangeError", "RangeError", "RangeError", "RangeError", "RangeError", "RangeError"]));
+    let large_valid = r#"
+const bigPairLen = ["x".repeat(2000000), "y".repeat(2000000)].join(",").length;
+const nestedBigLen = [[["x".repeat(3500000)]]].toString().length;
+return [bigPairLen, nestedBigLen];
+"#;
+    let valid_len = CadVm::default()
+        .eval(large_valid, &mut NoopHost)
+        .expect("valid strings up to 4 MiB must not be rejected or double-charged");
+    assert_eq!(valid_len.value, json!([4000001, 3500000]));
 }

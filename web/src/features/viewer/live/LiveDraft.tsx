@@ -1,7 +1,7 @@
 import { memo, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal, flushSync } from 'react-dom'
 import { MousePointer2Icon } from 'lucide-react'
-import { AI_NAME } from '../../../../shared/chat'
+import { AI_NAMES, type ProgramId } from '../../../../shared/chat'
 import type { Box, DimStyle, Point } from '../../../../shared/types'
 import type { LiveStep } from '../../../lib/types'
 import { toScreen, transformOf, worldToSheet, type Sheet, type View } from '../canvas/view'
@@ -9,7 +9,7 @@ import { edgePath } from '../points/edgePath'
 import { NewShape } from '../points/NewShapes'
 import { boxOfSteps, forward, penAt, stepTime, traceOf, type Progress, type Trace } from './pen'
 
-export type DraftOnSheet = { id: string; steps: LiveStep[]; isDrawing: boolean; isStopped?: boolean }
+export type DraftOnSheet = { id: string; steps: LiveStep[]; isDrawing: boolean; isStopped?: boolean; /** The AI program that draws, for the name at the pen. */ program?: ProgramId }
 type Props = DraftOnSheet & { /** The objects up to this number are on the page now. */ onSeen: (id: string, last: number) => void; sheet: Sheet; view: View; dimStyles: DimStyle[]; /** Host before `.drawing` so draft hatches sit behind existing lines. */ under?: HTMLElement | null }
 
 /** Between the frame and what is in it, in pixels. */
@@ -30,7 +30,7 @@ type Pen = Progress & {
  * The finished shapes are made once, on the sheet, so a move of the view only changes one transform. The pen and the frame
  * change in every frame of the screen, so they skip React and are written straight to the page.
  */
-export function LiveDraft({ id, onSeen, steps, isDrawing, isStopped = false, sheet, view, dimStyles, under }: Props) {
+export function LiveDraft({ id, onSeen, steps, isDrawing, isStopped = false, program, sheet, view, dimStyles, under }: Props) {
   const isStill = window.matchMedia('(prefers-reduced-motion: reduce)').matches
   const [count, setCount] = useState(isStill || !isDrawing ? steps.length : 0)
   const pen = useRef<Pen>({ count, share: 0, time: 1, trace: null, tip: null, box: null })
@@ -135,7 +135,7 @@ export function LiveDraft({ id, onSeen, steps, isDrawing, isStopped = false, she
       {!isStill && (
         <div ref={penRef} data-pen className={`pointer-events-none invisible absolute top-0 left-0 size-0 transition-opacity duration-300 ${isDrawing || (!isStopped && count < steps.length) ? '' : 'opacity-0'}`} aria-hidden="true">
           <MousePointer2Icon className="absolute -top-0.5 -left-0.5 size-4 fill-accent text-raised" />
-          <span className="absolute top-3.5 left-3 rounded-md bg-accent px-1.5 text-[11px] leading-[18px] font-semibold whitespace-nowrap text-(--on-accent)">{AI_NAME}</span>
+          <span className="absolute top-3.5 left-3 rounded-md bg-accent px-1.5 text-[11px] leading-[18px] font-semibold whitespace-nowrap text-(--on-accent)">{AI_NAMES[program ?? 'claude'].short}</span>
         </div>
       )}
     </>

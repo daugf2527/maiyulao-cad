@@ -6,7 +6,9 @@ use acadrust::CadDocument;
 use cad_enablers::DuplicateBlockAnomaly;
 
 use crate::measure_search::{visit_measure_placements, MeasureInsertScope};
-use crate::native_enablers_bridge::{dynamic_blocks_for_handles, MeasureNativeEnrichments};
+use crate::native_enablers_bridge::{
+    dynamic_blocks_for_handles, overlapping_block_duplicates, MeasureNativeEnrichments,
+};
 use crate::CadError;
 
 /// The placements one `measure` response describes: the same layouts, regions, layers and block
@@ -110,8 +112,10 @@ impl PlacementScope<'_> {
         });
         // Duplicates are top-level INSERTs: count only the copies the same predicates selected.
         let in_scope: HashSet<&str> = placements.iter().map(|p| p.handle_hex.as_str()).collect();
-        let report = cad_enablers::run_smart_block_count(doc);
-        let duplicates = extra_copies_in_scope(&report.overlapping_duplicates, &in_scope);
+        // Every layout's own stacks, paper sheets and evaluated dynamic variants included
+        // (#1752); the selected handles then keep the copies of this response's layouts.
+        let stacks = overlapping_block_duplicates(doc, None);
+        let duplicates = extra_copies_in_scope(&stacks, &in_scope);
         Ok(MeasureNativeEnrichments {
             dynamic_bom_variants: (!variants.is_empty()).then_some(variants),
             overlapping_block_duplicates_count: Some(duplicates),
@@ -123,7 +127,7 @@ impl PlacementScope<'_> {
 
 /// Extra copies among the selected members of each stack of identical INSERTs.
 ///
-/// acadrust reports every copy after the first of a stack as a duplicate of that first INSERT
+/// The detector reports every copy after the first of a stack as a duplicate of that first INSERT
 /// (`original_handle`), whatever layer each copy sits on. Counting per stack (selected members
 /// minus one) keeps the answer independent of which copy it saw first: a `--layer` or region that
 /// keeps one copy of a pair reports no duplicate, one that keeps two copies reports one.
