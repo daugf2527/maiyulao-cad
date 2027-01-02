@@ -54,7 +54,7 @@ fn query_dimension_exports_structured_geometry_and_typed_block_graphics() {
     arrow.common.owner_handle = blk_handle;
     let _ = doc.add_entity(EntityType::Line(l1));
     let _ = doc.add_entity(EntityType::Line(l2));
-    let _ = doc.add_entity(EntityType::Solid(arrow));
+    let _ = doc.add_entity(EntityType::Solid(Box::new(arrow)));
 
     // 1. Rotated 30-deg linear dimension referencing *D1.
     let mut dl = DimensionLinear::horizontal(
@@ -169,7 +169,7 @@ fn rotated_parent_keeps_both_endpoints_of_a_dimension_stroke() {
     doc.add_entity(entity).unwrap();
     let mut insert = Insert::new("PARENT", Vector3::new(200., 200., 0.));
     insert.rotation = std::f64::consts::FRAC_PI_4;
-    doc.add_entity(EntityType::Insert(insert)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     let path = dir.path().join("rotated.dxf");
     DxfWriter::new(&doc).write_to_file(&path).unwrap();
     let count = |window| {

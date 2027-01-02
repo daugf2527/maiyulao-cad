@@ -855,7 +855,7 @@ mod tests {
         t.value = "测试文字".to_string();
         t.insertion_point = Vector3::new(40.0, 40.0, 0.0);
         t.height = 10.0;
-        doc.add_entity(EntityType::Text(t)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
         let mut w = Line::default();
         w.common.layer = "WALL".to_string();
         w.start = Vector3::new(10.0, 10.0, 0.0);

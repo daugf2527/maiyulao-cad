@@ -5228,7 +5228,7 @@ mod tests {
         pdoc.add_entity(EntityType::Line(line)).unwrap();
 
         let ins = Insert::new("CHILD_XREF", Vector3::new(0.0, 0.0, 0.0));
-        pdoc.add_entity(EntityType::Insert(ins)).unwrap();
+        pdoc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         DxfWriter::new(&pdoc).write_to_file(&parent_dxf).unwrap();
 
         let (outcome, _) = render_scene(&RenderSceneOpts {
@@ -5720,7 +5720,7 @@ mod tests {
             .with_height(15.0);
             txt.common.color = acadrust::types::Color::Rgb { r: 0, g: 0, b: 0 };
             txt.common.transparency = transparency;
-            doc.add_entity(acadrust::EntityType::Text(txt)).unwrap();
+            doc.add_entity(acadrust::EntityType::Text(Box::new(txt))).unwrap();
             doc
         };
         let render_min_luma = |doc: &acadrust::CadDocument, backend: RenderBackend| {

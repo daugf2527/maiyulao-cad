@@ -3864,7 +3864,7 @@ mod leaf_bbox_tests {
             def.insertion_point = Vector3::new(120., 70., 0.);
             def.height = 2.5;
             let right = 120. + estimate_cad_text_width(shown, 2.5, 1.);
-            let e = EntityType::AttributeDefinition(def);
+            let e = EntityType::AttributeDefinition(Box::new(def));
             let bounds = Some((120., 70., right, 72.5));
             assert_eq!(entity_raw_bbox_2d(&e), bounds);
             assert_eq!(entity_bbox_rotated(&doc, &e, &boxes, 1., 0., false), bounds);
@@ -3873,7 +3873,7 @@ mod leaf_bbox_tests {
                 Some((-72.5, 120., -70., right))
             );
         }
-        let hidden = EntityType::AttributeDefinition(AttributeDefinition::invisible("KEY", "AB"));
+        let hidden = EntityType::AttributeDefinition(Box::new(AttributeDefinition::invisible("KEY", "AB")));
         assert_eq!(entity_raw_bbox_2d(&hidden), None);
     }
 
@@ -3894,7 +3894,7 @@ mod leaf_bbox_tests {
             def.flags.constant = constant;
             def.flags.invisible = invisible;
             let mut br = BlockRecord::new("LABEL");
-            br.entity_handles.push(doc.add_entity(EntityType::AttributeDefinition(def)).unwrap());
+            br.entity_handles.push(doc.add_entity(EntityType::AttributeDefinition(Box::new(def))).unwrap());
             doc.block_records.add(br).unwrap();
             let layers = build_layer_states(&doc);
             let boxes = compute_block_bboxes(&doc, &layers);
@@ -4067,7 +4067,7 @@ mod leaf_bbox_tests {
             let mut def = AttributeDefinition::constant("KEY", "CONSTVAL");
             def.insertion_point = Vector3::new(0.0, 10.0, 0.0);
             def.height = 2.5;
-            let attdef = doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+            let attdef = doc.add_entity(EntityType::AttributeDefinition(Box::new(def))).unwrap();
             let label = doc.add_entity(styled(runs)).unwrap();
             let mut br = BlockRecord::new("LABEL");
             br.entity_handles.extend([attdef, label]);
@@ -4109,7 +4109,7 @@ mod leaf_bbox_tests {
             def.insertion_point = Vector3::new(0.0, 10.0, 0.0);
             def.height = 2.5;
             def.flags.constant = constant;
-            let attdef = doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+            let attdef = doc.add_entity(EntityType::AttributeDefinition(Box::new(def))).unwrap();
             let line = Line::from_coords(1.0, 1.0, 0.0, 2.0, 2.0, 0.0);
             let line = doc.add_entity(EntityType::Line(line)).unwrap();
             let mut br = BlockRecord::new("LABEL");
@@ -4260,7 +4260,7 @@ mod leaf_bbox_tests {
         }
         let mut inner = Insert::new("MARK", Vector3::new(2000.0, 0.0, 0.0));
         inner.common.layer = "INNER".to_owned();
-        parent.entity_handles.push(doc.add_entity(EntityType::Insert(inner)).expect("add inner insert"));
+        parent.entity_handles.push(doc.add_entity(EntityType::Insert(Box::new(inner))).expect("add inner insert"));
         doc.block_records.add(parent).expect("add PARENT");
         doc
     }
@@ -4342,7 +4342,7 @@ mod leaf_bbox_tests {
         let mut constraint = Insert::new("MARK", Vector3::new(0.0, 90_000.0, 0.0));
         constraint.common.layer = "*ADSK_CONSTRAINTS_1".to_owned();
         for ins in [shown, constraint] {
-            parent.entity_handles.push(doc.add_entity(EntityType::Insert(ins)).expect("add insert"));
+            parent.entity_handles.push(doc.add_entity(EntityType::Insert(Box::new(ins))).expect("add insert"));
         }
         doc.block_records.add(parent).expect("add PARENT");
         let layer_states = build_layer_states(&doc);
@@ -4414,7 +4414,7 @@ mod leaf_bbox_tests {
         assert_eq!(frame.of_insert(&on("HIDDEN"), id), Some((10.0, 20.0, 40.0, 60.0)));
         assert_eq!(frame.of_insert(&on("*ADSK_CONSTRAINTS"), id), None);
         assert_eq!(frame.of_insert(&on("*LayerNameForDynamicConstraint"), id), None);
-        assert_eq!(frame.of_entity(&EntityType::Insert(on("*ADSK_CONSTRAINTS")), ""), None);
+        assert_eq!(frame.of_entity(&EntityType::Insert(Box::new(on("*ADSK_CONSTRAINTS"))), ""), None);
     }
 
     /// A host override of an xref layer (`XR|*ADSK_CONSTRAINTS`, `XR|Defpoints`) keeps its
@@ -4513,13 +4513,13 @@ mod leaf_bbox_tests {
         let anno = crate::scene_ir::SceneMat2D::identity();
         let mut ins_off = Insert::new("B", Vector3::ZERO);
         ins_off.common.layer = "INS_OFF".into();
-        let bb = annotated_entity_bbox(&view, &EntityType::Insert(ins_off), &anno, (1.0, 0.0, false))
+        let bb = annotated_entity_bbox(&view, &EntityType::Insert(Box::new(ins_off)), &anno, (1.0, 0.0, false))
             .expect("ok")
             .expect("visible child");
         assert!((bb.0 - 10.0).abs() < 1e-6 && (bb.1 - 20.0).abs() < 1e-6 && (bb.2 - 40.0).abs() < 1e-6 && (bb.3 - 60.0).abs() < 1e-6, "{bb:?}");
         let mut ins_frz = Insert::new("B", Vector3::ZERO);
         ins_frz.common.layer = "INS_FRZ".into();
-        let ins_frz_ent = EntityType::Insert(ins_frz);
+        let ins_frz_ent = EntityType::Insert(Box::new(ins_frz));
         assert_eq!(annotated_entity_bbox(&view, &ins_frz_ent, &anno, (1.0, 0.0, false)).expect("ok"), None);
 
         // With `layer_states = None`, `block_child_shown` still reads `doc.layers` directly
@@ -4527,7 +4527,7 @@ mod leaf_bbox_tests {
         let mut ins_off_none = Insert::new("B", Vector3::ZERO);
         ins_off_none.common.layer = "INS_OFF".into();
         let bb_none = entity_bbox_rotated_indexed_with_layers(
-            &doc, &EntityType::Insert(ins_off_none), &blk_bboxes, None, None, 1.0, 0.0, false,
+            &doc, &EntityType::Insert(Box::new(ins_off_none)), &blk_bboxes, None, None, 1.0, 0.0, false,
         )
         .expect("VIS child with layer_states=None");
         assert!((bb_none.0 - 10.0).abs() < 1e-6 && (bb_none.2 - 40.0).abs() < 1e-6, "{bb_none:?}");
@@ -4540,13 +4540,13 @@ mod leaf_bbox_tests {
         let mut outer_br = BlockRecord::new("OUTER_B");
         let mut inner = Insert::new("B", Vector3::ZERO);
         inner.common.layer = "0".into();
-        outer_br.entity_handles.push(doc.add_entity(EntityType::Insert(inner)).expect("inner"));
+        outer_br.entity_handles.push(doc.add_entity(EntityType::Insert(Box::new(inner))).expect("inner"));
         doc.block_records.add(outer_br).expect("OUTER_B");
         let blk_bboxes = compute_block_bboxes(&doc, &ls);
         let view_outer = BboxViewCtx { doc: &doc, blk_bboxes: &blk_bboxes, layer_states: &ls, xclip_index: &xclip };
         let mut outer_ins = Insert::new("OUTER_B", Vector3::ZERO);
         outer_ins.common.layer = "INS_OFF".into();
-        let bb_nested = annotated_entity_bbox(&view_outer, &EntityType::Insert(outer_ins), &anno, (1.0, 0.0, false))
+        let bb_nested = annotated_entity_bbox(&view_outer, &EntityType::Insert(Box::new(outer_ins)), &anno, (1.0, 0.0, false))
             .expect("ok")
             .expect("nested VIS child");
         assert!((bb_nested.0 - 10.0).abs() < 1e-6 && (bb_nested.2 - 40.0).abs() < 1e-6, "{bb_nested:?}");
@@ -4576,12 +4576,12 @@ mod leaf_bbox_tests {
                 let mut t = Text::with_value("A", Vector3::new(i as f64 * 10.0, 0.0, 0.0)).with_height(1.0);
                 t.rotation = rotation;
                 t.common.layer = layer.to_owned();
-                notes.entity_handles.push(doc.add_entity(EntityType::Text(t)).expect("add text"));
+                notes.entity_handles.push(doc.add_entity(EntityType::Text(Box::new(t))).expect("add text"));
             }
             doc.block_records.add(notes).expect("add NOTES");
             let mut ins = Insert::new("NOTES", Vector3::new(0.0, 0.0, 0.0));
             ins.common.layer = "INNER".to_owned();
-            let ins = EntityType::Insert(ins);
+            let ins = EntityType::Insert(Box::new(ins));
             detect_ucs_deg(&doc, "Model", &[&ins], &build_layer_states(&doc))
         };
         assert_eq!(ucs(true, false), 30.0, "off: only the ON-layer texts vote");
@@ -4626,7 +4626,7 @@ mod leaf_bbox_tests {
             el.minor_axis_ratio = 0.5;
             el.start_parameter = 0.0;
             el.end_parameter = std::f64::consts::TAU;
-            [EntityType::Circle(ci), EntityType::Arc(ar), EntityType::Ellipse(el)]
+            [EntityType::Circle(ci), EntityType::Arc(ar), EntityType::Ellipse(Box::new(el))]
         };
         let empty = ExactInsertBbox::Computed(None);
         // The probe and every extractor call these undefined; the INSERT extent must not keep
@@ -4722,12 +4722,12 @@ mod leaf_bbox_tests {
             Vector3::new(10.0, 50.0, 0.0),
         );
         face.invisible_edges = InvisibleEdgeFlags::from_bits(0x0F);
-        let ent = EntityType::Face3D(face);
+        let ent = EntityType::Face3D(Box::new(face));
         let bb = entity_raw_bbox_2d(&ent).expect("3DFACE bbox preserved");
         assert_eq!(bb, (10.0, 20.0, 40.0, 50.0));
 
         let zero_face = Face3D::new(Vector3::ZERO, Vector3::ZERO, Vector3::ZERO, Vector3::ZERO);
-        assert!(entity_raw_bbox_2d(&EntityType::Face3D(zero_face)).is_none());
+        assert!(entity_raw_bbox_2d(&EntityType::Face3D(Box::new(zero_face))).is_none());
     }
 
     #[test]
@@ -5006,7 +5006,7 @@ mod leaf_bbox_tests {
         add_block(&mut doc, "AT_LIMIT", vec![EntityType::MText(Box::new(styled_runs(MAX_RUNS)))]);
         add_block(&mut doc, "BAD", vec![line, EntityType::MText(Box::new(styled_runs(MAX_RUNS + 1)))]);
         let insert = acadrust::entities::Insert::new("BAD", Vector3::new(100.0, 0.0, 0.0));
-        add_block(&mut doc, "OUTER", vec![EntityType::Insert(insert)]);
+        add_block(&mut doc, "OUTER", vec![EntityType::Insert(Box::new(insert))]);
 
         let layer_states = build_layer_states(&doc);
         let boxes = compute_block_bboxes(&doc, &layer_states);

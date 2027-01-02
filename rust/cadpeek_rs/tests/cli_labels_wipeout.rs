@@ -11,7 +11,7 @@ use std::{fs, process::Command};
 
 fn mask(x0: f64, x1: f64) -> EntityType {
     let ring = [(x0, -8.), (x1, -8.), (x1, 8.), (x0, 8.)].map(|(x, y)| Vector2::new(x, y));
-    EntityType::Wipeout(Wipeout::polygonal(&ring, 0.))
+    EntityType::Wipeout(Box::new(Wipeout::polygonal(&ring, 0.)))
 }
 
 fn drawing() -> CadDocument {
@@ -21,8 +21,8 @@ fn drawing() -> CadDocument {
     let mut note = Text::with_value("OLD", Vector3::ZERO).with_height(2.);
     note.common.owner_handle = block.handle;
     doc.block_records.add(block).unwrap();
-    doc.add_entity(EntityType::Text(note)).unwrap();
-    let insert = |x| EntityType::Insert(Insert::new("NOTE", Vector3::new(x, 0., 0.)));
+    doc.add_entity(EntityType::Text(Box::new(note))).unwrap();
+    let insert = |x| EntityType::Insert(Box::new(Insert::new("NOTE", Vector3::new(x, 0., 0.))));
     doc.add_entity(insert(0.)).unwrap();
     // The first instance is covered jointly, the second is drawn over both masks.
     doc.add_entity(mask(-10., 2.)).unwrap();
@@ -121,7 +121,7 @@ fn only_visible_runs_count_toward_multiline_label_occlusion() {
         for (lo, hi) in masks {
             let ring =
                 [(15., lo), (130., lo), (130., hi), (15., hi)].map(|(x, y)| Vector2::new(x, y));
-            doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&ring, 0.)))
+            doc.add_entity(EntityType::Wipeout(Box::new(Wipeout::polygonal(&ring, 0.))))
                 .unwrap();
         }
         DxfWriter::new(&doc).write_to_file(&input).unwrap();
@@ -148,7 +148,7 @@ fn only_visible_runs_count_toward_multiline_label_occlusion() {
 
 fn rect_mask(x0: f64, y0: f64, x1: f64, y1: f64) -> EntityType {
     let ring = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| Vector2::new(x, y));
-    EntityType::Wipeout(Wipeout::polygonal(&ring, 0.))
+    EntityType::Wipeout(Box::new(Wipeout::polygonal(&ring, 0.)))
 }
 
 #[test]
@@ -167,7 +167,7 @@ fn a_seam_between_masks_keeps_the_label() {
     ] {
         let mut doc = CadDocument::new();
         let note = Text::with_value("OLD", Vector3::ZERO).with_height(2.);
-        doc.add_entity(EntityType::Text(note)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(note))).unwrap();
         for (x0, y0, x1, y1) in masks {
             doc.add_entity(rect_mask(x0, y0, x1, y1)).unwrap();
         }

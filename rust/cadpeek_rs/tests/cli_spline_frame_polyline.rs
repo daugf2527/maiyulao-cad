@@ -165,7 +165,7 @@ fn every_reader_measures_the_fitted_curve_of_a_2d_spline() {
     for (i, (case, want)) in CASES.iter().enumerate() {
         for ext in ["dxf", "dwg"] {
             let name = format!("s{i}.{ext}");
-            let file = save(tmp.path(), &name, EntityType::Polyline2D(spline_2d(*case)));
+            let file = save(tmp.path(), &name, EntityType::Polyline2D(Box::new(spline_2d(*case))));
             check_all_readers(tmp.path(), &file, want);
         }
     }
@@ -177,7 +177,7 @@ fn every_reader_measures_the_fitted_curve_of_a_3d_spline() {
     for (closed, (_, want)) in [false, true].into_iter().zip(&CASES) {
         for ext in ["dxf", "dwg"] {
             let name = format!("p{}.{ext}", u8::from(closed));
-            let file = save(tmp.path(), &name, EntityType::Polyline3D(spline_3d(closed)));
+            let file = save(tmp.path(), &name, EntityType::Polyline3D(Box::new(spline_3d(closed))));
             check_all_readers(tmp.path(), &file, want);
         }
     }
@@ -194,7 +194,7 @@ fn block_doc(parts: impl IntoIterator<Item = EntityType>) -> CadDocument {
         doc.block_records.get_mut("*Model_Space").expect("model").entity_handles.retain(|&x| x != h);
         doc.block_records.get_mut("B").expect("block").entity_handles.push(h);
     }
-    doc.add_entity(EntityType::Insert(Insert::new("B", Vector3::ZERO))).expect("insert");
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("B", Vector3::ZERO)))).expect("insert");
     doc
 }
 
@@ -204,7 +204,7 @@ fn frame_variants_2d(case: Case) -> [EntityType; 3] {
     let (mut moved, mut bare) = (drawn.clone(), drawn.clone());
     moved.vertices[1].location.y += 10.;
     bare.vertices.drain(..FRAME.len());
-    [drawn, moved, bare].map(EntityType::Polyline2D)
+    [drawn, moved, bare].map(|p| EntityType::Polyline2D(Box::new(p)))
 }
 
 fn frame_variants_3d(closed: bool) -> [EntityType; 3] {
@@ -212,7 +212,7 @@ fn frame_variants_3d(closed: bool) -> [EntityType; 3] {
     let (mut moved, mut bare) = (drawn.clone(), drawn.clone());
     moved.vertices[1].position.y += 10.;
     bare.vertices.drain(..FRAME.len());
-    [drawn, moved, bare].map(EntityType::Polyline3D)
+    [drawn, moved, bare].map(|p| EntityType::Polyline3D(Box::new(p)))
 }
 
 /// Each pair of variants has one visible curve, so nothing is modified, and a frame that
@@ -276,7 +276,7 @@ fn diff_counts_frame_changes_past_the_list_limit() {
             let mut p = spline_2d(CASES[0].0);
             p.vertices.iter_mut().for_each(|v| v.location.x += 200. * f64::from(i));
             p.vertices[1].location.y += raise;
-            doc.add_entity(EntityType::Polyline2D(p)).expect("entity");
+            doc.add_entity(EntityType::Polyline2D(Box::new(p))).expect("entity");
         }
         doc
     });
@@ -302,7 +302,7 @@ fn fitted_3d(frame: &[(f64, f64)], fit: &[(f64, f64)]) -> EntityType {
             p.vertices.push(v);
         }
     }
-    EntityType::Polyline3D(p)
+    EntityType::Polyline3D(Box::new(p))
 }
 
 /// A plain 3D polyline, neither fitted nor framed.
@@ -314,7 +314,7 @@ fn plain_3d(points: &[(f64, f64, f64)], closed: bool) -> EntityType {
         v.flags = 32;
         p.vertices.push(v);
     }
-    EntityType::Polyline3D(p)
+    EntityType::Polyline3D(Box::new(p))
 }
 
 /// The diff of two documents, as `[unchanged, modified, representation_only_total]`.
@@ -448,7 +448,7 @@ fn a_file_with_a_corrupt_frame_is_the_same_as_itself() {
     let tmp = hermetic_tempdir();
     let mut p = spline_3d(false);
     p.vertices[1].position.y = f64::NAN;
-    let doc = || alone(EntityType::Polyline3D(p.clone()));
+    let doc = || alone(EntityType::Polyline3D(Box::new(p.clone())));
     assert_eq!(diff_counts(tmp.path(), doc(), doc(), "dwg", &[]), [1, 0, 0]);
 }
 
@@ -459,7 +459,7 @@ fn diff_takes_a_spline_in_a_block_from_either_end() {
     let mut reversed = drawn.clone();
     let (frame, fit) = reversed.vertices.split_at_mut(FRAME.len());
     (frame.reverse(), fit.reverse());
-    let [a, b] = [drawn, reversed].map(|p| block_doc([EntityType::Polyline2D(p)]));
+    let [a, b] = [drawn, reversed].map(|p| block_doc([EntityType::Polyline2D(Box::new(p))]));
     assert_eq!(diff_counts(tmp.path(), a, b, "dxf", &[]), [1, 0, 0]);
 }
 
@@ -469,7 +469,7 @@ fn a_frame_without_fitted_vertices_is_still_measured() {
     let mut p = spline_2d(CASES[0].0);
     p.vertices.truncate(FRAME.len());
     p.vertices[1].bulge = 0.;
-    let file = save(tmp.path(), "frame_only.dxf", EntityType::Polyline2D(p));
+    let file = save(tmp.path(), "frame_only.dxf", EntityType::Polyline2D(Box::new(p)));
     let query = run_json(&["query", path_str(&file), "--json"]);
     near_box(bbox4(&query["entities"][0]["bbox"]), [0., 0., 100., 100.]);
 }
@@ -478,7 +478,7 @@ fn a_frame_without_fitted_vertices_is_still_measured() {
 fn a_written_copy_keeps_the_frame() {
     let tmp = hermetic_tempdir();
     for ext in ["dxf", "dwg"] {
-        let file = save(tmp.path(), &format!("in.{ext}"), EntityType::Polyline2D(spline_2d(CASES[1].0)));
+        let file = save(tmp.path(), &format!("in.{ext}"), EntityType::Polyline2D(Box::new(spline_2d(CASES[1].0))));
         let out = tmp.path().join(format!("out_{ext}.dxf"));
         run_json(&["annotate", path_str(&file), "--out", path_str(&out), "--note", "500,500,x", "--json"]);
         let doc = DxfReader::from_file(&out).expect("open").read().expect("read");
@@ -504,7 +504,7 @@ fn fitted(frame: &[(f64, f64)], fit: &[(f64, f64)], closed: bool) -> EntityType 
             p.vertices.push(v);
         }
     }
-    EntityType::Polyline2D(p)
+    EntityType::Polyline2D(Box::new(p))
 }
 
 const RECT: [(f64, f64); 4] = [(0., 0.), (200., 0.), (200., 100.), (0., 100.)];
@@ -529,14 +529,14 @@ fn inspect(dir: &Path, doc: &CadDocument) -> Value {
 fn add_text(doc: &mut CadDocument, value: &str, height: f64, (x, y): (f64, f64)) {
     let mut t = Text::default();
     (t.value, t.height, t.insertion_point) = (value.into(), height, Vector3::new(x, y, 0.));
-    doc.add_entity(EntityType::Text(t)).expect("text");
+    doc.add_entity(EntityType::Text(Box::new(t))).expect("text");
 }
 
 #[test]
 fn a_dimension_on_the_hidden_frame_is_anchored_to_nothing() {
     let tmp = hermetic_tempdir();
     let mut doc = CadDocument::new();
-    doc.add_entity(EntityType::Polyline2D(spline_2d(CASES[0].0))).unwrap();
+    doc.add_entity(EntityType::Polyline2D(Box::new(spline_2d(CASES[0].0)))).unwrap();
     // Both ends sit on corners of the frame.
     let mut dim = DimensionAligned::default();
     dim.first_point = Vector3::new(30., 100., 0.);
@@ -619,10 +619,10 @@ fn clip_top(boundary: EntityType) -> f64 {
 
 #[test]
 fn a_viewport_is_clipped_by_a_fitted_2d_curve() {
-    near(clip_top(EntityType::Polyline2D(spline_2d(CASES[1].0))), 75.);
+    near(clip_top(EntityType::Polyline2D(Box::new(spline_2d(CASES[1].0)))), 75.);
 }
 
 #[test]
 fn a_viewport_is_clipped_by_a_fitted_3d_curve() {
-    near(clip_top(EntityType::Polyline3D(spline_3d(true))), 75.);
+    near(clip_top(EntityType::Polyline3D(Box::new(spline_3d(true)))), 75.);
 }

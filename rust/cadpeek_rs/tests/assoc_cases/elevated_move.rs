@@ -19,7 +19,7 @@ fn repeat_xy_move_at_elevation_keeps_arc_angles_and_both_text_anchors() {
         note.rotation = 0.65;
         let [arc, label, mt] = [
             EntityType::Arc(Arc::from_coords(p.x, p.y, p.z, 0.125, 5.2, 0.3)),
-            EntityType::Text(text),
+            EntityType::Text(Box::new(text)),
             EntityType::MText(Box::new(note)),
         ]
         .map(|e| doc.add_entity(e).unwrap());

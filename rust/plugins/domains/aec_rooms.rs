@@ -5461,10 +5461,10 @@ mod tests {
             for c in 0..cols {
                 let (x, y) = (c as f64 * bay, r as f64 * bay);
                 rect(&mut doc, x + t / 2., y + t / 2., x + bay - t / 2., y + bay - t / 2.);
-                doc.add_entity(EntityType::Text(
+                doc.add_entity(EntityType::Text(Box::new(
                     Text::with_value(format!("ROOM{r}{c}"), Vector3::new(x + bay / 2., y + bay / 2., 0.0))
                         .with_height(300.0),
-                ))
+                )))
                 .unwrap();
             }
         }
@@ -5504,7 +5504,7 @@ mod tests {
             label.horizontal_alignment = TextHorizontalAlignment::Center;
             label.vertical_alignment = TextVerticalAlignment::Middle;
             label.alignment_point = Some(junction);
-            doc.add_entity(EntityType::Text(label)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(label))).unwrap();
             let rep = extract_virtual_rooms_from_doc(&doc, "named.dxf", "Model", false, None).unwrap();
             assert_eq!(rep.virtual_rooms.len(), 6, "{text}: {:?}", rep.virtual_rooms);
             assert!(rep.virtual_rooms.iter().all(|r| !r.labels.iter().any(|l| l == text)), "{text}");
@@ -5588,8 +5588,8 @@ mod tests {
         doc.add_entity(EntityType::Arc(arc)).unwrap();
 
         doc.add_entity(EntityType::Text(
-            Text::with_value("主卧".to_string(), Vector3::new(1800.0, 1500.0, 0.0))
-                .with_height(180.0),
+            Box::new(Text::with_value("主卧".to_string(), Vector3::new(1800.0, 1500.0, 0.0))
+                .with_height(180.0)),
         ))
         .unwrap();
 
@@ -5705,13 +5705,13 @@ mod tests {
         }
 
         doc.add_entity(EntityType::Text(
-            Text::with_value("办公区".to_string(), Vector3::new(1500.0, 8000.0, 0.0))
-                .with_height(250.0),
+            Box::new(Text::with_value("办公区".to_string(), Vector3::new(1500.0, 8000.0, 0.0))
+                .with_height(250.0)),
         ))
         .unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("核心筒".to_string(), Vector3::new(4500.0, 4800.0, 0.0))
-                .with_height(250.0),
+            Box::new(Text::with_value("核心筒".to_string(), Vector3::new(4500.0, 4800.0, 0.0))
+                .with_height(250.0)),
         ))
         .unwrap();
 
@@ -5770,8 +5770,8 @@ mod tests {
             doc.add_entity(EntityType::Line(ln)).unwrap();
         }
         doc.add_entity(EntityType::Text(
-            Text::with_value("斜角办公室".to_string(), Vector3::new(2200.0, 2600.0, 0.0))
-                .with_height(250.0),
+            Box::new(Text::with_value("斜角办公室".to_string(), Vector3::new(2200.0, 2600.0, 0.0))
+                .with_height(250.0)),
         ))
         .unwrap();
 
@@ -5825,7 +5825,7 @@ mod tests {
             add_wall_lines(&mut doc, extra);
             for (name, x) in [("A室", 1000.0), ("B室", 7000.0)] {
                 doc.add_entity(EntityType::Text(
-                    Text::with_value(name.to_string(), Vector3::new(x, 1000.0, 0.0)).with_height(300.0),
+                    Box::new(Text::with_value(name.to_string(), Vector3::new(x, 1000.0, 0.0)).with_height(300.0)),
                 ))
                 .unwrap();
             }
@@ -5864,8 +5864,8 @@ mod tests {
             );
             add_wall_lines(&mut doc, &extra);
             doc.add_entity(EntityType::Text(
-                Text::with_value("斜角办公室".to_string(), Vector3::new(2200.0, 2600.0, 0.0))
-                    .with_height(250.0),
+                Box::new(Text::with_value("斜角办公室".to_string(), Vector3::new(2200.0, 2600.0, 0.0))
+                    .with_height(250.0)),
             ))
             .unwrap();
             let rep = extract_virtual_rooms_from_doc(&doc, "chamfer.dxf", "Model", false, None).unwrap();
@@ -5940,8 +5940,8 @@ mod tests {
             "TABLE",
         );
         doc.add_entity(EntityType::Text(
-            Text::with_value("101 会议室".to_string(), Vector3::new(1200.0, 4200.0, 0.0))
-                .with_height(260.0),
+            Box::new(Text::with_value("101 会议室".to_string(), Vector3::new(1200.0, 4200.0, 0.0))
+                .with_height(260.0)),
         ))
         .unwrap();
 
@@ -5980,9 +5980,9 @@ mod tests {
             }
             let labels = [("大厅", 2100.0), ("小厅", 7100.0)];
             for &(name, x) in &labels[..want.len()] {
-                doc.add_entity(EntityType::Text(
+                doc.add_entity(EntityType::Text(Box::new(
                     Text::with_value(name.to_string(), Vector3::new(x, 3000.0, 0.0)).with_height(250.0),
-                ))
+                )))
                 .unwrap();
             }
             let rep = extract_virtual_rooms_from_doc(&doc, "axis.dxf", "Model", false, None).unwrap();
@@ -6092,7 +6092,7 @@ mod tests {
             }
             for (name, x, y) in [("车间", 3000., 3500.), ("报警阀间", 9100., 6650.)] {
                 doc.add_entity(EntityType::Text(
-                    Text::with_value(name.to_string(), Vector3::new(x + shift, y + shift, 0.)).with_height(180.),
+                    Box::new(Text::with_value(name.to_string(), Vector3::new(x + shift, y + shift, 0.)).with_height(180.)),
                 )).unwrap();
             }
             let rep = extract_virtual_rooms_from_doc(&doc, "piers.dxf", "Model", false, None).unwrap();
@@ -6127,10 +6127,10 @@ mod tests {
         add_poly(&mut doc, &[(2920.0, 2850.0), (3080.0, 2850.0), (3080.0, 3000.0), (2920.0, 3000.0)], true, "Columns");
 
         doc.add_entity(EntityType::Text(
-            Text::with_value("左室".to_string(), Vector3::new(1400.0, 1500.0, 0.0)).with_height(200.0),
+            Box::new(Text::with_value("左室".to_string(), Vector3::new(1400.0, 1500.0, 0.0)).with_height(200.0)),
         )).unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("右室".to_string(), Vector3::new(4400.0, 1500.0, 0.0)).with_height(200.0),
+            Box::new(Text::with_value("右室".to_string(), Vector3::new(4400.0, 1500.0, 0.0)).with_height(200.0)),
         )).unwrap();
 
         let rep = extract_virtual_rooms_from_doc(&doc, "split_col.dxf", "Model", false, None).unwrap();
@@ -6284,7 +6284,7 @@ mod tests {
 
             let (cx, cy) = xf(2000.0, 3000.0);
             doc.add_entity(EntityType::Text(
-                Text::with_value("CORR".to_string(), Vector3::new(cx, cy, 0.0)).with_height(200.0),
+                Box::new(Text::with_value("CORR".to_string(), Vector3::new(cx, cy, 0.0)).with_height(200.0)),
             ))
             .unwrap();
             doc
@@ -6380,7 +6380,7 @@ mod tests {
         assert!(report(&doc).virtual_rooms.is_empty());
         let note = "LDH:2.450";
         let text = Text::with_value(note.to_owned(), Vector3::new(1800., 1500., 0.)).with_height(180.);
-        doc.add_entity(EntityType::Text(text)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
         let original = report(&doc).virtual_rooms;
         assert_eq!(original[0].name.as_deref(), Some(note));
         let pack = cad_plugin_api::RulePack::from_toml_str(
@@ -6407,7 +6407,7 @@ mod tests {
             let at = Vector3::new((left + right) / 2., 1500., 0.);
             let mut text = Text::with_value(note.to_owned(), at).with_height(200.);
             text.common.layer = "TEXT".into();
-            doc.add_entity(EntityType::Text(text)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
         }
         let pack = cad_plugin_api::RulePack::from_toml_str(
             include_str!("../../../examples/room-labels.toml"),
@@ -6551,7 +6551,7 @@ mod tests {
             ("PROVIDE GRAB BARS AT EVERY TOILET", Vector3::new(3000., 2500., 0.)),
         ] {
             let text = Text::with_value(value.to_owned(), at).with_height(200.);
-            doc.add_entity(EntityType::Text(text)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
         }
         let rooms = extract_virtual_rooms_from_doc(&doc, "notes.dxf", "Model", false, None)
             .unwrap().virtual_rooms;
@@ -6604,7 +6604,7 @@ mod tests {
         add_poly(&mut doc, &[(0.0, 0.0), (4000.0, 0.0), (4000.0, 3000.0), (0.0, 3000.0)], true, "WALL");
         add_poly(&mut doc, &[(-200.0, -200.0), (4200.0, -200.0), (4200.0, 3200.0), (-200.0, 3200.0)], true, "WALL");
         doc.add_entity(EntityType::Text(
-            Text::with_value("会议室".to_string(), Vector3::new(1900.0, 1500.0, 0.0)).with_height(200.0),
+            Box::new(Text::with_value("会议室".to_string(), Vector3::new(1900.0, 1500.0, 0.0)).with_height(200.0)),
         ))
         .unwrap();
 
@@ -6648,15 +6648,15 @@ mod tests {
         add_poly(&mut doc, &[(0.0, 0.0), (6000.0, 0.0), (6000.0, 3000.0), (0.0, 3000.0)], true, "WALL");
         add_poly(&mut doc, &[(-200.0, -200.0), (6200.0, -200.0), (6200.0, 3200.0), (-200.0, 3200.0)], true, "WALL");
         doc.add_entity(EntityType::Text(
-            Text::with_value("左室".to_string(), Vector3::new(1500.0, 1500.0, 0.0)).with_height(200.0),
+            Box::new(Text::with_value("左室".to_string(), Vector3::new(1500.0, 1500.0, 0.0)).with_height(200.0)),
         ))
         .unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("右室".to_string(), Vector3::new(4500.0, 1500.0, 0.0)).with_height(200.0),
+            Box::new(Text::with_value("右室".to_string(), Vector3::new(4500.0, 1500.0, 0.0)).with_height(200.0)),
         ))
         .unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("储藏室".to_string(), Vector3::new(9000.0, 1000.0, 0.0)).with_height(200.0),
+            Box::new(Text::with_value("储藏室".to_string(), Vector3::new(9000.0, 1000.0, 0.0)).with_height(200.0)),
         ))
         .unwrap();
 
@@ -6951,7 +6951,7 @@ mod tests {
         }
         let (tx, ty) = p(5000.0, 6000.0);
         doc.add_entity(EntityType::Text(
-            Text::with_value("办公区".to_string(), Vector3::new(tx, ty, 0.0)).with_height(250.0 * u),
+            Box::new(Text::with_value("办公区".to_string(), Vector3::new(tx, ty, 0.0)).with_height(250.0 * u)),
         ))
         .unwrap();
         extract_virtual_rooms_from_doc(&doc, "wall_column.dxf", "Model", false, None).unwrap()
@@ -7108,8 +7108,8 @@ mod tests {
         arc.end_angle = std::f64::consts::FRAC_PI_2;
         doc.add_entity(EntityType::Arc(arc)).unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("主卧".to_string(), Vector3::new(1800.0, 1500.0, 0.0))
-                .with_height(180.0),
+            Box::new(Text::with_value("主卧".to_string(), Vector3::new(1800.0, 1500.0, 0.0))
+                .with_height(180.0)),
         ))
         .unwrap();
 
@@ -7364,7 +7364,7 @@ mod tests {
         arc.end_angle = std::f64::consts::PI;
         doc.add_entity(EntityType::Arc(arc)).unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("主卧".to_string(), Vector3::new(1800.0, 1500.0, 0.0)).with_height(180.0),
+            Box::new(Text::with_value("主卧".to_string(), Vector3::new(1800.0, 1500.0, 0.0)).with_height(180.0)),
         ))
         .unwrap();
         let rep = extract_virtual_rooms_from_doc(&doc, "door_swing_180.dxf", "Model", false, None).unwrap();
@@ -7414,9 +7414,9 @@ mod tests {
             add_poly(&mut doc, &rect(x0, y0, x1, y1), true, layer);
         }
         let (tx, ty) = p(w - 300.0, h - 100.0);
-        doc.add_entity(EntityType::Text(
+        doc.add_entity(EntityType::Text(Box::new(
             Text::with_value("厨房".to_string(), Vector3::new(tx, ty, 0.0)).with_height(80.0 * u),
-        ))
+        )))
         .unwrap();
         extract_virtual_rooms_from_doc(&doc, "small_room_islands.dxf", "Model", false, None).unwrap()
     }
@@ -7516,7 +7516,7 @@ mod tests {
         add_poly(&mut doc, &rect(4700.0, 3000.0, 5300.0, 3600.0), true, "S-COLUMN");
         for (name, x) in [("办公室A", 2400.0), ("办公室B", 7600.0)] {
             doc.add_entity(EntityType::Text(
-                Text::with_value(name.to_string(), Vector3::new(x, 6000.0, 0.0)).with_height(250.0),
+                Box::new(Text::with_value(name.to_string(), Vector3::new(x, 6000.0, 0.0)).with_height(250.0)),
             ))
             .unwrap();
         }
@@ -7562,7 +7562,7 @@ mod tests {
             }
             let (tx, ty) = xf(450.0, 450.0);
             doc.add_entity(EntityType::Text(
-                Text::with_value("大厅".to_string(), Vector3::new(tx, ty, 0.0)).with_height(300.0),
+                Box::new(Text::with_value("大厅".to_string(), Vector3::new(tx, ty, 0.0)).with_height(300.0)),
             ))
             .unwrap();
             doc
@@ -7629,7 +7629,7 @@ mod tests {
         let (tx, ty) = xf_m(5.0, 5.0);
         m_doc
             .add_entity(EntityType::Text(
-                Text::with_value("办公区".to_string(), Vector3::new(tx, ty, 0.0)).with_height(0.25),
+                Box::new(Text::with_value("办公区".to_string(), Vector3::new(tx, ty, 0.0)).with_height(0.25)),
             ))
             .unwrap();
         let m_rep =

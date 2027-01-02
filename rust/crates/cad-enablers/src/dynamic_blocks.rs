@@ -1660,7 +1660,7 @@ mod memo_tests {
         let scales = [1.0, 1.0, -1.0, 2.0, 2.0, -2.0];
         for (i, s) in scales.into_iter().enumerate() {
             let insert = Insert::new("DYN", Vector3::new(i as f64, 0.0, 0.0)).with_scale(s, s, s);
-            doc.add_entity(EntityType::Insert(insert)).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
         }
         let memo = DynamicInsertMemo::new();
         let infos: Vec<_> = doc
@@ -1693,7 +1693,7 @@ mod memo_tests {
         for (i, (xy, z)) in [(2.0, 1.0), (2.0, 2.0), (-2.0, 1.0)].into_iter().enumerate() {
             let at = Vector3::new(i as f64, 0.0, 0.0);
             let insert = Insert::new("DYN", at).with_scale(xy, xy, z);
-            doc.add_entity(EntityType::Insert(insert)).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
         }
         let memo = DynamicInsertMemo::new();
         let infos: Vec<_> = doc
@@ -1721,9 +1721,9 @@ mod memo_tests {
         let mut doc = CadDocument::new();
         dynamic_definition(&mut doc);
         let plain =
-            doc.add_entity(EntityType::Insert(Insert::new("DYN", Vector3::ZERO))).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(Insert::new("DYN", Vector3::ZERO)))).unwrap();
         let saved =
-            doc.add_entity(EntityType::Insert(Insert::new("DYN", Vector3::ZERO))).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(Insert::new("DYN", Vector3::ZERO)))).unwrap();
         let (xdict, rep, cache, data, record) = (
             doc.allocate_handle(),
             doc.allocate_handle(),

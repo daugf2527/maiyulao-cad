@@ -76,9 +76,9 @@ fn add_texts(doc: &mut CadDocument, layout: Option<&str>, prefix: &str, count: u
         let mut t = Text::with_value(&format!("{prefix}_{i:03}"), Vector3::new(20.0, i as f64 * 5.0, 0.0));
         t.height = 0.75;
         if let Some(name) = layout {
-            doc.add_entity_to_layout(EntityType::Text(t), name).unwrap();
+            doc.add_entity_to_layout(EntityType::Text(Box::new(t)), name).unwrap();
         } else {
-            doc.add_entity(EntityType::Text(t)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
         }
     }
 }
@@ -167,7 +167,7 @@ fn recovery_hints_preserve_include_occluded_flag() {
     for i in 0..30 {
         let mut t = Text::with_value(&format!("T{i:02}"), Vector3::new(10.0, i as f64 * 10.0, 0.0));
         t.height = 2.0;
-        doc.add_entity(EntityType::Text(t)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
     }
     let mask = Wipeout::polygonal(
         &[
@@ -178,7 +178,7 @@ fn recovery_hints_preserve_include_occluded_flag() {
         ],
         0.0,
     );
-    doc.add_entity(EntityType::Wipeout(mask)).unwrap();
+    doc.add_entity(EntityType::Wipeout(Box::new(mask))).unwrap();
     DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
 
     for extra_fields in [None, Some("texts")] {
@@ -222,7 +222,7 @@ fn dash_prefixed_layout_hint_uses_equals_syntax() {
     for i in 0..30 {
         let mut t = Text::with_value(&format!("P{i:02}"), Vector3::new(10.0, i as f64 * 10.0, 0.0));
         t.height = 2.0;
-        doc.add_entity_to_layout(EntityType::Text(t), "-A").unwrap();
+        doc.add_entity_to_layout(EntityType::Text(Box::new(t)), "-A").unwrap();
     }
     DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
 

@@ -95,7 +95,7 @@ fn plan_doc(ucs_deg: f64) -> CadDocument {
         let mut text = Text::with_value(format!("Room {i}"), Vector3::new(x, y, 0.0))
             .with_height(TEXT_HEIGHT);
         text.rotation = TURN_DEG.to_radians();
-        doc.add_entity(EntityType::Text(text)).expect("label");
+        doc.add_entity(EntityType::Text(Box::new(text))).expect("label");
     }
     doc
 }
@@ -110,7 +110,7 @@ fn add_block_and_wrong_dimension(doc: &mut CadDocument) {
     seat.common.owner_handle = block.handle;
     doc.block_records.add(block).expect("block");
     doc.add_entity(EntityType::Line(seat)).expect("block line");
-    doc.add_entity(EntityType::Insert(Insert::new("CHAIR", wcs3([8000.0, 2000.0])))).expect("insert");
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("CHAIR", wcs3([8000.0, 2000.0]))))).expect("insert");
 
     let mut dim = DimensionAligned::new(wcs3(CORNERS[0]), wcs3(CORNERS[1]));
     dim.definition_point = wcs3([WIDTH, -500.0]);
@@ -132,7 +132,7 @@ fn add_grid(doc: &mut CadDocument) {
             for mut entity in [
                 EntityType::Line(Line::from_points(wcs3(a), wcs3(b))),
                 EntityType::Circle(Circle::from_center_radius(wcs3(bubble), 400.0)),
-                EntityType::Text(text),
+                EntityType::Text(Box::new(text)),
             ] {
                 entity.common_mut().layer = "AXIS".to_string();
                 doc.add_entity(entity).expect("grid");

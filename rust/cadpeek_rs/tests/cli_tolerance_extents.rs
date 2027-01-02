@@ -26,7 +26,7 @@ fn drawing(direction: Vector3, text: &str, count: usize) -> tempfile::TempDir {
         tol.insertion_point = Vector3::new(0.0, 20.0 * i as f64, 0.0);
         tol.direction = direction;
         tol.text = text.to_string();
-        doc.add_entity(EntityType::Tolerance(tol)).unwrap();
+        doc.add_entity(EntityType::Tolerance(Box::new(tol))).unwrap();
     }
     DxfWriter::new(&doc)
         .write_to_file(dir.path().join("frames.dxf"))
@@ -98,7 +98,7 @@ fn rotated_composite_frame_decodes_each_cell_once_with_the_drawing_code_page() {
     tol.direction = Vector3::UNIT_Y;
     tol.text = r"{\Fgdt;j}%%v{\Fgdt;n}0.05{\Fgdt;m}%%v%%192^J%%v%%c0.01/100{\Fgdt;l}%%v%%192%%vB%%vC"
         .to_string();
-    doc.add_entity(EntityType::Tolerance(tol)).unwrap();
+    doc.add_entity(EntityType::Tolerance(Box::new(tol))).unwrap();
     DxfWriter::new(&doc)
         .write_to_file(root.join("frames.dxf"))
         .unwrap();
