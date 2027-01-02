@@ -1241,6 +1241,40 @@ fn pdf_origin_keeps_filled_hatch_area_but_excludes_text_outlines() {
     assert!(bucket.closed_contours.is_empty());
 }
 
+/// `finalize_viewport_suffix` already restores the `length` of projected rows, so the non-plot
+/// audit must report the same drawing-unit length in a layout as in model space.
+#[test]
+fn excluded_nonplot_length_matches_model_space_through_a_viewport() {
+    let mut doc = CadDocument::new();
+    let mut line = Line::from_coords(1_000., 1_000., 0., 3_000., 1_000., 0.);
+    line.common.layer = "Defpoints".into();
+    doc.add_entity(EntityType::Line(line)).unwrap();
+    // 60 x 40 paper units showing 6000 x 4000 model units: scale 0.01.
+    let mut vp = acadrust::entities::Viewport::new();
+    (vp.id, vp.width, vp.height, vp.view_height) = (2, 60., 40., 4_000.);
+    vp.center = Vector3::new(50., 50., 0.);
+    vp.view_center = Vector3::new(2_000., 1_500., 0.);
+    doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1").unwrap();
+    let scope = AreaCollectScope {
+        layers: &[], frozen_layers: None, norm_bbox: None,
+        include_nonplot_layers: false, include_occluded: true,
+    };
+    let excluded = |layout: &str| {
+        let scene = build_normalized_scene_with_opts(&doc, None, layout, false, &[]).unwrap();
+        if layout != "Model" {
+            assert!(
+                scene.space_scales.values().any(|&s| (s - 0.01).abs() < 1e-12),
+                "{:?}", scene.space_scales,
+            );
+        }
+        let inputs = collect_scene_area_inputs(&scene, None, &scope);
+        let (_, count, length) = inputs.excluded_nonplot_map["defpoints"].clone();
+        (count, cad_kernel::round_sig12(length))
+    };
+    assert_eq!(excluded("Model"), (1, 2_000.));
+    assert_eq!(excluded("Layout1"), excluded("Model"));
+}
+
 #[test]
 fn area_candidates_keep_scene_ids_and_distinguish_an_empty_selection() {
     let mut doc = CadDocument::new();

@@ -97,7 +97,9 @@ impl NormalizedScene {
         bbox: Option<[f64; 4]>,
         include_occluded: bool,
     ) -> crate::scale_consensus::SceneScaleEvidence {
-        crate::scale_consensus::SceneScaleEvidence::extract(&self.entities, bbox, include_occluded, true)
+        crate::scale_consensus::SceneScaleEvidence::extract_with_space_scale(
+            &self.entities, bbox, include_occluded, true, |space| self.space_scale(space),
+        )
     }
 
     /// Dimension samples that may speak for the host's unit. A sample does not know which entity

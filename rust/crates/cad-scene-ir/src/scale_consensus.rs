@@ -144,15 +144,20 @@ pub struct SceneScaleEvidence {
     pub graphic_scale_bar: Option<GraphicScaleBarVote>,
     pub override_dim_consensus: Option<OverrideDimConsensus>,
     pub printed_scale_ratios: Vec<f64>,
-    /// `(claimed_area_m2, enclosing_closed_entity_area_cad)`
+    /// `(claimed_area_m2, enclosing_closed_entity_area_cad)`. The area is in squared drawing
+    /// units: viewport finalize (`finalize_viewport_suffix`) already restores `SceneEntity::area`
+    /// of projected geometry, so it is read as is and never divided again.
     pub area_label_witnesses: Vec<(f64, f64)>,
+    /// Radii of circular quarter-turn door swings in drawing units. Geometry projected through
+    /// a viewport is divided by its scale, like every other length in this struct.
     pub door_arc_radii_cad: Vec<f64>,
     pub has_cjk_text: bool,
     pub has_imperial_dim_format: bool,
     pub has_metric_range_dims: bool,
-    /// Positive finite heights of native/decoded text entities in CAD units.
+    /// Positive finite heights of native/decoded text entities in drawing units.
     pub text_heights_cad: Vec<f64>,
-    /// Positive finite lengths of decoded proxy dimension chains in CAD units.
+    /// Positive finite lengths of decoded proxy dimension chains in drawing units. Viewport
+    /// finalize already restores the length of every row that is not a native DIMENSION.
     pub decoded_dim_lengths_cad: Vec<f64>,
     /// Optional physical door-leaf width range `(min_m, max_m)` injected from `RulePack`
     /// (`takeoff.room_closure.{door_min_mm, door_max_mm}`) so industrial wide doors (`2.5..6 m`)
@@ -462,6 +467,10 @@ fn bbox_intersects_filter(bbox: [f64; 4], filter: [f64; 4]) -> bool {
     bbox[2] >= filter[0] && bbox[0] <= filter[2] && bbox[3] >= filter[1] && bbox[1] <= filter[3]
 }
 
+/// Tick positions and heights arrive in drawing units (`extract_with_space_scale` undoes the
+/// viewport scale), so the absolute row floors `height.max(1.0)` and `(h * 1.25).max(2.0)` are drawing
+/// units too. A metre drawing seen through a viewport bands exactly as it does in model space;
+/// the floors are wide for such drawings in both spaces alike, not a viewport regression.
 fn detect_graphic_scale_bar(
     ticks: &[ScaleTickToken],
     unit_tokens: &[StandaloneUnitToken],
@@ -733,12 +742,57 @@ fn detect_override_dim_consensus(raw_pairs: &[(f64, f64)]) -> Option<OverrideDim
     })
 }
 
+/// Relative circularity tolerance for door evidence. A float32 block scale such as
+/// `yscale = 0.99999994` is about 6e-8 from uniform, while a door block stretched on
+/// purpose is off by percent. The radius error admitted here is negligible.
+const DOOR_ARC_CIRCLE_REL_TOL: f64 = 1e-6;
+
+/// Only a complete circular projection can supply a door radius. Tilted or
+/// non-uniformly scaled arcs can project to ellipses, and clipped fragments
+/// no longer carry the source conic. Near-uniform round-off still counts as a circle.
+fn projected_door_radius(e: &SceneEntity) -> Option<f64> {
+    if e.etype != "ARC" || !e.length.is_finite() || e.length <= 0.0 {
+        return None;
+    }
+    let arc = e.projected_arc.as_deref()?;
+    // Keep the existing length/radius band, which is the sweep in radians.
+    if !(1.30..=1.85).contains(&arc.sweep.abs()) {
+        return None;
+    }
+    crate::scene_ir::projected_circle_radius(*arc).or_else(|| {
+        let (ru, rv) = (arc.u.0.hypot(arc.u.1), arc.v.0.hypot(arc.v.1));
+        let dot = arc.u.0 * arc.v.0 + arc.u.1 * arc.v.1;
+        let tol = DOOR_ARC_CIRCLE_REL_TOL * ru.max(rv);
+        (ru.is_finite() && rv.is_finite() && ru.min(rv) > 0.0
+            && (ru - rv).abs() <= tol && dot.abs() <= tol * ru.max(rv))
+            .then(|| 0.5 * (ru + rv))
+    })
+}
+
+/// `SceneEntity::length` of a row in drawing units. `finalize_viewport_suffix` divides the
+/// length of every viewport row by the viewport scale except a native DIMENSION, whose
+/// measurement comes from `effective_dim(raw × insert_scale)` with the viewport matrix in the
+/// insert scale and so stays in scene (paper) units. Mirror that rule instead of dividing twice.
+fn row_length_in_drawing_units(e: &SceneEntity, unit: f64) -> f64 {
+    if e.etype == "DIMENSION" { e.length / unit } else { e.length }
+}
+
 impl SceneScaleEvidence {
     pub fn extract(
         entities: &[SceneEntity],
         norm_bbox: Option<[f64; 4]>,
         include_occluded: bool,
         host_only: bool,
+    ) -> Self {
+        Self::extract_with_space_scale(entities, norm_bbox, include_occluded, host_only, |_| 1.0)
+    }
+
+    pub(crate) fn extract_with_space_scale(
+        entities: &[SceneEntity],
+        norm_bbox: Option<[f64; 4]>,
+        include_occluded: bool,
+        host_only: bool,
+        space_scale: impl Fn(&str) -> f64,
     ) -> Self {
         let mut ev = Self::default();
         let mut ticks: Vec<ScaleTickToken> = Vec::new();
@@ -747,6 +801,7 @@ impl SceneScaleEvidence {
         let mut closed_polys: Vec<([f64; 4], f64)> = Vec::new();
         let mut area_texts: Vec<(f64, f64, f64)> = Vec::new(); // (cx, cy, claimed_m2)
         let mut metric_dim_count = 0usize;
+        let mut last_space: Option<(&str, f64)> = None;
 
         for e in entities {
             if host_only && e.source_document_id != 0 {
@@ -762,18 +817,30 @@ impl SceneScaleEvidence {
             }
             let cx = 0.5 * (e.bbox[0] + e.bbox[2]);
             let cy = 0.5 * (e.bbox[1] + e.bbox[3]);
+            // Scene coordinates of viewport geometry (bbox, text height, projected arc axes and
+            // DIMENSION measurements) are drawing units times the viewport scale, while viewport
+            // finalize has already restored `area` and non-DIMENSION `length`. Report every
+            // witness in drawing units so they vote together.
+            let unit = match last_space.filter(|&(space, _)| space == e.space) {
+                Some((_, unit)) => unit,
+                None => {
+                    let unit = space_scale(&e.space);
+                    last_space = Some((e.space.as_str(), unit));
+                    unit
+                }
+            };
 
             // 1. Collect closed entity areas for area-label cross-check witness.
             if e.closed && e.area.is_finite() && e.area > 1e-6 {
                 closed_polys.push((e.bbox, e.area));
             }
 
-            // 2. Detect 90-degree door-swing arcs (`ARC` with length ≈ (π/2) * r and w ≈ h).
+            // 2. Collect text heights, decoded lengths and door-swing radii.
             if (matches!(e.etype.as_str(), "TEXT" | "MTEXT") || e.custom_decoded_text)
                 && e.height.is_finite()
                 && e.height > 0.0
             {
-                ev.text_heights_cad.push(e.height);
+                ev.text_heights_cad.push(e.height / unit);
             }
             if e.representation == crate::scene_ir::spatial::Representation::DecodedProxy
                 && !e.closed
@@ -782,18 +849,12 @@ impl SceneScaleEvidence {
                 && e.length.is_finite()
                 && e.length > 0.0
             {
-                ev.decoded_dim_lengths_cad.push(e.length);
+                ev.decoded_dim_lengths_cad.push(row_length_in_drawing_units(e, unit));
             }
-            if e.etype == "ARC" && e.length.is_finite() && e.length > 1e-6 {
-                let w = (e.bbox[2] - e.bbox[0]).abs();
-                let h = (e.bbox[3] - e.bbox[1]).abs();
-                if w > 1e-6 && h > 1e-6 && (w - h).abs() / w.max(h) <= 0.15 {
-                    let r = 0.5 * (w + h);
-                    let arc_ratio = e.length / r;
-                    if (1.30..=1.85).contains(&arc_ratio) {
-                        ev.door_arc_radii_cad.push(r);
-                    }
-                }
+            if let Some(radius) = projected_door_radius(e) {
+                // Axes are in scene coordinates. Undo the viewport scale directly:
+                // dividing summed arc lengths by the sweep can move a width past a limit.
+                ev.door_arc_radii_cad.push(radius / unit);
             }
 
             // 3. Inspect DIMENSION entities (override witness + imperial/metric format cues).
@@ -814,7 +875,9 @@ impl SceneScaleEvidence {
                         if !ov_t.is_empty() && !ov_t.contains("<>") && meas.is_finite() && meas > 1e-6
                         {
                             if let Some(val) = parse_pure_positive_number(ov_t) {
-                                override_pairs.push((val, meas.abs()));
+                                // `measured_cad` includes the viewport scale (finalize skips
+                                // DIMENSION), so bring it to drawing units like the other witnesses.
+                                override_pairs.push((val, meas.abs() / unit));
                             }
                         }
                     }
@@ -840,19 +903,20 @@ impl SceneScaleEvidence {
 
                 if matches!(e.etype.as_str(), "TEXT" | "MTEXT") {
                     if let Some((val, unit_to_m)) = parse_scale_tick_token(s) {
+                        // Bar spacing becomes metres per drawing unit, as for the other witnesses.
                         ticks.push(ScaleTickToken {
                             value: val,
                             unit_to_m,
-                            cx,
-                            cy,
-                            height: e.height.abs().max((e.bbox[3] - e.bbox[1]).abs()),
+                            cx: cx / unit,
+                            cy: cy / unit,
+                            height: e.height.abs().max((e.bbox[3] - e.bbox[1]).abs()) / unit,
                         });
                     } else if s.len() <= 8 {
                         if let Some(u_m) = unit_str_to_m(s) {
                             unit_tokens.push(StandaloneUnitToken {
                                 unit_to_m: u_m,
-                                cx,
-                                cy,
+                                cx: cx / unit,
+                                cy: cy / unit,
                             });
                         }
                     }
@@ -1724,6 +1788,184 @@ mod tests {
         assert!((m_ok.unwrap() - 0.10).abs() < 1e-9);
         assert_eq!(src_ok, "note×dimlfac_scale");
         assert!(rsn_ok.is_none());
+    }
+
+    #[test]
+    fn door_arc_evidence_uses_the_placed_circle_and_viewport_scale() {
+        use acadrust::{entities::Arc, CadDocument, EntityType};
+
+        let mut doc = CadDocument::new();
+        let arc = Arc::from_coords(0., 0., 0., 900., 315_f64.to_radians(), 45_f64.to_radians());
+        doc.add_entity(EntityType::Arc(arc)).unwrap();
+        let mut scene = crate::scene_ir::build_normalized_scene_with_opts(
+            &doc, None, "Model", false, &[],
+        ).unwrap();
+        let evidence = scene.host_scale_evidence(None, false);
+        assert_eq!(evidence.door_arc_radii_cad.len(), 1);
+        assert_eq!(round_sig12(evidence.door_arc_radii_cad[0]), 900.);
+
+        // A 36-unit door viewed at 25:1 has a paper radius of 900.
+        let row = scene.entities.iter_mut().find(|e| e.etype == "ARC").unwrap();
+        row.space = "Sheet:VP2".into();
+        scene.space_scales.insert(row.space.clone(), 25.);
+        row.length /= 25.;
+        let arc = row.projected_arc.as_deref_mut().unwrap();
+        arc.sweep = -arc.sweep;
+        let radii = scene.host_scale_evidence(None, false).door_arc_radii_cad;
+        assert_eq!(radii.into_iter().map(round_sig12).collect::<Vec<_>>(), vec![36.]);
+
+        let row = scene.entities.iter_mut().find(|e| e.etype == "ARC").unwrap();
+        row.projected_arc.as_deref_mut().unwrap().sweep = std::f64::consts::PI;
+        assert_eq!(projected_door_radius(row), None);
+        row.projected_arc = None;
+        assert_eq!(projected_door_radius(row), None);
+    }
+
+    #[test]
+    fn door_arc_evidence_survives_float32_scale_noise_but_not_stretched_doors() {
+        use std::f64::consts::FRAC_PI_2;
+        let (sin, cos) = 30_f64.to_radians().sin_cos();
+        // A rotated 900 leaf whose second axis is scaled by `yscale` and sheared by `shear`.
+        let door = |yscale: f64, shear: f64| SceneEntity {
+            etype: "ARC".into(),
+            length: 900. * FRAC_PI_2,
+            projected_arc: Some(Box::new(crate::transform::ProjectedArc {
+                center: (0., 0.),
+                u: (900. * cos, 900. * sin),
+                v: (
+                    900. * (shear * cos - yscale * sin),
+                    900. * (shear * sin + yscale * cos),
+                ),
+                start: 0.,
+                sweep: FRAC_PI_2,
+            })),
+            ..Default::default()
+        };
+        // `yscale = 0.99999994` is what a uniform scale becomes after a float32 round trip.
+        let noisy = f64::from(1.0_f32 - f32::EPSILON / 2.0);
+        assert!(noisy < 1.0);
+        let radius = projected_door_radius(&door(noisy, 0.)).unwrap();
+        assert!((radius - 900.).abs() < 1e-3, "{radius}");
+        assert_eq!(projected_door_radius(&door(0.95, 0.)), None);
+        assert_eq!(projected_door_radius(&door(1., 0.01)), None);
+    }
+
+    #[test]
+    fn viewport_witnesses_are_reported_in_drawing_units() {
+        use crate::scene_ir::spatial::Representation;
+        // Rows as `finalize_viewport_suffix` leaves them for a 20:1 viewport: bbox, text height
+        // and DIMENSION measurements are in paper units, while `area` and non-DIMENSION `length`
+        // are already restored to drawing units.
+        let space = "Sheet:VP2";
+        let label = SceneEntity {
+            etype: "TEXT".into(),
+            space: space.into(),
+            height: 10.,
+            text: Some("12 m²".into()),
+            bbox: [40., 40., 60., 50.],
+            ..Default::default()
+        };
+        // A 100 x 100 paper square is 5 x 5 drawing units.
+        let room = SceneEntity {
+            etype: "LWPOLYLINE".into(),
+            space: space.into(),
+            closed: true,
+            area: 25.,
+            bbox: [0., 0., 100., 100.],
+            ..Default::default()
+        };
+        // A 100-unit paper chain, already 5 drawing units after finalize.
+        let chain = SceneEntity {
+            etype: "LINE".into(),
+            space: space.into(),
+            representation: Representation::DecodedProxy,
+            height: 2.5,
+            length: 5.,
+            ..Default::default()
+        };
+        let mut rows = vec![label, room, chain.clone(), chain];
+        // Overridden dimensions measure 100/150/200 on paper, so 5/7.5/10 drawing units.
+        for (shown, paper) in [("200", 100.), ("300", 150.), ("400", 200.)] {
+            let mut dim = scale_dim("linear", shown, shown, paper);
+            dim.space = space.into();
+            dim.length = paper;
+            rows.push(dim);
+        }
+        let evidence = SceneScaleEvidence::extract_with_space_scale(
+            &rows, None, false, true,
+            |s| if s == space { 20. } else { 1. },
+        );
+        // Door radii are divided by the same viewport scale; see the test above.
+        assert_eq!(evidence.text_heights_cad, vec![0.5]);
+        assert_eq!(evidence.decoded_dim_lengths_cad, vec![5., 5.]);
+        assert_eq!(evidence.area_label_witnesses, vec![(12., 25.)]);
+        let ov = evidence.override_dim_consensus.expect("overrides vote in drawing units");
+        assert_eq!(ov.support, 3);
+        assert!((ov.ratio - 40.).abs() < 1e-9, "{}", ov.ratio);
+    }
+
+    /// The same model seen in model space and through a 1:100 viewport must give the same
+    /// witnesses. This walks the real viewport pipeline, so it pins what finalize has already
+    /// rescaled (area) and what it leaves in paper units (text height, DIMENSION measurement).
+    #[test]
+    fn viewport_and_model_space_report_the_same_witnesses() {
+        use acadrust::entities::{Dimension, DimensionLinear, LwPolyline, LwVertex, Text, Viewport};
+        use acadrust::types::{Vector2, Vector3};
+        use acadrust::{CadDocument, EntityType};
+
+        let mut doc = CadDocument::new();
+        // A 4 m x 3 m room drawn in millimetres, labelled with its area.
+        let mut room = LwPolyline::new();
+        room.is_closed = true;
+        room.vertices = [[0., 0.], [4_000., 0.], [4_000., 3_000.], [0., 3_000.]]
+            .map(|[x, y]| LwVertex::new(Vector2::new(x, y)))
+            .to_vec();
+        doc.add_entity(EntityType::LwPolyline(room)).unwrap();
+        let label = Text::with_value("12 m²", Vector3::new(1_800., 1_400., 0.)).with_height(250.);
+        doc.add_entity(EntityType::Text(Box::new(label))).unwrap();
+        // Bare-number overrides that read twice the measured length.
+        for (i, len) in [1_000., 1_500., 2_000.].into_iter().enumerate() {
+            let y = 500. + 400. * i as f64;
+            let mut dim = DimensionLinear::new(Vector3::new(500., y, 0.), Vector3::new(500. + len, y, 0.));
+            dim.base.definition_point = Vector3::new(500. + len, y + 200., 0.);
+            dim.base.text_middle_point = Vector3::new(500. + len / 2., y + 200., 0.);
+            dim.base.text = format!("{}", 2. * len);
+            doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim)))).unwrap();
+        }
+        // 60 x 40 paper units showing 6000 x 4000 model units: scale 0.01.
+        let mut vp = Viewport::new();
+        (vp.id, vp.width, vp.height, vp.view_height) = (2, 60., 40., 4_000.);
+        vp.center = Vector3::new(50., 50., 0.);
+        vp.view_center = Vector3::new(2_000., 1_500., 0.);
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1").unwrap();
+
+        let model = crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+            .unwrap()
+            .host_scale_evidence(None, false);
+        let paper = crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[])
+            .unwrap();
+        assert!(paper.space_scales.values().any(|&s| (s - 0.01).abs() < 1e-12), "{:?}", paper.space_scales);
+        let paper = paper.host_scale_evidence(None, false);
+
+        let rounded = |v: &[(f64, f64)]| -> Vec<(f64, f64)> {
+            v.iter().map(|&(a, b)| (round_sig12(a), round_sig12(b))).collect()
+        };
+        assert_eq!(rounded(&model.area_label_witnesses[..]), vec![(12., 12e6)]);
+        assert_eq!(rounded(&paper.area_label_witnesses[..]), rounded(&model.area_label_witnesses[..]));
+        // Dimension text may add heights of its own; the label's must be there in both spaces.
+        let heights = |v: &[f64]| {
+            let mut h = v.iter().copied().map(round_sig12).collect::<Vec<_>>();
+            h.sort_by(f64::total_cmp);
+            h
+        };
+        assert!(heights(&model.text_heights_cad[..]).contains(&250.), "{:?}", model.text_heights_cad);
+        assert_eq!(heights(&paper.text_heights_cad[..]), heights(&model.text_heights_cad[..]));
+        let ratio = |ev: &SceneScaleEvidence| {
+            let ov = ev.override_dim_consensus.as_ref().expect("override consensus");
+            (ov.support, round_sig12(ov.ratio))
+        };
+        assert_eq!(ratio(&model), (3, 2.));
+        assert_eq!(ratio(&paper), ratio(&model));
     }
 
     #[test]

@@ -2264,6 +2264,10 @@ struct DoorSwingPruneOpts<'a> {
 
 /// Door-swing reading of an ARC entity: radius inside the door-width band and a swing-like sweep.
 /// Single source of truth for both Candidate-layer `door_arcs` and explicit-wall-layer candidates.
+///
+/// Unlike unit evidence (`scale_consensus::projected_door_radius`), this accepts elliptical
+/// swings and uses the mean semi-axis. A door block stretched on purpose is still an opening to
+/// prune and bridge, but its size says nothing reliable about the drawing unit.
 fn door_arc_from_entity(e: &crate::scene_ir::SceneEntity, g_min: f64, g_max: f64) -> Option<DoorArc> {
     let pa = e.projected_arc.as_deref()?;
     let r = 0.5 * (pa.u.0.hypot(pa.u.1) + pa.v.0.hypot(pa.v.1));
