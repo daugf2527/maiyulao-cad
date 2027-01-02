@@ -1495,10 +1495,22 @@ mod tests {
             "expected repeated GAS texts, got {}",
             ir.complex_linetype_texts
         );
-        assert!(ir
+        let gas: Vec<_> = ir
             .primitives
             .iter()
-            .any(|p| matches!(p, RichPrimitive::PositionedText(d) if d.text == "GAS")));
+            .filter_map(|p| match p {
+                RichPrimitive::PositionedText(d) if d.text == "GAS" => Some(d),
+                _ => None,
+            })
+            .collect();
+        assert!(!gas.is_empty());
+        // Origin = end of the carrying 4.0 gap (12 + 4) plus X=-1.5, Y=-1.0, laid out from the
+        // baseline start: the text fills the gap instead of straddling the 0..12 dash.
+        let first = gas[0];
+        assert!((first.anchor_world[0] - 14.5).abs() < 1e-9, "{:?}", first.anchor_world);
+        assert!((first.anchor_world[1] + 1.0).abs() < 1e-9, "{:?}", first.anchor_world);
+        assert_eq!((first.align_x, first.align_y), (0.0, 0.0));
+        assert_eq!(first.etype, "LINETYPE");
     }
 
     #[test]

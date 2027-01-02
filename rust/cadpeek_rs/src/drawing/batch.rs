@@ -612,8 +612,34 @@ impl Batch {
         let single_edit = editing && ops.len() == 1;
         let mut seen = HashSet::new();
         let base = self.next_input_index();
-        for (i, raw) in (offset..).zip(ops) {
+        for (i, mut raw) in (offset..).zip(ops) {
             crate::cache_version::check_cancelled()?;
+            if let Some(obj) = raw.as_object_mut() {
+                for (op_key, idx_key) in [
+                    ("continue_from_op", "continue_from"),
+                    ("baseline_from_op", "baseline_from"),
+                ] {
+                    if let Some(v) = obj.remove(op_key) {
+                        if obj.contains_key(idx_key) {
+                            return Err(format!(
+                                "InvalidArgs: operations[{i}]: use {idx_key} or {op_key}, not both"
+                            ));
+                        }
+                        let op_idx: usize = v
+                            .as_u64()
+                            .ok_or_else(|| {
+                                format!(
+                                    "InvalidArgs: operations[{i}]: {op_key} must be an earlier operation index"
+                                )
+                            })?
+                            .try_into()
+                            .map_err(|_| {
+                                format!("InvalidArgs: operations[{i}]: invalid {op_key} index")
+                            })?;
+                        obj.insert(idx_key.into(), json!(base.saturating_add(op_idx)));
+                    }
+                }
+            }
             let checkpoint = self.lineage.len();
             let mut ctx = dispatch::OpContext { index: base + i, editing, single_edit, seen: &mut seen };
             let result = self.apply_op(doc, raw, &mut ctx);

@@ -37,6 +37,9 @@ pub(crate) const HARD_MAX_GEOM_BUDGET: usize = 5_000_000;
 const MAX_OBSTACLES: usize = 50_000;
 const MAX_RETURN_ENTITIES: usize = 10_000;
 const MAX_SAMPLE_HANDLES: usize = 32;
+/// Edits (`fillet`, `trim`, `mirror`, ...) a session keeps for `save`. An `add` in the operations is
+/// an object, not an edit: it counts toward `max_entities` instead.
+const MAX_SESSION_EDITS: usize = 10_000;
 
 /// Validate caller-supplied entity and geometry-expansion ceilings.
 pub(crate) fn parse_drawing_limits(
@@ -578,25 +581,32 @@ fn has_snap_expr(v: &Value) -> bool {
     }
 }
 
-pub(super) fn is_deferred_raw(raw: &Value) -> bool {
+/// Whether an object reads other objects when it is made (a reference, snap,
+/// chain, associative flag, or dimension/leader/center mark). Used both by
+/// `is_deferred_raw` (which additionally defers bare `id` declarations) and by
+/// JS `Drawing._pushEntity` via `__native.readsOtherObjects`.
+pub(crate) fn reads_other_objects_raw(raw: &Value) -> bool {
     let Some(obj) = raw.as_object() else {
-        return true;
+        return false;
     };
-    if obj.contains_key("id")
-        || obj.contains_key("baseline_from")
+    obj.contains_key("baseline_from")
         || obj.contains_key("chain")
         || obj.contains_key("snaps")
         || obj.contains_key("of")
         || obj.contains_key("refs")
         || obj.get("associative").and_then(Value::as_bool) == Some(true)
         || obj.values().any(has_snap_expr)
-    {
+        || matches!(
+            obj.get("type").and_then(Value::as_str),
+            Some("dimension" | "leader" | "center_mark")
+        )
+}
+
+pub(super) fn is_deferred_raw(raw: &Value) -> bool {
+    let Some(obj) = raw.as_object() else {
         return true;
-    }
-    matches!(
-        obj.get("type").and_then(Value::as_str),
-        Some("dimension" | "leader" | "center_mark")
-    )
+    };
+    obj.contains_key("id") || reads_other_objects_raw(raw)
 }
 
 fn item_kind_label(item: &Item) -> &'static str {
@@ -648,6 +658,12 @@ pub(crate) struct NativeDrawingBuilder {
     operations: Vec<Value>,
     /// Operation lines are relative to the final number of model entities.
     operation_lines: Vec<(usize, u64)>,
+    /// The operations that edit, limited to `MAX_SESSION_EDITS`.
+    operation_edits: usize,
+    /// Number of `add` operation requests retained in memory.
+    operation_requests: usize,
+    /// The fewest Model objects the `add` operations make at save, counted toward `max_entities`.
+    operation_objects: usize,
     font_file: Option<String>,
     bigfont_file: Option<String>,
     dimension_height: Option<f64>,
@@ -726,6 +742,9 @@ impl NativeDrawingBuilder {
             deferred_objects: 0,
             operations: Vec::new(),
             operation_lines: Vec::new(),
+            operation_edits: 0,
+            operation_requests: 0,
+            operation_objects: 0,
             font_file: opts.get("font_file").and_then(Value::as_str).map(str::to_owned),
             bigfont_file: opts
                 .get("bigfont_file")
@@ -907,17 +926,8 @@ impl NativeDrawingBuilder {
                 return Err("nested block exceeds geometry budget or depth".into());
             }
         }
-        if self
-            .immediate_count
-            .saturating_add(self.deferred.len())
-            .saturating_add(self.block_entity_count)
-            .saturating_add(block.entities.len())
-            > self.max_entities
-        {
-            return Err(format!(
-                "drawing exceeds max_entities ({})",
-                self.max_entities
-            ));
+        if self.exceeds_entity_limits(block.entities.len(), block.entities.len()) {
+            return Err(format!("drawing exceeds max_entities ({})", self.max_entities));
         }
         let key = block.name.to_lowercase();
         let block_ent_added = block.entities.len();
@@ -1024,10 +1034,7 @@ impl NativeDrawingBuilder {
             // Requests kept with block contents, and the Model objects `save` counts
             // (`Batch::reserve`): a request may add several, such as a center mark.
             let objects = super::center_mark::planned_objects(&raw);
-            let model = self.immediate_count.saturating_add(self.deferred_objects);
-            if idx.saturating_add(self.block_entity_count).saturating_add(1) > self.max_entities
-                || model.saturating_add(objects) > self.max_entities
-            {
+            if self.exceeds_entity_limits(1, objects) {
                 return Err(format!("drawing exceeds max_entities ({})", self.max_entities));
             }
             if is_deferred_raw(&raw) || deferred_insert {
@@ -1078,26 +1085,71 @@ impl NativeDrawingBuilder {
 
     pub(crate) fn push_ops(
         &mut self,
-        ops: Vec<Value>,
+        mut ops: Vec<Value>,
         lines: Option<&Value>,
     ) -> Result<usize, String> {
-        if self.operations.len().saturating_add(ops.len()) > 10_000 {
-            return Err("maximum 10000 drawing operations".into());
+        // Rename aliases now, like `push_chunk_from`: the default dimension height reads the raw
+        // fields of the `add` operations before `save` runs them.
+        ops.iter_mut().for_each(super::field_aliases::normalize);
+        // A script adds an object as an operation when it reads the result of an edit written
+        // before it (#1349). Such an object is bounded like the objects of `push_chunk_from`.
+        let (mut edits, mut add_requests, mut objects) = (0usize, 0usize, 0usize);
+        for op in &ops {
+            if op.get("op").and_then(Value::as_str) == Some("add") {
+                add_requests += 1;
+                objects = objects.saturating_add(super::center_mark::planned_objects(op));
+            } else {
+                edits += 1;
+            }
+        }
+        if self.operation_edits.saturating_add(edits) > MAX_SESSION_EDITS {
+            return Err(format!("maximum {MAX_SESSION_EDITS} drawing operations"));
+        }
+        if self.exceeds_entity_limits(add_requests, objects) {
+            return Err(format!("drawing exceeds max_entities ({})", self.max_entities));
         }
         let first = self.operations.len();
         self.operation_lines
             .extend((0..ops.len()).filter_map(|n| Some((first + n, source_line(lines, n)?))));
         self.operations.extend(ops);
+        self.operation_edits += edits;
+        self.operation_requests += add_requests;
+        self.operation_objects += objects;
         Ok(self.operations.len())
+    }
+
+    /// Unified limit check shared by `define_block`, `push_chunk_from`, and `push_ops`
+    /// so `max_entities` never depends on submission order (#1350).
+    fn exceeds_entity_limits(
+        &self,
+        extra_requests: usize,
+        extra_model_objects: usize,
+    ) -> bool {
+        let requests = self.retained_entities().saturating_add(extra_requests);
+        let total_objects = self
+            .model_objects()
+            .saturating_add(self.block_entity_count)
+            .saturating_add(extra_model_objects);
+        requests > self.max_entities || total_objects > self.max_entities
+    }
+
+    /// The fewest Model objects `save` makes: the immediate ones, the deferred ones and the
+    /// objects added by operations.
+    fn model_objects(&self) -> usize {
+        self.immediate_count
+            .saturating_add(self.deferred_objects)
+            .saturating_add(self.operation_objects)
     }
 
     pub(crate) fn entity_count(&self) -> usize {
         self.immediate_count.saturating_add(self.deferred.len())
     }
 
-    /// All objects that the open session keeps in memory.
+    /// All entity requests that the open session keeps in memory.
     pub(crate) fn retained_entities(&self) -> usize {
-        self.entity_count().saturating_add(self.block_entity_count)
+        self.entity_count()
+            .saturating_add(self.block_entity_count)
+            .saturating_add(self.operation_requests)
     }
 
     pub(crate) fn obstacles(&self) -> &[[f64; 4]] {
@@ -1167,9 +1219,12 @@ impl NativeDrawingBuilder {
 
     fn init_standard_dim_style(&mut self) -> Result<(), String> {
         let explicit = self.dimension_height.is_some();
-        let h = self
-            .dimension_height
-            .unwrap_or_else(|| settings::infer_dimension_height(&self.deferred));
+        // A dimension written after an edit is an `add` operation, not a deferred item (#1349).
+        let h = self.dimension_height.unwrap_or_else(|| {
+            settings::infer_dimension_height(
+                self.deferred.iter().chain(settings::add_operations(&self.operations)),
+            )
+        });
         if crate::cad_trace::is_enabled() {
             crate::cad_trace::emit(
                 "draw.session.dim_style",
@@ -1272,7 +1327,11 @@ impl NativeDrawingBuilder {
         if self.entity_count() == 0 && self.operations.is_empty() {
             return Err("InvalidArgs: need at least one model entity".into());
         }
-        let est_bytes = self.entity_count().saturating_mul(256).saturating_mul(2);
+        let est_bytes = self
+            .entity_count()
+            .saturating_add(self.operation_objects)
+            .saturating_mul(256)
+            .saturating_mul(2);
         let _mem_lease = cad_runtime::memory_budget::reserve("native drawing save", est_bytes)?;
         self.init_standard_dim_style()?;
         let dim_styles = std::mem::take(&mut self.dimension_styles);
@@ -1703,7 +1762,41 @@ mod tests {
         .unwrap();
         // The line is written at once; the dimension is deferred and sets the default height.
         assert_eq!((b.immediate_count, b.deferred.len()), (1, 1));
-        assert_eq!(settings::infer_dimension_height(&b.deferred), 10.0);
+        assert_eq!(settings::infer_dimension_height(b.deferred.iter()), 10.0);
+    }
+
+    /// #1349: a dimension written after an edit is an `add` operation. It sizes the default
+    /// label like a deferred dimension, with its aliases renamed, and edits are not read.
+    #[test]
+    fn add_operations_size_the_default_dimension_height() {
+        let dimtxt = |deferred: Vec<Value>, ops: Vec<Value>| {
+            let mut opts = Map::new();
+            opts.insert("units".into(), json!("mm"));
+            let mut b = NativeDrawingBuilder::new(&opts).unwrap();
+            b.push_chunk(
+                std::iter::once(json!({"type": "line", "id": "wall", "from": [0.0, 0.0], "to": [5000.0, 0.0]}))
+                    .chain(deferred)
+                    .collect(),
+            )
+            .unwrap();
+            b.push_ops(ops, None).unwrap();
+            b.init_standard_dim_style().unwrap();
+            let style = b.doc.dim_styles.get("Standard").unwrap();
+            (style.dimtxt, style.dimcen)
+        };
+        let edit = json!({"op": "offset", "target": "wall", "distance": 5.0, "side": "left"});
+        let after = |span: f64| {
+            json!({"op": "add", "type": "dimension", "axis": "x", "start": [0.0, 0.0], "end": [span, 0.0]})
+        };
+        let before = |span: f64| json!({"type": "dimension", "axis": "x", "from": [0.0, 0.0], "to": [span, 0.0]});
+        let h = 4800.0 / 24.0;
+        assert_eq!(dimtxt(vec![], vec![edit.clone(), after(4800.0)]), (h, h * settings::CENTER_MARK_PER_HEIGHT));
+        assert_eq!(dimtxt(vec![before(4800.0)], vec![]), dimtxt(vec![], vec![edit.clone(), after(4800.0)]));
+        // The shortest span wins whichever side of the edit it is written on.
+        assert_eq!(dimtxt(vec![before(4800.0)], vec![edit.clone(), after(2400.0)]).0, 100.0);
+        assert_eq!(dimtxt(vec![before(2400.0)], vec![edit.clone(), after(4800.0)]).0, 100.0);
+        // Only edits: nothing to size from, so the default stays.
+        assert_eq!(dimtxt(vec![], vec![edit]).0, 2.5);
     }
 
     #[test]
@@ -1734,6 +1827,39 @@ mod tests {
         assert_eq!(res["entities_created"], 3);
         assert_eq!(res["readback_verified"], true);
         assert_eq!(res["entities_omitted"], true);
+    }
+
+    #[test]
+    fn added_objects_count_toward_max_entities_and_not_toward_the_edits() {
+        let mut opts = Map::new();
+        opts.insert("max_entities".into(), json!(20_000));
+        let mut b = NativeDrawingBuilder::new(&opts).unwrap();
+        let edit = || json!({"op": "offset", "ref": "a", "distance": 1, "side": "left"});
+        let add = || json!({"op": "add", "type": "line", "from": [0, 0], "to": [1, 0]});
+        b.push_ops(vec![edit(); MAX_SESSION_EDITS], None).unwrap();
+        b.push_ops(vec![add(); 15_000], None).unwrap();
+        assert_eq!(b.retained_entities(), 15_000);
+        let err = b.push_ops(vec![edit()], None).unwrap_err();
+        assert!(err.contains("maximum 10000 drawing operations"), "{err}");
+        let err = b.push_ops(vec![add(); 5_001], None).unwrap_err();
+        assert!(err.contains("max_entities (20000)"), "{err}");
+        // A refused push keeps nothing, and the rest of the room is still there.
+        b.push_ops(vec![add(); 5_000], None).unwrap();
+        let err = b.push_chunk(vec![json!({"type": "line", "from": [0, 0], "to": [1, 0]})]).unwrap_err();
+        assert!(err.contains("max_entities (20000)"), "{err}");
+        assert_eq!(b.operations.len(), MAX_SESSION_EDITS + 20_000);
+    }
+
+    #[test]
+    fn push_ops_counts_block_entities_against_max_entities() {
+        let mut opts = Map::new();
+        opts.insert("max_entities".into(), json!(3));
+        let mut b = NativeDrawingBuilder::new(&opts).unwrap();
+        b.block_entity_count = 2;
+        let add = json!({"op": "add", "type": "line", "from": [0, 0], "to": [1, 0]});
+        assert_eq!(b.push_ops(vec![add.clone()], None).unwrap(), 1);
+        let err = b.push_ops(vec![add], None).unwrap_err();
+        assert!(err.contains("max_entities (3)"), "{err}");
     }
 
     #[test]
