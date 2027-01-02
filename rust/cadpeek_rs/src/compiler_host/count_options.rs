@@ -21,6 +21,9 @@ pub(super) const MAX_EXACT_JSON_INTEGER: u64 = (1u64 << f64::MANTISSA_DIGITS) - 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct InvalidCount {
     pub(super) option: &'static str,
+    /// The largest value the option takes: `MAX_EXACT_JSON_INTEGER` for a count, less for an
+    /// option whose consumer is narrower (`u32::MAX` for a pixel size).
+    pub(super) max: u64,
     /// The JS `typeof` of a value that is not a number, or the number as JS `String()`
     /// writes it, the text the wrapper reports. The bridge hands over a script's number as a
     /// JSON integer or float of the same value, so its `f64` is that number exactly; JSON
@@ -39,18 +42,29 @@ impl InvalidCount {
             Value::Bool(_) => "boolean".to_owned(),
             Value::Null | Value::Array(_) | Value::Object(_) => "object".to_owned(),
         };
-        Self { option, actual }
+        Self { option, actual, max: MAX_EXACT_JSON_INTEGER }
+    }
+
+    /// The same refusal for an option that takes integers up to `max` only.
+    fn up_to(self, max: u64) -> Self {
+        Self { max, ..self }
     }
 
     pub(super) fn message(&self) -> String {
-        format!("InvalidArgs: {} must be a nonnegative integer", self.option)
+        if self.max == MAX_EXACT_JSON_INTEGER {
+            format!("InvalidArgs: {} must be a nonnegative integer", self.option)
+        } else {
+            format!("InvalidArgs: {} must be an integer from 0 to {}", self.option, self.max)
+        }
     }
 
     pub(super) fn how_to_fix(&self) -> String {
-        format!(
-            "Pass an integer from 0 to Number.MAX_SAFE_INTEGER for {}, or null or nothing for the default.",
-            self.option
-        )
+        let max = if self.max == MAX_EXACT_JSON_INTEGER {
+            "Number.MAX_SAFE_INTEGER".to_owned()
+        } else {
+            self.max.to_string()
+        };
+        format!("Pass an integer from 0 to {max} for {}, or null or nothing for the default.", self.option)
     }
 }
 
@@ -94,6 +108,23 @@ pub(super) fn count_option(
     exact
         .map(|n| Some(usize::try_from(n).unwrap_or(usize::MAX)))
         .ok_or_else(|| InvalidCount::new(key, value))
+}
+
+/// A pixel size such as `max_px`: absent or `null` means the default; otherwise an integer
+/// from 0 to `u32::MAX`, the type the renderer takes. A larger value is refused rather than
+/// cut down with `as u32`, which turns `2^32` into 0 and `2^32 + 10` into 10 (#1736).
+pub(super) fn pixel_option(
+    opts: Option<&Map<String, Value>>,
+    key: &'static str,
+) -> Result<Option<u32>, InvalidCount> {
+    let max = u64::from(u32::MAX);
+    let Some(n) = count_option(opts, key).map_err(|e| e.up_to(max))? else {
+        return Ok(None);
+    };
+    u32::try_from(n).map(Some).map_err(|_| {
+        let value = opts.and_then(|o| o.get(key)).unwrap_or(&Value::Null);
+        InvalidCount::new(key, value).up_to(max)
+    })
 }
 
 /// The `offset` and `limit` window, both checked before either is used.
@@ -284,6 +315,41 @@ mod tests {
             let err = count_option(opts.as_object(), "offset").expect_err(&format!("offset={value}"));
             assert_eq!(err.option, "offset");
             assert_eq!(err.actual, actual, "offset={value}");
+        }
+    }
+
+    /// `max_px` takes a `u32`: the last value is kept and the next is refused, never wrapped to 0
+    /// or 10 (#1736). Whatever is wrong with the value, the error names the `u32` bound.
+    #[test]
+    fn pixel_sizes_stop_at_u32_max() {
+        let max = u64::from(u32::MAX);
+        for (value, want) in [(json!(0), 0), (json!(64.0), 64), (json!(max), u32::MAX)] {
+            let opts = json!({ "max_px": value.clone() });
+            assert_eq!(pixel_option(opts.as_object(), "max_px").unwrap(), Some(want), "max_px={value}");
+        }
+        assert_eq!(pixel_option(json!({ "max_px": null }).as_object(), "max_px").unwrap(), None);
+        assert_eq!(pixel_option(None, "max_px").unwrap(), None);
+        let rejected = [
+            (json!(max + 1), "4294967296"),
+            (json!(max + 11), "4294967306"),
+            (json!((max + 1) as f64), "4294967296"),
+            (json!(MAX_EXACT_JSON_INTEGER + 1), "9007199254740992"),
+            (json!(-5), "-5"),
+            (json!(1.5), "1.5"),
+            (json!("bad"), "string"),
+            (json!(true), "boolean"),
+        ];
+        for (value, actual) in rejected {
+            let opts = json!({ "max_px": value.clone() });
+            let err = pixel_option(opts.as_object(), "max_px").expect_err(&format!("max_px={value}"));
+            assert_eq!((err.option, err.actual.as_str(), err.max), ("max_px", actual, max), "max_px={value}");
+            let body: Value = serde_json::from_str(&String::from(err)).unwrap();
+            assert_eq!(body["code"], "COACH_INVALID_OPTIONS", "max_px={value}");
+            assert_eq!(body["message"], "InvalidArgs: max_px must be an integer from 0 to 4294967295");
+            assert_eq!(
+                body["detail"]["how_to_fix"],
+                "Pass an integer from 0 to 4294967295 for max_px, or null or nothing for the default."
+            );
         }
     }
 

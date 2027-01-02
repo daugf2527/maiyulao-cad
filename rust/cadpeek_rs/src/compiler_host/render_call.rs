@@ -12,14 +12,17 @@ use serde_json::{Map, Value};
 use std::path::Path;
 
 /// Options of the `render` command that change the picture or the files written, and that read or
-/// write other paths or several files.
-const COMMAND_ONLY: [&str; 10] = [
+/// write other paths or several files. A script's output path alone picks the encoder and the
+/// raster backend is fixed, so `format` and `renderer` would be dropped here (#1736).
+const COMMAND_ONLY: [&str; 12] = [
     "ctb",
     "export_cad_dir",
     "font",
+    "format",
     "labels_json",
     "plot",
     "preview",
+    "renderer",
     "shx_dir",
     "split_frames",
     "stb_layers",
@@ -61,7 +64,7 @@ pub(super) fn call_render_in_process(
     let layers = parse_string_list(get("layer").or_else(|| get("layers")));
     let layers = (!layers.is_empty()).then_some(layers.as_slice());
     let grid = flag("grid");
-    let max_px = get("max_px").and_then(Value::as_u64).map(|n| n as u32);
+    let max_px = super::count_options::pixel_option(opts, "max_px")?;
     let max_kb = super::count_options::count_option(opts, "max_kb")?;
     let ext = Path::new(out_path)
         .extension()
@@ -95,6 +98,13 @@ pub(super) fn call_render_in_process(
 
     let result = match ext.as_str() {
         "pdf" => {
+            // A vector page has no pixel size, the same rule as the Python `render` (#1303).
+            if max_px.is_some() {
+                return Err(
+                    "InvalidArgs: max_px does not apply to .pdf output; omit max_px or render a .jpg, .png or .svg"
+                        .to_owned(),
+                );
+            }
             let out = execute_pdf_render(&PdfRenderRequest {
                 file: path,
                 out: out_path,
