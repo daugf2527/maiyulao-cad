@@ -6,14 +6,14 @@
 use std::collections::HashSet;
 
 use acadrust::render::{
-    compile, CompileOptions, DisplaySpace, DrawPath, Fill, SolidStyle, StandardVisualStyle, Stroke,
-    VisualStyleRequest,
+    compile, CompileOptions, DisplaySpace, DrawPath, EntityRef, Fill, SolidStyle,
+    StandardVisualStyle, Stroke, VisualStyleRequest,
 };
 use acadrust::types::{Handle, Vector3};
-use acadrust::{CadDocument, EntityType};
+use acadrust::{CadDocument, Color, EntityType};
 use tiny_skia::Pixmap;
 
-use crate::render::{PixelProjector, ThemeMode, Viewport};
+use crate::render::{PaletteLut, PixelProjector, ThemeMode, Viewport};
 
 fn is_visible_plottable_entity(doc: &CadDocument, e: &EntityType) -> bool {
     if e.common().invisible {
@@ -168,9 +168,10 @@ pub(crate) fn composite_3d_solids_zbuf(
     doc: &CadDocument,
     layout_name: &str,
     vp: &Viewport,
-    theme: ThemeMode,
+    lut: &PaletteLut,
     pixmap: &mut Pixmap,
 ) -> Result<ZBuf3dOutput, String> {
+    let theme = lut.theme;
     let Some(pruned_doc) = prune_doc_for_3d_solids(doc) else {
         return Ok(ZBuf3dOutput::default());
     };
@@ -242,7 +243,9 @@ pub(crate) fn composite_3d_solids_zbuf(
         if fill.background || fill.normals.is_empty() || fill.triangles.len() < 3 {
             continue;
         }
-        tris_drawn += rasterize_fill(&mut fb, fill, vp)?;
+        // Same plot-style table the 2D, SVG and PDF paths resolve through (#1759).
+        let ctb_rgb = resolve_source_aci(doc, &fill.source).and_then(|aci| lut.ctb_solid_rgb(aci));
+        tris_drawn += rasterize_fill(&mut fb, fill, vp, ctb_rgb)?;
     }
     // Scale-adaptive depth bias relative to scene Z span.
     let depth_bias = ((z_max - z_min).max(1e-3) * 1.5e-3) as f32;
@@ -271,6 +274,36 @@ struct ZBufTarget<'a> {
     w: usize,
     h: usize,
     theme: ThemeMode,
+}
+
+/// ACI the source entity of a compiled primitive ends up with after `ByBlock` / `ByLayer`
+/// inheritance down its insert chain (layer `0` children take the insert's layer), or `None`
+/// for a TrueColor result, which plot styles leave alone.
+fn resolve_source_aci(doc: &CadDocument, source: &EntityRef) -> Option<u8> {
+    let mut color = Color::Index(7);
+    let mut layer: Option<&str> = None;
+    for h in source.insert_path.iter().chain(std::iter::once(&source.handle)) {
+        let common = doc.get_entity(*h)?.common();
+        let eff_layer = match layer {
+            Some(parent) if common.layer == "0" => parent,
+            _ => common.layer.as_str(),
+        };
+        color = match common.color {
+            Color::ByBlock | Color::Index(0) => color,
+            Color::ByLayer | Color::None => doc
+                .layers
+                .get(eff_layer)
+                .map(|l| l.color)
+                .unwrap_or(Color::Index(7)),
+            other => other,
+        };
+        layer = Some(eff_layer);
+    }
+    match color {
+        Color::Index(idx @ 1..=255) => Some(idx),
+        Color::ByLayer | Color::ByBlock | Color::Index(0) => Some(7),
+        _ => None,
+    }
 }
 
 #[inline]
@@ -306,8 +339,10 @@ fn unit_vec3(v: Vector3) -> [f32; 3] {
     }
 }
 
-fn fill_base_rgb(fill: &Fill, idx: usize, theme: ThemeMode) -> [u8; 3] {
-    let raw = if let Some(&c) = fill.vertex_rgb.get(idx) {
+fn fill_base_rgb(fill: &Fill, idx: usize, theme: ThemeMode, ctb_rgb: Option<[u8; 3]>) -> [u8; 3] {
+    let raw = if let Some(c) = ctb_rgb {
+        c
+    } else if let Some(&c) = fill.vertex_rgb.get(idx) {
         c
     } else if fill.style.aci7 {
         match theme {
@@ -328,7 +363,12 @@ fn fill_base_rgb(fill: &Fill, idx: usize, theme: ThemeMode) -> [u8; 3] {
     }
 }
 
-fn rasterize_fill(fb: &mut ZBufTarget<'_>, fill: &Fill, vp: &Viewport) -> Result<usize, String> {
+fn rasterize_fill(
+    fb: &mut ZBufTarget<'_>,
+    fill: &Fill,
+    vp: &Viewport,
+    ctb_rgb: Option<[u8; 3]>,
+) -> Result<usize, String> {
     let mut drawn = 0usize;
     let has_vnorm = fill.normals.len() == fill.triangles.len();
     let wf = fb.w as i32;
@@ -370,7 +410,7 @@ fn rasterize_fill(fb: &mut ZBufTarget<'_>, fill: &Fill, vp: &Viewport) -> Result
             let fn_v = unit_vec3((b - a).cross(&(c - a)));
             (fn_v, fn_v, fn_v)
         };
-        let base_rgb = fill_base_rgb(fill, i0, fb.theme);
+        let base_rgb = fill_base_rgb(fill, i0, fb.theme, ctb_rgb);
         let inv_area = 1.0 / area;
         for py in min_y..=max_y {
             let sy = py as f64 + 0.5;
@@ -478,7 +518,8 @@ mod tests {
         let mut pixmap = Pixmap::new(pw, ph).unwrap();
         pixmap.fill(tiny_skia::Color::WHITE);
 
-        let out = composite_3d_solids_zbuf(&doc, "Model", &vp, ThemeMode::Light, &mut pixmap)
+        let lut = PaletteLut::new_with_ctb(ThemeMode::Light, None);
+        let out = composite_3d_solids_zbuf(&doc, "Model", &vp, &lut, &mut pixmap)
             .expect("zbuf render");
         assert!(
             out.tris >= 8,
@@ -498,5 +539,62 @@ mod tests {
             "upper blue box must occlude lower red box at center: rgba={:?}",
             &data[idx..idx + 4]
         );
+    }
+
+    /// Render one 100x100x10 box of `color` and return the RGB at its center.
+    fn center_rgb_of_box(color: acadrust::Color, lut: &PaletteLut) -> [u8; 3] {
+        let mut doc = CadDocument::new();
+        let solid = build_box([0.0, 0.0, 0.0], 100.0, 100.0, 10.0);
+        let mut ent = Solid3D::from_sat(&solid.to_sat_string());
+        ent.common.color = color;
+        doc.add_entity(EntityType::Solid3D(Box::new(ent))).unwrap();
+        let vp = Viewport::new((-10.0, -10.0, 110.0, 110.0), 120, 0.0);
+        let (pw, ph) = vp.dims();
+        let mut pixmap = Pixmap::new(pw, ph).unwrap();
+        pixmap.fill(tiny_skia::Color::WHITE);
+        let out = composite_3d_solids_zbuf(&doc, "Model", &vp, lut, &mut pixmap).expect("zbuf render");
+        assert!(out.tris > 0, "box must rasterize");
+        let (cx, cy) = vp.to_px_f64(50.0, 50.0);
+        let idx = (cy.round() as usize * pw as usize + cx.round() as usize) * 4;
+        let d = pixmap.data();
+        [d[idx], d[idx + 1], d[idx + 2]]
+    }
+
+    fn mono_ctb_for_aci1() -> crate::ctb::CtbMap {
+        let mut map = crate::ctb::CtbMap::new();
+        map.insert(
+            1,
+            crate::ctb::CtbStyle { rgb: Some((0, 0, 0)), lineweight_mm: None, grayscale: false, screen: 100 },
+        );
+        map
+    }
+
+    #[test]
+    fn zbuf_applies_ctb_color_to_aci_solids() {
+        let plain = PaletteLut::new_with_ctb(ThemeMode::Light, None);
+        let red = center_rgb_of_box(acadrust::Color::Index(1), &plain);
+        assert!(
+            red[0] > 100 && red[0] > red[1] + 40 && red[0] > red[2] + 40,
+            "without a CTB an ACI 1 solid stays red: {red:?}"
+        );
+
+        let ctb = mono_ctb_for_aci1();
+        let mono = PaletteLut::new_with_ctb(ThemeMode::Light, Some(&ctb));
+        let black = center_rgb_of_box(acadrust::Color::Index(1), &mono);
+        assert!(
+            black.iter().all(|&c| c < 80),
+            "a CTB mapping ACI 1 to black must darken the shaded solid like 2D fills (#1759): {black:?}"
+        );
+    }
+
+    #[test]
+    fn zbuf_leaves_truecolor_and_unstyled_aci_solids_alone_under_ctb() {
+        let ctb = mono_ctb_for_aci1();
+        let mono = PaletteLut::new_with_ctb(ThemeMode::Light, Some(&ctb));
+        let plain = PaletteLut::new_with_ctb(ThemeMode::Light, None);
+        let rgb = acadrust::Color::Rgb { r: 220, g: 40, b: 40 };
+        assert_eq!(center_rgb_of_box(rgb, &mono), center_rgb_of_box(rgb, &plain));
+        let blue = acadrust::Color::Index(5);
+        assert_eq!(center_rgb_of_box(blue, &mono), center_rgb_of_box(blue, &plain));
     }
 }

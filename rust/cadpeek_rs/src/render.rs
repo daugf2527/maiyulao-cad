@@ -969,6 +969,9 @@ pub(crate) struct PaletteLut {
     aci_fill_rgb: [(u8, u8, u8); 256],
     aci_lw_mul: [f32; 256],
     aci_lw_explicit: [bool; 256],
+    /// Base color a `.ctb` style forces on an ACI (explicit RGB, grayscale or screening),
+    /// for shaded 3D solids that keep their own theme tint when no plot style touches them.
+    aci_ctb_solid_rgb: [Option<(u8, u8, u8)>; 256],
 }
 
 impl PaletteLut {
@@ -982,6 +985,7 @@ impl PaletteLut {
         let mut fill_lut = [(22, 27, 34); 256];
         let mut lw_mul = [1.0f32; 256];
         let mut lw_explicit = [false; 256];
+        let mut ctb_solid = [None; 256];
         for i in 1u8..=255 {
             let mut raw = Color::Index(i).rgb().unwrap_or((255, 255, 255));
             let mut forced_rgb = false;
@@ -1010,6 +1014,11 @@ impl PaletteLut {
                     if let Some(mm) = st.lineweight_mm {
                         lw_mul[i as usize] = (mm / 0.25).clamp(0.55, 2.11 / 0.25);
                         lw_explicit[i as usize] = true;
+                    }
+                    // ACI 7 keeps its theme contrast color unless the style names an RGB,
+                    // matching how `fill_lut` treats it below.
+                    if forced_rgb || (i != 7 && (st.grayscale || st.screen < 100)) {
+                        ctb_solid[i as usize] = Some(raw);
                     }
                 }
             }
@@ -1069,7 +1078,14 @@ impl PaletteLut {
             aci_fill_rgb: fill_lut,
             aci_lw_mul: lw_mul,
             aci_lw_explicit: lw_explicit,
+            aci_ctb_solid_rgb: ctb_solid,
         }
+    }
+
+    /// Base RGB the loaded `.ctb` assigns to a shaded 3D solid of ACI `idx`, or `None`
+    /// when no plot style changes that color (the solid then keeps its own tint).
+    pub(crate) fn ctb_solid_rgb(&self, idx: u8) -> Option<[u8; 3]> {
+        self.aci_ctb_solid_rgb[idx as usize].map(|(r, g, b)| [r, g, b])
     }
 
     pub(crate) fn resolve_resolved(&self, color: ResolvedColor) -> (u8, u8, u8) {
@@ -4294,10 +4310,10 @@ fn composite_3d_layer(
     doc: &CadDocument,
     raw_layout: &str,
     vp: &Viewport,
-    theme_mode: ThemeMode,
+    lut: &PaletteLut,
     pixmap: &mut Pixmap,
 ) -> Result<(usize, Option<std::collections::HashSet<acadrust::types::Handle>>), String> {
-    let out = crate::render_3d_zbuf::composite_3d_solids_zbuf(doc, raw_layout, vp, theme_mode, pixmap)?;
+    let out = crate::render_3d_zbuf::composite_3d_solids_zbuf(doc, raw_layout, vp, lut, pixmap)?;
     let handles = (!out.shaded_handles.is_empty()).then_some(out.shaded_handles);
     Ok((out.tris, handles))
 }
@@ -4623,7 +4639,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
 
     let layer_filter = parse_layer_filter_set(opts.layers);
     let (zbuf_3d_tris, shaded_3d_handles) = if opts.layers.is_none() {
-        composite_3d_layer(&doc, &prepared.raw_layout, &vp, theme_mode, &mut pixmap)?
+        composite_3d_layer(&doc, &prepared.raw_layout, &vp, &lut, &mut pixmap)?
     } else {
         (0, None)
     };
