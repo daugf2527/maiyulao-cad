@@ -78,6 +78,12 @@ test('a layer is everything on it, and the view goes only to what is on it', asy
   await assert.rejects(find({ layer: 'nothing' }), /"Wall"/)
 })
 
+test('a layer is found in any case, as the CLI finds it, and the page hears its own name', async () => {
+  for (const layer of ['wall', 'WALL', 'wAlL']) assert.deepEqual(await place({ layer }), { box: [0, 0, 10, 8], handles: ['A1', 'A2'], count: 2, layer: 'Wall' }, layer)
+  assert.deepEqual(await place({ layer: 'GLASS' }), { box: [0, 1, 21, 3], handles: ['D1', 'D2'], count: 2, layer: 'glass' }, 'inside a block')
+  for (const layer of ['Wall ', 'Walls', 7]) await assert.rejects(find({ layer }), /Nothing visible on that layer/, String(layer))
+})
+
 test('a room is found by its number or by a text in it, and never guessed', async () => {
   const kitchen = { box: [0, 0, 4, 4], handles: [], room: 1 }
   assert.deepEqual(await place({ room: 1 }), kitchen)
@@ -100,6 +106,10 @@ test('a text takes only what can be seen, and says when there is more', async ()
   assert.match(String(said.note), /2 of 900/)
   await assert.rejects(find({ text: 'none' }), /No visible text/)
   await assert.rejects(find({ text: ' ' }), /Give the text/)
+  // Half of an emoji cannot reach the CLI, also when the limit cuts one in two.
+  assert.deepEqual((await find({ text: 'EXIT\ud83d' })).shown.handles, ['D2'])
+  await assert.rejects(find({ text: '\ude00' }), /Give the text/)
+  await assert.rejects(find({ text: `${'x'.repeat(254)}😀` }), /No visible text/)
 })
 
 test('an area needs something in it', async () => {

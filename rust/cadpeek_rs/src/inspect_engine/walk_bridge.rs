@@ -17,7 +17,7 @@ use super::entity_extract::{
 };
 use super::table_extract::{extract_table_entity, TableOutputSink, TablePlacement};
 use crate::dimensions_scale::{build_dim_item_rs, push_geom_anchors_for_entity, DimItem, NativeTableItem};
-use crate::geometry_core::{annotated_entity_bbox, dxftype_name, TextItem};
+use crate::geometry_core::{annotated_entity_bbox_with_decode, dxftype_name, BboxViewCtx, TextItem};
 use crate::scene_ir::{ActiveClip, SceneMat2D};
 
 /// Distinguishes top-level active layout extraction from PaperSpace summary discovery.
@@ -177,6 +177,10 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
         anno_mat: SceneMat2D,
     ) -> Result<(), crate::CadError> {
         self.accum.visible_entities += 1;
+        // A dimensional constraint never plots (#1329): it stays a visible entity with its row,
+        // but neither its box nor its count takes part in auto-framing.
+        let frames = !cad_kernel::is_dynamic_constraint_layer(ly);
+        self.accum.framing_entities += usize::from(frames);
         let dt = dxftype_name(e);
         *self.accum.entity_types.entry(dt.to_string()).or_insert(0) += 1;
         *self.accum.layers_counts.entry(ly.to_string()).or_insert(0) += 1;
@@ -189,20 +193,15 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
             .entry(linetype.to_string())
             .or_insert(0) += 1;
 
-        if let Some(eb) = annotated_entity_bbox(
-            self.ctx.doc,
-            e,
-            &self.ctx.blk_bboxes,
-            &self.ctx.xclip_index,
-            &anno_mat,
-            self.ctx.rotation.cos_a,
-            self.ctx.rotation.sin_a,
-            self.ctx.rotation.do_rot,
-        )? {
-            self.accum.boxes.push(eb);
-            self.accum
-                .box_is_text
-                .push(crate::geometry_core::is_text_like_entity(e));
+        let view = BboxViewCtx { doc: self.ctx.doc, blk_bboxes: &self.ctx.blk_bboxes, layer_states: &self.ctx.layer_states, xclip_index: &self.ctx.xclip_index };
+        let rot = (self.ctx.rotation.cos_a, self.ctx.rotation.sin_a, self.ctx.rotation.do_rot);
+        if let Some(eb) = annotated_entity_bbox_with_decode(&view, e, &anno_mat, rot, Some(&*self.ctx.decode_ctx))? {
+            if frames {
+                self.accum.boxes.push(eb);
+                self.accum
+                    .box_is_text
+                    .push(crate::geometry_core::is_text_like_entity(e));
+            }
             self.accum.entity_rows_total += 1;
             if self.retain_rows {
                 self.accum.entity_rows.push(EntityRow::from_bbox(
@@ -266,6 +265,25 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
             self.accum.dims.push(item);
         }
     }
+
+    /// Frames the members of a top-level INSERT on an OFF (unfrozen) layer, through the same
+    /// [`crate::geometry_core::OffInsertFrame`] the render `PreparedLayout` frame uses, so
+    /// inspect and every renderer frame it alike. The INSERT itself still does not count as a
+    /// visible entity.
+    fn record_off_insert_members(&mut self, visit: &InsertVisit<'doc, '_>) {
+        let Rotation2D { do_rot, cos_a, sin_a, .. } = self.ctx.rotation;
+        let frame = crate::geometry_core::OffInsertFrame::new(
+            self.ctx.doc,
+            &self.ctx.layer_states,
+            Some(&self.ctx.xclip_index),
+            (cos_a, sin_a, do_rot),
+        )
+        .with_decode(&self.ctx.decode_ctx);
+        if let Some(frame) = frame.of_insert(visit.insert, visit.anno_mat) {
+            self.accum.boxes.push(frame);
+            self.accum.box_is_text.push(false);
+        }
+    }
 }
 
 impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
@@ -293,7 +311,9 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
         if self.layout_status.is_err() {
             return WalkControl::Stop;
         }
-        if visit.depth == 0 && !self.in_viewport() && !visit.layer_hidden {
+        if visit.depth == 0 && !self.in_viewport() && visit.layer_hidden {
+            self.record_off_insert_members(visit);
+        } else if visit.depth == 0 && !self.in_viewport() {
             let h_hex_str = format!("{:X}", visit.entity.common().handle.value());
             self.layout_status = self.record_top_level_stats(
                 visit.entity,
@@ -333,7 +353,11 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
         } else if let EntityType::Dimension(d) = e {
             // The block cache is only an estimate. Validate the displayed
             // dimension even when it lives below an INSERT.
-            self.layout_status = crate::dimension_bbox_points_2d(self.ctx.doc, e, d).map(|_| ());
+            // Measured in the document the walker found it in, with the view's layer states
+            // when that is the view's own document (they are keyed by its layer names).
+            let layers = std::ptr::eq(visit.doc, self.ctx.doc).then_some(&self.ctx.layer_states);
+            self.layout_status =
+                crate::dimension_bbox_points_2d_with_layers(visit.doc, layers, e, d).map(|_| ());
         }
         if self.layout_status.is_err() {
             return WalkControl::Stop;
@@ -411,6 +435,7 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
                     mat,
                     rotation: self.ctx.rotation,
                     space_tag,
+                    clips: &self.clips,
                 };
                 let mut tsink = TableOutputSink {
                     out_texts: &mut self.accum.texts,
@@ -502,6 +527,7 @@ pub(crate) struct PaperSummaryAccum {
     pub dims: Vec<DimItem>,
     pub native_tables: Vec<NativeTableItem>,
     pub boxes: Vec<(f64, f64, f64, f64)>,
+    pub unresolved_blocks: cad_kernel::expander::UnresolvedBlocks,
 }
 
 impl PaperSummaryAccum {
@@ -512,6 +538,7 @@ impl PaperSummaryAccum {
             dims: Vec::new(),
             native_tables: Vec::new(),
             boxes: Vec::new(),
+            unresolved_blocks: Default::default(),
         }
     }
 }
@@ -530,16 +557,12 @@ struct PaperSummaryInspectSink<'ctx, 'doc> {
 
 impl<'ctx, 'doc> PaperSummaryInspectSink<'ctx, 'doc> {
     fn record_top_box(&mut self, e: &EntityType, anno_mat: SceneMat2D) -> Result<(), crate::CadError> {
-        if let Some(eb) = annotated_entity_bbox(
-            self.ctx.doc,
-            e,
-            &self.ctx.blk_bboxes,
-            &self.ctx.xclip_index,
-            &anno_mat,
-            1.0,
-            0.0,
-            false,
-        )? {
+        // Dimensional constraints never plot, so they never frame a sheet (#1329).
+        if cad_kernel::is_dynamic_constraint_layer(&e.common().layer) {
+            return Ok(());
+        }
+        let view = BboxViewCtx { doc: self.ctx.doc, blk_bboxes: &self.ctx.blk_bboxes, layer_states: &self.ctx.layer_states, xclip_index: &self.ctx.xclip_index };
+        if let Some(eb) = annotated_entity_bbox_with_decode(&view, e, &anno_mat, (1.0, 0.0, false), Some(&*self.ctx.decode_ctx))? {
             self.ps.boxes.push(eb);
         }
         Ok(())
@@ -596,7 +619,11 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
         } else if let EntityType::Dimension(d) = e {
             // The block cache is only an estimate. Validate the displayed
             // dimension even when it lives below an INSERT.
-            self.layout_status = crate::dimension_bbox_points_2d(self.ctx.doc, e, d).map(|_| ());
+            // Measured in the document the walker found it in, with the view's layer states
+            // when that is the view's own document (they are keyed by its layer names).
+            let layers = std::ptr::eq(visit.doc, self.ctx.doc).then_some(&self.ctx.layer_states);
+            self.layout_status =
+                crate::dimension_bbox_points_2d_with_layers(visit.doc, layers, e, d).map(|_| ());
         }
         if self.layout_status.is_err() {
             return WalkControl::Stop;
@@ -639,6 +666,7 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
                     mat,
                     rotation: Rotation2D::identity(),
                     space_tag: Some(self.space_name),
+                    clips: &self.clips,
                 };
                 let mut tsink = TableOutputSink {
                     out_texts: &mut self.ps.texts,
@@ -800,5 +828,6 @@ pub(crate) fn walk_paper_summary<'doc>(
     if outcome.cancelled {
         crate::cache_version::check_cancelled()?;
     }
+    ps.unresolved_blocks = outcome.unresolved_blocks;
     Ok(ps)
 }

@@ -216,6 +216,15 @@ impl Batch {
     pub(super) fn created_count(&self) -> usize {
         self.created.len()
     }
+    /// Next zero-based input index after recorded items, counting multi-entity
+    /// inputs such as `center_mark` once instead of once per emitted object.
+    pub(super) fn next_input_index(&self) -> usize {
+        self.created
+            .iter()
+            .map(|(i, _, _, _)| i.saturating_add(1))
+            .max()
+            .unwrap_or(0)
+    }
     pub(super) fn record_immediate(&mut self, i: usize, kind: String, h: Handle) {
         self.created.push((i, kind, None, h));
     }
@@ -522,7 +531,7 @@ impl Batch {
                         .block_records
                         .get(block)
                         .ok_or_else(|| format!("unknown block {block}"))?;
-                    if !self.editing || b.is_anonymous() || doc.is_dynamic_block(b.handle) {
+                    if !self.editing || b.is_anonymous() || super::is_dynamic_block_record(doc, b.handle) {
                         return Err("expected static block".into());
                     }
                     let mut stack = Vec::new();
@@ -602,7 +611,7 @@ impl Batch {
         self.editing = editing;
         let single_edit = editing && ops.len() == 1;
         let mut seen = HashSet::new();
-        let base = self.created.len();
+        let base = self.next_input_index();
         for (i, raw) in (offset..).zip(ops) {
             crate::cache_version::check_cancelled()?;
             let checkpoint = self.lineage.len();

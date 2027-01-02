@@ -82,7 +82,7 @@ fn assert_box(actual: Box4, expected: Box4, what: &str) {
 fn text(doc: &CadDocument, handle: &str) -> acadrust::Text {
     let handle = Handle::new(u64::from_str_radix(handle, 16).unwrap());
     match doc.get_entity(handle) {
-        Some(EntityType::Text(t)) => t.clone(),
+        Some(EntityType::Text(t)) => (**t).clone(),
         other => panic!("{handle:?} is not a TEXT: {other:?}"),
     }
 }

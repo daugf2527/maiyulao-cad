@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use acadrust::CadDocument;
-use cad_enablers::{extract_all_dynamic_blocks, DynamicBlockInstanceInfo};
 use cad_plugin_api::{
     diagnose_scene_ambiguities_with_pack, AnonymousBlockStat, CalibratedDimStats,
     ElicitationEnvelope, FrameSummaryBrief, GapHistogramBucket, RulePack, SceneSummaryView,
@@ -171,6 +170,7 @@ impl SceneSummarySignals {
             file_path,
             Some(&res.active_layout),
             Some(&res.units.name),
+            res.calibrated_m_per_unit(),
         )
     }
 
@@ -180,19 +180,31 @@ impl SceneSummarySignals {
             file_path,
             Some(&res.active_layout),
             Some(&res.units.name),
+            crate::measure_search::drawing_calibrated_m_per_unit(
+                res.meters_per_scaled_unit,
+                &res.scale_source,
+            ),
         )
     }
 
-    /// Extract signals from a measure layout and unit name (e.g. `measure --only` or instances).
+    /// Extract signals from a measure layout, its header unit name, and the metres per CAD
+    /// unit the measure itself resolved from drawing evidence (e.g. `measure --only lengths`).
+    ///
+    /// A `$INSUNITS = 0` drawing has no header unit, but the measure may still have calibrated
+    /// its scale from drawing evidence (`DIMLFAC` corroborated by an area label, a scale bar, or
+    /// a unit note). That calibration *is* the drawing's base unit, so it fills the hint too and
+    /// the `base_unit` question no longer claims the drawing has no calibrated dimensions.
     pub fn from_measure_units(
         file_path: Option<&Path>,
         active_layout: Option<&str>,
         unit_name: Option<&str>,
+        calibrated_m_per_unit: Option<f64>,
     ) -> Self {
         let calibrated_unit_hint = unit_name
             .map(str::trim)
             .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("unitless"))
-            .map(str::to_string);
+            .map(str::to_string)
+            .or_else(|| calibrated_m_per_unit.and_then(calibrated_unit_label));
         Self {
             file_path: file_path.map(Path::to_path_buf),
             active_layout: active_layout
@@ -203,6 +215,20 @@ impl SceneSummarySignals {
             ..Self::default()
         }
     }
+}
+
+/// Name a scale the measure calibrated from drawing evidence (metres per CAD unit): the
+/// canonical unit whose exact length it is, otherwise the scale itself (`0.05 m/unit`).
+fn calibrated_unit_label(m_per_unit: f64) -> Option<String> {
+    if !m_per_unit.is_finite() || m_per_unit <= 0.0 {
+        return None;
+    }
+    let m = crate::round_sig12(m_per_unit);
+    let unit = cad_plugin_api::CANONICAL_LENGTH_UNITS.into_iter().find(|u| {
+        cad_plugin_api::unit_conversion_for(u, "")
+            .is_some_and(|c| crate::round_sig12(c.len_to_m) == m)
+    });
+    Some(unit.map_or_else(|| format!("{m} m/unit"), str::to_string))
 }
 
 fn extract_headerless_titleblock_cells(tb: &TitleBlockInfo) -> Vec<String> {
@@ -329,7 +355,6 @@ pub fn finalize_context_only(opts: &EnvelopeFinalizeOpts<'_>) -> Result<ContextE
 #[derive(Clone)]
 pub struct CachedQueryEnrich {
     pub query_summary: SceneSummaryView,
-    pub dynamic_blocks: Vec<DynamicBlockInstanceInfo>,
 }
 
 impl CachedQueryEnrich {
@@ -345,11 +370,7 @@ impl CachedQueryEnrich {
     ) -> Self {
         let signals = SceneSummarySignals::from_file_and_layout(file_path, active_layout);
         let query_summary = build_scene_summary(doc, &signals, Some(VerbKind::Query), None);
-        let dynamic_blocks = extract_all_dynamic_blocks(doc);
-        Self {
-            query_summary,
-            dynamic_blocks,
-        }
+        Self { query_summary }
     }
 
     /// Build query enrichment directly from an already-constructed [`NormalizedScene`],
@@ -365,11 +386,7 @@ impl CachedQueryEnrich {
         );
         let query_summary =
             build_scene_summary_from_scene(Some(doc), scene, &signals, Some(VerbKind::Query), None);
-        let dynamic_blocks = extract_all_dynamic_blocks(doc);
-        Self {
-            query_summary,
-            dynamic_blocks,
-        }
+        Self { query_summary }
     }
 
     /// Evaluate query-verb elicitation from the cached summary plus any page-reported
@@ -1357,6 +1374,52 @@ mod tests {
     use acadrust::EntityType;
 
     #[test]
+    fn measure_calibration_names_the_base_unit_of_a_unitless_drawing() {
+        let hint = |unit: Option<&str>, m: Option<f64>| {
+            SceneSummarySignals::from_measure_units(None, Some("Model"), unit, m)
+                .calibrated_unit_hint
+        };
+        assert_eq!(hint(Some("Unitless"), Some(0.01)).as_deref(), Some("cm"));
+        assert_eq!(hint(Some("Unitless"), Some(0.001)).as_deref(), Some("mm"));
+        assert_eq!(hint(Some("Unitless"), Some(0.0254)).as_deref(), Some("inch"));
+        assert_eq!(hint(None, Some(0.05)).as_deref(), Some("0.05 m/unit"));
+        assert_eq!(hint(Some("Millimeters"), Some(0.05)).as_deref(), Some("Millimeters"));
+        for uncalibrated in [None, Some(0.0), Some(-0.01), Some(f64::NAN), Some(f64::INFINITY)] {
+            assert_eq!(hint(Some("Unitless"), uncalibrated), None, "{uncalibrated:?}");
+        }
+    }
+
+    #[test]
+    fn calibrated_unitless_measure_is_not_asked_for_its_base_unit() {
+        use acadrust::entities::Line;
+
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 0;
+        for (a, b, c, d) in [
+            (0.0, 0.0, 600.0, 0.0),
+            (600.0, 0.0, 600.0, 400.0),
+            (600.0, 400.0, 0.0, 400.0),
+            (0.0, 400.0, 0.0, 0.0),
+        ] {
+            doc.add_entity(EntityType::Line(Line::from_coords(a, b, 0.0, c, d, 0.0)))
+                .unwrap();
+        }
+        let pack = RulePack::default();
+        let asks_base_unit = |m: Option<f64>| {
+            let signals = SceneSummarySignals::from_measure_units(
+                None,
+                Some("Model"),
+                Some("Unitless"),
+                m,
+            );
+            evaluate_elicitation(VerbKind::Measure, &doc, &signals, &pack)
+                .is_some_and(|out| out.questions.iter().any(|q| q.id == "base_unit"))
+        };
+        assert!(asks_base_unit(None), "an uncalibrated unitless drawing still needs its base unit");
+        assert!(!asks_base_unit(Some(0.01)), "a calibrated scale already answers base_unit");
+    }
+
+    #[test]
     fn question_summaries_match_full_plugin_view_for_all_verbs() {
         use acadrust::entities::Line;
         use acadrust::types::Color;
@@ -1501,7 +1564,7 @@ mod tests {
         t.value = "ROOM A".into();
         t.height = 200.0;
         t.insertion_point = Vector3::new(1000.0, 1500.0, 0.0);
-        doc.add_entity(EntityType::Text(t)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
 
         let mut da = DimensionAligned::default();
         da.base.definition_point = Vector3::new(1000.0, 0.0, 0.0);
@@ -1588,7 +1651,7 @@ mod tests {
         txt.value = "####".into();
         txt.height = 5.0;
         txt.insertion_point = Vector3::new(10.0, 20.0, 0.0);
-        let txt_h = doc.add_entity(EntityType::Text(txt)).unwrap();
+        let txt_h = doc.add_entity(EntityType::Text(Box::new(txt))).unwrap();
 
         let field_h = doc.allocate_handle();
         let xdict_h = doc.allocate_handle();
@@ -1678,14 +1741,14 @@ mod tests {
         txt.height = 2.5;
         txt.insertion_point = Vector3::new(1.0, 1.0, 0.0);
         txt.common.owner_handle = br_h;
-        doc_400.add_entity(EntityType::Text(txt)).unwrap();
+        doc_400.add_entity(EntityType::Text(Box::new(txt))).unwrap();
 
         let mut ins = Insert::new("GRID_CELL", Vector3::new(0.0, 0.0, 0.0));
         ins.row_count = 20;
         ins.column_count = 20;
         ins.row_spacing = 10.0;
         ins.column_spacing = 10.0;
-        doc_400.add_entity(EntityType::Insert(ins)).unwrap();
+        doc_400.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
         let view_400 = build_scene_summary(&doc_400, &SceneSummarySignals::default(), None, None);
         assert_eq!(
@@ -1717,14 +1780,14 @@ mod tests {
         txt_over.height = 2.0;
         txt_over.insertion_point = Vector3::new(0.5, 0.5, 0.0);
         txt_over.common.owner_handle = br_over_h;
-        doc_over.add_entity(EntityType::Text(txt_over)).unwrap();
+        doc_over.add_entity(EntityType::Text(Box::new(txt_over))).unwrap();
 
         let mut ins_over = Insert::new("OVER_CELL", Vector3::new(0.0, 0.0, 0.0));
         ins_over.row_count = 205;
         ins_over.column_count = 2;
         ins_over.row_spacing = 10.0;
         ins_over.column_spacing = 10.0;
-        doc_over.add_entity(EntityType::Insert(ins_over)).unwrap();
+        doc_over.add_entity(EntityType::Insert(Box::new(ins_over))).unwrap();
 
         let view_over = build_scene_summary(&doc_over, &SceneSummarySignals::default(), None, None);
         assert_eq!(
@@ -1755,12 +1818,12 @@ mod tests {
         cyc_doc.block_records.add(cyc_br).unwrap();
         let mut self_ins = Insert::new("SELF_LOOP", Vector3::new(0.0, 0.0, 0.0));
         self_ins.common.owner_handle = cyc_h;
-        cyc_doc.add_entity(EntityType::Insert(self_ins)).unwrap();
+        cyc_doc.add_entity(EntityType::Insert(Box::new(self_ins))).unwrap();
         cyc_doc
-            .add_entity(EntityType::Insert(Insert::new(
+            .add_entity(EntityType::Insert(Box::new(Insert::new(
                 "SELF_LOOP",
                 Vector3::new(0.0, 0.0, 0.0),
-            )))
+            ))))
             .unwrap();
         let view_cyc = build_scene_summary(&cyc_doc, &SceneSummarySignals::default(), None, None);
         assert!(
@@ -1785,7 +1848,7 @@ mod tests {
         hidden_txt.value = "C30 OLD".into();
         hidden_txt.height = 2.0;
         hidden_txt.insertion_point = Vector3::new(10.0, 10.0, 0.0);
-        doc.add_entity(EntityType::Text(hidden_txt)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(hidden_txt))).unwrap();
 
         let mask = [
             Vector2::new(0.0, 0.0),
@@ -1794,14 +1857,14 @@ mod tests {
             Vector2::new(0.0, 40.0),
             Vector2::new(0.0, 0.0),
         ];
-        doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&mask, 0.0)))
+        doc.add_entity(EntityType::Wipeout(Box::new(Wipeout::polygonal(&mask, 0.0))))
             .unwrap();
 
         let mut live_txt = Text::default();
         live_txt.value = "LIVE NOTE".into();
         live_txt.height = 2.0;
         live_txt.insertion_point = Vector3::new(100.0, 10.0, 0.0);
-        doc.add_entity(EntityType::Text(live_txt)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(live_txt))).unwrap();
 
         let view = build_scene_summary(&doc, &SceneSummarySignals::default(), None, None);
         assert_eq!(
@@ -1845,7 +1908,7 @@ mod tests {
             t.value = (*txt).into();
             t.height = 5.0;
             t.insertion_point = acadrust::types::Vector3::new((i as f64) * 20.0, 0.0, 0.0);
-            doc.add_entity(EntityType::Text(t)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
         }
 
         let signals = SceneSummarySignals {

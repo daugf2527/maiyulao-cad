@@ -129,13 +129,32 @@ pub fn parent_dir_or_dot(path: &Path) -> Option<&Path> {
 impl DocDecodeCtx {
     /// Build a fresh per-document decode context from `doc` and its optional on-disk `source_path`.
     pub fn from_doc(doc: &CadDocument, source_path: Option<&Path>) -> Arc<Self> {
+        Self::from_doc_with_shx_dir(doc, source_path, None)
+    }
+
+    /// Use the drawing's own fonts and the optional search directory of this render.
+    pub fn from_doc_with_shx_dir(
+        doc: &CadDocument,
+        source_path: Option<&Path>,
+        shx_dir: Option<&Path>,
+    ) -> Arc<Self> {
+        let shx_registry = crate::shx_font::cached_shx_registry_for_drawing(shx_dir, source_path);
+        Self::from_doc_with_shx_registry(doc, source_path, shx_registry)
+    }
+
+    /// Build a decode context using a caller-supplied [`ShxFontRegistry`] snapshot so cache
+    /// keying and measurement share the exact same `Arc` without a second registry lookup.
+    pub fn from_doc_with_shx_registry(
+        doc: &CadDocument,
+        source_path: Option<&Path>,
+        shx_registry: Arc<ShxFontRegistry>,
+    ) -> Arc<Self> {
         let code_page_name = doc.header.code_page.trim().to_string();
         let legacy_encoding = encoding_from_code_page(&code_page_name)
             .unwrap_or_else(|| LegacyEncoding::from(encoding_rs::WINDOWS_1252));
         let doc_dir = source_path
             .and_then(parent_dir_or_dot)
             .map(Path::to_path_buf);
-        let shx_registry = ShxFontRegistry::for_doc_dir(doc_dir.as_deref());
         crate::cad_trace!(
             "text.decode",
             "code_page" => &code_page_name,
@@ -145,6 +164,19 @@ impl DocDecodeCtx {
             code_page_name,
             legacy_encoding,
             doc_dir,
+            shx_registry,
+            undecodable_percent_codes: AtomicUsize::new(0),
+            rebar_font_inferred_by_name: AtomicBool::new(false),
+        })
+    }
+
+    /// Keep this document's code page and folder, but measure and stroke SHX glyphs from
+    /// `shx_registry`: an XREF painted inside a host reads the host's font search path.
+    pub fn with_shx_registry(&self, shx_registry: Arc<ShxFontRegistry>) -> Arc<Self> {
+        Arc::new(Self {
+            code_page_name: self.code_page_name.clone(),
+            legacy_encoding: self.legacy_encoding,
+            doc_dir: self.doc_dir.clone(),
             shx_registry,
             undecodable_percent_codes: AtomicUsize::new(0),
             rebar_font_inferred_by_name: AtomicBool::new(false),
@@ -266,15 +298,27 @@ impl DocDecodeCtx {
     /// honoring this document's SHX registry (glyph-first rebar), `$DWGCODEPAGE` `%%nnn`,
     /// `\M+1..5` & `\U+XXXX` (including UTF-16 surrogates via `acadrust`), and C0/C1 stripping.
     pub fn decode_text(&self, raw: &str, font_name: &str) -> String {
+        self.decode_text_stages(raw, font_name, LegacyEscapes::Decode)
+    }
+
+    /// [`Self::decode_text`] for one span of a parsed MTEXT, whose `\U+` / `\M+` escapes the MTEXT
+    /// tokenizer has already decoded: a backslash left in the span is a literal (`\\`) and the
+    /// text after it must not be decoded a second time (#1032).
+    pub fn decode_mtext_span(&self, raw: &str, font_name: &str) -> String {
+        self.decode_text_stages(raw, font_name, LegacyEscapes::AlreadyDecoded)
+    }
+
+    fn decode_text_stages(&self, raw: &str, font_name: &str, escapes: LegacyEscapes) -> String {
         if raw.is_empty() {
             return String::new();
         }
-        let (decoded, undecodable, rebar_inferred) = decode_cad_text_with_registry(
+        let (decoded, undecodable, rebar_inferred) = decode_cad_text_stages(
             raw,
             font_name,
             &self.code_page_name,
             self.legacy_encoding,
             Some(&self.shx_registry),
+            escapes,
         );
         if undecodable > 0 {
             self.undecodable_percent_codes
@@ -290,7 +334,13 @@ impl DocDecodeCtx {
     /// GDT font runs have already been expanded. Decode the remaining cell
     /// text using the drawing's code page and the GD&T diameter glyph.
     pub(crate) fn decode_gdt_cell(&self, raw: &str) -> String {
-        let (text, undecodable) = decode_text_codes(raw, &self.code_page_name, self.legacy_encoding, '⌀');
+        let (text, undecodable) = decode_text_codes(
+            raw,
+            &self.code_page_name,
+            self.legacy_encoding,
+            '⌀',
+            LegacyEscapes::Decode,
+        );
         if undecodable > 0 {
             self.undecodable_percent_codes.fetch_add(undecodable, Ordering::Relaxed);
         }
@@ -334,7 +384,7 @@ impl DocDecodeCtx {
             font_name,
             Some(self.legacy_encoding),
             mappers,
-            |piece, eff_font| self.decode_text(piece, eff_font),
+            |piece, eff_font| self.decode_mtext_span(piece, eff_font),
         )
     }
 
@@ -374,19 +424,20 @@ impl DocDecodeCtx {
             return None;
         };
         let field_h = xd.get("ACAD_FIELD")?;
-        // O(1) live DIESEL/AcVar/AcExpr evaluation for this exact field handle (overrides stale "####" cache).
+        // O(1) live DIESEL/AcVar/AcExpr evaluation for this exact field handle; `select_field_text`
+        // decides when it overrides the cache (always for context fields, only an empty or
+        // `####` cache for table formulas).
         let target_field_h = match doc.objects.get(&field_h) {
             Some(ObjectType::Dictionary(fd)) => {
                 fd.get("TEXT").or_else(|| fd.values().next()).unwrap_or(field_h)
             }
             _ => field_h,
         };
-        let raw = crate::host_evaluate_field_handle(doc, target_field_h, xd.owner)
-            .filter(|s| {
-                let t = s.trim();
-                !t.is_empty() && t != "####"
-            })
-            .unwrap_or_else(|| resolve_field_handle_recursive(doc, field_h, 0));
+        let raw = select_field_text(
+            field_tree_has_evaluator(doc, target_field_h, ACEXPR_EVALUATOR),
+            || crate::host_evaluate_field_handle(doc, target_field_h, xd.owner),
+            || resolve_field_handle_recursive(doc, field_h, 0),
+        );
         if raw.trim().is_empty() {
             return None;
         }
@@ -463,7 +514,9 @@ impl DocDecodeCtx {
     fn flag_only_attrib_mtext(att: &AttributeEntity) -> acadrust::entities::MText {
         use acadrust::entities::AttachmentPoint as A;
         let (x, y) = crate::geometry_core::attrib_anchor_xy(att);
-        let (align_x, align_y) = crate::geometry_core::attrib_align_fractions(att);
+        let justification =
+            crate::geometry_core::attrib_justification(att.horizontal_alignment, att.vertical_alignment);
+        let (align_x, align_y) = (justification.align_x, justification.align_y);
         let baseline = cad_kernel::ReadableTextBaseline::of_ocs(att.normal, att.rotation);
         let align_x = baseline.align_x(align_x);
         let mut m = acadrust::entities::MText::new();
@@ -576,6 +629,77 @@ impl DocDecodeCtx {
     }
 }
 
+/// Evaluator id AutoCAD gives a table formula field (`\AcExpr (Sum(I3:I8))`).
+const ACEXPR_EVALUATOR: &str = "AcExpr";
+
+/// A field text is usable when it is neither empty nor AutoCAD's `####` error mark.
+fn usable_field_text(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && t != "####"
+}
+
+/// Choose between a field's live evaluation and the text AutoCAD cached for it.
+///
+/// Live evaluation wins for context fields (date, file name, sheet set, DIESEL) whose
+/// cache freezes the moment of the last save. A table formula (`AcExpr`) is a pure
+/// function of the drawing's own cells, and AutoCAD cached its result with the cells'
+/// number formats (currency, thousands separators) applied, which the live engine only
+/// partly reads: a `$378.00` cell counts as blank and `Sum` comes out `$0.00`. So when
+/// the field holds a formula, a usable cache stays authoritative and the live value only
+/// repairs an empty or `####` cache. Either way an unusable live value keeps the cache.
+fn select_field_text(
+    holds_formula: bool,
+    live: impl FnOnce() -> Option<String>,
+    cached: impl FnOnce() -> String,
+) -> String {
+    if !holds_formula {
+        return live().filter(|s| usable_field_text(s)).unwrap_or_else(cached);
+    }
+    let cached = cached();
+    if usable_field_text(&cached) {
+        cached
+    } else {
+        live().filter(|s| usable_field_text(s)).unwrap_or(cached)
+    }
+}
+
+/// Whether the field tree under `root` (a FIELD, or an `ACAD_FIELD` dictionary) holds a
+/// field evaluated by `evaluator`, following child fields and dictionary entries.
+fn field_tree_has_evaluator(doc: &CadDocument, root: Handle, evaluator: &str) -> bool {
+    const MAX_FIELD_TREE_NODES: usize = 256;
+    let mut stack = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(h) = stack.pop() {
+        if h.is_null() || !seen.insert(h) {
+            continue;
+        }
+        if seen.len() > MAX_FIELD_TREE_NODES {
+            break;
+        }
+        let def = doc.fields.get(&h);
+        if def.is_some_and(|f| f.evaluator == evaluator) {
+            return true;
+        }
+        let child_list: &[Handle] = match doc.objects.get(&h) {
+            Some(ObjectType::Dictionary(d)) => {
+                stack.extend(d.entries.iter().map(|(_, fh)| *fh));
+                continue;
+            }
+            Some(ObjectType::Field(f)) if f.evaluator_id == evaluator => return true,
+            Some(ObjectType::Field(f)) => &f.child_fields,
+            _ if def.is_some() => &[],
+            _ => continue,
+        };
+        if child_list.is_empty() {
+            // A FIELD without a child list owns its children by handle.
+            stack.extend(doc.fields.values().filter(|c| c.owner == h).map(|c| c.handle));
+        } else {
+            stack.extend(child_list.iter().copied());
+        }
+    }
+    false
+}
+
 fn resolve_field_handle_recursive(doc: &CadDocument, handle: Handle, depth: usize) -> String {
     let mut visited = std::collections::HashSet::new();
     resolve_field_handle_recursive_inner(doc, handle, depth, &mut visited)
@@ -621,7 +745,18 @@ fn decode_mif_and_unicode_escapes(s: &str, legacy_encoding: LegacyEncoding) -> S
     cad_kernel::mtext::decode_mif_and_unicode_escapes(s, legacy_encoding)
 }
 
+/// Whether the `\U+XXXX` / `\M+nXXXX` escapes of a text are still to be decoded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegacyEscapes {
+    /// A plain string (TEXT, ATTRIB value): it has no escaped backslash, every `\U+` is an escape.
+    Decode,
+    /// A span of a parsed MTEXT: the MTEXT tokenizer decoded its escapes once, honoring `\\`.
+    AlreadyDecoded,
+}
+
 /// Full explicit decoder using a supplied `ShxFontRegistry` and `$DWGCODEPAGE` (zero TLS).
+///
+/// For plain strings. A span of a parsed MTEXT goes through [`decode_mtext_span_with_registry`].
 pub fn decode_cad_text_with_registry(
     raw: &str,
     font_name: &str,
@@ -629,11 +764,50 @@ pub fn decode_cad_text_with_registry(
     legacy_encoding: LegacyEncoding,
     shx_registry: Option<&ShxFontRegistry>,
 ) -> (String, usize, bool) {
+    decode_cad_text_stages(
+        raw,
+        font_name,
+        code_page,
+        legacy_encoding,
+        shx_registry,
+        LegacyEscapes::Decode,
+    )
+}
+
+/// [`decode_cad_text_with_registry`] for one span of a parsed MTEXT
+/// (`cad_kernel::mtext::parse_mtext_spans_with_mappers`): the MTEXT tokenizer already decoded its
+/// `\U+` / `\M+` escapes, so a backslash left in the span is a literal and `C:\\U+0041` stays
+/// `C:\U+0041` instead of being decoded again to `C:A` (#1032).
+pub fn decode_mtext_span_with_registry(
+    raw: &str,
+    font_name: &str,
+    code_page: &str,
+    legacy_encoding: LegacyEncoding,
+    shx_registry: Option<&ShxFontRegistry>,
+) -> (String, usize, bool) {
+    decode_cad_text_stages(
+        raw,
+        font_name,
+        code_page,
+        legacy_encoding,
+        shx_registry,
+        LegacyEscapes::AlreadyDecoded,
+    )
+}
+
+fn decode_cad_text_stages(
+    raw: &str,
+    font_name: &str,
+    code_page: &str,
+    legacy_encoding: LegacyEncoding,
+    shx_registry: Option<&ShxFontRegistry>,
+    escapes: LegacyEscapes,
+) -> (String, usize, bool) {
     if raw.is_empty() {
         return (String::new(), 0, false);
     }
     let (s, rebar_inferred) = apply_private_pua_decoder(raw, font_name, shx_registry);
-    let (text, undecodable) = decode_text_codes(&s, code_page, legacy_encoding, 'Ø');
+    let (text, undecodable) = decode_text_codes(&s, code_page, legacy_encoding, 'Ø', escapes);
     (text, undecodable, rebar_inferred)
 }
 
@@ -642,9 +816,13 @@ fn decode_text_codes(
     code_page: &str,
     legacy_encoding: LegacyEncoding,
     diameter: char,
+    escapes: LegacyEscapes,
 ) -> (String, usize) {
     let (after_pct, undecodable) = crate::text_decode::decode_percent_with_diameter(s, code_page, diameter);
-    let after_esc = decode_mif_and_unicode_escapes(&after_pct, legacy_encoding);
+    let after_esc = match escapes {
+        LegacyEscapes::Decode => decode_mif_and_unicode_escapes(&after_pct, legacy_encoding),
+        LegacyEscapes::AlreadyDecoded => after_pct,
+    };
     (crate::strip_control_chars_c0_c1(after_esc), undecodable)
 }
 
@@ -837,6 +1015,116 @@ mod host_text_syntax_tests {
         assert_eq!(c.attrib_mtext(&doc, &att, "").unwrap().value, r"{\C1;X}");
     }
 
+    /// Attach a table-cell style field tree to a new xdictionary: an `ACAD_FIELD`
+    /// dictionary whose `TEXT` entry is a `_text` container holding one child field
+    /// evaluated by `child_evaluator`, with `cached` as the container's saved value.
+    fn container_xdict(doc: &mut CadDocument, child_evaluator: &str, cached: &str) -> Handle {
+        let xdict_h = doc.allocate_handle();
+        let fdict_h = doc.allocate_handle();
+        let container_h = doc.allocate_handle();
+        let child_h = doc.allocate_handle();
+        let mut child = Field::default();
+        child.handle = child_h;
+        child.owner = container_h;
+        child.evaluator_id = child_evaluator.into();
+        child.code = r#"\AcExpr (Sum(I3:I8)) \f "%lu2%pr2%ps[$,]""#.into();
+        child.value_string = cached.into();
+        doc.objects.insert(child_h, ObjectType::Field(Box::new(child)));
+        let mut container = Field::default();
+        container.handle = container_h;
+        container.owner = fdict_h;
+        container.evaluator_id = "_text".into();
+        container.code = r"%<\_FldIdx 0>%".into();
+        container.value_string = cached.into();
+        container.child_fields = vec![child_h];
+        doc.objects.insert(container_h, ObjectType::Field(Box::new(container)));
+        let mut fdict = Dictionary::new();
+        fdict.handle = fdict_h;
+        fdict.owner = xdict_h;
+        fdict.entries.push(("TEXT".into(), container_h));
+        doc.objects.insert(fdict_h, ObjectType::Dictionary(fdict));
+        let mut xdict = Dictionary::new();
+        xdict.handle = xdict_h;
+        xdict.entries.push(("ACAD_FIELD".into(), fdict_h));
+        doc.objects.insert(xdict_h, ObjectType::Dictionary(xdict));
+        xdict_h
+    }
+
+    #[test]
+    fn formula_cache_outranks_a_conflicting_live_value() {
+        // #1324: a `Sum` over currency cells evaluates to `$0.00` live, AutoCAD saved `$3024.00`.
+        let got = select_field_text(true, || Some("$0.00".into()), || "$3024.00".into());
+        assert_eq!(got, "$3024.00");
+    }
+
+    #[test]
+    fn formula_live_value_still_repairs_an_unusable_cache() {
+        for stale in ["####", "", "   "] {
+            let got = select_field_text(true, || Some("$3024.00".into()), || stale.into());
+            assert_eq!(got, "$3024.00", "cache {stale:?} must be repaired by the live value");
+        }
+        let kept = select_field_text(true, || Some("####".into()), || "####".into());
+        assert_eq!(kept, "####", "nothing usable on either side keeps the cache");
+        let none = select_field_text(true, || None, String::new);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn formula_with_usable_cache_never_evaluates_live() {
+        let got = select_field_text(
+            true,
+            || panic!("a usable formula cache must not run the live engine"),
+            || "$8028.00".into(),
+        );
+        assert_eq!(got, "$8028.00");
+    }
+
+    #[test]
+    fn context_field_live_value_still_overrides_its_cache() {
+        let got = select_field_text(false, || Some("2026-12-31".into()), || "2020-01-01".into());
+        assert_eq!(got, "2026-12-31", "a date/file-name field keeps live-first semantics");
+        let kept = select_field_text(false, || Some("####".into()), || "2020-01-01".into());
+        assert_eq!(kept, "2020-01-01", "an unusable live value keeps the cache");
+        let unresolved = select_field_text(false, || None, || "C:\\a.dwg".into());
+        assert_eq!(unresolved, "C:\\a.dwg");
+    }
+
+    #[test]
+    fn field_tree_walk_finds_a_formula_child_but_not_a_context_field() {
+        let mut doc = CadDocument::new();
+        let formula = container_xdict(&mut doc, "AcExpr", "$3024.00");
+        let context = container_xdict(&mut doc, "AcVar", "Sheet1");
+        let plain = field_xdict(&mut doc, PATH);
+        assert!(field_tree_has_evaluator(&doc, formula, ACEXPR_EVALUATOR));
+        assert!(!field_tree_has_evaluator(&doc, context, ACEXPR_EVALUATOR));
+        assert!(!field_tree_has_evaluator(&doc, plain, ACEXPR_EVALUATOR));
+        assert!(!field_tree_has_evaluator(&doc, Handle::NULL, ACEXPR_EVALUATOR));
+    }
+
+    #[test]
+    fn field_tree_walk_survives_a_cyclic_child_list() {
+        let mut doc = CadDocument::new();
+        let a = doc.allocate_handle();
+        let b = doc.allocate_handle();
+        for (h, kid) in [(a, b), (b, a)] {
+            let mut f = Field::default();
+            f.handle = h;
+            f.evaluator_id = "_text".into();
+            f.child_fields = vec![kid];
+            doc.objects.insert(h, ObjectType::Field(Box::new(f)));
+        }
+        assert!(!field_tree_has_evaluator(&doc, a, ACEXPR_EVALUATOR));
+    }
+
+    #[test]
+    fn formula_host_text_comes_from_the_saved_cache() {
+        let mut doc = CadDocument::new();
+        let xd = container_xdict(&mut doc, "AcExpr", "$3024.00");
+        let c = ctx(&doc);
+        let got = c.resolve_entity_field_text(&doc, Some(xd), "", HostTextSyntax::MText);
+        assert_eq!(got.as_deref(), Some("$3024.00"));
+    }
+
     #[test]
     fn field_value_is_decoded_with_the_host_syntax() {
         let mut doc = CadDocument::new();
@@ -872,5 +1160,69 @@ mod single_line_visible_text_tests {
         for blank in ["", " ", "\u{3000}", " \u{3000}\t "] {
             assert_eq!(single_line_visible_text(blank), None, "{blank:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod field_cache_selection_tests {
+    use super::{field_tree_has_evaluator, select_field_text};
+    use acadrust::objects::{Field, ObjectType};
+    use acadrust::CadDocument;
+
+    #[test]
+    fn formula_field_prefers_usable_cache_and_repairs_empty_or_hash_cache() {
+        // Usable saved cache stays authoritative over buggy live evaluation (`$0.00`).
+        assert_eq!(select_field_text(true, || Some("$0.00".into()), || "$3024.00".into()), "$3024.00");
+        // Empty cache or `####` cache falls back to usable live evaluation.
+        assert_eq!(select_field_text(true, || Some("$378.00".into()), String::new), "$378.00");
+        assert_eq!(select_field_text(true, || Some("$378.00".into()), || "####".into()), "$378.00");
+        // Unusable live value keeps original cache rather than inventing text.
+        assert_eq!(select_field_text(true, || Some("####".into()), || "####".into()), "####");
+        assert_eq!(select_field_text(true, || None, String::new), "");
+    }
+
+    #[test]
+    fn non_formula_field_stays_live_first_and_keeps_cache_when_live_unusable() {
+        assert_eq!(select_field_text(false, || Some("NEW".into()), || "OLD".into()), "NEW");
+        assert_eq!(select_field_text(false, || Some("####".into()), || "OLD".into()), "OLD");
+        assert_eq!(select_field_text(false, || None, || "LITERAL".into()), "LITERAL");
+    }
+
+    #[test]
+    fn evaluator_scan_distinguishes_non_acexpr_and_breaks_cycles() {
+        let mut doc = CadDocument::new();
+        let h1 = doc.allocate_handle();
+        let h2 = doc.allocate_handle();
+        let mut f1 = Field::default();
+        f1.handle = h1;
+        f1.evaluator_id = "AcVar".into();
+        f1.child_fields.push(h2);
+        let mut f2 = Field::default();
+        f2.handle = h2;
+        f2.evaluator_id = "AcDiesel".into();
+        f2.child_fields.push(h1);
+        doc.objects.insert(h1, ObjectType::Field(Box::new(f1)));
+        doc.objects.insert(h2, ObjectType::Field(Box::new(f2)));
+        assert!(!field_tree_has_evaluator(&doc, h1, "AcExpr"));
+        assert!(field_tree_has_evaluator(&doc, h1, "AcDiesel"));
+        // Exact match only: evaluator prefix/substring must not match "AcExpr".
+        let h3 = doc.allocate_handle();
+        let mut f3 = Field::default();
+        f3.handle = h3;
+        f3.evaluator_id = "AcExpr2".into();
+        doc.objects.insert(h3, ObjectType::Field(Box::new(f3)));
+        assert!(!field_tree_has_evaluator(&doc, h3, "AcExpr"));
+        let h4 = doc.allocate_handle();
+        let mut f4 = Field::default();
+        f4.handle = h4;
+        f4.evaluator_id = "AcVar".into();
+        let h5 = doc.allocate_handle();
+        let mut f5 = Field::default();
+        f5.handle = h5;
+        f5.evaluator_id = "AcExpr".into();
+        f4.child_fields.push(h5);
+        doc.objects.insert(h4, ObjectType::Field(Box::new(f4)));
+        doc.objects.insert(h5, ObjectType::Field(Box::new(f5)));
+        assert!(field_tree_has_evaluator(&doc, h4, "AcExpr"));
     }
 }

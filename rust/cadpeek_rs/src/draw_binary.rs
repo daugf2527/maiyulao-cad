@@ -11,7 +11,8 @@ use std::collections::HashMap;
 
 use crate::render::{
     clamp_wide_stroke_mul, clip_polygon_f64, clip_segment_f64, for_each_clipped_run,
-    resolve_linetype_dash_vector, LinetypeScaleCtx, PixelProjector, TextPlacement, ThemeMode,
+    resolve_linetype_dash_vector, ClipChainCuller, LinetypeScaleCtx, PixelProjector, TextPlacement,
+    ThemeMode, Viewport,
 };
 use crate::rich_ir::{RichFillRule, RichPrimitive, StyleEntry};
 use crate::svg_labels::{prepare_rich_ir_for_svg_opts, PreparedWebRichIr, SvgExportMemOpts};
@@ -197,6 +198,8 @@ struct DrawEncoder<'a> {
     order: OrderGrid,
     elements_written: usize,
     text_elements: usize,
+    /// Same pixel-space culler and sliver rule as SVG `<text>` and `--labels-json` (#1426).
+    text_clip: ClipChainCuller<'a, &'a Viewport>,
 }
 
 impl<'a> DrawEncoder<'a> {
@@ -228,6 +231,7 @@ impl<'a> DrawEncoder<'a> {
             order: OrderGrid::new(prep.vp.width, prep.vp.height),
             elements_written: 0,
             text_elements: 0,
+            text_clip: ClipChainCuller::new(&prep.vp, &prep.ir.clips),
         };
         enc.init_ir_clips();
         enc
@@ -574,8 +578,8 @@ impl<'a> DrawEncoder<'a> {
     fn emit_text_prim(&mut self, e: TextEmit<'_>) {
         let p = e.placement;
         if p.text.is_empty() { return; }
-        let px_h = p.height_world.abs() * self.prep.vp.scale * crate::rich_ir::text_layout::EM_PER_HEIGHT;
-        if (e.etype == "LINETYPE" && px_h < 1.5) || (px_h < 0.35 && (self.mega_guard || self.subpixel_cull)) || px_h <= 0.0 || !px_h.is_finite() {
+        let px_h = crate::rich_ir::text_layout::screen_em_px(p.height_world, self.prep.vp.scale);
+        if crate::rich_ir::text_layout::text_run_culled(e.etype, px_h, self.mega_guard || self.subpixel_cull) {
             return;
         }
         let (bx, by) = self.prep.vp.to_px_f64(p.anchor_world[0], p.anchor_world[1]);
@@ -588,9 +592,9 @@ impl<'a> DrawEncoder<'a> {
             * px_h * f64::from(crate::rich_ir::text_layout::horizontal_scale(p.width_factor));
         let Some(page) = tiny_skia::Rect::from_xywh(0., 0., wf as f32, hf as f32) else { return; };
         let rot_f = if eff_rot.abs() > 0.5 { eff_rot as f32 } else { 0.0 };
-        if crate::rich_ir::text_layout::run_bounds(
+        if !crate::rich_ir::text_layout::run_bounds(
             (bx as f32, by as f32), advance as f32, px_h as f32, (p.align_x, p.align_y), rot_f, 2.0 * px_h as f32,
-        ).and_then(|r| r.intersect(&page)).is_none() { return; }
+        ).and_then(|r| r.intersect(&page)).is_some_and(|r| self.text_clip.keeps_run(r, e.clip_id)) { return; }
         let align_code = if p.align_x >= 0.75 { 2u16 } else if p.align_x >= 0.25 { 1u16 } else { 0u16 };
         let flags = align_code | if p.underlined { 4u16 } else { 0u16 };
         let (rx, ry_anchor) = self.to_rtc(bx, by);
@@ -851,7 +855,7 @@ mod tests {
         t.value = "测试文字".to_string();
         t.insertion_point = Vector3::new(40.0, 40.0, 0.0);
         t.height = 10.0;
-        doc.add_entity(EntityType::Text(t)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
         let mut w = Line::default();
         w.common.layer = "WALL".to_string();
         w.start = Vector3::new(10.0, 10.0, 0.0);

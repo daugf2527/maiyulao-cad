@@ -25,8 +25,6 @@ use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::core::solver::{Precision, Solver, Strategy};
 use i_overlay::float::clip::FloatClip;
 use i_overlay::float::overlay::FloatOverlay;
-use i_overlay::float::relate::FloatRelate;
-use i_overlay::float::simplify::SimplifyShape;
 use i_overlay::float::single::SingleFloatOverlay;
 use i_overlay::string::clip::ClipRule;
 use rayon::prelude::*;
@@ -219,6 +217,7 @@ struct BuildCtx<'a> {
     truncated: bool,
     depth_truncated_count: usize,
     cycle_refs_count: usize,
+    unresolved_blocks: cad_kernel::expander::UnresolvedBlocks,
     invalid_entities_skipped: usize,
     invalid_coords_skipped: usize,
     hidden_layer_entity_count: usize,
@@ -644,7 +643,8 @@ impl<'a> BuildCtx<'a> {
         let eff = crate::effective_dim(self.doc, d, scale);
         let txt = eff.shown_text;
         let meas = eff.measured_cad;
-        let points = crate::dimension_bbox_points_2d(self.doc, dim_ent, d);
+        let layers = Some(self.layer_states);
+        let points = crate::dimension_bbox_points_2d_with_layers(self.doc, layers, dim_ent, d);
         let raw_pts = self.require_layout(points)?;
         let pts: Vec<[f64; 2]> = raw_pts
             .into_iter()
@@ -906,6 +906,7 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
             truncated: false,
             depth_truncated_count: 0,
             cycle_refs_count: 0,
+            unresolved_blocks: Default::default(),
             invalid_entities_skipped: 0,
             invalid_coords_skipped: 0,
             hidden_layer_entity_count: 0,
@@ -918,24 +919,31 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
             dim_samples: Vec::new(),
             hatch_overlay: None,
         };
-        let points = if parent_mat == Mat4::IDENTITY {
-            probe_ctx.grid_points(ins, br)
+        // `grid_points` refuses INSERTs with attached ATTRIBs, so it never has any to bound.
+        let (points, attrib_points) = if parent_mat == Mat4::IDENTITY {
+            probe_ctx.grid_points(ins, br).map(|points| (points, Vec::new()))
         } else {
             None
         }
         .or_else(|| array_bounds::points(&probe_ctx, ins, br, parent_mat))?;
         let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
-        let mut cells = cad_kernel::expander::placed_window_cells(
+        // An instance row is bounded by its cell content and that cell's ATTRIB copy together,
+        // so an instance window must test their joint envelope: a window between the two parts
+        // still hits the row (#1371). Entity rows bound each part on its own.
+        let (points, attrib_points): (Vec<_>, Vec<_>) = if window.instances {
+            (points.into_iter().chain(attrib_points).collect(), Vec::new())
+        } else {
+            (points, attrib_points)
+        };
+        let cells = cad_kernel::expander::placed_window_cells_with_attribs(
             ins,
             base_pt,
             &points,
+            &attrib_points,
             bounds,
             crate::MAX_SAFE_COORD,
             parent_mat,
         )?;
-        if !ins.attributes.is_empty() && cells.first().is_none_or(|c| (c.row, c.col) != (0, 0)) {
-            cells.insert(0, cad_kernel::InsertCellSe3::new(ins, base_pt, None, 0, 0));
-        }
         if (cells.len() as u64) < total {
             window.pruned.set(true);
             crate::cad_trace!(
@@ -983,150 +991,13 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
     }
 }
 
-/// NonZero combines overlapping masks as a union only with consistent winding.
-fn ccw_ring(points: &[[f64; 2]]) -> std::borrow::Cow<'_, [[f64; 2]]> {
-    if contour_signed_area(points) < 0.0 {
-        std::borrow::Cow::Owned(points.iter().rev().copied().collect())
-    } else {
-        std::borrow::Cow::Borrowed(points)
-    }
-}
-
-/// Callers prepare valid CCW masks once per viewport or WIPEOUT.
-fn clip_polygon_shapes_by_contours(
-    poly: &[[f64; 2]],
-    clips: &[&[[f64; 2]]],
-) -> Vec<Vec<Vec<[f64; 2]>>> {
-    if poly.len() < 3 || clips.is_empty() {
-        return Vec::new();
-    }
-    ccw_ring(poly).as_ref().overlay_as::<i64>(&clips, OverlayRule::Intersect, FillRule::NonZero)
-        .into_iter()
-        .filter(|shape| shape.first().is_some_and(|outer| outer.len() >= 3))
-        .collect()
-}
-
-fn clip_polygon_by_contour(
-    poly: &[[f64; 2]],
-    clip_contour: &[[f64; 2]],
-) -> Vec<Vec<[f64; 2]>> {
-    if clip_contour.len() < 3 {
-        return Vec::new();
-    }
-    clip_polygon_shapes_by_contours(poly, &[&ccw_ring(clip_contour)])
-        .into_iter().flatten().filter(|ring| ring.len() >= 3).collect()
-}
-
-fn clip_open_polyline_by_contours(
-    pts: &[[f64; 2]],
-    clips: &[&[[f64; 2]]],
-) -> Vec<Vec<[f64; 2]>> {
-    if pts.len() < 2 || clips.is_empty() {
-        return Vec::new();
-    }
-    let rule = ClipRule { invert: false, boundary_included: true };
-    pts.clip_by_as::<i64>(&clips, FillRule::NonZero, rule)
-        .into_iter()
-        .filter(|chain| chain.len() >= 2)
-        .collect()
-}
-
-fn clip_open_polyline_by_contour(
-    pts: &[[f64; 2]],
-    clip_contour: &[[f64; 2]],
-) -> Vec<Vec<[f64; 2]>> {
-    if clip_contour.len() < 3 {
-        return Vec::new();
-    }
-    clip_open_polyline_by_contours(pts, &[&ccw_ring(clip_contour)])
-}
-
-/// Retain one slot per visible source. Stage only split fragments before
-/// that slot, then merge backwards without copying the viewport suffix.
-fn compact_viewport_rows(
-    rows: &mut Vec<SceneEntity>,
-    start: usize,
-    mut keep: impl FnMut(&mut SceneEntity, &mut Vec<SceneEntity>) -> bool,
-) {
-    let mut extra = Vec::new();
-    let mut positions = Vec::new();
-    let mut retained = start;
-    rows.extract_if(start.., |row| {
-        let before = extra.len();
-        if !keep(row, &mut extra) {
-            debug_assert_eq!(before, extra.len());
-            return true;
-        }
-        positions.extend((before..extra.len()).map(|i| retained + i));
-        retained += 1;
-        false
-    }).for_each(drop);
-    if extra.is_empty() { return; }
-    rows.resize_with(retained + extra.len(), SceneEntity::default);
-    let mut dest = rows.len();
-    for (pos, entity) in positions.into_iter().zip(extra).rev() {
-        while dest > pos + 1 {
-            dest -= 1;
-            retained -= 1;
-            rows.swap(dest, retained);
-        }
-        dest -= 1;
-        rows[dest] = entity;
-    }
-}
-
-/// The clipped chains own their vertices. Only additional fragments need
-/// another copy of the instance metadata and shared native source.
-fn append_viewport_fragments(
-    output: &mut Vec<SceneEntity>,
-    mut entity: SceneEntity,
-    fragments: impl Iterator<Item = (Vec<[f64; 2]>, f64, f64)>,
-) {
-    entity.points = Vec::new();
-    entity.hatch_paths = None;
-    entity.spline_map = None;
-    entity.seg_curvatures = Vec::new();
-    entity.projected_arc = None;
-    entity.curve_segments = None;
-    let mut fragments = fragments.filter_map(|(points, length, area)| {
-        let bbox = bbox_from_points(&points)?;
-        Some((points, length, area, bbox))
-    }).peekable();
-    while let Some((points, length, area, bbox)) = fragments.next() {
-        if fragments.peek().is_none() {
-            output.push(SceneEntity { points, length, area, bbox, ..entity });
-            break;
-        }
-        output.push(SceneEntity { points, length, area, bbox, ..entity.clone() });
-    }
-}
-
-/// Fast early-exit `i64` spatial predicate: returns true iff polygon `outer` completely covers `inner`
-/// (powered by `i_overlay 9.3::FloatRelate::covers_as::<i64>`).
-pub fn polygon_covers_i64(outer: &[[f64; 2]], inner: &[[f64; 2]]) -> bool {
-    if outer.len() < 3 || inner.len() < 3 {
-        return false;
-    }
-    outer.covers_as::<i64>(&inner)
-}
-
-/// Fast early-exit `i64` spatial predicate: returns true iff two polygons share any point
-/// (powered by `i_overlay 9.3::FloatRelate::intersects_as::<i64>`).
-pub fn polygons_intersect_i64(a: &[[f64; 2]], b: &[[f64; 2]]) -> bool {
-    if a.len() < 3 || b.len() < 3 {
-        return false;
-    }
-    a.intersects_as::<i64>(&b)
-}
-
-/// Batch union/simplification of multiple polygons via `i_overlay 9.3`'s recommended
-/// `SimplifyShape::simplify_shape_as::<i64>` (official FAQ #2).
-pub fn union_polygons_i64(polys: &[Vec<[f64; 2]>]) -> Vec<Vec<Vec<[f64; 2]>>> {
-    if polys.is_empty() {
-        return Vec::new();
-    }
-    polys.simplify_shape_as::<i64>(FillRule::NonZero)
-}
+mod clip_ops;
+pub use clip_ops::{polygon_covers_i64, polygons_intersect_i64, union_polygons_i64};
+use clip_ops::{
+    append_viewport_fragments, ccw_ring, clip_open_polyline_by_contour,
+    clip_open_polyline_by_contours, clip_polygon_by_contour, clip_polygon_shapes_by_contours,
+    compact_viewport_rows,
+};
 
 fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
     // A handle alone cannot identify the owner of a synthetic token: another
@@ -1429,6 +1300,7 @@ fn build_scene_with_diagnostics(
         truncated: false,
         depth_truncated_count: 0,
         cycle_refs_count: 0,
+        unresolved_blocks: Default::default(),
         invalid_entities_skipped: 0,
             invalid_coords_skipped: 0,
         hidden_layer_entity_count: 0,
@@ -1470,6 +1342,11 @@ fn build_scene_with_diagnostics(
     };
     let active_prep = std::cell::Cell::new(0usize);
     let clip_depth = std::cell::Cell::new(0usize);
+    // One dynamic-block index per drawing for the whole build: every viewport and every
+    // paper-space run gets its own sink, and an index per sink walked every object of the
+    // drawing again for each of them.
+    let dynamic_blocks = std::cell::RefCell::new(std::collections::HashMap::new());
+    let mut view_inputs = model_vp_cache::ViewInputGates::default();
 
     if is_model {
         let mut walker =
@@ -1498,9 +1375,11 @@ fn build_scene_with_diagnostics(
             &xref_by_id,
             &active_prep,
             &clip_depth,
+            &dynamic_blocks,
             true,
             false,
         );
+        sink.view_inputs = Some(&mut view_inputs);
         let outcome = walker.walk_entities(
             doc,
             Handle::NULL,
@@ -1511,9 +1390,7 @@ fn build_scene_with_diagnostics(
             &mut hooks,
             &mut sink,
         );
-        if outcome.cancelled {
-            crate::cache_version::check_cancelled()?;
-        }
+        model_vp_cache::finish_walk(&mut ctx, outcome)?;
     } else {
         // Pre-plan all renderable PaperSpace viewports to enable Layer 1 conservative ModelSpace
         // spatial pruning and Layer 2 same-signature multi-viewport snapshot sharing (B9).
@@ -1665,11 +1542,13 @@ fn build_scene_with_diagnostics(
                                     model_bbox_index: model_bbox_index.as_ref(),
                                     cull_boxes: group_cull.as_ref(),
                                 };
+                                let saved_diag = model_vp_cache::WalkDiagnostics::begin(&mut ctx);
                                 let mut sink = model_vp_cache::SceneIrWalkSink::new(
                                     &mut ctx,
                                     &xref_by_id,
                                     &active_prep,
                                     &clip_depth,
+                                    &dynamic_blocks,
                                     false,
                                     false,
                                 );
@@ -1686,9 +1565,8 @@ fn build_scene_with_diagnostics(
                                     &mut hooks,
                                     &mut sink,
                                 );
-                                if outcome.cancelled {
-                                    crate::cache_version::check_cancelled()?;
-                                }
+                                let walk_diagnostics =
+                                    model_vp_cache::WalkDiagnostics::detach(saved_diag, &mut ctx, outcome)?;
                                 let snap_entities = ctx.entities.split_off(before_len);
                                 let snap_blocks = ctx.block_instances.split_off(before_blk_len);
                                 let snap_dims = ctx.dim_samples.split_off(before_dim_len);
@@ -1710,6 +1588,7 @@ fn build_scene_with_diagnostics(
                                         ole_frames: snap_ole_frames,
                                         can_translate_exact: !has_spline,
                                         can_uniform_scale_exact: !has_spline && !has_dim_or_exploded,
+                                        walk_diagnostics,
                                     },
                                 );
                             }
@@ -1754,6 +1633,7 @@ fn build_scene_with_diagnostics(
                                 &xref_by_id,
                                 &active_prep,
                                 &clip_depth,
+                                &dynamic_blocks,
                                 false,
                                 false,
                             );
@@ -1770,9 +1650,7 @@ fn build_scene_with_diagnostics(
                                 &mut hooks,
                                 &mut sink,
                             );
-                            if outcome.cancelled {
-                                crate::cache_version::check_cancelled()?;
-                            }
+                            model_vp_cache::finish_walk(&mut ctx, outcome)?;
                         }
                         model_vp_cache::finalize_viewport_suffix(
                             &mut ctx,
@@ -1826,6 +1704,7 @@ fn build_scene_with_diagnostics(
                 &xref_by_id,
                 &active_prep,
                 &clip_depth,
+                &dynamic_blocks,
                 true,
                 true,
             );
@@ -1839,9 +1718,7 @@ fn build_scene_with_diagnostics(
                 &mut hooks,
                 &mut sink,
             );
-            if outcome.cancelled {
-                crate::cache_version::check_cancelled()?;
-            }
+            model_vp_cache::finish_walk(&mut ctx, outcome)?;
         }
     }
 
@@ -1855,6 +1732,7 @@ fn build_scene_with_diagnostics(
     let truncated = ctx.truncated;
     let depth_truncated_count = ctx.depth_truncated_count;
     let cycle_refs_count = ctx.cycle_refs_count;
+    let unresolved_blocks = ctx.unresolved_blocks;
     let invalid_entities_skipped = ctx.invalid_entities_skipped;
     let invalid_coords_skipped = ctx.invalid_coords_skipped;
     let missing_xrefs_count = ctx.missing_xrefs_count;
@@ -1922,6 +1800,8 @@ fn build_scene_with_diagnostics(
         invalid_coords_skipped,
         missing_xrefs_count,
         missing_xref_blocks,
+        unresolved_blocks,
+        view_inputs,
         xref_issues,
         spline_errors,
         omitted_regions,

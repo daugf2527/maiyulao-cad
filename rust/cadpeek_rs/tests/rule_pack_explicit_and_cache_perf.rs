@@ -37,7 +37,7 @@ fn build_temp_dxf_with_model_and_layout() -> (tempfile::TempDir, std::path::Path
     t.height = 250.0;
     t.insertion_point = Vector3::new(200.0, 200.0, 0.0);
     t.common.layer = "MODEL_TEXT".into();
-    doc.add_entity(EntityType::Text(t)).expect("add model text");
+    doc.add_entity(EntityType::Text(Box::new(t))).expect("add model text");
 
     let writer = DxfWriter::new(&doc);
     writer.write_to_file(&dxf_path).expect("write dxf");
@@ -61,7 +61,7 @@ fn build_pmi_doc_with_untoleranced_dim() -> CadDocument {
     t.value = "SHAFT BODY".into();
     t.height = 5.0;
     t.insertion_point = Vector3::new(50.0, 20.0, 0.0);
-    doc.add_entity(EntityType::Text(t)).expect("add text");
+    doc.add_entity(EntityType::Text(Box::new(t))).expect("add text");
     doc
 }
 
@@ -103,7 +103,7 @@ fn build_tb_grid_doc(custom_label: &str, drawing_no_val: &str) -> CadDocument {
         txt.value = val.into();
         txt.height = 4.0;
         txt.insertion_point = Vector3::new(x, y, 0.0);
-        doc.add_entity(EntityType::Text(txt)).expect("tb text");
+        doc.add_entity(EntityType::Text(Box::new(txt))).expect("tb text");
     }
     doc
 }
@@ -470,7 +470,7 @@ fn query_enrich_resolves_underlays_next_to_the_host_drawing() {
     doc.objects.insert(definition, ObjectType::UnderlayDefinition(def));
     let mut underlay = Underlay::pdf();
     underlay.definition_handle = definition;
-    doc.add_entity(EntityType::Underlay(underlay)).expect("add underlay");
+    doc.add_entity(EntityType::Underlay(Box::new(underlay))).expect("add underlay");
 
     let host = tmp.path().join("host.dxf");
     let with_host =

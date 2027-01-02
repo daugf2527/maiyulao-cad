@@ -1,4 +1,4 @@
-//! Native AutoCAD engine enablers backed directly by `acadrust` 0.6.9.
+//! Native AutoCAD engine enablers backed directly by `acadrust` 0.7.0.
 //!
 //! Exposes seven native AutoCAD capabilities without external runtimes:
 //! 1. [`dynamic_blocks`]: Dynamic block parameters, visibility states, lookup &
@@ -32,11 +32,13 @@ pub use annotative::{
     AnnotativeScaleInfo, AnnotativeScaleTarget,
 };
 pub use dynamic_blocks::{
-    extract_all_dynamic_blocks, extract_dynamic_block_instance,
+    extract_all_dynamic_blocks, extract_dynamic_block_instance, extract_dynamic_block_instance_in,
     extract_dynamic_blocks_from_entities, group_dynamic_bom_variants,
     group_dynamic_bom_variants_from_entities, group_dynamic_bom_variants_from_instances,
+    group_dynamic_bom_variants_from_placements,
     merge_legacy_multiline_attribs,
-    DynamicBlockInstanceInfo, DynamicBomVariant, DynamicLookupMatch, DynamicParamValue,
+    DynamicBlockInstanceInfo, DynamicBomVariant, DynamicInsertMemo, DynamicLookupMatch,
+    DynamicParamValue,
 };
 pub use native_engines::{
     evaluate_diesel_expression, evaluate_document_fields,

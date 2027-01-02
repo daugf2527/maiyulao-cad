@@ -125,6 +125,8 @@ impl Envelope {
                 let mut inner = Self::new();
                 inner.add(child_base.x, child_base.y)?;
                 inner.block(doc, decode, child, depth + 1, left)?;
+                // Every cell shows the attached ATTRIBs at its offset (#1371).
+                let attrib_offsets = cad_kernel::minsert_attrib_offsets_xy(ins, &cells);
                 for cell in cells {
                     let m = cell.mat4;
                     if !m.0.iter().all(|v| v.is_finite()) {
@@ -148,7 +150,10 @@ impl Envelope {
                     {
                         return None;
                     }
-                    self.text(crate::attrib_visual_corners_2d(a, decode)?)?;
+                    let corners = crate::attrib_visual_corners_2d(a, decode)?;
+                    for &(dx, dy) in &attrib_offsets {
+                        self.text(corners.map(|(x, y)| (x + dx, y + dy)))?;
+                    }
                 }
                 continue;
             }
@@ -232,12 +237,15 @@ impl Envelope {
     }
 }
 
+/// Block-frame points bounding what each cell draws, and separately the attached ATTRIBs every
+/// cell shows at its offset (#1371): a far attribute must get its own envelope rather than
+/// stretch the block's, or a window would admit nearly every cell.
 pub(super) fn points(
     ctx: &BuildCtx<'_>,
     ins: &Insert,
     br: &BlockRecord,
     parent: Mat4,
-) -> Option<Vec<Vector3>> {
+) -> Option<(Vec<Vector3>, Vec<Vector3>)> {
     if ctx.xclip.get(ins).is_some() || !cad_kernel::is_ocs_normal_standard_z(ins.normal) {
         return None;
     }
@@ -262,5 +270,42 @@ pub(super) fn points(
     if prod.is_nan() || prod >= crate::MAX_SAFE_COORD / 32768. {
         return None;
     }
-    Some(env.corners().to_vec())
+    Some((env.corners().to_vec(), attrib_points(ctx.doc, &ctx.decode_ctx, ins)?))
+}
+
+/// Attached ATTRIBs of `ins` mapped into its block frame. The DXF stores them once in parent
+/// space for cell `(0, 0)`, and `M(r, c) * M(0, 0)^-1` is exactly the cell offset, so placing
+/// these points with any cell's matrix lands on where that cell shows them (#1371). `None`
+/// (keep every cell) when cell `(0, 0)` is singular or an attribute has no measurable box.
+fn attrib_points(doc: &CadDocument, decode: &DocDecodeCtx, ins: &Insert) -> Option<Vec<Vector3>> {
+    let mut out = Vec::new();
+    if ins.attributes.is_empty() {
+        return Some(out);
+    }
+    let base = cad_kernel::block_base_point(doc, &ins.block_name);
+    let first = Mat4::from_insert_cell(ins, base, 0, 0, None);
+    let inv = cad_kernel::KernelMat2D::projected(first).try_inverse()?;
+    for a in &ins.attributes {
+        if !cad_kernel::attrib_display_visible(a, doc.header.attribute_visibility) {
+            continue;
+        }
+        // A multiline label is laid out as its MTEXT (an embedded one even over an empty host
+        // value) and a field label can change its text, so neither has the single-line box
+        // below, as in [`Envelope`]: keep every cell.
+        if a.common.xdictionary_handle.is_some() || HostTextSyntax::of_attrib(a) == HostTextSyntax::MText {
+            return None;
+        }
+        if a.value.is_empty() {
+            continue;
+        }
+        let font = crate::geometry_core::doc_style_primary_font(doc, &a.text_style);
+        for (x, y) in crate::attrib_visual_corners_2d_with_font(a, decode, font)? {
+            let (lx, ly) = inv.apply(x, y);
+            if !crate::coord_is_valid(lx) || !crate::coord_is_valid(ly) {
+                return None;
+            }
+            out.push(Vector3::new(lx, ly, 0.));
+        }
+    }
+    Some(out)
 }

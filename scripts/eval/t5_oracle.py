@@ -3,7 +3,8 @@
 
 Follows the T5 contract in `docs/agent_requirements.md`:
 - Excludes invisible entities (`invisible=1`), OFF/FROZEN layers, and by default non-plotting layers
-  (`Defpoints` and `Layer.plot == 0`).
+  (`Defpoints`, the dimensional-constraint system layers `*LayerNameForDynamicConstraint` /
+  `*ADSK_CONSTRAINTS` / `*ADSK_CONSTRAINTS_<digits>`, and `Layer.plot == 0`).
 - Excludes exploded `DIMENSION` and `ACAD_TABLE` annotation entities by default (annotations/schedules are not physical area boundaries).
 - Reports both T5-aligned visible plottable linework faces (`grid=1e-6`) and raw linework alongside
   explicit closed-contour unions so definitional boundaries stay completely transparent.
@@ -18,6 +19,7 @@ import argparse
 from collections import Counter
 import hashlib
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -36,9 +38,20 @@ def sha16(p: str | Path) -> str:
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()[:16]
 
 
+# Whole-name, case-insensitive, untrimmed: AutoCAD never plots its dimensional-constraint system
+# layers, whatever their plot flag; a layer that only starts with such a name is ordinary.
+_CONSTRAINT_LAYER = re.compile(
+    r"\*(?:layernamefordynamicconstraint|adsk_constraints(?:_[0-9]+)?)", re.ASCII | re.IGNORECASE
+)
+
+
+def is_never_plotted_layer(layer_name: str) -> bool:
+    return layer_name.lower() == "defpoints" or _CONSTRAINT_LAYER.fullmatch(layer_name) is not None
+
+
 def is_layer_plottable(layer_name: str, layers: dict) -> bool:
     key = layer_name.lower()
-    if key == "defpoints":
+    if is_never_plotted_layer(layer_name):
         return False
     ly = layers.get(key)
     if ly is not None and ly.dxf.get("plot", 1) == 0:
