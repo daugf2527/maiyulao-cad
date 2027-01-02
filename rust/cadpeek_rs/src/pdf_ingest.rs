@@ -1025,32 +1025,44 @@ fn sanitize_layer_name(raw: &str) -> Option<String> {
 
 /// Layer names for the layer keys of one import, shared by all of its pages so
 /// an OCG keeps one layer across them. Unlayered content keeps layer `0`, which
-/// no OCG ever joins: an OCG named `0` becomes `0_2`, and one whose name has
-/// nothing legal in it becomes `PDF-OCG` (`PDF-OCG_2`, ... for the next ones).
+/// no OCG joins once a page with unlayered content has claimed it: an OCG named
+/// `0` then becomes `0_2`. A PDF whose content all sits in OCGs (Maiyulao CAD's
+/// own export, AutoCAD, Revit) has nothing that claims layer `0`, so its OCG
+/// `0` keeps layer `0` (#1712). When an earlier page already gave layer `0` to
+/// an OCG, later unlayered content takes the next free `0_N` instead of joining
+/// that OCG, so the two still toggle apart. An OCG whose name has nothing legal
+/// in it becomes `PDF-OCG` (`PDF-OCG_2`, ... for the next ones).
 /// Distinct OCG names stay distinct layers even when sanitizing (`A,B` and
 /// `A_B`) or the case-insensitive layer table (`Wall` and `WALL`) would fold
 /// them together: the later one gets the `_2`, `_3`, ... suffix
 /// `sanitize_cad_name` uses. Pages resolve in page order, so the suffixes are
 /// deterministic.
+#[derive(Default)]
 struct PdfLayerNames {
     by_key: HashMap<String, String>,
     used: HashSet<String>,
-}
-
-impl Default for PdfLayerNames {
-    fn default() -> Self {
-        // Layer 0 belongs to unlayered content from the start.
-        let used = HashSet::from([acadrust::tables::normalize_name("0")]);
-        Self { by_key: HashMap::new(), used }
-    }
+    /// Layer of unlayered content, set by the first page that has any.
+    unlayered: Option<String>,
 }
 
 impl PdfLayerNames {
+    /// Give unlayered content its layer: `0` unless an OCG of an earlier page
+    /// already holds it. Called before the OCG keys of a page that has
+    /// unlayered content resolve, so an OCG named `0` there gives way to it.
+    fn claim_unlayered(&mut self) -> String {
+        if let Some(name) = &self.unlayered {
+            return name.clone();
+        }
+        let name = self.unique("0".to_owned());
+        self.unlayered = Some(name.clone());
+        name
+    }
+
     fn resolve(&mut self, key: &str) -> String {
         let Some(ocg) = key.strip_prefix(OCG_KEY_PREFIX) else {
             // Only unlayered content has a key without the OCG prefix.
             debug_assert_eq!(key, "0", "unprefixed PDF layer key");
-            return "0".to_owned();
+            return self.claim_unlayered();
         };
         if let Some(name) = self.by_key.get(ocg) {
             return name.clone();
@@ -1089,6 +1101,17 @@ impl PdfLayerNames {
 
 /// Replace every OCG key on `page` with its layer name, keeping the dimension marker.
 fn resolve_layer_names(page: &mut DecodedPdfPage, names: &mut PdfLayerNames) {
+    let unlayered = |layer: &String| {
+        let key = layer.as_str();
+        !key.strip_prefix(DIMENSION_PREFIX).unwrap_or(key).starts_with(OCG_KEY_PREFIX)
+    };
+    if page.paths.iter().map(|p| &p.layer)
+        .chain(page.texts.iter().map(|t| &t.layer))
+        .chain(page.images.iter().map(|i| &i.layer))
+        .any(unlayered)
+    {
+        names.claim_unlayered();
+    }
     for layer in page.paths.iter_mut().map(|p| &mut p.layer)
         .chain(page.texts.iter_mut().map(|t| &mut t.layer))
         .chain(page.images.iter_mut().map(|i| &mut i.layer))
@@ -5430,13 +5453,15 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         // The comma is replaced, the apostrophe is a legal extended-name
         // character and stays, and a name made only of illegal characters
         // gets its own `PDF-OCG` layer instead of joining unlayered layer 0.
+        // With no unlayered content on the page, an OCG named `0` keeps
+        // layer `0` (#1712).
         let cases = [
             ("A,B", "A_B"),
             ("Owner's", "Owner's"),
             ("Owner's,plan", "Owner's_plan"),
             ("A-WALL 2", "A-WALL 2"),
             (",=", "PDF-OCG"),
-            ("0", "0_2"),
+            ("0", "0"),
         ];
         for (ocg, want) in cases {
             let page = export_page(build_minimal_pdf(300., 200., 0, stream, Some(ocg), false), 1);
@@ -5491,6 +5516,8 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
     fn pdf_layer_names_keep_distinct_ocgs_apart_after_sanitizing_1581() {
         use crate::writeback::spec_audit::SYMBOL_LEN_EXTNAMES;
         let mut names = PdfLayerNames::default();
+        // As on a page with unlayered content, which claims layer 0 first.
+        assert_eq!(names.claim_unlayered(), "0");
         let mut resolve = |name: &str| names.resolve(&format!("{OCG_KEY_PREFIX}{name}"));
         // Sanitizing folds these onto one name; each OCG keeps its own layer,
         // and a key seen again maps to the layer it got first.
@@ -5547,6 +5574,81 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         // Unlayered content, the one key without the OCG prefix, keeps layer 0.
         drop(resolve);
         assert_eq!(names.resolve("0"), "0");
+        assert_eq!(names.claim_unlayered(), "0");
+    }
+
+    #[test]
+    fn pdf_ocg_named_0_keeps_layer_0_without_unlayered_content_1712() {
+        let ocg = |name: &str| format!("{OCG_KEY_PREFIX}{name}");
+        // Every key is an OCG: the OCG `0` keeps layer 0 on every page.
+        let mut names = PdfLayerNames::default();
+        assert_eq!(names.resolve(&ocg("0")), "0");
+        assert_eq!(names.resolve(&ocg("A-WALL")), "A-WALL");
+        assert_eq!(names.resolve(&ocg("0")), "0");
+        // Unlayered content met only after that never joins the OCG `0`: it
+        // takes the next free name, once, and keeps it.
+        assert_eq!(names.claim_unlayered(), "0_2");
+        assert_eq!(names.resolve("0"), "0_2");
+        assert_eq!(names.resolve(&ocg("0")), "0");
+        assert_eq!(names.claim_unlayered(), "0_2");
+        // A later literal `0_2` OCG still gets a layer of its own.
+        assert_eq!(names.resolve(&ocg("0_2")), "0_2_2");
+    }
+
+    #[test]
+    fn pdf_pure_ocg_layer_0_round_trips_but_stays_apart_from_unlayered_content_1712() {
+        let layer_counts = |doc: &CadDocument| {
+            let mut counts = std::collections::BTreeMap::<String, usize>::new();
+            for e in doc.entities() {
+                if matches!(e, EntityType::Viewport(vp) if vp.id == 1) {
+                    continue;
+                }
+                *counts.entry(e.common().layer.clone()).or_default() += 1;
+            }
+            counts
+        };
+        let want = |pairs: &[(&str, usize)]| {
+            pairs.iter().map(|(n, c)| ((*n).to_owned(), *c)).collect::<std::collections::BTreeMap<_, _>>()
+        };
+        // A page whose strokes all sit in OCGs, the way Maiyulao CAD, AutoCAD
+        // and Revit export layer 0: no ghost `0_2` layer on either path.
+        let bytes = build_ocg_book_pdf(&[&["0", "A-WALL"]]);
+        let page = export_page(bytes.clone(), 1);
+        assert_eq!(layer_counts(&page.doc), want(&[("0", 1), ("A-WALL", 1)]));
+        assert!(page.doc.layers.iter().all(|l| l.name != "0_2"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pure_ocg.pdf");
+        std::fs::write(&path, &bytes).unwrap();
+        let all = load_pdf_as_cad_document_scoped(&path, PdfLoadScope::AllPages).unwrap();
+        assert_eq!(layer_counts(&all.doc), want(&[("0", 1), ("A-WALL", 1)]));
+        assert!(all.doc.layers.iter().all(|l| l.name != "0_2"));
+
+        // A book whose second page adds unlayered content after page 1 gave
+        // layer 0 to the OCG `0`: the OCG keeps layer 0 on both pages and
+        // the unlayered stroke gets a layer of its own.
+        let mut objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>".to_string(),
+            "<< /Type /OCG /Name (0) >>".to_string(),
+        ];
+        for stream in [
+            "/OC /L0 BDC 20 20 m 120 20 l S EMC\n",
+            "20 10 m 120 10 l S\n/OC /L0 BDC 20 30 m 120 30 l S EMC\n",
+        ] {
+            let contents = objs.len() + 2;
+            objs.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Properties << /L0 3 0 R >> >> /Contents {contents} 0 R >>"
+            ));
+            objs.push(format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()));
+        }
+        let path = dir.path().join("late_unlayered.pdf");
+        std::fs::write(&path, pdf_from_objects(&objs)).unwrap();
+        let all = load_pdf_as_cad_document_scoped(&path, PdfLoadScope::AllPages).unwrap();
+        assert_eq!(layer_counts(&all.doc), want(&[("0", 2), ("0_2", 1)]));
+        // Imported alone, page 2 has unlayered content from the start: it
+        // keeps layer 0 and the OCG `0` gives way, as before #1712.
+        let second = export_page(pdf_from_objects(&objs), 2);
+        assert_eq!(layer_counts(&second.doc), want(&[("0", 1), ("0_2", 1)]));
     }
 
     #[test]
