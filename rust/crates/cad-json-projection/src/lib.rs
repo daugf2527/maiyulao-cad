@@ -19,15 +19,24 @@ pub struct InspectRecoveryContext<'a> {
     pub layout_selection_reason: Option<&'a str>,
     /// Whether `--include-occluded` was requested for the original `inspect`.
     pub include_occluded: bool,
+    /// Preserve the requested coordinate frame even if the projected UCS angle is absent.
+    pub no_rotate: bool,
 }
 
 impl<'a> InspectRecoveryContext<'a> {
     pub fn from_file(file_hint: &'a str) -> Self {
         Self {
             file_hint,
-            raw_layout: None,
-            layout_selection_reason: None,
-            include_occluded: false,
+            ..Self::default()
+        }
+    }
+
+    fn replay_flags(self, force_occluded: bool) -> &'static str {
+        match (self.include_occluded || force_occluded, self.no_rotate) {
+            (false, false) => "",
+            (true, false) => " --include-occluded",
+            (false, true) => " --no-rotate",
+            (true, true) => " --include-occluded --no-rotate",
         }
     }
 }
@@ -35,6 +44,7 @@ impl<'a> InspectRecoveryContext<'a> {
 struct BudgetState<'a> {
     ctx: InspectRecoveryContext<'a>,
     layout_arg: String,
+    // Shared suffix for visibility and rotation, separate from the layout selector.
     occluded_arg: &'static str,
     max_bytes: usize,
     pruned: Vec<String>,
@@ -192,12 +202,7 @@ fn recovery_args_for(
         .filter(|_| explicit_layout)
         .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("all"))
         .map_or_else(String::new, inspect_recovery_layout_arg);
-    let occluded_arg = if ctx.include_occluded {
-        " --include-occluded"
-    } else {
-        ""
-    };
-    (layout_arg, occluded_arg)
+    (layout_arg, ctx.replay_flags(false))
 }
 
 /// Apply an explicit `--budget-tokens N` cap to a serialized `inspect` JSON value
@@ -217,7 +222,7 @@ pub fn apply_token_budget(
 }
 
 /// Context-preserving variant of [`apply_token_budget`] so recovery hints keep the
-/// original path, explicit layout, and `--include-occluded` flag even after `--fields`
+/// original path, explicit layout, visibility and rotation flags even after `--fields`
 /// filtering (#1536, #1550, #1573, #1582).
 pub fn apply_token_budget_with_context(
     val: &mut Value,
@@ -552,18 +557,14 @@ fn prune_bulky_arrays(obj: &mut Map<String, Value>, st: &mut BudgetState<'_>) {
                 };
                 // Native tables retain their cells under WIPEOUT even when
                 // ordinary text and query rows are hidden (#1646).
-                let occluded_arg = if field == "native_tables" {
-                    " --include-occluded"
-                } else {
-                    st.occluded_arg
-                };
+                let flags = st.ctx.replay_flags(field == "native_tables");
                 st.hints.insert(
                     field.to_string(),
                     format!(
                         "maiyulao-cad {}{}{}",
                         tpl.replace("{file}", st.ctx.file_hint),
                         scope_arg,
-                        occluded_arg
+                        flags
                     ),
                 );
             }
@@ -894,10 +895,9 @@ pub fn apply_multi_layout_token_budget_with_contexts(
         return;
     }
     let root_ctx = InspectRecoveryContext {
-        file_hint: ctx.file_hint,
         raw_layout: None,
         layout_selection_reason: None,
-        include_occluded: ctx.include_occluded,
+        ..ctx
     };
     // 1. Prune top-level bulky enrichments first so layouts keep as much room as possible.
     apply_inspect_token_budget_map_with_context(root_inspect, budget_tokens, root_ctx);
@@ -1267,6 +1267,7 @@ mod tests {
             raw_layout: Some("Model"),
             layout_selection_reason: Some("explicit_arg"),
             include_occluded: true,
+            no_rotate: false,
         };
         apply_token_budget_with_context(&mut projected, 300, ctx, false);
         let hint = projected["retrieval_hints"]["texts"]
@@ -1289,6 +1290,7 @@ mod tests {
             raw_layout: Some("-A"),
             layout_selection_reason: Some("explicit_arg"),
             include_occluded: false,
+            no_rotate: false,
         };
         apply_token_budget_with_context(&mut dash, 300, dash_ctx, false);
         let dash_hint = dash["retrieval_hints"]["texts"]
@@ -1330,6 +1332,7 @@ mod tests {
                 raw_layout: Some("Model"),
                 layout_selection_reason: Some("tilemode_1_model"),
                 include_occluded: false,
+                no_rotate: true,
             },
             false,
         );
@@ -1338,6 +1341,8 @@ mod tests {
             .expect("auto native_tables hint");
         assert!(auto_hint.contains("--type ACAD_TABLE_CELL_DIRECT "), "{auto_hint}");
         assert!(auto_hint.contains("--layout all"), "{auto_hint}");
+        assert!(auto_hint.contains("--include-occluded"), "{auto_hint}");
+        assert!(auto_hint.contains("--no-rotate"), "{auto_hint}");
 
         let mut explicit_val = json!({
             "active_layout": "Model",
@@ -1352,6 +1357,7 @@ mod tests {
                 raw_layout: Some("Model"),
                 layout_selection_reason: Some("explicit_arg"),
                 include_occluded: false,
+                no_rotate: false,
             },
             false,
         );
@@ -1361,6 +1367,7 @@ mod tests {
         assert!(explicit_hint.contains("--layout \"Model\""), "{explicit_hint}");
         assert!(explicit_hint.contains("--type ACAD_TABLE_CELL "), "{explicit_hint}");
         assert!(!explicit_hint.contains("--layout all"), "{explicit_hint}");
+        assert!(!explicit_hint.contains("--no-rotate"), "{explicit_hint}");
     }
 
     #[test]
@@ -1397,6 +1404,7 @@ mod tests {
                     raw_layout: Some("PaperA"),
                     layout_selection_reason: Some(reason),
                     include_occluded: false,
+                    no_rotate: false,
                 },
                 false,
             );
@@ -1441,6 +1449,7 @@ mod tests {
                     raw_layout: raw,
                     layout_selection_reason: Some(reason),
                     include_occluded: false,
+                    no_rotate: false,
                 },
                 false,
             );
@@ -1506,6 +1515,7 @@ mod tests {
             raw_layout: Some("Model"),
             layout_selection_reason: Some("explicit_arg"),
             include_occluded: true,
+            no_rotate: false,
         };
         apply_token_budget_with_context(&mut val, 300, ctx, false);
         assert!(val.get("design_notes").is_none());

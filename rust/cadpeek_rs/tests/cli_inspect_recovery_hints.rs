@@ -102,6 +102,44 @@ fn extracted_texts(val: &Value) -> Vec<String> {
 }
 
 #[test]
+fn recovery_hints_preserve_ucs_text_order() {
+    let tmp = hermetic_tempdir();
+    let mut doc = CadDocument::new();
+    doc.header.model_space_ucs_x_axis = Vector3::new(0.0, 1.0, 0.0);
+    doc.header.model_space_ucs_y_axis = Vector3::new(-1.0, 0.0, 0.0);
+    for i in 0..30 {
+        let pos = Vector3::new(10.0 + 10.0 * f64::from(i), 20.0 + 5.0 * f64::from(i), 0.0);
+        let mut text = Text::with_value(format!("T{i:02}"), pos);
+        text.height = 2.0;
+        text.rotation = std::f64::consts::FRAC_PI_2;
+        doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
+    }
+    DxfWriter::new(&doc).write_to_file(tmp.path().join("a.dxf")).unwrap();
+
+    let check = |no_rotate: bool| {
+        let inspect = |extra: &[&str]| {
+            let mut args = vec!["inspect", "a.dxf", "--json", "--layout", "Model"];
+            if no_rotate {
+                args.push("--no-rotate");
+            }
+            args.extend_from_slice(extra);
+            run_in_dir(tmp.path(), &args.into_iter().map(str::to_owned).collect::<Vec<_>>())
+        };
+        let expected = extracted_texts(&inspect(&["--full"]));
+        assert_eq!(expected.len(), 30);
+        for (budget, key) in [("300", "reload"), ("1100", "texts")] {
+            let limited = inspect(&["--budget-tokens", budget]);
+            let hint = limited["inspect"]["retrieval_hints"][key].as_str().expect(key);
+            let args = split_hint_argv(hint);
+            assert_eq!(args.iter().any(|a| a == "--no-rotate"), no_rotate, "{hint}");
+            assert_eq!(extracted_texts(&run_in_dir(tmp.path(), &args)), expected, "{hint}");
+        }
+        expected
+    };
+    assert_ne!(check(false), check(true), "the UCS must change text order");
+}
+
+#[test]
 fn fields_texts_budget_keeps_explicit_layout_for_recovery() {
     let tmp = hermetic_tempdir();
     let dxf = tmp.path().join("drawing.dxf");

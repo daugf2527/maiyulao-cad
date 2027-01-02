@@ -564,6 +564,7 @@ pub fn inspect_single_layout_enriched(
             raw_layout: Some(&res.raw_layout),
             layout_selection_reason: Some(&res.layout_selection_reason),
             include_occluded: req.include_occluded,
+            no_rotate: !req.auto_rotate,
         };
         json_projection::apply_token_budget_with_context(&mut val, bt, recovery, false);
     }
@@ -850,14 +851,14 @@ pub fn inspect_all_layouts_enriched(
             raw_layout: None,
             layout_selection_reason: None,
             include_occluded: req.include_occluded,
+            no_rotate: !req.auto_rotate,
         };
         let per_layout: Vec<json_projection::InspectRecoveryContext<'_>> = layout_metas
             .iter()
             .map(|m| json_projection::InspectRecoveryContext {
-                file_hint: req.file,
                 raw_layout: Some(&m.raw_layout),
                 layout_selection_reason: Some(&m.reason),
-                include_occluded: req.include_occluded,
+                ..root_ctx
             })
             .collect();
         json_projection::apply_multi_layout_value_with_contexts(
