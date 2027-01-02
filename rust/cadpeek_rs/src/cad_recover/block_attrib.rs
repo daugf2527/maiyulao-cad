@@ -188,7 +188,7 @@ impl TextIndex {
                 center: [0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3])],
                 height: t.height,
                 value: t.value.trim().to_owned(),
-                snapshot: t.clone(),
+                snapshot: (**t).clone(),
             });
         }
         let tree = if items.is_empty() {
@@ -336,7 +336,7 @@ pub(super) fn add_tag_attdef(
     def.text_style = tmpl_text.style.clone();
     def.horizontal_alignment = map_halign(tmpl_text.horizontal_alignment);
     def.vertical_alignment = map_valign(tmpl_text.vertical_alignment);
-    let h = doc.add_entity(EntityType::AttributeDefinition(def)).ok()?;
+    let h = doc.add_entity(EntityType::AttributeDefinition(Box::new(def))).ok()?;
     if let Some(br) = doc.block_records.get_mut(blk_name) {
         br.flags.has_attributes = true;
     }

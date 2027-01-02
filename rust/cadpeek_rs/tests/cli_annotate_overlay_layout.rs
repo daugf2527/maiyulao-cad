@@ -3,7 +3,7 @@
 //! XREF shows the model space of its file only. Notes for a paper layout have sheet coordinates.
 
 use acadrust::{
-    entities::{LwPolyline, Text},
+    entities::LwPolyline,
     types::Vector2,
     CadDocument, DxfReader, DxfWriter, EntityType,
 };
@@ -73,7 +73,7 @@ fn overlay_notes_for_model_and_copies_with_sheet_notes_still_work() {
         let reviewed = DxfReader::from_file(&out).expect("open result").read().expect("read result");
         let note = reviewed
             .entities()
-            .find(|e| matches!(e, EntityType::Text(Text { value, .. }) if value.contains("CHECK")));
+            .find(|e| matches!(e, EntityType::Text(t) if t.value.contains("CHECK")));
         assert!(note.is_some(), "{extra:?}: the note is missing");
     }
 }

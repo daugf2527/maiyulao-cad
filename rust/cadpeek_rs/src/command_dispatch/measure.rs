@@ -1,12 +1,15 @@
 //! Typed measurement requests shared by CLI and MCP after transport-specific validation.
 use super::{
     apply_measure_context_verified_to_loops, apply_measure_context_verified_to_stats, execute_loops,
-    execute_measure_rooms, execute_measure_symbols_at, execute_stats, finalize_measure_enrichments,
+    execute_measure_rooms, execute_measure_symbols_at, execute_stats_annotated, finalize_scoped_measure,
     JsonOutput, LayoutMeasureRequest, LoopsRequest, MeasureFinalizeOpts, MeasureFlagSpec,
     MeasureRoomsRequest, MeasureSymbolsRequest, MultiLayoutMeasureAggregator, StatsRequest,
 };
+use super::PlacementScope;
+use crate::dimensions_scale::StatsOutput;
 use crate::error_classify::CadError;
 use crate::request_doc_id_or_derive;
+use crate::scene_ir::ClosedLoopsResult;
 use crate::response_envelope::{
     BlockInstancesPageBody, Chain2, Chain3, MeasureFacesExtra, MeasureRoomsBody, MeasureSymbolsBody,
     ResponseEnvelope, TypedAgentEnvelope,
@@ -73,7 +76,7 @@ impl<'a> MeasureRequest<'a> {
             include_vertices: o.include_vertices,
             limit: o.limit,
             unit: self.flags.unit,
-            scale: o.scale,
+            scale: self.flags.scale,
             pack: self.finalize.pack,
         })
     }
@@ -88,10 +91,37 @@ impl<'a> MeasureRequest<'a> {
             bbox,
             limit: o.limit,
             unit: self.flags.unit,
-            scale: o.scale,
+            scale: self.flags.scale,
             pack: self.finalize.pack,
         };
         execute_measure_symbols_at(&request, self.offset)
+    }
+
+    /// Closed loops for one region under the saved-unit policy, with its provenance reported.
+    /// Shared by the JSON and text CLI so a region never loses the conflict hint.
+    pub fn region_loops(&self, region: &MeasureRegion<'_>) -> Result<ClosedLoopsResult, CadError> {
+        let o = &self.options;
+        let decision = o.decide_unit(region.layout, region.bbox, false)?;
+        let mut res = execute_loops(&LoopsRequest {
+            unit: decision.unit,
+            scale: decision.scale,
+            ..self.loops(region.bbox)
+        })?;
+        decision.report(&mut res.degraded, &mut res.degraded_reasons);
+        apply_measure_context_verified_to_loops(&mut res, o.unit_from_context);
+        Ok(res)
+    }
+
+    /// Region stats under the saved-unit policy. Provenance is reported before any
+    /// CSV/XLSX export, so the files carry the same status as the printed result.
+    pub fn region_stats(&self, region: &MeasureRegion<'_>) -> Result<StatsOutput, CadError> {
+        let o = &self.options;
+        let decision = o.decide_unit(region.layout, region.bbox, false)?;
+        let request = StatsRequest { unit: decision.unit, scale: decision.scale, ..self.stats(region.bbox) };
+        execute_stats_annotated(&request, |res| {
+            decision.report(&mut res.degraded, &mut res.degraded_reasons);
+            apply_measure_context_verified_to_stats(res, o.unit_from_context);
+        })
     }
 
     pub fn loops(&self, bbox: Bounds) -> LoopsRequest<'a> {
@@ -130,40 +160,6 @@ impl<'a> MeasureRequest<'a> {
             include_occluded: o.include_occluded,
             skip_closed_loops: o.skip_closed_loops,
         }
-    }
-
-    /// Host INSERT placements one layout's response counts, so `dynamic_bom_variants`
-    /// shares the scope of `by_block` (or of the `--instances` rows).
-    fn insert_handles(&self, layout: &str, bbox: Bounds, instances: bool) -> Result<Vec<u64>, CadError> {
-        let o = &self.options;
-        crate::measure_search::measure_insert_handles(
-            o.file,
-            &crate::measure_search::MeasureInsertScope {
-                layout,
-                auto_rotate: o.auto_rotate,
-                layers: o.layers,
-                bbox,
-                instances,
-                block: self.block,
-            },
-        )
-    }
-
-    /// Union of every layout's counted placements for `--layout all`.
-    fn all_insert_handles(
-        &self,
-        layouts: &[String],
-        bounds: &impl Fn(&str) -> Result<Bounds, CadError>,
-        instances: bool,
-    ) -> Result<Option<Vec<u64>>, CadError> {
-        if self.finalize.skip_block_enrichments {
-            return Ok(None);
-        }
-        let mut handles = Vec::new();
-        for layout in layouts {
-            handles.extend(self.insert_handles(layout, bounds(layout)?, instances)?);
-        }
-        Ok(Some(handles))
     }
 
     pub fn instances(&self, region: &MeasureRegion<'_>) -> Result<QueryPage<'a>, CadError> {
@@ -216,6 +212,22 @@ impl<'a> MeasureRequest<'a> {
         })
     }
 
+    /// The placements a response counts: `by_block` (stats, loops, `--only blocks`), or the
+    /// `--instances` rows with their own block filter.
+    fn placements<'b>(
+        &'b self,
+        layouts: &'b [(&'b str, Option<[f64; 4]>)],
+        instances: bool,
+    ) -> PlacementScope<'b> {
+        PlacementScope {
+            layouts,
+            auto_rotate: self.options.auto_rotate,
+            layers: self.options.layers,
+            instances,
+            block: if instances { self.block } else { None },
+        }
+    }
+
     pub fn write_single<O: JsonOutput>(
         &self,
         region: &MeasureRegion<'_>,
@@ -229,9 +241,15 @@ impl<'a> MeasureRequest<'a> {
         // (`drawing_calibrated_m_per_unit`): a calibrated `$INSUNITS = 0` drawing is then not
         // asked for its base unit in the same response that reports its scale (#1312/#1320).
         let finish = |layout: &str, unit: Option<&str>, calibrated: Option<f64>, skip: bool, instances: bool| {
-            let inserts = (!skip).then(|| self.insert_handles(layout, bbox, instances)).transpose();
-            let finalize = MeasureFinalizeOpts { calibrated_m_per_unit: calibrated, ..self.finalize };
-            inserts.and_then(|h| finalize.finish(Some(layout), unit, arr, skip, h.as_deref()))
+            let opts = MeasureFinalizeOpts {
+                active_layout: Some(layout),
+                unit_name: unit,
+                calibrated_m_per_unit: calibrated,
+                region_bbox: arr,
+                skip_block_enrichments: skip,
+                ..self.finalize
+            };
+            finalize_scoped_measure(&opts, Some(&self.placements(&[(layout, arr)], instances)))
         };
         let id = || request_doc_id_or_derive(o.file);
         if self.flags.symbols {
@@ -249,20 +267,28 @@ impl<'a> MeasureRequest<'a> {
                 .write("measure rooms result", &ResponseEnvelope::with_context(id(), body, context));
         }
         if let Some(mode) = self.only {
-            let result = crate::measure_only_typed(
+            // Block counts carry no unit or scale. Layer areas apply the scale squared
+            // and report the unit, so a saved pair is checked like any other area.
+            let decision = if mode != "blocks" {
+                o.decide_unit(region.layout, bbox, mode == "lengths")?
+            } else {
+                super::unit_prior::UnitDecision::unchanged(o.unit, o.unit_from_context, o.scale)
+            };
+            let mut result = crate::measure_only_typed(
                 o.file,
                 self.flags.layout,
                 &crate::measure_search::MeasureOnlyOpts {
                     auto_rotate: o.auto_rotate,
                     layers: o.layers,
                     bbox,
-                    unit: o.unit,
-                    scale: o.scale,
+                    unit: decision.unit,
+                    scale: decision.scale,
                     include_nonplot_layers: o.include_nonplot_layers,
                     include_occluded: o.include_occluded,
                     only: mode,
                 },
             )?;
+            decision.report(&mut result.degraded, &mut result.degraded_reasons);
             // Preserve the compatibility wrapper's JSON map order on the CLI.
             let value = serde_json::to_value(&result).map_err(|e| CadError::runtime(e.to_string()))?;
             // Block enrichments ride only on the projection that counts blocks; `lengths` and
@@ -280,7 +306,7 @@ impl<'a> MeasureRequest<'a> {
             return output.write(
                 "measure_only result",
                 &TypedAgentEnvelope::with_doc_id(&value, doc_id.as_deref(), Chain2 { a, b })
-                    .with_context_verified(o.unit_from_context),
+                    .with_context_verified(decision.from_context),
             );
         }
         if self.flags.instances && !self.flags.loops {
@@ -299,8 +325,7 @@ impl<'a> MeasureRequest<'a> {
             );
         }
         if self.flags.loops {
-            let mut res = execute_loops(&self.loops(bbox))?;
-            apply_measure_context_verified_to_loops(&mut res, o.unit_from_context);
+            let res = self.region_loops(region)?;
             let calibrated = crate::measure_search::drawing_calibrated_m_per_unit(
                 res.meters_per_scaled_unit,
                 &res.scale_source,
@@ -315,8 +340,7 @@ impl<'a> MeasureRequest<'a> {
                 !res.degraded && !res.loops_incomplete && res.total_net_area.is_some_and(f64::is_finite),
             );
         }
-        let mut res = execute_stats(&self.stats(bbox))?;
-        apply_measure_context_verified_to_stats(&mut res, o.unit_from_context);
+        let res = self.region_stats(region)?;
         let (a, b) = finish(
             &res.active_layout,
             Some(&res.units.name),
@@ -341,13 +365,18 @@ impl<'a> MeasureRequest<'a> {
         output: O,
     ) -> Result<O::Output, CadError> {
         let o = &self.options;
+        let regions = layouts
+            .iter()
+            .map(|name| Ok((name.as_str(), bounds(name)?.map(Into::into))))
+            .collect::<Result<Vec<_>, CadError>>()?;
         if self.flags.instances && !self.flags.loops {
-            let inserts = self.all_insert_handles(layouts, &bounds, true)?;
-            let val = self.all_instances(layouts, bounds)?;
-            let (a, b) = finalize_measure_enrichments(&MeasureFinalizeOpts {
-                insert_handles: inserts.as_deref(),
-                ..self.finalize
+            let by_layout: std::collections::HashMap<_, _> = regions.iter().copied().collect();
+            let val = self.all_instances(layouts, |name| {
+                by_layout.get(name)
+                    .map(|bbox| bbox.map(Into::into))
+                    .ok_or_else(|| CadError::runtime("missing layout bounds"))
             })?;
+            let (a, b) = finalize_scoped_measure(&self.finalize, Some(&self.placements(&regions, true)))?;
             let doc_id = request_doc_id_or_derive(o.file);
             return output.write(
                 "multi-layout instances",
@@ -357,16 +386,16 @@ impl<'a> MeasureRequest<'a> {
         }
         let mut agg = MultiLayoutMeasureAggregator::new(self.flags.loops);
         let mut data = Vec::with_capacity(layouts.len());
-        for layout in layouts {
-            data.push(agg.measure_layout(o, layout, bounds(layout)?)?);
+        for &(layout, bbox) in &regions {
+            data.push(agg.measure_layout(o, layout, bbox.map(Into::into))?);
         }
-        let inserts = self.all_insert_handles(layouts, &bounds, false)?;
-        let (native, context) = finalize_measure_enrichments(&MeasureFinalizeOpts {
-            insert_handles: inserts.as_deref(),
-            calibrated_m_per_unit: agg.calibrated_m_per_unit(),
-            ..self.finalize
-        })?;
-        let body = agg.into_body(data).with_measure_finalize(o.unit_from_context, Some(native));
+        // The summary claims the saved unit only if every layout actually used it.
+        let from_context = o.unit_from_context && agg.layouts_used_context;
+        let (native, context) = finalize_scoped_measure(
+            &MeasureFinalizeOpts { calibrated_m_per_unit: agg.calibrated_m_per_unit(), ..self.finalize },
+            Some(&self.placements(&regions, false)),
+        )?;
+        let body = agg.into_body(data).with_measure_finalize(from_context, Some(native));
         output.write(
             "multi-layout measure",
             &ResponseEnvelope::with_context(request_doc_id_or_derive(o.file), body, context),

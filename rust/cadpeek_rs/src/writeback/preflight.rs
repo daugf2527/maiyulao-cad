@@ -1113,7 +1113,7 @@ mod tests {
 
         let mut ins_doc = CadDocument::with_version(DxfVersion::AC1009);
         ins_doc
-            .add_entity(EntityType::Insert(Insert::new("*X1", acadrust::Vector3::ZERO)))
+            .add_entity(EntityType::Insert(Box::new(Insert::new("*X1", acadrust::Vector3::ZERO))))
             .unwrap();
         let ins_err = prepare_document_for_write(
             &mut ins_doc,

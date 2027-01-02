@@ -31,6 +31,11 @@ use crate::{
     round_sig12, CalibratedScale, DeclaredUnitVote, DimScaleSample, UnitMismatchWarning,
 };
 
+/// Relative band within which two independently derived linear conversions are the same
+/// physical value (e.g. printed overrides in `detect_override_dim_consensus`, or a saved
+/// project unit against the drawing calibration).
+pub const SAME_VALUE_REL_BAND: f64 = 0.02;
+
 /// Plausible physical door leaf width range in meters (`doorWidthCheck`).
 const DOOR_MIN_M: f64 = 0.55;
 const DOOR_MAX_M: f64 = 1.35;
@@ -643,7 +648,7 @@ fn detect_override_dim_consensus(raw_pairs: &[(f64, f64)]) -> Option<OverrideDim
         .copied()
         .filter(|&(val, meas)| {
             !raw_pairs.iter().any(|&(ov, om)| {
-                (val - ov).abs() / val.max(ov).max(1e-12) > 0.02
+                (val - ov).abs() / val.max(ov).max(1e-12) > SAME_VALUE_REL_BAND
                     && (meas - om).abs() / meas.max(om).max(1e-12) < 0.01
             })
         })
@@ -2002,6 +2007,53 @@ mod tests {
         let mut ratios = Vec::new();
         extract_printed_scale_ratios("1:100 1/2:1 1:2/3 GRAYSCALE 20:1", &mut ratios);
         assert_eq!(ratios, vec![100.0]);
+    }
+
+    #[test]
+    fn pdf_scale_lists_handle_spacing_and_full_width_commas() {
+        let resolve = |text: &str| {
+            let vote = resolve_pdf_paper_scale(&[PdfScaleText {
+                text,
+                cx_mm: 50.0,
+                cy_mm: 10.0,
+                height_mm: 3.0,
+            }]);
+            (vote.ratio, vote.source)
+        };
+        for separator in [",", " ,", " , ", "，", " ， ", "\u{a0},\u{a0}"] {
+            let mixed = format!("比例 1：50{separator}20：10");
+            assert_eq!(resolve(&mixed), (None, "multi_scale_pdf_uncalibrated"), "{mixed}");
+            let same = format!("比例 1：50{separator}1：50");
+            assert_eq!(resolve(&same), (Some(50.0), "printed_scale"), "{same}");
+        }
+        for label in ["SCALE 1,2:1", "SCALE 1:1,000", "SCALE 1:50.20:10"] {
+            assert_eq!(resolve(label), (None, "uncalibrated"), "{label}");
+        }
+        assert_eq!(resolve("比例 1:50   日期，12:30"), (Some(50.0), "printed_scale"));
+        // A time listed after the scale with a comma joins the tagged list, so the PDF path
+        // abstains instead of calibrating. Full-width `，` behaves like the ASCII `, ` that main
+        // already treated this way (on main `比例 1:50，12:30` still calibrated to 1:50); only a
+        // plain space keeps the time out of the list.
+        for text in ["比例 1:50，12:30", "比例 1:50 ， 12:30", "比例 1:50, 12:30", "比例 1:50,12:30"] {
+            assert_eq!(resolve(text), (None, "multi_scale_pdf_uncalibrated"), "{text}");
+        }
+        assert_eq!(resolve("比例 1:50 12:30"), (Some(50.0), "printed_scale"));
+        // Only a whole ratio token continues a list: a label value before the comma (`REV:2`)
+        // keeps the time out, while a thousands-grouped denominator still carries the tag on.
+        for text in ["SCALE 1:50 REV:2 ，12:30", "SCALE 1:50 REV:2, 12:30", "SCALE 1:50 REV:2,12:30"]
+        {
+            assert_eq!(resolve(text), (Some(50.0), "printed_scale"), "{text}");
+        }
+        for sep in ["\u{202f}", "\u{a0}", "\u{2009}"] {
+            let mixed = format!("SCALE 1:1{sep}000 , 20:10");
+            assert_eq!(resolve(&mixed), (None, "multi_scale_pdf_uncalibrated"), "{mixed:?}");
+            let same = format!("SCALE 1:1{sep}000 , 1:1{sep}000");
+            assert_eq!(resolve(&same), (Some(1000.0), "printed_scale"), "{same:?}");
+        }
+        // Drawing-text evidence never reads enlargements, so the listed time stays out there.
+        let mut ratios = Vec::new();
+        extract_printed_scale_ratios("比例 1:50，12:30", &mut ratios);
+        assert_eq!(ratios, vec![50.0]);
     }
 
     #[test]

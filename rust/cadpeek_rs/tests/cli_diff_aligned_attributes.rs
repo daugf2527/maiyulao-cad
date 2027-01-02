@@ -80,7 +80,7 @@ fn drawing(path: &Path, s: &Sheet) {
         for (label, x, y) in [("NORTH", 150., 800.), ("EAST", 1100., 450.)] {
             let mut text = Text::with_value(label, s.at(x, y)).with_height(20. * s.scale);
             text.rotation = s.text_rotation();
-            doc.add_entity(EntityType::Text(text)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
         }
     }
 
@@ -105,7 +105,7 @@ fn drawing(path: &Path, s: &Sheet) {
     a.rotation = s.text_rotation();
     ins.attributes.push(a);
     ins.seqend_handle = Some(doc.allocate_handle());
-    doc.add_entity(EntityType::Insert(ins)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
     DxfWriter::new(&doc).write_to_file(path).unwrap();
 }
 

@@ -227,6 +227,9 @@ impl Sim2D {
         [rx + self.tx, ry + self.ty]
     }
 
+    /// Minimum center/endpoint separation accepted by `from_segment_pair`.
+    const MIN_PAIR_LEN: f64 = 1e-9;
+
     /// Solve exact 2D similarity mapping segment `(p0 -> p1)` onto `(q0 -> q1)`.
     fn from_segment_pair(
         p0: [f64; 2],
@@ -241,13 +244,11 @@ impl Sim2D {
         let vy = p1m[1] - p0m[1];
         let wx = q1[0] - q0[0];
         let wy = q1[1] - q0[1];
-        let lv2 = vx * vx + vy * vy;
-        let lw2 = wx * wx + wy * wy;
-        if lv2 < 1e-18 || lw2 < 1e-18 {
+        let lv = vx.hypot(vy);
+        let lw = wx.hypot(wy);
+        if lv < Self::MIN_PAIR_LEN || lw < Self::MIN_PAIR_LEN {
             return None;
         }
-        let lv = lv2.sqrt();
-        let lw = lw2.sqrt();
         let scale = lw / lv;
         // Exact algebraic complex division `(wx + i*wy) / (vx + i*vy)` normalized:
         // replaces 2x `atan2` + `cos` + `sin` with 4 muls + 1 div + optional `atan2`.
@@ -752,6 +753,27 @@ pub(crate) fn match_bbox_in_index(
     match_template_from_geoms_with_budget(index, sb, tpl_segs, tpl_circs, request, &budget)
 }
 
+/// Whether `a` and `b` coincide within the IEEE-754 coordinate-rounding floor (or
+/// [`Sim2D::MIN_PAIR_LEN`]), so no valid non-degenerate orientation vector exists between them.
+/// Avoids heuristic radius-fraction cutoffs that collapse small real offsets between large rings.
+fn circles_share_center(a: &Circ2, b: &Circ2) -> bool {
+    let distance = (b.c[0] - a.c[0]).hypot(b.c[1] - a.c[1]);
+    // Only the subtracted center coordinates contribute rounding error to `distance`;
+    // excluding radii ensures huge rings near the origin never hide small real offsets.
+    let coord_scale = a.c[0]
+        .abs()
+        .max(a.c[1].abs())
+        .max(b.c[0].abs())
+        .max(b.c[1].abs());
+    let rounding_floor = 4.0 * f64::EPSILON * coord_scale;
+    let tol = if rounding_floor.is_finite() {
+        rounding_floor.max(Sim2D::MIN_PAIR_LEN)
+    } else {
+        return true;
+    };
+    !distance.is_finite() || distance < tol
+}
+
 /// Core geometric template matcher operating on explicit template geometry `(tpl_segs, tpl_circs)`
 /// against a pre-indexed [`SceneGeomIndex`] with an explicit shared lock-free [`MatchWorkBudget`].
 pub(crate) fn match_template_from_geoms_with_budget<'a>(
@@ -890,6 +912,22 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
     if let Some(&anchor_c) = local_circs.first() {
         // Circle-anchored proposal (fastest & highest discriminability for valves/sprinklers/lights!)
         let anchor_seg_opt = local_segs.first().copied();
+        // Radius order can put concentric rings before the orientation-bearing feature.
+        // Pick the non-degenerate circle with the largest center-to-anchor lever arm
+        // to minimize angular error amplification without any heuristic cutoff.
+        // Ties keep the earlier (larger-radius) circle.
+        let offset_circle = local_circs
+            .iter()
+            .skip(1)
+            .filter_map(|&c| {
+                let distance = (c.c[0] - anchor_c.c[0]).hypot(c.c[1] - anchor_c.c[1]);
+                (distance.is_finite() && !circles_share_center(&anchor_c, &c))
+                    .then_some((c, distance))
+            })
+            .fold(None::<(Circ2, f64)>, |best, (c, d)| match best {
+                Some((_, bd)) if d <= bd => best,
+                _ => Some((c, d)),
+            });
         for dc in all_circs {
             let s = dc.r / anchor_c.r;
             if s < scale_min || s > scale_max {
@@ -932,31 +970,48 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
                         }
                     }
                 }
-            } else if local_circs.len() >= 2 {
-                // Multi-circle template without segments: pair circle 0 and circle 1
-                let c1 = local_circs[1];
-                let d01 = (c1.c[0] - anchor_c.c[0]).hypot(c1.c[1] - anchor_c.c[1]);
-                if d01 > 1e-4 {
-                    let search_r = d01 * s * 1.25;
+            } else {
+                let mut paired_for_dc = false;
+                if let Some((c1, distance)) = offset_circle {
+                    let search_r = distance * s * 1.25;
                     let env = AABB::from_corners(
                         [dc.c[0] - search_r, dc.c[1] - search_r],
                         [dc.c[0] + search_r, dc.c[1] + search_r],
                     );
                     for node in circ_tree.locate_in_envelope_intersecting(env) {
+                        if !budget.try_consume(1) {
+                            break 'propose true;
+                        }
                         let dc1 = all_circs[node.data];
                         if (dc1.r - c1.r * s).abs() > c1.r * s * 0.12 {
+                            continue;
+                        }
+                        // Coincident centers (including `dc` itself) yield a degenerate pair.
+                        if circles_share_center(dc, &dc1) {
                             continue;
                         }
                         for &mir in mirror_modes {
                             if let Some(sim) =
                                 Sim2D::from_segment_pair(anchor_c.c, c1.c, dc.c, dc1.c, mir)
                             {
-                                if !push_hyp(sim) { break 'propose true; }
+                                // Only suppress the zero-angle fallback when the pair's scale
+                                // agrees with the anchor-circle radius scale `s` (same 12% ratio
+                                // tolerance used on `dc1.r` above) as well as `scale_min..=scale_max`.
+                                if sim.scale.is_finite()
+                                    && sim.scale >= scale_min
+                                    && sim.scale <= scale_max
+                                    && (sim.scale - s).abs() <= s * 0.12
+                                {
+                                    paired_for_dc = true;
+                                    if !push_hyp(sim) { break 'propose true; }
+                                }
                             }
                         }
                     }
-                } else {
-                    // Concentric circles: rotation-invariant
+                }
+                // Fall back to the rotation-invariant seed when no non-degenerate partner matched
+                // (e.g. a template with tiny drafting drift vs an exactly concentric copy).
+                if !paired_for_dc {
                     if !push_hyp(Sim2D {
                         scale: s,
                         cos_t: 1.0,
@@ -967,17 +1022,6 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
                         rot_rad: 0.0,
                     }) { break 'propose true; }
                 }
-            } else {
-                // Single circle template: rotation-invariant
-                if !push_hyp(Sim2D {
-                    scale: s,
-                    cos_t: 1.0,
-                    sin_t: 0.0,
-                    mirror_y: false,
-                    tx: dc.c[0] - s * anchor_c.c[0],
-                    ty: dc.c[1] - s * anchor_c.c[1],
-                    rot_rad: 0.0,
-                }) { break 'propose true; }
             }
         }
     } else if let Some(&anchor_s) = local_segs.first() {
@@ -1491,6 +1535,283 @@ mod tests {
         c.center = xform(0.0, 0.0);
         c.radius = 2.5 * scale;
         doc.add_entity(EntityType::Circle(c)).unwrap();
+    }
+
+    /// Tolerant comparisons for match outputs that go through trig and scoring.
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1e-6
+    }
+
+    fn near_deg(a: f64, b: f64) -> bool {
+        let d = (a - b).rem_euclid(360.);
+        d.min(360. - d) <= 1e-6
+    }
+
+    fn near_pt(a: [f64; 2], b: [f64; 2]) -> bool {
+        near(a[0], b[0]) && near(a[1], b[1])
+    }
+
+    #[test]
+    fn circle_template_uses_an_offset_center_beyond_concentric_rings() {
+        for offset in [true, false] {
+            let mut doc = CadDocument::new();
+            for x in [0., 100., 200.] {
+                for radius in [10., 9.] {
+                    let ring = Circle::from_coords(x, 0., 0., radius);
+                    doc.add_entity(EntityType::Circle(ring)).unwrap();
+                }
+                if offset {
+                    let (cx, cy) = if x == 200. { (x, 26.) } else { (x + 26., 0.) };
+                    let mark = Circle::from_coords(cx, cy, 0., 8.);
+                    doc.add_entity(EntityType::Circle(mark)).unwrap();
+                }
+            }
+            let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+                .unwrap();
+            let result = match_symbol_in_ir(
+                &ir, [-11., -11., 35., 11.], 0.99, false, false, &[], 0,
+            ).unwrap();
+            assert_eq!(result.total_matches, 3, "{:?}", result.matches);
+            assert!(!result.truncated);
+            if offset {
+                assert!(result.matches.iter().any(|m| {
+                    near_pt(m.center, [200., 12.]) && near_deg(m.rotation_deg, 90.) && near(m.score, 1.)
+                }), "{:?}", result.matches);
+            } else {
+                assert!(result.matches.iter().all(|m| near_deg(m.rotation_deg, 0.)), "{:?}", result.matches);
+            }
+        }
+    }
+
+    #[test]
+    fn circle_template_ignores_drafting_noise_on_a_near_concentric_ring() {
+        // Each r9 ring sits 1e-3 off its r10 ring in the same world direction, so it carries
+        // no orientation. An absolute 1e-4 cutoff took it as the direction circle and left
+        // the rotated instance with only a 0 degree hypothesis.
+        let mut doc = CadDocument::new();
+        for x in [0., 100., 200.] {
+            for (cx, radius) in [(x, 10.), (x + 1e-3, 9.)] {
+                let ring = Circle::from_coords(cx, 0., 0., radius);
+                doc.add_entity(EntityType::Circle(ring)).unwrap();
+            }
+            let (cx, cy) = if x == 200. { (x, 26.) } else { (x + 26., 0.) };
+            let mark = Circle::from_coords(cx, cy, 0., 8.);
+            doc.add_entity(EntityType::Circle(mark)).unwrap();
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let result = match_symbol_in_ir(
+            &ir, [-11., -11., 35., 11.], 0.99, false, false, &[], 0,
+        ).unwrap();
+        assert_eq!(result.total_matches, 3, "{:?}", result.matches);
+        assert!(!result.truncated);
+        assert!(result.matches.iter().any(|m| {
+            near_pt(m.center, [200., 12.]) && near_deg(m.rotation_deg, 90.) && m.score >= 0.99
+        }), "{:?}", result.matches);
+    }
+
+    #[test]
+    fn circle_template_of_near_concentric_rings_stays_rotation_invariant() {
+        // Template rings drift 1e-5 apart with no real offset mark; one instance is exactly
+        // concentric and one drifts 1e-3 the other way. None of these offsets carries an angle,
+        // so every instance must come from the rotation-invariant seed instead of a circle pair.
+        let mut doc = CadDocument::new();
+        for (x, dx, dy) in [(0., 1e-5, 0.), (100., 0., 0.), (200., 0., 1e-3)] {
+            for (cx, cy, radius) in [(x, 0., 10.), (x + dx, dy, 9.)] {
+                let ring = Circle::from_coords(cx, cy, 0., radius);
+                doc.add_entity(EntityType::Circle(ring)).unwrap();
+            }
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let result = match_symbol_in_ir(
+            &ir, [-11., -11., 11., 11.], 0.99, false, false, &[], 0,
+        ).unwrap();
+        assert_eq!(result.total_matches, 3, "{:?}", result.matches);
+        assert!(!result.truncated);
+        for x in [0., 100., 200.] {
+            assert!(
+                result.matches.iter().any(|m| (m.center[0] - x).abs() < 0.01 && m.center[1].abs() < 0.01),
+                "{x}: {:?}",
+                result.matches
+            );
+        }
+    }
+
+    #[test]
+    fn shared_center_check_uses_ieee_rounding_floor_not_radius_fraction() {
+        let circle = |x: f64, r: f64| Circ2 { c: [x, 0.], r, entity_idx: None, in_block: false };
+        // Exact coincidence and sub-floor drift near origin stay degenerate.
+        assert!(circles_share_center(&circle(0., 10.), &circle(0., 9.)));
+        assert!(circles_share_center(&circle(0., 10.), &circle(1e-10, 9.)));
+        // Real small offsets are preserved even between two large rings (previously collapsed
+        // when 1e-3 * min(r_a, r_b) = 0.999 > 0.5).
+        // Huge radii near the origin must not inflate the center-coordinate rounding floor.
+        assert!(!circles_share_center(&circle(0., 1e16), &circle(1., 1e16)));
+        assert!(!circles_share_center(&circle(0., 1000.), &circle(0.5, 999.)));
+        assert!(!circles_share_center(&circle(0., 10.), &circle(1e-5, 9.)));
+        // Far from the origin, coordinate-scale IEEE-754 rounding still counts as coincident.
+        assert!(circles_share_center(&circle(1e9, 10.), &circle(1e9 + 5e-7, 9.)));
+        // Non-finite distances never form a valid orientation vector.
+        assert!(circles_share_center(&circle(f64::NAN, 10.), &circle(0., 9.)));
+        assert!(circles_share_center(&circle(0., 0.), &circle(0., 0.)));
+        assert!(!circles_share_center(&circle(0., 0.), &circle(1e-6, 0.)));
+    }
+
+    #[test]
+    fn circle_template_keeps_small_real_offset_between_two_large_rings() {
+        // Two large rings (r=1000 and r=999) with a real 0.5 center offset were previously
+        // collapsed to concentric by 1e-3 * 999 = 0.999. Removing the heuristic preserves 90°.
+        let mut doc = CadDocument::new();
+        for (ox, oy, dx, dy) in [(0., 0., 0.5, 0.), (3000., 0., 0., 0.5)] {
+            doc.add_entity(EntityType::Circle(Circle::from_coords(ox, oy, 0., 1000.)))
+                .unwrap();
+            doc.add_entity(EntityType::Circle(Circle::from_coords(
+                ox + dx,
+                oy + dy,
+                0.,
+                999.,
+            )))
+            .unwrap();
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let result = match_symbol_in_ir(
+            &ir,
+            [-1005., -1005., 1005., 1005.],
+            0.99,
+            false,
+            false,
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(result.total_matches, 2, "{:?}", result.matches);
+        assert!(
+            result
+                .matches
+                .iter()
+                .any(|m| (m.center[0] - 3000.).abs() < 1.0 && near_deg(m.rotation_deg, 90.) && m.score >= 0.99),
+            "{:?}",
+            result.matches
+        );
+    }
+
+    #[test]
+    fn circle_template_keeps_small_real_offset_on_large_radius_anchor() {
+        // R=1000 gives tpl_diag > 2828, so a diagonal-fraction cutoff of 1e-3 (> 2.8)
+        // dropped the real 0.5 center offset. Max lever arm preserves exact 90° matching.
+        let mut doc = CadDocument::new();
+        for (ox, oy, dx, dy) in [(0., 0., 0.5, 0.), (3000., 0., 0., 0.5)] {
+            doc.add_entity(EntityType::Circle(Circle::from_coords(ox, oy, 0., 1000.)))
+                .unwrap();
+            doc.add_entity(EntityType::Circle(Circle::from_coords(
+                ox + dx,
+                oy + dy,
+                0.,
+                5.,
+            )))
+            .unwrap();
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let result = match_symbol_in_ir(
+            &ir,
+            [-1005., -1005., 1005., 1005.],
+            0.99,
+            false,
+            false,
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(result.total_matches, 2, "{:?}", result.matches);
+        assert!(
+            result
+                .matches
+                .iter()
+                .any(|m| (m.center[0] - 3000.).abs() < 1.0 && near_deg(m.rotation_deg, 90.) && m.score >= 0.99),
+            "{:?}",
+            result.matches
+        );
+    }
+
+    #[test]
+    fn wrong_distance_circle_within_scale_band_does_not_suppress_zero_angle_fallback() {
+        // With allow_scale=true (0.25..=4.0), a 3.5x drifted partner passes scale_min..=scale_max
+        // yet disagrees with the anchor-radius scale s=1.0; it must not suppress the 0° seed.
+        let mut doc = CadDocument::new();
+        for (x, dx, dy) in [(0., 1e-5, 0.), (100., 0., 3.5e-5)] {
+            doc.add_entity(EntityType::Circle(Circle::from_coords(x, 0., 0., 10.)))
+                .unwrap();
+            doc.add_entity(EntityType::Circle(Circle::from_coords(
+                x + dx,
+                dy,
+                0.,
+                9.,
+            )))
+            .unwrap();
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let result = match_symbol_in_ir(
+            &ir, [-11., -11., 11., 11.], 0.99, true, false, &[], 0,
+        )
+        .unwrap();
+        assert_eq!(result.total_matches, 2, "{:?}", result.matches);
+        assert!(
+            result
+                .matches
+                .iter()
+                .any(|m| (m.center[0] - 100.).abs() < 0.01 && near_deg(m.rotation_deg, 0.) && m.score >= 0.99),
+            "{:?}",
+            result.matches
+        );
+    }
+
+    #[test]
+    fn circle_pair_proposals_draw_from_the_work_budget() {
+        // A dense field of anchor-sized circles whose neighbourhoods hold only wrong-radius
+        // circles: every R-tree visit is rejected, so no hypothesis is added beyond the seed.
+        let mut doc = CadDocument::new();
+        for i in 0_u32..20 {
+            let anchor = Circle::from_coords(1000. + f64::from(i) * 0.5, 0., 0., 10.);
+            doc.add_entity(EntityType::Circle(anchor)).unwrap();
+        }
+        for j in 0_u32..40 {
+            let dot = Circle::from_coords(1000. + f64::from(j), 5., 0., 1.);
+            doc.add_entity(EntityType::Circle(dot)).unwrap();
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let index = SceneGeomIndex::from_rich_ir(&ir, None);
+        let circle = |x: f64, r: f64| Circ2 { c: [x, 0.], r, entity_idx: None, in_block: false };
+        let run = |budget: &MatchWorkBudget| {
+            let opts = MatchOptions {
+                min_score: 0.99,
+                allow_scale: false,
+                scale_band: (0.25, 4.0),
+                allow_mirror: false,
+                strict_local_precision: false,
+                legend_bboxes: &[],
+            };
+            let template = vec![circle(0., 10.), circle(0., 9.), circle(26., 8.)];
+            match_template_from_geoms_with_budget(
+                &index, [-11., -11., 35., 11.], Vec::new(), template, opts, budget,
+            )
+            .unwrap()
+        };
+
+        let tight = MatchWorkBudget::new(200);
+        let capped = run(&tight);
+        assert!(capped.truncated);
+        assert_eq!(capped.degraded_reasons, ["hypothesis_cap_reached"]);
+        assert!(tight.is_exhausted());
+
+        let roomy = run(&MatchWorkBudget::default());
+        assert!(!roomy.truncated);
+        assert!(roomy.degraded_reasons.is_empty());
+        assert_eq!(roomy.total_matches, 0);
     }
 
     #[test]

@@ -440,6 +440,10 @@ pub struct TitleCandidate {
 #[derive(Serialize, Clone, Debug)]
 pub struct OtherLayoutHint {
     pub name: String,
+    /// Exact DXF tab name, present only when `name` (decoded) differs from it or `hint`
+    /// does not spell it out (selector-named tab or manual-quoting placeholder).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_name: Option<String>,
     pub entities: usize,
     pub texts: usize,
     pub direct_native_tables: usize,
@@ -1007,6 +1011,10 @@ pub struct PaperLayoutSummary {
     pub native_table_titles: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub title_block_budget_capped: bool,
+    /// Paper block walked for this summary. Decoded `name`s can collide (`Tab%%065` decodes
+    /// to `TabA`), so joins back to a `LayoutSummary` use this handle, never `name`.
+    #[serde(skip)]
+    pub(crate) block_handle: Handle,
 }
 
 /// Compact R*Tree entity row: `(handle, dxftype, layer, aci, xmin, ymin, xmax, ymax)`.
@@ -1265,6 +1273,9 @@ pub struct StatsOutput {
     pub by_layer: Vec<LayerStatRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_mismatch_warning: Option<UnitMismatchWarning>,
+    /// Annotation-level rebar marks with entity evidence (#1241); omitted when none are found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebar_marks: Option<serde_json::Value>,
     #[serde(default)]
     pub depth_truncated_count: usize,
     #[serde(default)]
@@ -2031,7 +2042,7 @@ mod tests {
         let mut ins = acadrust::entities::Insert::new("MEASURE", Vector3::new(800., 900., 0.));
         ins.set_x_scale(-2.);
         ins.rotation = std::f64::consts::FRAC_PI_4;
-        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
         let scene = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).unwrap();
         assert_eq!(scene.dim_samples.len(), 1);

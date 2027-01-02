@@ -50,7 +50,7 @@ fn build_two_sheet_fixture(path: &Path) {
         label.insertion_point = Vector3::new(x0 + 200.0, 300.0, 0.0);
         label.height = 15.0;
         label.common.layer = "0".to_string();
-        doc.add_entity(EntityType::Text(label)).expect("add label");
+        doc.add_entity(EntityType::Text(Box::new(label))).expect("add label");
     }
     DxfWriter::new(&doc).write_to_file(path).expect("write dxf");
 }

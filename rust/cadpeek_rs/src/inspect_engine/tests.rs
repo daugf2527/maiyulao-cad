@@ -11,24 +11,24 @@ fn drawing(nested: &str, missing: bool) -> CadDocument {
     }
     let mut child = Insert::new(nested, Vector3::ZERO);
     child.common.owner_handle = doc.block_records.get("OUTER").unwrap().handle;
-    doc.add_entity(EntityType::Insert(child)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(child))).unwrap();
     let mut line = Line::from_coords(0., 0., 0., 0., 5., 0.);
     line.common.owner_handle = doc.block_records.get("LEAF").unwrap().handle;
     doc.add_entity(EntityType::Line(line)).unwrap();
     doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.)))
         .unwrap();
     for x in [10., 20.] {
-        doc.add_entity(EntityType::Insert(Insert::new(
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new(
             "OUTER",
             Vector3::new(x, 0., 0.),
-        )))
+        ))))
         .unwrap();
     }
     if missing {
-        doc.add_entity(EntityType::Insert(Insert::new(
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new(
             "MISSING_TOP",
             Vector3::ZERO,
-        )))
+        ))))
         .unwrap();
     }
     doc
@@ -88,7 +88,7 @@ fn unresolved_inserts_report_visible_references_and_distinct_names() {
 fn hybrid_inspect_merges_paper_space_unresolved_inserts_only_when_paper_is_merged() {
     use acadrust::objects::{Layout, ObjectType};
     let mut doc = drawing("LEAF", false);
-    doc.add_entity(EntityType::Insert(Insert::new("MISSING_TOP", Vector3::ZERO)))
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("MISSING_TOP", Vector3::ZERO))))
         .unwrap();
     let ps_h = doc.block_records.get("*Paper_Space").unwrap().handle;
     if !doc.objects.values().any(|o| {
@@ -105,7 +105,7 @@ fn hybrid_inspect_merges_paper_space_unresolved_inserts_only_when_paper_is_merge
     let mut paper = Vec::new();
     for name in ["missing_top", "MISSING_PAPER"] {
         paper.push(
-            doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(5., 5., 0.))))
+            doc.add_entity(EntityType::Insert(Box::new(Insert::new(name, Vector3::new(5., 5., 0.)))))
                 .unwrap(),
         );
     }
@@ -115,7 +115,7 @@ fn hybrid_inspect_merges_paper_space_unresolved_inserts_only_when_paper_is_merge
     );
     let note = acadrust::entities::Text::with_value("SHEET NOTE".to_string(), Vector3::ZERO)
         .with_height(2.5);
-    paper.push(doc.add_entity(EntityType::Text(note)).unwrap());
+    paper.push(doc.add_entity(EntityType::Text(Box::new(note))).unwrap());
     if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
         ms.entity_handles.retain(|h| !paper.contains(h));
     }
@@ -196,7 +196,7 @@ fn unresolved_inserts_limit_examples_but_count_all_visible_references() {
     for i in 0..15 {
         let mut ins = Insert::new(format!("MISSING_{i}"), Vector3::ZERO);
         ins.common.invisible = i == 0;
-        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
     }
     DxfWriter::new(&doc).write_to_file(&path).unwrap();
     let inspected = crate::inspect_impl(path.to_str().unwrap(), "Model", false).unwrap();
@@ -276,7 +276,7 @@ fn unresolved_inserts_withdraw_areas_like_missing_xrefs() {
         }
         let target = if case == "missing_block" { "GONE" } else { "XR" };
         if case != "clean" {
-            doc.add_entity(EntityType::Insert(Insert::new(target, Vector3::new(20., 0., 0.))))
+            doc.add_entity(EntityType::Insert(Box::new(Insert::new(target, Vector3::new(20., 0., 0.)))))
                 .unwrap();
         }
         let path = tmp.path().join(format!("{case}.dxf"));
@@ -341,14 +341,14 @@ fn paper_layout_unresolved_counts_agree_across_stats_rich_ir_and_exports() {
         let mut doc = CadDocument::new();
         doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.)))
             .unwrap();
-        doc.add_entity(EntityType::Insert(Insert::new("MISSING", Vector3::new(2., 2., 0.))))
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new("MISSING", Vector3::new(2., 2., 0.)))))
             .unwrap();
         if spline {
             let mut s = Spline::new();
             s.degree = 1;
             s.control_points = vec![Vector3::new(0., 5., 0.), Vector3::new(10., 5., 0.)];
             s.knots = vec![0., 0., 1., 1.];
-            doc.add_entity(EntityType::Spline(s)).unwrap();
+            doc.add_entity(EntityType::Spline(Box::new(s))).unwrap();
         }
         let mut decoy = Layer::new("DECOY");
         decoy.handle = doc.allocate_handle();

@@ -59,7 +59,7 @@ pub(super) fn attach(
     if block.is_anonymous()
         || block.is_model_space()
         || crate::fidelity_ext::is_xref_block(block)
-        || doc.is_dynamic_block(block.handle)
+        || super::is_dynamic_block_record(doc, block.handle)
     {
         return Err("expected static local definition".into());
     }
@@ -108,6 +108,219 @@ pub(super) fn attach(
 /// `text` holds the styles and the decoder of the document receiving the ATTRIB,
 /// which reads its value as `query` does, since a readable reflection moves the
 /// text by its measured advance (#1331).
+/// Width factor (group 41) and height (group 40) used when regenerating an ATTRIB's text box.
+/// Falls back to the STYLE's stored non-zero values when the entity stores 0.
+fn regenerated_scale(style: Option<&acadrust::tables::TextStyle>, attr: &AttributeEntity) -> (f64, f64) {
+    let positive = |v: f64| (v.is_finite() && v > 0.).then_some(v);
+    let width_factor = positive(attr.width_factor)
+        .or_else(|| style.and_then(|s| positive(s.width_factor)))
+        .unwrap_or(1.);
+    let height = positive(attr.height)
+        .or_else(|| style.and_then(|s| positive(s.height)))
+        .unwrap_or(0.);
+    (width_factor, height)
+}
+
+/// Real `tb_min_x + tb_max_x` span (in cap-height units at width factor 1) measured from the
+/// STYLE's actual SHX or TTF font file when available on this host. Returns `None` when the font
+/// is unavailable or lacks any glyph, so callers never confuse fallback metrics with true metrics.
+fn measured_relative_span(
+    decode: &DocDecodeCtx,
+    style: Option<&acadrust::tables::TextStyle>,
+    value: &str,
+) -> Option<f64> {
+    let style = style?;
+    let primary = style.font_file.trim();
+    let big = style.big_font_file.trim();
+    let decoded = decode.decode_text(value, primary);
+    if decoded.is_empty() {
+        return Some(0.);
+    }
+    if let Some(fonts) = decode.shx_registry.text_fonts((primary, big)) {
+        let (min_x, max_x) = fonts.text_box_x_span(&decoded, 1.0, 1.0)?;
+        let sum = min_x + max_x;
+        return sum.is_finite().then_some(sum);
+    }
+    if !primary.is_empty() && !primary.to_ascii_lowercase().ends_with(".shx") {
+        let font = crate::render::load_exact_style_font(primary)?;
+        let (min_x, max_x) = font.text_box_x_span(&decoded, 1.0)?;
+        let sum = min_x + max_x;
+        return sum.is_finite().then_some(sum);
+    }
+    None
+}
+
+/// Fallback estimate (in cap-height units at width factor 1) used only when the STYLE's font
+/// file is unavailable on the writing host.
+fn estimated_relative_advance(
+    decode: &DocDecodeCtx,
+    style: Option<&acadrust::tables::TextStyle>,
+    value: &str,
+) -> f64 {
+    let font = style.map_or("", |s| s.font_file.as_str());
+    let text = decode.decode_text(value, font);
+    cad_kernel::estimate_cad_text_width(&text, 1., 1.)
+}
+
+/// Recompute DXF group 10 from the authoritative anchor (group 11) when an ATTRIB's value
+/// changes, preserving group 11 unchanged. Uses the STYLE's real SHX/TTF metrics matching
+/// BricsCAD V27 (`group 10 = group 11 - (align_x * (tb_min_x + tb_max_x), align_y * height)`)
+/// whenever the font is installed; falls back to scaling the existing offset otherwise.
+fn anchored_start(
+    doc: &CadDocument,
+    attr: &AttributeEntity,
+    old: &str,
+    new: &str,
+    text: TextSource<'_>,
+) -> Vector3 {
+    use crate::writeback::close;
+    let start = attr.insertion_point;
+    let j = crate::geometry_core::attrib_justification(
+        attr.horizontal_alignment,
+        attr.vertical_alignment,
+    );
+    if !j.anchor_is_alignment_point
+        || j.align_x <= 0.
+        || old == new
+        || attr.is_multiline
+        || attr.embedded_mtext.is_some()
+    {
+        return start;
+    }
+    let style = doc.text_styles.get(&attr.text_style);
+    if style.is_some_and(|s| s.is_vertical) {
+        return start;
+    }
+    let (sin, cos) = attr.rotation.sin_cos();
+    let delta = attr.alignment_point - start;
+    let offset = delta.x * cos + delta.y * sin;
+    let rise = delta.y * cos - delta.x * sin;
+    let coincident = close(start.x, attr.alignment_point.x) && close(start.y, attr.alignment_point.y);
+    let vertical_only = close(delta.x * cos, -delta.y * sin);
+    let direction = if attr.text_generation_flags & 2 != 0 { -1. } else { 1. };
+    let upward = if attr.text_generation_flags & 4 != 0 { -1. } else { 1. };
+    let (wf, height) = regenerated_scale(style, attr);
+    let (anchor_offset, anchor_rise) =
+        if let Some(span_sum) = measured_relative_span(text.decode, style, new) {
+            let anchor_rise = if coincident { upward * j.align_y * height } else { rise };
+            (direction * j.align_x * height * wf * span_sum, anchor_rise)
+        } else {
+            let before = estimated_relative_advance(text.decode, style, old);
+            let after = estimated_relative_advance(text.decode, style, new);
+            if !coincident && !vertical_only && before > 0. {
+                (offset * (after / before), rise)
+            } else {
+                let anchor_rise = if coincident { upward * j.align_y * height } else { rise };
+                (direction * j.align_x * height * wf * after, anchor_rise)
+            }
+        };
+    let shift = offset - anchor_offset;
+    let lift = rise - anchor_rise;
+    let x = start.x + shift * cos - lift * sin;
+    let y = start.y + shift * sin + lift * cos;
+    if x.is_finite() && y.is_finite() {
+        Vector3::new(x, y, start.z)
+    } else {
+        start
+    }
+}
+
+fn template_starts(
+    doc: &CadDocument,
+    ins: &Insert,
+    values: &Values,
+    text: TextSource<'_>,
+) -> BTreeMap<String, Vector3> {
+    use crate::writeback::{close, near};
+    let mut starts = BTreeMap::new();
+    let targets: BTreeMap<_, _> = ins
+        .attributes
+        .iter()
+        .filter(|a| {
+            let j = crate::geometry_core::attrib_justification(
+                a.horizontal_alignment,
+                a.vertical_alignment,
+            );
+            j.anchor_is_alignment_point && j.align_x > 0.
+        })
+        .filter_map(|a| {
+            let tag = a.tag.to_uppercase();
+            let new = values.get(&tag)?;
+            (a.value != *new).then_some((tag, (a, new)))
+        })
+        .collect();
+    if targets.is_empty() {
+        return starts;
+    }
+    let Some(block) = resolve_insert_block(doc, ins) else {
+        return starts;
+    };
+    let block_bp = cad_kernel::block_base_point(doc, &ins.block_name);
+    let mut seen = HashSet::new();
+    for &handle in &block.entity_handles {
+        let Some(EntityType::AttributeDefinition(d)) = doc.get_entity(handle) else {
+            continue;
+        };
+        let tag = d.tag.to_uppercase();
+        let Some(&(a, new)) = targets.get(&tag) else {
+            continue;
+        };
+        if !seen.insert(tag.clone()) {
+            starts.remove(&tag);
+            continue;
+        }
+        if d.is_constant()
+            || d.is_multiline
+            || d.embedded_mtext.is_some()
+            || d.normal != Vector3::UNIT_Z
+        {
+            continue;
+        }
+        let Ok(original) = derived_attribute(d, None, block_bp, ins, doc.header.mirror_text, text)
+        else {
+            continue;
+        };
+        if a.normal != original.normal
+            || a.horizontal_alignment != original.horizontal_alignment
+            || a.vertical_alignment != original.vertical_alignment
+            || a.text_style != original.text_style
+            || a.text_generation_flags != original.text_generation_flags
+            || !near(original.alignment_point, a.alignment_point)
+            || !close(original.height, a.height)
+            || !close(original.width_factor, a.width_factor)
+            || !close(original.oblique_angle, a.oblique_angle)
+            || !close(original.rotation, a.rotation)
+        {
+            continue;
+        }
+        let start = |value: &String| {
+            derived_attribute(d, Some(value.clone()), block_bp, ins, doc.header.mirror_text, text)
+                .map(|p| p.insertion_point)
+        };
+        if near(original.insertion_point, a.insertion_point)
+            || start(&a.value).is_ok_and(|p| near(p, a.insertion_point))
+        {
+            if let Ok(p) = start(new) {
+                starts.insert(tag, p);
+            }
+        }
+    }
+    starts
+}
+
+fn replace_value(
+    doc: &CadDocument,
+    attr: &mut AttributeEntity,
+    value: String,
+    start: Option<Vector3>,
+    text: TextSource<'_>,
+) {
+    attr.insertion_point =
+        start.unwrap_or_else(|| anchored_start(doc, attr, &attr.value, &value, text));
+    attr.set_value(value);
+    attr.common.raw_record = None;
+}
+
 pub(crate) fn derived_attribute(
     d: &AttributeDefinition,
     value: Option<String>,
@@ -117,7 +330,8 @@ pub(crate) fn derived_attribute(
     text: TextSource<'_>,
 ) -> Result<AttributeEntity, crate::CadError> {
     let mut attr = AttributeEntity::from_definition(d, value);
-    attr.insertion_point = attr.insertion_point - block_bp;
+    // Adjust group 10 in definition coordinates before applying the signed INSERT transform.
+    attr.insertion_point = anchored_start(text.doc, &attr, &d.default_value, &attr.value, text) - block_bp;
     attr.alignment_point = attr.alignment_point - block_bp;
     place_attribute(&mut attr, ins, mirror_text, text)?;
     if attr.horizontal_alignment.to_value() == 0 && attr.vertical_alignment.to_value() == 0 {
@@ -291,6 +505,9 @@ pub(super) fn updated(doc: &CadDocument, h: Handle, values: Values) -> Result<En
     let ins = as_insert_mut(&mut next).ok_or("attributes require INSERT")?;
     let mut seen = HashSet::new();
     let mut changed = false;
+    let decode = DocDecodeCtx::from_doc(doc, None);
+    let text = TextSource { doc, decode: &decode };
+    let starts = template_starts(doc, ins, &values, text);
     for a in &mut ins.attributes {
         let tag = a.tag.to_uppercase();
         if !seen.insert(tag.clone()) {
@@ -301,8 +518,7 @@ pub(super) fn updated(doc: &CadDocument, h: Handle, values: Values) -> Result<En
                 return Err("constant attribute".into());
             }
             if a.value != value {
-                a.set_value(value);
-                a.common.raw_record = None;
+                replace_value(doc, a, value, starts.get(&tag).copied(), text);
                 changed = true;
             }
         }
@@ -440,6 +656,9 @@ pub(super) fn updated_in_place(
     let ins_owner = ins.common.owner_handle;
     let mut seen = HashSet::new();
     let mut changed = false;
+    let decode = DocDecodeCtx::from_doc(doc, None);
+    let text = TextSource { doc, decode: &decode };
+    let starts = template_starts(doc, ins, &values, text);
     for a in &mut ins.attributes {
         let tag = a.tag.to_uppercase();
         if !seen.insert(tag.clone()) {
@@ -448,8 +667,7 @@ pub(super) fn updated_in_place(
         if let Some(value) = values.remove(&tag) {
             check_editable_attrib(doc, h, ins_owner, a, &value)?;
             if a.value != value {
-                a.set_value(value);
-                a.common.raw_record = None;
+                replace_value(doc, a, value, starts.get(&tag).copied(), text);
                 changed = true;
             }
         }

@@ -5,7 +5,7 @@ fn fixture() -> (CadDocument, Handle, Handle, Handle) {
     let (mut doc, driver, hatch) = super::super::relink::rectangle();
     let mut text = Text::with_value("A", Vector3::new(42., 1., 0.));
     text.common.reactors.push(hatch);
-    let source = doc.add_entity(EntityType::Text(text)).unwrap();
+    let source = doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
     let mut path = BoundaryPath::with_flags(Flags::from_bits(
         Flags::EXTERNAL.bits() | Flags::TEXTBOX.bits(),
     ));

@@ -258,7 +258,7 @@ mod tests {
     /// The curves in the PDF of one spline, with y up.
     fn exported(spline: Spline) -> Vec<CubicBez> {
         let mut doc = CadDocument::new();
-        doc.add_entity(EntityType::Spline(spline)).unwrap();
+        doc.add_entity(EntityType::Spline(Box::new(spline))).unwrap();
         exported_doc(&doc, Some(VIEW)).0
     }
 
@@ -330,7 +330,7 @@ mod tests {
         el.minor_axis_ratio = minor / 100.;
         el.start_parameter = 0.;
         el.end_parameter = std::f64::consts::TAU;
-        doc.add_entity(EntityType::Ellipse(el)).unwrap();
+        doc.add_entity(EntityType::Ellipse(Box::new(el))).unwrap();
         doc
     }
 

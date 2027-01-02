@@ -18,7 +18,7 @@ fn add_text(doc: &mut CadDocument, s: &str, x: f64, y: f64, height: f64, layer: 
     t.insertion_point = Vector3::new(x, y, 0.0);
     t.height = height;
     t.common.layer = layer.to_string();
-    doc.add_entity(EntityType::Text(t)).expect("add text");
+    doc.add_entity(EntityType::Text(Box::new(t))).expect("add text");
 }
 
 fn add_line(doc: &mut CadDocument, x0: f64, y0: f64, x1: f64, y1: f64, layer: &str, color: Color) {

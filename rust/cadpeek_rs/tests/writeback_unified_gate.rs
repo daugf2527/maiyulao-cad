@@ -176,7 +176,7 @@ fn sanitize_doc_for_dwg_write_purges_all_dangling_handle_holders() {
         )))
         .expect("add live line");
     let bad_ent_h = doc
-        .add_entity(EntityType::Unknown(UnknownEntity::new("UNENCODABLE_CUSTOM")))
+        .add_entity(EntityType::Unknown(Box::new(UnknownEntity::new("UNENCODABLE_CUSTOM"))))
         .expect("add bad entity");
 
     let root_dict_h = doc.header.named_objects_dict_handle;
@@ -262,7 +262,7 @@ fn sanitize_doc_for_dwg_write_purges_all_dangling_handle_holders() {
     ]);
     leader.annotation_handle = bad_ent_h;
     let leader_h = doc
-        .add_entity(EntityType::Leader(leader))
+        .add_entity(EntityType::Leader(Box::new(leader)))
         .expect("add leader");
 
     // 6. Live entity with reactors, xdictionary_handle, and XDATA 1005 handles
@@ -290,7 +290,7 @@ fn sanitize_doc_for_dwg_write_purges_all_dangling_handle_holders() {
     attr_xd.add_value(XDataValue::Handle(live_line_h));
     attr.common.extended_data.add_record(attr_xd);
     ins.attributes.push(attr);
-    let ins_h = doc.add_entity(EntityType::Insert(ins)).expect("add insert");
+    let ins_h = doc.add_entity(EntityType::Insert(Box::new(ins))).expect("add insert");
 
     // 8. doc.object_xdata on both a live object and the doomed object
     let mut obj_xd = ExtendedDataRecord::new("TEST_LINK");
@@ -696,7 +696,7 @@ fn batch_frames_prunes_ghost_unknown_entities_and_uses_checked_writeback() {
         ("SCALE 1:100", 650.0, 60.0),
     ] {
         doc.add_entity(EntityType::Text(
-            Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(15.0),
+            Box::new(Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(15.0)),
         ))
         .expect("t1");
     }
@@ -714,7 +714,7 @@ fn batch_frames_prunes_ghost_unknown_entities_and_uses_checked_writeback() {
         ("SCALE 1:100", 1850.0, 60.0),
     ] {
         doc.add_entity(EntityType::Text(
-            Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(15.0),
+            Box::new(Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(15.0)),
         ))
         .expect("t2");
     }
@@ -730,7 +730,7 @@ fn batch_frames_prunes_ghost_unknown_entities_and_uses_checked_writeback() {
             (100, "AcDbGhostProxy".to_string()),
             (300, format!("ghost-ms-{i}")),
         ]);
-        doc.add_entity(EntityType::Unknown(unk)).expect("ghost ms");
+        doc.add_entity(EntityType::Unknown(Box::new(unk))).expect("ghost ms");
     }
     for i in 0..30 {
         let mut unk = UnknownEntity::new(format!("GHOST_PS_{i}"));
@@ -741,7 +741,7 @@ fn batch_frames_prunes_ghost_unknown_entities_and_uses_checked_writeback() {
             (100, "AcDbGhostProxy".to_string()),
             (300, format!("ghost-ps-{i}")),
         ]);
-        doc.add_entity_to_layout(EntityType::Unknown(unk), "Layout1")
+        doc.add_entity_to_layout(EntityType::Unknown(Box::new(unk)), "Layout1")
             .expect("ghost ps");
     }
     // Also inject a stray PaperSpace line that must not leak into Model split frames
@@ -1261,7 +1261,7 @@ fn revision_cloud_preserves_distinct_chinese_code_pages_and_text() {
             doc.header.code_page = page.into();
             let value = "钢筋 2%%13112@150";
             let text = Text::with_value(value, Vector3::new(0.0, 0.0, 0.0)).with_height(2.0);
-            let handle = doc.add_entity(EntityType::Text(text)).unwrap();
+            let handle = doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
             let saved = annotate_identity_fixture(dir.path(), &doc);
             let bytes = fs::read(dir.path().join("review.dwg")).unwrap();
             assert_eq!(bytes[0x13..0x15], id.to_le_bytes());

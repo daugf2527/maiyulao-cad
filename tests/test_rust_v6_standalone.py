@@ -126,6 +126,39 @@ def test_native_ctb_and_grid_render(tmp_path: Path):
     assert res["drawn_primitives"] >= 4
 
 
+def test_max_kb_is_refused_where_no_jpeg_is_written(tmp_path: Path):
+    """#1643: `max_kb` only steers the JPEG encoder; every other output refuses it."""
+    import cadpeek
+
+    dxf = tmp_path / "size.dxf"
+    doc = ezdxf.new()
+    doc.modelspace().add_line((0, 0), (100, 60))
+    doc.saveas(dxf)
+
+    refused = [
+        lambda: _rust_core.render_file(str(dxf), str(tmp_path / "a.png"), max_kb=50),
+        lambda: _rust_core.render_file(str(dxf), str(tmp_path / "a.PNG"), max_kb=0),
+        lambda: _rust_core.frames_file(str(dxf), max_kb=50),
+        lambda: _rust_core.frames_file(str(dxf), export_pdf=str(tmp_path / "f.pdf"), max_kb=50),
+        lambda: cadpeek.render(dxf, tmp_path / "a.png", max_kb=50),
+        lambda: cadpeek.render(dxf, tmp_path / "a.pdf", max_kb=50),
+        lambda: cadpeek.render(dxf, tmp_path / "a.svg", max_kb=50),
+    ]
+    for call in refused:
+        with pytest.raises(ValueError, match="max_kb only applies to JPEG"):
+            call()
+    assert not any(tmp_path.glob("a.*")) and not (tmp_path / "f.pdf").exists()
+
+    # Leaving it unset keeps PNG working; an explicit limit still shrinks a JPEG.
+    png = tmp_path / "ok.png"
+    assert json.loads(_rust_core.render_file(str(dxf), str(png)))["ok"] is True
+    assert png.read_bytes().startswith(b"\x89PNG")
+    assert cadpeek.render(dxf, tmp_path / "ok2.png")["ok"] is True
+    jpg = tmp_path / "ok.jpg"
+    assert json.loads(_rust_core.render_file(str(dxf), str(jpg), max_kb=1))["ok"] is True
+    assert jpg.read_bytes().startswith(b"\xff\xd8")
+
+
 def test_pure_rust_vector_pdf_searchable_cjk(tmp_path: Path):
     dxf = tmp_path / "cjk_vec.dxf"
     doc = ezdxf.new("R2010")

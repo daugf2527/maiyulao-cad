@@ -20,6 +20,34 @@ fn read(path: &Path) -> CadDocument {
     DwgReader::from_file(path).unwrap().read().unwrap()
 }
 
+type LayerRecord = (
+    Handle,
+    Option<Handle>,
+    Vec<acadrust::xdata::ExtendedDataRecord>,
+);
+
+/// What each scale layer holds on disk: its extension dictionary and XDATA,
+/// read with the copies on it kept out of recomposition.
+fn stored_scale_layers(path: &Path, layers: &[Handle]) -> Vec<LayerRecord> {
+    let stored = DwgReader::from_file(path)
+        .unwrap()
+        .read_visiting(|_, e| {
+            (!e.common().layer_handle.is_some_and(|h| layers.contains(&h))).then_some(e)
+        })
+        .unwrap();
+    layers
+        .iter()
+        .map(|&h| {
+            let xdata = stored.object_xdata(h).map(|x| x.records().to_vec());
+            (
+                h,
+                stored.extension_dictionary_handle(h),
+                xdata.unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
 fn contents(doc: &CadDocument, id: u64) -> &str {
     let Some(EntityType::MText(m)) = doc.get_entity(Handle::new(id)) else {
         panic!("missing MTEXT")
@@ -33,6 +61,19 @@ fn single_scale_text_and_dimension_survive_two_edits() {
     let input = sample();
     let before = read(&input);
     assert!(!before.recomposed_layer_handles().is_empty());
+    let scale_layers = stored_scale_layers(&input, before.recomposed_layer_handles());
+    for (h, dictionary, xdata) in &scale_layers {
+        assert!(
+            dictionary.is_some(),
+            "scale layer {h} without its scale record"
+        );
+        assert!(
+            xdata
+                .iter()
+                .any(|r| r.application_name == "AcadAnnotativeDecomposition"),
+            "scale layer {h} without its decomposition XDATA"
+        );
+    }
     let mut source = input;
     for (text, label) in [("修订", "REV-B"), ("复核", "REV-C")] {
         let out = dir.path().join(format!("{label}.dwg"));
@@ -45,6 +86,10 @@ fn single_scale_text_and_dimension_survive_two_edits() {
         assert_eq!(
             before.recomposed_layer_handles(),
             saved.recomposed_layer_handles()
+        );
+        assert_eq!(
+            stored_scale_layers(&out, before.recomposed_layer_handles()),
+            scale_layers
         );
         assert_eq!(contents(&saved, 0xc25), text);
         assert_eq!(contents(&saved, 0xcbcc), format!(r"\A1;{label}"));
@@ -250,7 +295,7 @@ fn static_hatch_reference_moves_without_touching_its_members() {
     doc.block_records.add(br).unwrap();
     let member = doc.add_entity(EntityType::Line(line)).unwrap();
     let id = doc
-        .add_entity(EntityType::Insert(Insert::new("*X1", Vector3::ZERO)))
+        .add_entity(EntityType::Insert(Box::new(Insert::new("*X1", Vector3::ZERO))))
         .unwrap();
     DwgWriter::write_to_file(&src, &doc).unwrap();
     let source = read(&src);
@@ -302,7 +347,7 @@ fn moving_a_block_preserves_its_attribute_identity_and_alignment() {
     i.attributes.push(a);
     i.attributes.push(center);
     i.seqend_handle = Some(doc.allocate_handle());
-    let id = doc.add_entity(EntityType::Insert(i)).unwrap();
+    let id = doc.add_entity(EntityType::Insert(Box::new(i))).unwrap();
     DwgWriter::write_to_file(&src, &doc).unwrap();
     let op = json!([{"op":"move","handle_hex":format!("{:X}", id.value()),"etype":"INSERT","block":"VALVE","delta":[12,-7]}]);
     edit(&src, &out, op.clone()).unwrap();

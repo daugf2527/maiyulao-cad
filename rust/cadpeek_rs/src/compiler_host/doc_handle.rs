@@ -85,6 +85,105 @@ pub(super) fn parse_bbox_opt(v: Option<&Value>) -> Result<Option<[f64; 4]>, Stri
     }
 }
 
+/// [`parse_bbox_opt`] for any 4-number region option (`bbox`, `norm`), its errors naming it.
+pub(super) fn parse_region_opt(
+    opts: Option<&serde_json::Map<String, Value>>,
+    name: &str,
+) -> Result<Option<[f64; 4]>, crate::CadError> {
+    parse_named_region(opts.and_then(|o| o.get(name)), name)
+}
+
+fn parse_named_region(v: Option<&Value>, name: &str) -> Result<Option<[f64; 4]>, crate::CadError> {
+    parse_bbox_opt(v).map_err(|e| crate::CadError::from(e.replace("bbox", name)))
+}
+
+/// The `bbox` / `norm` region of `cad.query`, `cad.measure` and `cad.audit`.
+///
+/// Resolved by the CLI's `command_dispatch::resolve_bbox_or_norm_coords`, so a script gets the
+/// same `[u0,v0,u1,v1]` validation, whole-sheet handling and projection as `--norm`, and an
+/// explicit `bbox` wins as it does there. A `norm` the script asked for is never dropped in
+/// favour of the whole drawing (#1408).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RegionOpts {
+    bbox: Option<[f64; 4]>,
+    norm: Option<[f64; 4]>,
+}
+
+impl RegionOpts {
+    pub(super) fn parse(
+        opts: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<Self, crate::CadError> {
+        Self::from_values(
+            opts.and_then(|o| o.get("bbox")),
+            opts.and_then(|o| o.get("norm")),
+        )
+    }
+
+    pub(super) fn from_values(
+        bbox: Option<&Value>,
+        norm: Option<&Value>,
+    ) -> Result<Self, crate::CadError> {
+        Ok(Self {
+            bbox: parse_named_region(bbox, "bbox")?,
+            norm: parse_named_region(norm, "norm")?,
+        })
+    }
+
+    pub(super) fn is_some(&self) -> bool {
+        self.bbox.is_some() || self.norm.is_some()
+    }
+
+    /// The world box on `layout`: `norm` is projected onto that layout's robust extent.
+    pub(super) fn resolve(
+        &self,
+        path: &str,
+        layout: &str,
+        auto_rotate: bool,
+    ) -> Result<Option<[f64; 4]>, crate::CadError> {
+        let tuple = |[a, b, c, d]: [f64; 4]| (a, b, c, d);
+        crate::command_dispatch::resolve_bbox_or_norm_coords(
+            path,
+            layout,
+            auto_rotate,
+            self.bbox.map(tuple),
+            self.norm.map(tuple),
+            true,
+        )
+        .map(|r| r.map(|(a, b, c, d)| [a, b, c, d]))
+    }
+
+    /// Measure and audit project `norm` onto the layout measure picks for `"auto"`, as the
+    /// CLI does; a `bbox` or a named layout needs no extra lookup.
+    ///
+    /// One box can only be projected from one layout's extent. A partial `norm` with
+    /// `layout: "all"` is refused here: the CLI projects it onto each layout separately
+    /// (`audit_all_layouts`), and projecting it once onto the combined extent would silently
+    /// filter another region than the one asked for (#1408). Callers that do go layout by
+    /// layout (`query` / `measure` with `"all"`) call [`Self::resolve`] per layout instead.
+    pub(super) fn resolve_for_measure(
+        &self,
+        path: &str,
+        layout: &str,
+        auto_rotate: bool,
+    ) -> Result<Option<[f64; 4]>, crate::CadError> {
+        let Some([u0, v0, u1, v1]) = self.norm.filter(|_| self.bbox.is_none()) else {
+            return self.resolve(path, layout, auto_rotate);
+        };
+        if layout.eq_ignore_ascii_case("all") {
+            crate::error_classify::validate_norm4_typed(u0, v0, u1, v1)?;
+            if crate::command_dispatch::norm_covers_whole_sheet((u0, v0, u1, v1)) {
+                return Ok(None);
+            }
+            return Err(crate::CadError::invalid_args(
+                "norm with layout \"all\" requires a single layout in a script; \
+                 name one layout or pass a world bbox",
+            ));
+        }
+        let (active, _) = crate::command_dispatch::resolve_measure_norm_layout(path, layout)?;
+        self.resolve(path, &active, auto_rotate)
+    }
+}
+
 /// Page size of `doc.entities()`, `doc.rawEntities()` and `doc.texts()` when no limit is given.
 pub(super) const DEFAULT_DOC_LIMIT: usize = 100_000;
 
@@ -972,11 +1071,12 @@ impl OpenDocHandle {
         .into_iter()
         .map(|s| s.to_ascii_uppercase())
         .collect();
-        let block_pat = opts
+        // One filter, so one index, for the whole listing: each unindexed lookup of an
+        // INSERT without an extension dictionary walked every object of the drawing.
+        let block_filter = opts
             .and_then(|o| o.get("block").or_else(|| o.get("block_name")))
             .and_then(Value::as_str)
-            .map(str::to_ascii_lowercase);
-
+            .map(crate::BlockNameFilter::new);
         let mut rows = Vec::new();
         for e in self.top_level_space_entities()? {
             let c = e.common();
@@ -1003,12 +1103,11 @@ impl OpenDocHandle {
                 }
             }
             let ins_opt = cad_kernel::as_insert(e);
-            if let Some(ref pat) = block_pat {
+            if let Some(filter) = &block_filter {
                 let Some(ins) = ins_opt else {
                     continue;
                 };
-                let (effective, _) = crate::resolve_effective_block_name_rs(&self.cached.doc, ins);
-                if !crate::block_name_filter_matches(&effective, &ins.block_name, pat) {
+                if !filter.matches(&self.cached.doc, ins) {
                     continue;
                 }
             }
@@ -1332,4 +1431,127 @@ fn canonicalize_within_or_parent(target: &Path) -> Result<PathBuf, String> {
         base.push(part);
     }
     Ok(base)
+}
+
+#[cfg(test)]
+mod region_opts_tests {
+    use super::RegionOpts;
+    use serde_json::{json, Map, Value};
+
+    /// None of these cases may read a drawing: any lookup of this path fails.
+    const NO_FILE: &str = "/nonexistent/issue-1408/drawing.dwg";
+
+    fn parse(v: Value) -> Result<RegionOpts, crate::CadError> {
+        let map: Map<String, Value> = v.as_object().cloned().expect("object");
+        RegionOpts::parse(Some(&map))
+    }
+
+    #[test]
+    fn absent_or_null_region_is_no_filter() {
+        for region in [RegionOpts::parse(None).unwrap(), parse(json!({})).unwrap(),
+            parse(json!({"bbox": null, "norm": null})).unwrap()]
+        {
+            assert!(!region.is_some(), "{region:?}");
+            assert_eq!(region.resolve(NO_FILE, "auto", true).unwrap(), None);
+            assert_eq!(region.resolve_for_measure(NO_FILE, "auto", true).unwrap(), None);
+        }
+    }
+
+    /// #1408: `norm` is read, not dropped; a malformed one is refused and named.
+    #[test]
+    fn malformed_norm_is_refused_and_named() {
+        for bad in [json!([0, 0, 1]), json!([0, 0, 1, 1, 1]), json!([0, 0, "1", 1]), json!(true),
+            json!({"u0": 0})]
+        {
+            let err = parse(json!({"norm": bad.clone()}))
+                .expect_err("malformed norm accepted")
+                .to_string();
+            assert!(err.contains("norm") && !err.contains("bbox"), "{bad}: {err}");
+        }
+        assert!(parse(json!({"norm": "0,0,x,1"})).is_err());
+        assert!(parse(json!({"norm": "0,0,1"})).is_err());
+        let region = parse(json!({"norm": "0, 0, 0.5, 0.5"})).unwrap();
+        assert!(region.is_some());
+        assert_eq!(region.norm, Some([0.0, 0.0, 0.5, 0.5]));
+    }
+
+    /// Out-of-range and degenerate fractions fail the CLI's `--norm` check before any drawing
+    /// is opened, instead of falling back to the whole sheet.
+    #[test]
+    fn out_of_range_or_degenerate_norm_is_refused_before_reading() {
+        for bad in [[0.0, 0.0, 2.0, 0.5], [-0.1, 0.0, 0.5, 0.5], [0.5, 0.5, 0.5, 0.9],
+            [0.1, 0.4, 0.9, 0.4]]
+        {
+            let region = parse(json!({ "norm": bad })).unwrap();
+            let err = region.resolve(NO_FILE, "Model", true).expect_err("bad norm accepted");
+            assert!(err.to_string().contains("norm"), "{bad:?}: {err}");
+        }
+    }
+
+    /// A norm covering the whole sheet is no filter, as `--norm 0,0,1,1` is on the CLI.
+    #[test]
+    fn whole_sheet_norm_is_no_filter() {
+        for whole in [[0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.0]] {
+            let region = parse(json!({ "norm": whole })).unwrap();
+            assert!(region.is_some());
+            assert_eq!(region.resolve(NO_FILE, "Model", true).unwrap(), None, "{whole:?}");
+        }
+    }
+
+    /// An explicit world `bbox` wins over `norm`, as it does for `--bbox` with `--norm`.
+    #[test]
+    fn explicit_bbox_wins_over_norm() {
+        let region = parse(json!({"bbox": [-5, 2, 30.5, 40], "norm": [0, 0, 0.5, 0.5]})).unwrap();
+        let expected = Some([-5.0, 2.0, 30.5, 40.0]);
+        assert_eq!(region.resolve(NO_FILE, "auto", true).unwrap(), expected);
+        assert_eq!(region.resolve_for_measure(NO_FILE, "auto", true).unwrap(), expected);
+    }
+
+    /// Review of #1484: one box cannot be projected from every layout at once. A partial norm
+    /// with `layout: "all"` is refused before any drawing is read (in any letter case); a
+    /// whole-sheet one stays no filter, a bad one keeps its own error, and a bbox still wins.
+    #[test]
+    fn partial_norm_on_all_layouts_is_refused_for_measure_and_audit() {
+        for layout in ["all", "ALL", "All"] {
+            for partial in [json!([0, 0, 0.5, 0.5]), json!("0.25,0,1,1"), json!([1, 1, 0, 0.5])] {
+                let region = parse(json!({ "norm": partial })).unwrap();
+                let err = region
+                    .resolve_for_measure(NO_FILE, layout, true)
+                    .expect_err("partial norm projected onto every layout at once")
+                    .to_string();
+                assert!(err.contains("norm") && err.contains("single layout"), "{layout}: {err}");
+            }
+            for whole in [json!([0, 0, 1, 1]), json!([1, 1, 0, 0]), json!([-0.0, 0, 1, 1])] {
+                let region = parse(json!({ "norm": whole })).unwrap();
+                assert_eq!(region.resolve_for_measure(NO_FILE, layout, true).unwrap(), None);
+            }
+            let bad = parse(json!({ "norm": [0, 0, 2, 0.5] })).unwrap();
+            let err = bad.resolve_for_measure(NO_FILE, layout, true).unwrap_err().to_string();
+            assert!(err.contains("norm") && !err.contains("single layout"), "{err}");
+            let both = parse(json!({"bbox": [1, 2, 3, 4], "norm": [0, 0, 0.5, 0.5]})).unwrap();
+            assert_eq!(
+                both.resolve_for_measure(NO_FILE, layout, true).unwrap(),
+                Some([1.0, 2.0, 3.0, 4.0])
+            );
+        }
+    }
+
+    /// `cad.audit(path, {layout: "all", norm})` fails with that refusal instead of auditing
+    /// a region projected from the combined extent.
+    #[test]
+    fn script_audit_refuses_partial_norm_on_all_layouts() {
+        let opts = json!({"layout": "all", "norm": [0, 0, 0.5, 0.5]});
+        let err = super::super::call_audit_in_process(NO_FILE, opts.as_object())
+            .expect_err("audit projected a norm onto every layout at once");
+        assert!(err.contains("norm") && err.contains("single layout"), "{err}");
+    }
+
+    /// A partial norm has to be projected onto the drawing, so it can never resolve to "no
+    /// filter" without reading one.
+    #[test]
+    fn partial_norm_needs_the_drawing() {
+        let region = parse(json!({"norm": [0, 0, 0.5, 0.5]})).unwrap();
+        assert!(region.resolve(NO_FILE, "Model", true).is_err());
+        assert!(region.resolve_for_measure(NO_FILE, "auto", true).is_err());
+    }
 }

@@ -906,16 +906,21 @@ fn conservative_attribute_text_bounds(
     if !extend_bb(&mut bb, ix, iy) {
         return ConservativeBounds::Unbounded;
     }
-    let has_alignment = input.h_align != acadrust::entities::HorizontalAlignment::Left
-        || input.v_align != acadrust::entities::VerticalAlignment::Baseline;
-    if has_alignment
+    let justification = crate::geometry_core::attrib_justification(input.h_align, input.v_align);
+    if justification.stores_alignment_point
         && input.alignment.x.is_finite()
         && input.alignment.y.is_finite()
-        && input.alignment.z.is_finite()
     {
-        let (ax, ay) = ocs.apply_xyz_xy(input.alignment.x, input.alignment.y, input.alignment.z);
-        if !extend_bb(&mut bb, ax, ay) {
-            return ConservativeBounds::Unbounded;
+        if !input.alignment.z.is_finite() {
+            // Aligned and Fit take their span from finite XY even if Z is non-finite.
+            if !justification.anchor_is_alignment_point {
+                return ConservativeBounds::Unbounded;
+            }
+        } else {
+            let (ax, ay) = ocs.apply_xyz_xy(input.alignment.x, input.alignment.y, input.alignment.z);
+            if !extend_bb(&mut bb, ax, ay) {
+                return ConservativeBounds::Unbounded;
+            }
         }
     }
     let h = input.height.abs();
@@ -1909,6 +1914,9 @@ pub(super) struct SceneIrWalkSink<'a, 'b> {
     clip_depth: &'b std::cell::Cell<usize>,
     clips: Vec<ActiveClip>,
     root_block_path: Arc<[String]>,
+    /// One index per drawing of the build (the host and each XREF), shared by every sink
+    /// of that build, by `source_document_id`.
+    dynamic_blocks: &'b std::cell::RefCell<HashMap<usize, cad_kernel::DynamicBlockIndex>>,
     pub(super) view_inputs: Option<&'b mut ViewInputGates>,
     insert_frames: Vec<ActiveInsertFrame>,
     cell_frames: Vec<ActiveCellFrame>,
@@ -1923,6 +1931,7 @@ impl<'a, 'b> SceneIrWalkSink<'a, 'b> {
         xref_by_id: &'b [Option<&'a PreparedSceneXref<'a>>],
         active_prep: &'b std::cell::Cell<usize>,
         clip_depth: &'b std::cell::Cell<usize>,
+        dynamic_blocks: &'b std::cell::RefCell<HashMap<usize, cad_kernel::DynamicBlockIndex>>,
         active_space_is_native: bool,
         suppress_viewport_entity: bool,
     ) -> Self {
@@ -1933,6 +1942,7 @@ impl<'a, 'b> SceneIrWalkSink<'a, 'b> {
             clip_depth,
             clips: Vec::new(),
             root_block_path: Arc::default(),
+            dynamic_blocks,
             view_inputs: None,
             insert_frames: Vec::new(),
             cell_frames: Vec::new(),
@@ -2162,13 +2172,16 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             Arc::from(entries)
         };
         let handle = ins.common.handle.value();
-        let (block_name, is_dynamic_block) =
-            crate::resolve_effective_block_name_rs(visit.doc, ins);
+        // Handles are local to each drawing, including when entering an XREF.
+        let (block_name, is_dynamic_block) = {
+            let mut indexes = self.dynamic_blocks.borrow_mut();
+            let index = indexes.entry(self.ctx.source_document_id).or_default();
+            crate::text_decode::resolve_effective_block_name_in(visit.doc, ins, Some(index))
+        };
         let definition = Arc::new(InsertFields {
             handle,
             handle_hex: format!("{handle:X}"),
-            canonical_block: (is_dynamic_block || block_name != ins.block_name)
-                .then(|| block_name.clone()),
+            canonical_block: is_dynamic_block.then(|| block_name.clone()),
             block_name,
             raw_block_name: ins.block_name.clone(),
             is_dynamic_block,
@@ -2797,7 +2810,7 @@ mod bounds_3d_tests {
         for anchor in [None, Some(Vector3::new(0., 0., 0.))] {
             t.alignment_point = anchor;
             let x = anchor.unwrap_or(start).x;
-            let bounds = conservative_leaf_bounds(&EntityType::Text(t.clone()), &Mat4::IDENTITY);
+            let bounds = conservative_leaf_bounds(&EntityType::Text(Box::new(t.clone())), &Mat4::IDENTITY);
             assert!(matches!(bounds, ConservativeBounds::Finite([lo, _, hi, _]) if lo <= x && hi >= x));
             assert_eq!(crate::wcs_view::text_visual_anchor_wcs(&t), [x, 0.]);
             assert_eq!(crate::text_anchor_ocs(&t), (x, 0.));
@@ -2835,7 +2848,7 @@ mod bounds_3d_tests {
             att.insertion_point = start;
             att.alignment_point = origin;
             assert_eq!(crate::attrib_anchor_xy(&att), (anchor_x, 0.), "{h:?}/{v:?}");
-            let bounds = conservative_leaf_bounds(&EntityType::AttributeEntity(att), &Mat4::IDENTITY);
+            let bounds = conservative_leaf_bounds(&EntityType::AttributeEntity(Box::new(att)), &Mat4::IDENTITY);
             assert!(covers(bounds, anchor_x), "ATTRIB {h:?}/{v:?}: {bounds:?}");
             assert!(covers(bounds, -1000.), "ATTRIB {h:?}/{v:?}: {bounds:?}");
             if h == H::Left && v == V::Baseline {
@@ -2852,7 +2865,7 @@ mod bounds_3d_tests {
             def.vertical_alignment = v;
             def.insertion_point = start;
             def.alignment_point = origin;
-            let bounds = conservative_leaf_bounds(&EntityType::AttributeDefinition(def), &Mat4::IDENTITY);
+            let bounds = conservative_leaf_bounds(&EntityType::AttributeDefinition(Box::new(def)), &Mat4::IDENTITY);
             assert!(covers(bounds, anchor_x), "ATTDEF {h:?}/{v:?}: {bounds:?}");
             if h == H::Left && v == V::Baseline {
                 assert!(
@@ -2874,7 +2887,7 @@ mod bounds_3d_tests {
             att.insertion_point = start;
             att.alignment_point = bad;
             assert_eq!(crate::attrib_anchor_xy(&att), (-1000., 0.), "{bad:?}");
-            let bounds = conservative_leaf_bounds(&EntityType::AttributeEntity(att), &Mat4::IDENTITY);
+            let bounds = conservative_leaf_bounds(&EntityType::AttributeEntity(Box::new(att)), &Mat4::IDENTITY);
             assert!(covers(bounds, -1000.) && !covers(bounds, 0.), "{bad:?}: {bounds:?}");
         }
     }
@@ -2906,7 +2919,7 @@ mod bounds_3d_tests {
 
         let mut ins = Insert::new("H3D", Vector3::new(10.0, 20.0, 30.0));
         ins.normal = Vector3::new(0.0, 0.8, 0.6);
-        let ins_ent = EntityType::Insert(ins.clone());
+        let ins_ent = EntityType::Insert(Box::new(ins.clone()));
         doc.add_entity(ins_ent.clone()).unwrap();
 
         let idx = ModelBBoxIndex::build(&doc, &HashMap::new(), "");
@@ -2950,7 +2963,7 @@ mod bounds_3d_tests {
         att.insertion_point = Vector3::new(500.0, 0.0, 0.0);
         att.height = 2.5;
         ins.attributes.push(att);
-        let ins_ent = EntityType::Insert(ins.clone());
+        let ins_ent = EntityType::Insert(Box::new(ins.clone()));
         doc.add_entity(ins_ent.clone()).unwrap();
         let field_xdict = doc.allocate_handle();
         let idx = ModelBBoxIndex::build(&doc, &HashMap::new(), "");
@@ -2988,7 +3001,7 @@ mod bounds_3d_tests {
 
         // $ATTMODE decides which copies exist (#1482): ON (2) draws the flagged-invisible ATTRIB
         // in every cell and OFF (0) draws none, so the bounds follow it rather than the flag.
-        let hidden_ent = EntityType::Insert(hidden.clone());
+        let hidden_ent = EntityType::Insert(Box::new(hidden.clone()));
         for (mode, shown) in [(0_i16, false), (1, false), (2, true)] {
             doc.header.attribute_visibility = mode;
             let idx = ModelBBoxIndex::build(&doc, &HashMap::new(), "");
@@ -3033,11 +3046,11 @@ mod bounds_3d_tests {
             let mut inner = Insert::new("MARK", Vector3::new(2000.0, 0.0, 0.0));
             inner.common.layer = "INNER".to_owned();
             let mut parent = BlockRecord::new("PARENT");
-            parent.entity_handles.push(doc.add_entity(EntityType::Insert(inner)).expect("add insert"));
+            parent.entity_handles.push(doc.add_entity(EntityType::Insert(Box::new(inner))).expect("add insert"));
             doc.block_records.add(parent).expect("add PARENT");
             let mut top = Insert::new("PARENT", Vector3::new(0.0, 0.0, 0.0));
             top.common.layer = "ON".to_owned();
-            let top = EntityType::Insert(top);
+            let top = EntityType::Insert(Box::new(top));
 
             let layer_states = cad_kernel::expander::build_layer_states(&doc);
             let idx = ModelBBoxIndex::build(&doc, &layer_states, "");
@@ -3075,7 +3088,7 @@ mod bounds_3d_tests {
         poly.vertices.push(acadrust::entities::Vertex2D::new(
             acadrust::types::Vector3::new(10.0, 0.0, 0.0),
         ));
-        let ent = EntityType::Polyline2D(poly);
+        let ent = EntityType::Polyline2D(Box::new(poly));
         doc.add_entity(ent.clone()).unwrap();
 
         let idx = ModelBBoxIndex::build(&doc, &HashMap::new(), "");
