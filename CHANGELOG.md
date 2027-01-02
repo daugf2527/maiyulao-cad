@@ -4,6 +4,10 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+### 修复
+
+- **带端点切线的闭合拟合样条不再缺少最后一段**: `splineFit`(及 `add` 的 `fit_points`)同时设置 `closed` 与 `startTangent`/`endTangent` 时, 曲线停在最后一个拟合点, 却仍标记为闭合。现在会画回起点; 反编译脚本重建的此类样条同样修复。
+
 ## [14.1.0] - 2027-01-02
 
 本版汇总 `v14.0.0` 之后的 **204 项**合入更新（截至 `6857a241`），重点加固安全边界、跨管线一致性、底层 `acadrust` 升级与脚本沙箱稳定性；未破坏 `v14.0.0` 公开 API。

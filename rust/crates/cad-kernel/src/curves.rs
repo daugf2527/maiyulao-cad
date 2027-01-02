@@ -1189,6 +1189,11 @@ pub fn fit_cubic_to_clamped_nurbs(
     if cleaned.len() < min_pts {
         return Err("spline_invalid_fit");
     }
+    // `fit_points` closes only a curve that is smooth through its seam. With an end tangent it
+    // is not, so the closing segment needs the first point again here.
+    if closed && (start_tangent.is_some() || end_tangent.is_some()) {
+        cleaned.push(cleaned[0]);
+    }
     let (pts, is_periodic) = fit_points(&cleaned, closed, start_tangent, end_tangent)?;
     if pts.windows(2).any(|w| {
         let d = w[1] - w[0];
