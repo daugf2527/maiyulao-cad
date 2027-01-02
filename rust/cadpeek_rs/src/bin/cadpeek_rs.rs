@@ -551,7 +551,8 @@ struct RenderArgs {
     /// Normalized bbox in [0..1]: u0,v0,u1,v1 (e.g. 0.2,0.1,0.6,0.5)
     #[arg(long, allow_hyphen_values = true)]
     norm: Option<String>,
-    /// Optional layer filter
+    /// Optional layer filter (single .jpg/.png/.pdf/.svg render and --tiles; refused for
+    /// --split-frames, --export-cad-dir and --preview, which draw every layer)
     #[arg(long)]
     layer: Vec<String>,
     /// Max output edge in pixels (8..4096)
