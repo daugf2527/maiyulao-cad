@@ -34,11 +34,13 @@ def render_dashes(tmp_path: Path, xscale: float, yscale: float) -> dict[str, lis
     doc.header["$LTSCALE"] = 1.0
     doc.linetypes.add("DASH10", pattern=[15.0, 10.0, -5.0], description="__ __ __")
     msp = doc.modelspace()
-    # Red: the 1x model-space pattern. Green: a model-space line scaled like the block.
+    # Red: the 1x model-space pattern. Magenta: a model-space line scaled like the block.
+    # Colors are picked to clear the light-theme 3:1 stroke contrast untouched (ACI 3 green
+    # would be darkened to #00ad00), so the SVG stroke identifies each line.
     msp.add_line((0, 0), (300, 0), dxfattribs={"linetype": "DASH10", "color": 1})
     mean = (abs(xscale) + abs(yscale)) / 2
     msp.add_line(
-        (0, 100), (300, 100), dxfattribs={"linetype": "DASH10", "color": 3, "ltscale": mean}
+        (0, 100), (300, 100), dxfattribs={"linetype": "DASH10", "color": 6, "ltscale": mean}
     )
     blk = doc.blocks.new("DASHBLK")
     blk.add_line((0, 0), (30, 0), dxfattribs={"linetype": "DASH10", "color": 5})
@@ -62,7 +64,7 @@ def render_dashes(tmp_path: Path, xscale: float, yscale: float) -> dict[str, lis
 @pytest.mark.parametrize("xscale,yscale", [(10.0, 10.0), (4.0, 6.0)])
 def test_block_dashes_follow_the_insert_scale(tmp_path, xscale, yscale):
     dashes = render_dashes(tmp_path, xscale, yscale)
-    model, scaled, block = dashes.get("#ff0000"), dashes.get("#00ff00"), dashes.get("#0000ff")
+    model, scaled, block = dashes.get("#ff0000"), dashes.get("#ff00ff"), dashes.get("#0000ff")
     assert model and scaled and block, dashes
     assert block == pytest.approx(scaled, rel=0.02), dashes
     assert block[0] / model[0] == pytest.approx((xscale + yscale) / 2, rel=0.02), dashes
