@@ -209,14 +209,24 @@ struct TilingProbeSeg {
 
 /// Most visible stroke pieces one tile may contribute before the tile fails closed.
 const MAX_TILE_SEGMENTS: usize = 32;
-/// Most dash steps walked per tile; a dash array too fine to walk fails the tile closed.
+/// Most dash steps walked over all strokes of one tile (counted in
+/// [`TilingProbeDevice::dash_steps`]); a dash array too fine to walk fails the tile closed.
 const MAX_DASH_STEPS: usize = 4096;
-/// `hayro` replaces each `0` dash entry by this length (kurbo cannot dash zero lengths).
-const HAYRO_ZERO_DASH: f64 = 0.01;
+/// `hayro-interpret` 0.10 stores every dash entry that is exactly `0` (the `d` operator and an
+/// ExtGState `/D`) as this `f32`, because kurbo cannot dash zero lengths.
+const HAYRO_ZERO_DASH: f32 = 0.01;
+
+/// Whether a dash entry, as `hayro` hands it over, is a zero-length dash: an exact `0` or the
+/// exact value `hayro` substitutes for one. A genuine short dash keeps its length.
+fn is_zero_dash(d: f32) -> bool {
+    d == 0.0 || d.to_bits() == HAYRO_ZERO_DASH.to_bits()
+}
 
 #[derive(Default)]
 struct TilingProbeDevice {
     segments: Vec<TilingProbeSeg>,
+    /// Dash steps walked so far over every stroke of this tile, capped by [`MAX_DASH_STEPS`].
+    dash_steps: usize,
     /// Axis-aligned clip rectangles `[x0, y0, x1, y1]` in pattern space, innermost last: the
     /// tile's `/BBox` (pushed by `TilingPattern::interpret`) intersected with every `re W n`.
     clips: Vec<[f64; 4]>,
@@ -224,6 +234,11 @@ struct TilingProbeDevice {
 }
 
 /// `[x0, y0, x1, y1]` of a single closed axis-aligned rectangle, or `None` for any other clip.
+///
+/// Repeated vertices and vertices on a straight run of a side are ignored, so a rectangle drawn
+/// with extra points still counts. Any other clip (a rectangle rotated by `cm`, a clip of two
+/// subpaths, a general polygon) returns `None` and fails the tile closed, which counts it in
+/// `unsupported_patterns`.
 fn axis_aligned_clip_rect(path: &BezPath) -> Option<[f64; 4]> {
     let mut pts: Vec<Point> = Vec::with_capacity(5);
     for el in path.elements() {
@@ -234,17 +249,19 @@ fn axis_aligned_clip_rect(path: &BezPath) -> Option<[f64; 4]> {
             _ => return None,
         }
     }
-    if pts.len() == 5 && (pts[0] - pts[4]).hypot() <= 1e-9 {
-        pts.pop();
-    }
-    if pts.len() != 4 {
-        return None;
-    }
     let bb = path.bounding_box();
     if !bb.is_finite() {
         return None;
     }
     let eps = 1e-6 * bb.width().max(bb.height()).max(1.0);
+    pts.dedup_by(|b, a| (*b - *a).hypot() <= eps);
+    while pts.len() > 1 && (pts[0] - pts[pts.len() - 1]).hypot() <= eps {
+        pts.pop();
+    }
+    drop_straight_run_vertices(&mut pts, eps);
+    if pts.len() != 4 {
+        return None;
+    }
     let near = |a: f64, b: f64| (a - b).abs() <= eps;
     for (i, &a) in pts.iter().enumerate() {
         let b = pts[(i + 1) % 4];
@@ -254,6 +271,25 @@ fn axis_aligned_clip_rect(path: &BezPath) -> Option<[f64; 4]> {
         }
     }
     Some([bb.x0, bb.y0, bb.x1, bb.y1])
+}
+
+/// Remove every vertex of closed polygon `pts` that sits on a straight run between its
+/// neighbours (same direction in and out, within `eps` of the line through them).
+fn drop_straight_run_vertices(pts: &mut Vec<Point>, eps: f64) {
+    let mut i = 0;
+    while pts.len() > 3 && i < pts.len() {
+        let n = pts.len();
+        let (a, b, c) = (pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]);
+        let (u, v) = (b - a, c - b);
+        let straight = (u.x * v.y - u.y * v.x).abs() <= eps * (u.hypot() + v.hypot())
+            && u.x * v.x + u.y * v.y > 0.0;
+        if straight {
+            pts.remove(i);
+            i = i.saturating_sub(1);
+        } else {
+            i += 1;
+        }
+    }
 }
 
 /// Liang-Barsky clip of segment `p0 -> p1` to rectangle `r`; `None` when nothing stays inside.
@@ -297,7 +333,10 @@ impl DashCursor {
     /// `None` for a solid stroke: an empty array, or one PDF viewers also draw solid (a negative,
     /// non-finite or all-zero entry list).
     fn new(dash_array: &[f32], dash_offset: f32) -> Option<Self> {
-        let mut pattern: Vec<f64> = dash_array.iter().map(|d| *d as f64).collect();
+        let mut pattern: Vec<f64> = dash_array
+            .iter()
+            .map(|d| if is_zero_dash(*d) { 0.0 } else { *d as f64 })
+            .collect();
         if pattern.is_empty() || pattern.iter().any(|d| !d.is_finite() || *d < 0.0) {
             return None;
         }
@@ -306,7 +345,7 @@ impl DashCursor {
             pattern.extend_from_within(..);
         }
         let total: f64 = pattern.iter().sum();
-        if !total.is_finite() || pattern.iter().all(|d| *d <= HAYRO_ZERO_DASH) {
+        if !total.is_finite() || pattern.iter().all(|d| *d <= 0.0) {
             return None;
         }
         let offset = dash_offset as f64;
@@ -335,7 +374,7 @@ impl DashCursor {
 
     /// Whether some "on" entry is a zero-length dash (a dot for round and square caps).
     fn has_dots(&self) -> bool {
-        self.pattern.iter().step_by(2).any(|d| *d <= HAYRO_ZERO_DASH)
+        self.pattern.iter().step_by(2).any(|d| *d <= 0.0)
     }
 }
 
@@ -390,7 +429,6 @@ impl Device<'_> for TilingProbeDevice {
             self.saw_non_line = true;
             return;
         }
-        let mut steps = 0_usize;
         let mut cur: Option<Point> = None;
         let mut sub_start: Option<Point> = None;
         for el in path.elements() {
@@ -436,14 +474,14 @@ impl Device<'_> for TilingProbeDevice {
             };
             let mut t = 0.0_f64;
             while t < len {
-                steps += 1;
-                if steps > MAX_DASH_STEPS {
+                self.dash_steps += 1;
+                if self.dash_steps > MAX_DASH_STEPS {
                     self.saw_non_line = true;
                     return;
                 }
                 let step = d.remaining.min(len - t);
                 // Even entries are "on"; a butt-capped zero-length dash paints nothing.
-                if d.idx % 2 == 0 && d.pattern[d.idx] > HAYRO_ZERO_DASH {
+                if d.idx % 2 == 0 && d.pattern[d.idx] > 0.0 {
                     let pa = a + (b - a) * (t / len);
                     let pb = a + (b - a) * ((t + step) / len);
                     self.push_piece(props.transform * pa, props.transform * pb, rgb, alpha);
@@ -621,7 +659,8 @@ pub(crate) fn extract_tiling_pattern_lines<'a>(
         // A family repeats a stroke only when it draws the very same marks: a solid line on the
         // same lattice line, or a dash of the same length shifted by a whole lattice vector. A
         // second collinear dash elsewhere on the period, or another colour, is a new family.
-        let dup = out.iter().any(|prev| {
+        // The later paint of the same marks lies on top, so it takes the earlier one's place.
+        let dup = out.iter().position(|prev| {
             let da = (prev.angle_rad - angle_rad).abs();
             let same_ang = da <= 2e-3 || (PI - da).abs() <= 2e-3;
             if !same_ang || prev.rgb != seg.rgb || prev.alpha != eff_alpha {
@@ -635,6 +674,13 @@ pub(crate) fn extract_tiling_pattern_lines<'a>(
                     dp <= 2e-3 * d_perp || (d_perp - dp).abs() <= 2e-3 * d_perp
                 }
                 (false, false) => {
+                    // Across the 0/π wrap the two strokes run opposite ways, so this dash
+                    // starts, in `prev`'s direction, at its far end.
+                    let start = if da <= 2e-3 {
+                        base
+                    } else {
+                        [base[0] + u[0] * seg_len, base[1] + u[1] * seg_len]
+                    };
                     prev.dashes_mm.len() == dashes_mm.len()
                         && prev
                             .dashes_mm
@@ -642,7 +688,7 @@ pub(crate) fn extract_tiling_pattern_lines<'a>(
                             .zip(&dashes_mm)
                             .all(|(a, b)| (a - b).abs() <= 2e-3 * l_along)
                         && is_lattice_vector(
-                            [base[0] - prev.base_mm[0], base[1] - prev.base_mm[1]],
+                            [start[0] - prev.base_mm[0], start[1] - prev.base_mm[1]],
                             a1,
                             a2,
                             det,
@@ -651,8 +697,8 @@ pub(crate) fn extract_tiling_pattern_lines<'a>(
                 _ => false,
             }
         });
-        if dup {
-            continue;
+        if let Some(prev) = dup {
+            out.remove(prev);
         }
         out.push(PdfPatternLineSpec {
             angle_rad,
@@ -664,12 +710,48 @@ pub(crate) fn extract_tiling_pattern_lines<'a>(
         });
     }
     fuse_dashes_covering_their_line(&mut out);
+    drop_repeated_solid_families(&mut out);
     (!out.is_empty()).then_some(out)
+}
+
+/// Whether solid families `a` and `b` draw the very same line: one colour, one direction (either
+/// side of the 0/π wrap) and the same lattice line.
+fn same_solid_line(a: &PdfPatternLineSpec, b: &PdfPatternLineSpec) -> bool {
+    if !a.dashes_mm.is_empty() || !b.dashes_mm.is_empty() || a.rgb != b.rgb || a.alpha != b.alpha {
+        return false;
+    }
+    let da = (a.angle_rad - b.angle_rad).abs();
+    if da > 2e-3 && (PI - da).abs() > 2e-3 {
+        return false;
+    }
+    let n = [-b.angle_rad.sin(), b.angle_rad.cos()];
+    let dot = |v: [f64; 2]| v[0] * n[0] + v[1] * n[1];
+    let d_perp = dot(b.offset_mm).abs();
+    if d_perp <= 1e-9 {
+        return false;
+    }
+    let dp = (dot(a.base_mm) - dot(b.base_mm)).rem_euclid(d_perp);
+    dp <= 2e-3 * d_perp || d_perp - dp <= 2e-3 * d_perp
+}
+
+/// A fused solid family can land on a lattice line an earlier solid family already draws: keep
+/// only the last of them, since it is the one painted on top.
+fn drop_repeated_solid_families(out: &mut Vec<PdfPatternLineSpec>) {
+    let mut k = 0;
+    while k < out.len() {
+        if out[k + 1..].iter().any(|later| same_solid_line(&out[k], later)) {
+            out.remove(k);
+        } else {
+            k += 1;
+        }
+    }
 }
 
 /// Clipping a tile to its `/BBox` cuts a line that crosses the tile edge into dashes on one
 /// lattice line; when those dashes together paint (nearly) the whole period, as a single
-/// unclipped stroke would, keep them as one solid family.
+/// unclipped stroke would, keep them as one solid family. Near-horizontal families either side
+/// of the 0/π wrap run opposite ways and are fused too. The solid family takes the place of the
+/// last dash it replaces, the one painted on top.
 fn fuse_dashes_covering_their_line(out: &mut Vec<PdfPatternLineSpec>) {
     let dot = |a: [f64; 2], b: [f64; 2]| a[0] * b[0] + a[1] * b[1];
     let mut i = 0;
@@ -686,13 +768,25 @@ fn fuse_dashes_covering_their_line(out: &mut Vec<PdfPatternLineSpec>) {
         let perp_a = dot(a.base_mm, n);
         let mut members = vec![i];
         let mut spans = vec![(dot(a.base_mm, u), a.dashes_mm[0])];
+        let par_a = dot(a.offset_mm, u);
         for (j, b) in out.iter().enumerate().skip(i + 1) {
+            let da = (b.angle_rad - a.angle_rad).abs();
+            let flip = if da <= 2e-3 {
+                1.0
+            } else if (PI - da).abs() <= 2e-3 {
+                -1.0
+            } else {
+                continue;
+            };
+            // `b`'s step to its next line, turned to run along `a`; its part along the line only
+            // matters up to a whole period.
+            let b_off = [flip * b.offset_mm[0], flip * b.offset_mm[1]];
+            let dpar = (dot(b_off, u) - par_a).rem_euclid(l_along);
             let same_family = b.dashes_mm.len() == 2
                 && b.rgb == a.rgb
                 && b.alpha == a.alpha
-                && (b.angle_rad - a.angle_rad).abs() <= 2e-3
-                && (b.offset_mm[0] - a.offset_mm[0]).abs() <= 2e-3 * d_perp
-                && (b.offset_mm[1] - a.offset_mm[1]).abs() <= 2e-3 * d_perp
+                && (dot(b_off, n) - d_perp).abs() <= 2e-3 * d_perp
+                && (dpar <= 2e-3 * l_along || l_along - dpar <= 2e-3 * l_along)
                 && (b.dashes_mm.iter().map(|d| d.abs()).sum::<f64>() - l_along).abs()
                     <= 2e-3 * l_along;
             if !same_family {
@@ -700,19 +794,28 @@ fn fuse_dashes_covering_their_line(out: &mut Vec<PdfPatternLineSpec>) {
             }
             // Step `b` across its family's lines onto the lattice line through `a`.
             let k = ((perp_a - dot(b.base_mm, n)) / d_perp).round();
-            let shifted = [b.base_mm[0] + k * b.offset_mm[0], b.base_mm[1] + k * b.offset_mm[1]];
+            let shifted = [b.base_mm[0] + k * b_off[0], b.base_mm[1] + k * b_off[1]];
             if (dot(shifted, n) - perp_a).abs() > 2e-3 * d_perp {
                 continue;
             }
+            // A flipped dash runs backwards from its base along `a`.
+            let back = if flip < 0.0 { b.dashes_mm[0] } else { 0.0 };
+            let start = dot(shifted, u) - back;
             members.push(j);
-            spans.push((dot(shifted, u), b.dashes_mm[0]));
+            spans.push((start, b.dashes_mm[0]));
         }
         if members.len() > 1 && covered_share_of_period(&spans, l_along) >= 0.96 {
-            out[i].dashes_mm.clear();
-            out[i].offset_mm = [n[0] * d_perp, n[1] * d_perp];
-            for j in members.into_iter().skip(1).rev() {
-                out.remove(j);
+            let top = members[members.len() - 1];
+            out[top] = PdfPatternLineSpec {
+                dashes_mm: Vec::new(),
+                offset_mm: [n[0] * d_perp, n[1] * d_perp],
+                ..a
+            };
+            for j in members[..members.len() - 1].iter().rev() {
+                out.remove(*j);
             }
+            // `out[i]` now holds the next unvisited family.
+            continue;
         }
         i += 1;
     }

@@ -1574,8 +1574,9 @@ impl<'b> PdfVectorCollector<'b> {
     }
 
     /// A coloured tile (ISO 32000-1 §8.7.3.3) paints every stroke in its own colour and opacity,
-    /// while one HATCH carries one colour: emit one HATCH per `(rgb, alpha)` group over the same
-    /// loops, in first-paint order, and drop only the groups that are fully transparent.
+    /// while one HATCH carries one colour: emit one HATCH per run of consecutive strokes sharing
+    /// an `(rgb, alpha)` over the same loops, in paint order, so red, blue, red keeps the second
+    /// red above the blue, and drop only the fully transparent strokes.
     fn push_or_fuse_pattern_hatch(
         &mut self,
         mut loops: Vec<Vec<[f64; 2]>>,
@@ -1584,9 +1585,9 @@ impl<'b> PdfVectorCollector<'b> {
         type Group = (Option<[u8; 3]>, u8, Vec<crate::pdf_patterns::PdfPatternLineSpec>);
         let mut groups: Vec<Group> = Vec::new();
         for ln in lines.into_iter().filter(|l| l.alpha != 0) {
-            match groups.iter_mut().find(|g| g.0 == ln.rgb && g.1 == ln.alpha) {
-                Some(g) => g.2.push(ln),
-                None => groups.push((ln.rgb, ln.alpha, vec![ln])),
+            match groups.last_mut() {
+                Some(g) if g.0 == ln.rgb && g.1 == ln.alpha => g.2.push(ln),
+                _ => groups.push((ln.rgb, ln.alpha, vec![ln])),
             }
         }
         let last = groups.len().saturating_sub(1);
@@ -6266,6 +6267,50 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         assert_eq!(hatches[1].0, blue);
         assert!(hatches[0].1[0].0.abs() <= 1e-6, "{hatches:?}");
         assert!((hatches[1].1[0].0 - std::f64::consts::FRAC_PI_2).abs() <= 1e-6, "{hatches:?}");
+
+        // Red, blue, red stay three HATCHes in paint order: the second red lies above the blue.
+        let hatches = import(
+            cell,
+            "1 0 0 RG 0 2 m 10 2 l S 0 0 1 RG 5 0 m 5 10 l S 1 0 0 RG 0 7 m 10 7 l S",
+        );
+        let colours: Vec<Color> = hatches.iter().map(|h| h.0).collect();
+        assert_eq!(colours, vec![red, blue, red], "{hatches:?}");
+    }
+
+    #[test]
+    fn tiling_patterns_fuse_across_the_angle_wrap_and_draw_each_line_once_1776() {
+        let cell = "/BBox [0 0 10 10] /XStep 10 /YStep 10";
+        let import = |dict: &str, tile: &str| {
+            let out = export_page(tiling_pattern_pdf(dict, tile), 1);
+            assert_eq!(out.unsupported_patterns, 0, "{tile}");
+            pattern_hatches(&out)
+        };
+
+        // The second half dips by 1e-5, so its family sits just below π while the first is at 0;
+        // the two halves still draw the line solid.
+        let hatches = import(cell, "0 5 m 5 5 l S 5 5.00001 m 10 5 l S");
+        assert_eq!(hatches.len(), 1, "{hatches:?}");
+        assert_eq!(hatches[0].1.len(), 1, "{hatches:?}");
+        assert!(hatches[0].1[0].2.is_empty(), "solid across the wrap: {hatches:?}");
+
+        // Two halves fused onto a line a full stroke already draws leave one solid family.
+        let hatches = import(cell, "0 5 m 10 5 l S 0 5 m 5 5 l S 5 5 m 10 5 l S");
+        assert_eq!(hatches.len(), 1, "{hatches:?}");
+        assert_eq!(hatches[0].1.len(), 1, "{hatches:?}");
+        assert!(hatches[0].1[0].2.is_empty(), "{hatches:?}");
+
+        // A genuine dash shorter than 0.01 is drawn, not dropped as a zero-length one.
+        let hatches = import(cell, "[0.005 4.995] 0 d 0 5 m 10 5 l S");
+        assert_eq!(hatches.len(), 1, "{hatches:?}");
+        let (duty, gaps) = dash_duty_and_phase_gaps(&hatches[0].1);
+        assert_fractions(&duty, &[0.0005, 0.0005], "short dash duty");
+        assert_fractions(&gaps, &[0.5], "short dash starts");
+
+        // A rectangular clip drawn with an extra point on one side is still a rectangle.
+        let hatches = import(cell, "0 0 m 2 0 l 5 0 l 5 10 l 0 10 l h W n 0 5 m 10 5 l S");
+        assert_eq!(hatches.len(), 1, "{hatches:?}");
+        let (duty, _) = dash_duty_and_phase_gaps(&hatches[0].1);
+        assert_fractions(&duty, &[0.5], "collinear-point clip duty");
     }
 
     #[test]
