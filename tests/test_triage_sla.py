@@ -447,11 +447,44 @@ class RateLimitTests(unittest.TestCase):
 
     def test_comment_timeout_that_landed_is_not_reposted(self):
         body = ts.issue_comment((ts.FACET_PRIORITY,), ts.Policy())
-        landed = json.dumps([{"body": "unrelated"}, {"body": body}]).encode()
-        opener = ScriptedOpener(urllib.error.URLError("timed out"), FakeResponse(landed))
+        bot = {"login": "github-actions[bot]", "type": "Bot"}
+        page1 = FakeResponse(
+            json.dumps([{"body": "unrelated"}]).encode(),
+            {"Link": '<https://api.github.com/repos/o/r/issues/1/comments?page=2>; rel="next"'},
+        )
+        page2 = FakeResponse(json.dumps([{"body": body, "user": bot}]).encode())
+        opener = ScriptedOpener(urllib.error.URLError("timed out"), page1, page2)
         gh, _ = _client(opener)
         gh.comment(1, body)
-        self.assertEqual(opener.methods, ["POST", "GET"])
+        self.assertEqual(opener.methods, ["POST", "GET", "GET"])
+
+    def test_has_marker_comment_ignores_spoofed_non_bot_authors(self):
+        marker = ts.ISSUE_MARKER
+        spoofs = [
+            {"body": marker, "user": {"login": "random-user", "type": "User"}},
+            {"body": marker, "user": {"login": "github-actions[bot]", "type": "User"}},
+            {"body": marker},
+        ]
+        bot_hit = {"body": marker, "user": {"login": "github-actions[bot]", "type": "Bot"}}
+        opener = ScriptedOpener(
+            FakeResponse(
+                json.dumps(spoofs).encode(),
+                {"Link": '<https://api.github.com/repos/o/r/issues/9/comments?page=2>; rel="next"'},
+            ),
+            FakeResponse(json.dumps([]).encode()),
+        )
+        gh, _ = _client(opener)
+        self.assertFalse(gh.has_marker_comment(9, marker))
+
+        opener2 = ScriptedOpener(
+            FakeResponse(
+                json.dumps(spoofs).encode(),
+                {"Link": '<https://api.github.com/repos/o/r/issues/9/comments?page=2>; rel="next"'},
+            ),
+            FakeResponse(json.dumps([bot_hit]).encode()),
+        )
+        gh2, _ = _client(opener2)
+        self.assertTrue(gh2.has_marker_comment(9, marker))
 
     def test_comment_timeout_that_did_not_land_raises_without_repost(self):
         body = ts.pr_comment(_item(2, pr=True, idle=timedelta(days=20)), NOW)

@@ -385,12 +385,13 @@ class GitHub:
             if exc.code != 404:  # 已被人工摘掉：幂等
                 raise
 
-    def has_marker_comment(self, number: int, marker: str) -> bool:
-        """检查目标 Issue/PR 是否已存在以 `marker` 开头的评论（分页遍历）。"""
-        url: str | None = f"/repos/{self.repo}/issues/{number}/comments?per_page=100"
+    def has_marker_comment(self, number: int, marker: str, *, since: str | None = None) -> bool:
+        """检查目标 Issue/PR 是否已存在官方 Bot 发出的以 `marker` 开头的评论（分页遍历）。"""
+        query = f"since={since}&per_page=100" if since else "per_page=100"
+        url: str | None = f"/repos/{self.repo}/issues/{number}/comments?{query}"
         while url:
             page, headers = self.request("GET", url)
-            if any(str(c.get("body") or "").startswith(marker) for c in page or () if isinstance(c, dict)):
+            if any(_is_bot_marker_comment(c, marker) for c in page or ()):
                 return True
             url = next_link(headers.get("Link") or headers.get("link") or "")
         return False
@@ -416,10 +417,21 @@ class GitHub:
         marker = body.split("\n", 1)[0]
         since = datetime.fromtimestamp(started - CLOCK_SKEW_S, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         try:
-            page, _ = self.request("GET", f"/repos/{self.repo}/issues/{number}/comments?since={since}&per_page=100")
+            return self.has_marker_comment(number, marker, since=since)
         except (urllib.error.URLError, OSError, ValueError):
             return False
-        return any(str(c.get("body") or "").startswith(marker) for c in page or () if isinstance(c, dict))
+
+
+_BOT_LOGINS = frozenset({"github-actions[bot]"})
+
+
+def _is_bot_marker_comment(comment: object, marker: str) -> bool:
+    if not isinstance(comment, dict):
+        return False
+    if not str(comment.get("body") or "").startswith(marker):
+        return False
+    user = comment.get("user")
+    return isinstance(user, dict) and user.get("type") == "Bot" and user.get("login") in _BOT_LOGINS
 
 
 _LINK_NEXT_RE = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
