@@ -88,6 +88,16 @@ pub fn preflight_source(
     } else {
         filename.to_owned()
     };
+    // Sources nested past the parser's stack budget are left to the compiler,
+    // which reports the same limit as a SyntaxError without parsing them.
+    if crate::compiler::nesting_overflow(&preprocessed, crate::compiler::MAX_SOURCE_NESTING).is_some() {
+        return Ok(PreflightReport {
+            ast_nodes: 0,
+            preflight_us: elapsed_us(start),
+            errors: Vec::new(),
+            warnings: Vec::new(),
+        });
+    }
     let file = map.new_source_file(FileName::Custom(logical_name).into(), preprocessed);
     let syntax = Syntax::Typescript(TsSyntax {
         tsx: false,
