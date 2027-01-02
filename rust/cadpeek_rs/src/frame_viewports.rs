@@ -238,10 +238,13 @@ impl Dependencies<'_> {
             .into_iter()
             .flat_map(|br| br.entity_handles.iter().copied())
             .collect();
+        // `model` is a hash set: report the lowest failing handle so the
+        // refusal names the same entity on every run.
         if let Some(h) = self
             .model
             .iter()
-            .find(|h| !saved.contains(h) || !same_dependency(source, doc, **h))
+            .filter(|h| !saved.contains(h) || !same_dependency(source, doc, **h))
+            .min_by_key(|h| h.value())
         {
             return Err(crate::CadError::lossy_write_refused(format!(
                 "Split CAD lost or changed model entity {:X}",

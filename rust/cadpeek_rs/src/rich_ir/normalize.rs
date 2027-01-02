@@ -893,7 +893,7 @@ fn lwpolyline_filled_vertex_width(lp: &LwPolyline) -> Option<f64> {
 /// vertex keeps its own `[start, end]` width, or the polyline's default widths
 /// (groups 40/41 on the `POLYLINE`) when it sets none. `None` for a thin
 /// polyline, which keeps the plain stroke path.
-fn polyline2d_wide_view(p: &acadrust::entities::Polyline2D) -> Option<LwPolyline> {
+pub(crate) fn polyline2d_wide_view(p: &acadrust::entities::Polyline2D) -> Option<LwPolyline> {
     let mut lp = LwPolyline::new();
     // `None` for a corrupt hidden frame too: the plain path then skips the polyline.
     for v in cad_kernel::entity_geom::polyline::checked_polyline2d_curve(p)?.iter() {
