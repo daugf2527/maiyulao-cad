@@ -7434,6 +7434,28 @@ mod tests {
     }
 
     #[test]
+    fn colu_layer_keeps_wall_embedded_column_subtraction_and_boundary() {
+        let extract = |layer: &str| {
+            let mut report = small_room_with_islands(
+                1.0, 4, 0.0, (10000.0, 8000.0),
+                &[(layer, [-300.0, 3000.0, 300.0, 3600.0])],
+            );
+            assert!(!report.degradation.degraded, "{layer}");
+            assert_eq!(report.virtual_rooms.len(), 1, "{layer}");
+            report.virtual_rooms.remove(0)
+        };
+        let reference = extract("S-COLUMN");
+        assert_eq!(reference.subtracted_islands, 1);
+        for layer in ["COLU", "S-COLU", "COLU_HATCH"] {
+            let room = extract(layer);
+            assert_eq!(room.subtracted_islands, reference.subtracted_islands, "{layer}");
+            assert_eq!(room.area_cad, reference.area_cad, "{layer}");
+            assert_eq!(room.vertices, reference.vertices, "{layer}");
+            assert_eq!(room.holes, reference.holes, "{layer}");
+        }
+    }
+
+    #[test]
     fn large_island_share_of_small_room_is_subtracted_monotonically() {
         // A shaft covering >= 35% of a 5 m2 room used to be skipped silently: net jumped from
         // 3.275 m2 (1150 mm wide) back to the 5.0 m2 gross at 1170 mm, with degraded=false.

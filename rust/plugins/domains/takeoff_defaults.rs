@@ -454,7 +454,10 @@ fn is_column_or_shaft_layer_lexicon(layer: &str) -> bool {
     // A duct or air terminal is not a structural penetration. Require an
     // explicit shaft/column token or an overriding project rule.
     let hit = up.split(|c: char| !c.is_ascii_alphabetic()).any(|word| {
-        matches!(word, "COL" | "COLS" | "COLUMN" | "COLUMNS" | "PILLAR" | "PILLARS" | "SHAFT" | "SHAFTS")
+        matches!(
+            word,
+            "COL" | "COLS" | "COLU" | "COLUMN" | "COLUMNS" | "PILLAR" | "PILLARS" | "SHAFT" | "SHAFTS"
+        )
     })
         || layer.contains('柱')
         || layer.contains("管井")
@@ -591,6 +594,26 @@ pub fn classify_entity_role(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colu_layer_matches_whole_words_after_explicit_rules_and_axes() {
+        let role = |layer| classify_entity_role(None, layer, None, None, None, None, false);
+        for layer in ["COLU", "S-COLU", "colu_hatch", "S-COLU-1"] {
+            assert_eq!(role(layer), EntityRole::ColumnObstacle, "{layer}");
+        }
+        for layer in ["COLOR", "COLUMNIST", "COLUMBIA", "MYCOLU"] {
+            assert_ne!(role(layer), EntityRole::ColumnObstacle, "{layer}");
+        }
+        assert_eq!(
+            classify_entity_role(None, "S-COLU", None, None, Some("CENTER2"), None, false),
+            EntityRole::AxisGridline
+        );
+        let pack = RulePack::from_toml_str("[[semantic_layers.wall]]\nlayer = 'S-COLU'").unwrap();
+        assert_eq!(
+            classify_entity_role(Some(&pack), "S-COLU", None, None, None, None, false),
+            EntityRole::ExplicitWall
+        );
+    }
 
     #[test]
     fn test_classify_entity_role_tier_priority_and_one_pos_three_neg() {
