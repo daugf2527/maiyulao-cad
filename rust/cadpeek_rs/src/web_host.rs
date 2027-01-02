@@ -518,6 +518,7 @@ fn inspect_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> 
         recursive: false,
         max_files: None,
         preview: None,
+        max_kb: None,
         ctx: ContextOpts::default(),
     };
     if layout.eq_ignore_ascii_case("all") {

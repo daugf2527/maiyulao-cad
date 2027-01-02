@@ -440,6 +440,34 @@ pub(crate) fn load_font(font_path: Option<&str>) -> Option<Arc<Font>> {
     load_font_with_source(font_path).map(|(f, _)| f)
 }
 
+/// Load a TTF/OTF font matching `style_font` by exact path or case-insensitive basename under
+/// configured font scan roots. Never substitutes a fallback font, so callers measuring real
+/// DXF text-style widths never mistake another typeface's metrics for the requested style.
+pub(crate) fn load_exact_style_font(style_font: &str) -> Option<Arc<Font>> {
+    let req = style_font.trim();
+    if req.is_empty() {
+        return None;
+    }
+    let req_path = Path::new(req);
+    let exact_path = if req_path.is_file() {
+        Some(req.to_owned())
+    } else {
+        let wanted = req_path.file_name()?.to_str()?.to_ascii_lowercase();
+        let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
+        let roots = font_scan_roots(&cfg);
+        discover_fonts_in_dirs(&roots).into_iter().find(|p| {
+            Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase() == wanted)
+        })
+    }?;
+    let (font, used) = load_font_with_source(Some(&exact_path))?;
+    let matched = used == exact_path
+        || Path::new(&used).canonicalize().ok() == Path::new(&exact_path).canonicalize().ok();
+    matched.then_some(font)
+}
+
 // ---------------------------------------------------------------------------
 // WCAG 255-ACI & TrueColor Real-Time Contrast LUT (zero doc mutation!)
 // ---------------------------------------------------------------------------
@@ -1468,10 +1496,40 @@ impl<'a, S: ClipSpace> ClipChainCuller<'a, S> {
     /// left it below the space's visible extent *and* below its own unclipped size. A run
     /// that is tiny to begin with but wholly inside its clip is kept exactly as unclipped
     /// text of the same size is, since vector output can be zoomed and searched.
-    pub(crate) fn clipped_bounds(&self, mut bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
+    pub(crate) fn clipped_bounds(&self, bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
         let min_extent = self.space.min_visible_extent();
         let min_w = min_extent.min(bbox[2] - bbox[0]);
         let min_h = min_extent.min(bbox[3] - bbox[1]);
+        self.clip_chain_bounds(bbox, clip_id, |w, h| !(w < min_w || h < min_h))
+    }
+
+    /// The part of `bbox` inside every positive clip of `clip_id`, however thin, with no
+    /// sliver rule. `None` only when no part with positive area survives.
+    ///
+    /// For occlusion, not culling: a run clipped to 0.3 px is still painted ink, so a test
+    /// that certifies a label as hidden must see it even where [`Self::clipped_bounds`]
+    /// would drop it as text (#1469).
+    pub(crate) fn visible_part(&self, bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
+        let has_area = |w: f64, h: f64| w > 0.0 && h > 0.0;
+        if !has_area(bbox[2] - bbox[0], bbox[3] - bbox[1]) {
+            return None;
+        }
+        self.clip_chain_bounds(bbox, clip_id, has_area)
+    }
+
+    /// The space the culler projects its clip polygons into.
+    pub(crate) fn space(&self) -> &S {
+        &self.space
+    }
+
+    /// Shrink `bbox` clip by clip along the chain, giving up as soon as `keep(width, height)`
+    /// rejects the remaining bounds. The bounds only shrink, so `keep` sees each step's result.
+    fn clip_chain_bounds(
+        &self,
+        mut bbox: [f64; 4],
+        clip_id: Option<u32>,
+        keep: impl Fn(f64, f64) -> bool,
+    ) -> Option<[f64; 4]> {
         for id in crate::rich_ir::clip_chain(self.regions, clip_id) {
             let reg = &self.regions[id as usize];
             if reg.inverted || reg.polygon_world.len() < 3 {
@@ -1488,7 +1546,7 @@ impl<'a, S: ClipSpace> ClipChainCuller<'a, S> {
                 [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
                 |[x0, y0, x1, y1], &(x, y)| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
             );
-            if bbox[2] - bbox[0] < min_w || bbox[3] - bbox[1] < min_h {
+            if !keep(bbox[2] - bbox[0], bbox[3] - bbox[1]) {
                 return None;
             }
         }
@@ -5905,5 +5963,25 @@ mod tests {
         // A normal run cut to a sliver keeps the old rule.
         assert!(!culler.keeps_run(run(8.7, 4., 14., 6.), Some(1)));
         assert!(culler.keeps_run(run(8.5, 4., 14., 6.), Some(1)));
+    }
+
+    #[test]
+    fn clip_chain_culler_visible_part_keeps_every_sliver_with_area() {
+        let square = |a: f64, b: f64| [[a, a], [b, a], [b, b], [a, b]];
+        let regions = [clip(&square(0., 10.), false, None), clip(&square(1., 9.), false, Some(0))];
+        let culler = ClipChainCuller::new(SAME, &regions);
+        // A run cut to 0.3 units: dropped as text, still visible ink for occlusion (#1469).
+        let cut = [8.7, 4., 14., 6.];
+        assert_eq!(culler.clipped_bounds(cut, Some(1)), None);
+        let [x0, y0, x1, y1] = culler.visible_part(cut, Some(1)).unwrap();
+        assert!((x0 - 8.7).abs() < 1e-12 && (x1 - 9.).abs() < 1e-12 && y0 == 4. && y1 == 6.);
+        // Touching the edge, wholly outside, degenerate or non-finite boxes have no ink.
+        assert_eq!(culler.visible_part([9., 4., 14., 6.], Some(1)), None);
+        assert_eq!(culler.visible_part([9.5, 4., 14., 6.], Some(1)), None);
+        assert_eq!(culler.visible_part([4., 4., 4., 6.], Some(1)), None);
+        assert_eq!(culler.visible_part([4., 4., 3., 6.], None), None);
+        assert_eq!(culler.visible_part([f64::NAN, 4., 5., 6.], None), None);
+        // No clip chain: the box comes back unchanged however small.
+        assert_eq!(culler.visible_part([4., 4., 4.01, 4.01], None), Some([4., 4., 4.01, 4.01]));
     }
 }

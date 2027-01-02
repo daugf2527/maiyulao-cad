@@ -816,6 +816,68 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_or_underlay_on_a_constraint_layer_frames_neither_render_nor_inspect_1329() {
+        // Each holder of page 1 of `site.pdf` sits on a dimensional-constraint layer, so it never
+        // plots: a top-level underlay, the block `SHEET` and the external reference `CHILD`.
+        // Only the plotted line (0,0)-(1,1) may frame the sheet, in render and inspect alike.
+        for (holder, layer) in [
+            (None, "*ADSK_CONSTRAINTS"),
+            (Some("SHEET"), "*ADSK_CONSTRAINTS_2"),
+            (Some("CHILD"), "*LayerNameForDynamicConstraint"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut doc = sheet_and_child(dir.path(), &[]);
+            doc.add_entity(EntityType::Line(acadrust::entities::Line::from_coords(
+                0.0, 0.0, 0.0, 1.0, 1.0, 0.0,
+            )))
+            .unwrap();
+            match holder {
+                None => {
+                    attach(&mut doc, "xref/site.pdf", "1", |u| {
+                        u.common.layer = layer.to_owned();
+                        u.insertion_point = Vector3::new(100.0, 0.0, 0.0);
+                    });
+                }
+                Some(name) => {
+                    let mut insert = Insert::new(name, Vector3::new(200.0, 0.0, 0.0));
+                    insert.set_x_scale(3.0);
+                    insert.set_y_scale(3.0);
+                    insert.common.layer = layer.to_owned();
+                    doc.add_entity(EntityType::Insert(insert)).unwrap();
+                }
+            }
+            let (_, render_bounds) = draw(&doc, dir.path());
+            assert_bounds(render_bounds, [[0.0, 0.0], [1.0, 1.0]]);
+
+            let path = dir.path().join("host.dxf");
+            let layer_states = crate::build_layer_states(&doc);
+            let model = doc.block_records.get("*Model_Space").expect("model space");
+            let ents: Vec<&EntityType> =
+                model.entity_handles.iter().filter_map(|h| doc.get_entity(*h)).collect();
+            // As the inspect walk leaves them: only the line frames, the constraint holder does not.
+            let mut boxes = vec![(0.0, 0.0, 1.0, 1.0)];
+            let mut is_text = vec![false];
+            let inspect = crate::rich_ir::normalize::compute_smart_bbox_details_for_inspect(
+                &doc,
+                &path,
+                &crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path.as_path())),
+                "Model",
+                &ents,
+                &layer_states,
+                &HashMap::new(),
+                &crate::scene_ir::XClipIndex::default(),
+                1.0,
+                0.0,
+                false,
+                1,
+                &mut boxes,
+                &mut is_text,
+            );
+            assert_eq!(inspect.map(|r| r.sheet), render_bounds, "{holder:?} on {layer}");
+        }
+    }
+
+    #[test]
     fn host_image_cannot_hijack_page_image_prefix() {
         let dir = tempfile::tempdir().unwrap();
         let draw_img = "144 0 0 72 0 0 cm /Im0 Do";

@@ -5,6 +5,8 @@
 //! zero duplicated CAD entity walkers, automatically inheriting `SORTENTSTABLE` draw order,
 //! XREF, XCLIP, non-rectangular VPCLIP, complex linetypes, `explode()`, and SHX font styles.
 
+mod wipeout;
+
 use crate::render::{
     clamp_wide_stroke_mul, load_cached_doc, load_font, resolve_linetype_dash_vector,
     LinetypeScaleCtx, PaletteLut, StrokeStyle, TextPlacement, ThemeMode,
@@ -102,6 +104,36 @@ impl SvgViewport {
 /// Pixel-space [`crate::render::ClipChainCuller`]: `--labels-json` and SVG `<text>` keep or
 /// drop text by the same clip polygons and the same half-pixel sliver rule (#1426).
 type LabelClipper<'a> = crate::render::ClipChainCuller<'a, &'a SvgViewport>;
+
+impl LabelClipper<'_> {
+    /// The unrounded part of a screen box inside the canvas and every clip of
+    /// `clip_id`, however thin. `None` only when no part of it reaches the image.
+    ///
+    /// Occlusion must see every sliver: a run clipped to 0.3 px is still ink,
+    /// and treating it like a run off screen would let a WIPEOUT over the other
+    /// runs certify the whole label as hidden (#1469). Only [`LabelMeasurer::build_item`]
+    /// applies the space's minimum visible extent, to decide what is exported.
+    fn visible_box(
+        &self,
+        screen_box: (f64, f64, f64, f64),
+        clip_id: Option<u32>,
+    ) -> Option<[f64; 4]> {
+        let (raw_x0, raw_y0, raw_x1, raw_y1) = screen_box;
+        if !(raw_x0.is_finite() && raw_y0.is_finite() && raw_x1.is_finite() && raw_y1.is_finite()) {
+            return None;
+        }
+        let vp: &SvgViewport = self.space();
+        let wf = vp.width as f64;
+        let hf = vp.height as f64;
+        let canvas = [
+            raw_x0.clamp(0.0, wf),
+            raw_y0.clamp(0.0, hf),
+            raw_x1.clamp(0.0, wf),
+            raw_y1.clamp(0.0, hf),
+        ];
+        self.visible_part(canvas, clip_id)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // XML / Formatting Helpers
@@ -577,28 +609,15 @@ impl<'a> LabelMeasurer<'a> {
         if text.is_empty() {
             return None;
         }
-        let (raw_x0, raw_y0, raw_x1, raw_y1) = screen_box;
-        if !(raw_x0.is_finite() && raw_y0.is_finite() && raw_x1.is_finite() && raw_y1.is_finite()) {
-            return None;
-        }
-        let wf = self.vp.width as f64;
-        let hf = self.vp.height as f64;
-        if raw_x1 < 0.0 || raw_x0 > wf || raw_y1 < 0.0 || raw_y0 > hf {
-            return None;
-        }
-        let [px0, py0, px1, py1] = clipper.clipped_bounds(
-            [
-                raw_x0.clamp(0.0, wf),
-                raw_y0.clamp(0.0, hf),
-                raw_x1.clamp(0.0, wf),
-                raw_y1.clamp(0.0, hf),
-            ],
-            clip_id,
-        )?;
+        // Same box and the same space-owned half-pixel floor as SVG `<text>` culling
+        // (#1426); `visible_box` itself keeps thinner slivers for occlusion (#1469).
+        let [px0, py0, px1, py1] = clipper.visible_box(screen_box, clip_id)?;
         let min_px = crate::render::ClipSpace::min_visible_extent(self.vp);
         if px1 - px0 < min_px || py1 - py0 < min_px {
             return None;
         }
+        let wf = self.vp.width as f64;
+        let hf = self.vp.height as f64;
         let r2 = |v: f64| (v * 100.0).round() / 100.0;
         let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
         // Glyph runs are rasterised at no less than 3 px; greeked runs keep their true em height.
@@ -835,6 +854,62 @@ pub fn export_labels_json(label_opts: &SvgLabelOpts<'_>) -> Result<LabelsExportO
     })
 }
 
+struct PendingGroup {
+    text: String,
+    etype: &'static str,
+    layer: String,
+    handle: Option<String>,
+    anchor_world: [f64; 2],
+    height_world: f64,
+    clip_id: Option<u32>,
+    visible_runs: Vec<[f64; 4]>,
+    box_acc: (f64, f64, f64, f64),
+}
+
+fn flush_pending_group(
+    pending: Option<(u32, PendingGroup)>,
+    measurer: &LabelMeasurer<'_>,
+    clipper: &LabelClipper<'_>,
+    out: &mut wipeout::DrawnLabels,
+) {
+    let Some((_, g)) = pending else { return };
+    if !(g.box_acc.0.is_finite() && g.box_acc.1.is_finite()) {
+        return;
+    }
+    if let Some(item) = measurer.build_item(
+        LabelCandidate {
+            text: g.text,
+            etype: g.etype,
+            layer: g.layer,
+            handle: g.handle,
+            anchor_world: g.anchor_world,
+            screen_box: g.box_acc,
+            height_world: g.height_world,
+            clip_id: g.clip_id,
+        },
+        clipper,
+    ) {
+        let whole = || clipper.visible_box(g.box_acc, g.clip_id);
+        out.push(item, g.clip_id, &g.visible_runs, whole);
+    }
+}
+
+fn dedup_overlapping_labels(raw_items: Vec<PixelLabelItem>) -> Vec<PixelLabelItem> {
+    let mut dedup: Vec<PixelLabelItem> = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        let dup = dedup.iter().rev().take(32).any(|d| {
+            d.text == item.text
+                && d.etype == item.etype
+                && (d.pixel_bbox[0] - item.pixel_bbox[0]).abs() < 0.5
+                && (d.pixel_bbox[1] - item.pixel_bbox[1]).abs() < 0.5
+        });
+        if !dup {
+            dedup.push(item);
+        }
+    }
+    dedup
+}
+
 pub(crate) fn export_labels_from_scene_opts(
     opts: LabelSceneExportOpts<'_>,
 ) -> Result<LabelsExportOutcome, String> {
@@ -856,46 +931,16 @@ pub(crate) fn export_labels_from_scene_opts(
         glyph_metrics_cache: HashMap::with_capacity(256),
     };
 
-    struct PendingGroup {
-        text: String,
-        etype: &'static str,
-        layer: String,
-        handle: Option<String>,
-        anchor_world: [f64; 2],
-        height_world: f64,
-        clip_id: Option<u32>,
-        box_acc: (f64, f64, f64, f64),
-    }
-
     let clipper = LabelClipper::new(&vp, &ir.clips);
-    let mut raw_items: Vec<PixelLabelItem> = Vec::with_capacity(ir.visible_texts);
+    let mut raw_items = wipeout::DrawnLabels::new(ir);
     let mut active_group: Option<(u32, PendingGroup)> = None;
 
-    let flush_group = |pending: Option<(u32, PendingGroup)>,
-                       measurer: &LabelMeasurer<'_>,
-                       out: &mut Vec<PixelLabelItem>| {
-        if let Some((_, g)) = pending {
-            if g.box_acc.0.is_finite() && g.box_acc.1.is_finite() {
-                if let Some(item) = measurer.build_item(
-                    LabelCandidate {
-                        text: g.text,
-                        etype: g.etype,
-                        layer: g.layer,
-                        handle: g.handle,
-                        anchor_world: g.anchor_world,
-                        screen_box: g.box_acc,
-                        height_world: g.height_world,
-                        clip_id: g.clip_id,
-                    },
-                    &clipper,
-                ) {
-                    out.push(item);
-                }
-            }
-        }
-    };
-
     for prim in &ir.primitives {
+        if let RichPrimitive::WipeoutMask { polygon, clip_id, .. } = prim {
+            flush_pending_group(active_group.take(), &measurer, &clipper, &mut raw_items);
+            raw_items.mask(polygon, *clip_id, &vp);
+            continue;
+        }
         let RichPrimitive::PositionedText(pt_data) = prim else {
             continue;
         };
@@ -917,8 +962,8 @@ pub(crate) fn export_labels_from_scene_opts(
             continue;
         }
 
-        if active_group.as_ref().map(|(gid, _)| *gid) != *label_group {
-            flush_group(active_group.take(), &measurer, &mut raw_items);
+        if active_group.as_ref().is_some_and(|(gid, g)| Some(*gid) != *label_group || g.clip_id != *clip_id) {
+            flush_pending_group(active_group.take(), &measurer, &clipper, &mut raw_items);
         }
 
         // Same size cull as the vector emitters. The raster greeks small runs instead of
@@ -956,8 +1001,18 @@ pub(crate) fn export_labels_from_scene_opts(
                         height_world: *height_world,
                         clip_id: *clip_id,
                         box_acc: sb,
+                        visible_runs: Vec::new(),
                     },
                 ));
+            }
+            // Inter-line whitespace and runs outside the viewport aren't visible ink;
+            // a run clipped to a sliver is, and must be covered too.
+            if raw_items.needs_coverage(*clip_id) {
+                if let (Some((_, g)), Some(bbox)) =
+                    (active_group.as_mut(), clipper.visible_box(sb, *clip_id))
+                {
+                    g.visible_runs.push(bbox);
+                }
             }
         } else if let Some(item) = measurer.build_item(
             LabelCandidate {
@@ -972,24 +1027,12 @@ pub(crate) fn export_labels_from_scene_opts(
             },
             &clipper,
         ) {
-            raw_items.push(item);
+            let whole = || clipper.visible_box(sb, *clip_id);
+            raw_items.push(item, *clip_id, &[], whole);
         }
     }
-    flush_group(active_group.take(), &measurer, &mut raw_items);
-
-    // Deduplicate identical overlapping labels (within 0.5 px)
-    let mut dedup: Vec<PixelLabelItem> = Vec::with_capacity(raw_items.len());
-    for item in raw_items {
-        let dup = dedup.iter().rev().take(32).any(|d| {
-            d.text == item.text
-                && d.etype == item.etype
-                && (d.pixel_bbox[0] - item.pixel_bbox[0]).abs() < 0.5
-                && (d.pixel_bbox[1] - item.pixel_bbox[1]).abs() < 0.5
-        });
-        if !dup {
-            dedup.push(item);
-        }
-    }
+    flush_pending_group(active_group.take(), &measurer, &clipper, &mut raw_items);
+    let mut dedup = dedup_overlapping_labels(raw_items.visible());
 
     // JPEG may be resized after rendering. Measure at the source resolution,
     // then scale the boxes using the actual independently rounded dimensions.
@@ -2360,6 +2403,47 @@ mod tests {
     use acadrust::entities::{Circle, Insert, Line, MText, Text};
     use acadrust::tables::BlockRecord;
     use acadrust::{CadDocument, DxfWriter, EntityType, Vector3};
+
+    /// Thin clipped slivers stay visible ink for occlusion, yet remain too small to
+    /// export as labels of their own (#1469).
+    #[test]
+    fn slivers_are_visible_ink_but_not_labels() {
+        let vp = SvgViewport::from_rendered([0.0, 0.0, 100.0, 100.0], 100, 100, 0.0);
+        let regions = [crate::rich_ir::ClipRegion {
+            polygon_world: vec![[10.0, 10.0], [90.0, 10.0], [90.0, 90.0], [10.0, 90.0]],
+            inverted: false,
+            parent_clip: None,
+        }];
+        let clipper = LabelClipper::new(&vp, &regions);
+        let (ex, _) = vp.to_px_f64(10.0, 50.0);
+        let w = f64::from(vp.width);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        for (clip_id, edge) in [(Some(0), ex), (None, 0.0)] {
+            // 0.3 px of the run lies inside the clip or the canvas.
+            let sliver = (edge - 20.0, 40.0, edge + 0.3, 50.0);
+            let [x0, _, x1, _] = clipper.visible_box(sliver, clip_id).unwrap();
+            assert!(near(x0, edge) && near(x1, edge + 0.3), "{clip_id:?}: {x0} {x1}");
+            assert!(x1 > x0);
+            assert!(x1 - x0 < crate::render::ClipSpace::min_visible_extent(&vp));
+            // The text culler drops the clipped sliver, yet occlusion still counts it.
+            if clip_id.is_some() {
+                assert_eq!(clipper.clipped_bounds([edge - 20.0, 40.0, edge + 0.3, 50.0], clip_id), None);
+            }
+            // Touching or ending outside the edge leaves no ink.
+            assert_eq!(clipper.visible_box((edge - 20.0, 40.0, edge, 50.0), clip_id), None);
+            assert_eq!(clipper.visible_box((edge - 20.0, 40.0, edge - 0.1, 50.0), clip_id), None);
+        }
+        // The right canvas edge and non-finite boxes.
+        let [x0, _, x1, _] = clipper.visible_box((w - 0.3, 40.0, w + 20.0, 50.0), None).unwrap();
+        assert!(near(x0, w - 0.3) && near(x1, w));
+        assert_eq!(clipper.visible_box((w, 40.0, w + 20.0, 50.0), None), None);
+        assert_eq!(clipper.visible_box((f64::NAN, 40.0, 10.0, 50.0), None), None);
+        // Inside the clip the box is returned unchanged.
+        let got = clipper.visible_box((ex + 5.0, 40.0, ex + 25.0, 50.0), Some(0)).unwrap();
+        for (a, b) in got.into_iter().zip([ex + 5.0, 40.0, ex + 25.0, 50.0]) {
+            assert!(near(a, b), "{got:?}");
+        }
+    }
 
     #[test]
     fn test_xml_escaping() {

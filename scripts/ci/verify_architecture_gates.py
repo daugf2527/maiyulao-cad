@@ -45,7 +45,12 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
        compiles for wasm32-unknown-unknown but panics or returns Unsupported at run time
        (`std::time::{Instant,SystemTime}`, `std::thread`, `std::fs`, `std::process`, `std::net`, `rayon`).
    15. `[P2-SHADOW-PARSER-FULL]` (#1370): direct CAD/PDF parser dependencies in any repository
-       Cargo manifest are restricted to existing consumers.
+       Cargo manifest are restricted to existing consumers. `workspace = true` aliases resolve
+       against the owning workspace (`\\` separators and a unique case-folded match accepted, as
+       Cargo does on Windows); an explicit `package.workspace` that is absolute (drive-qualified
+       included), leaves the repository, or does not open a scanned in-repo `[workspace]`
+       manifest (symlink/junction targets checked on disk) fails closed, and so does an
+       inherited alias the workspace does not define.
 """
 from __future__ import annotations
 
@@ -569,39 +574,138 @@ def _is_shadow_parser(package: str) -> bool:
     return name in SHADOW_PARSER_CRATES or name.startswith(SHADOW_PARSER_CRATE_PREFIXES)
 
 
+_INVALID_TABLE = "is not a valid dependency table"
+_UNRESOLVED_INHERITED = (
+    "sets `workspace = true` but the owning workspace's `[workspace.dependencies]` does not define it"
+)
+# `C:`, `c:foo`: drive-qualified on Windows. A leading `/` also covers `\\server\share`, `\\?\`
+# and drive-root `\dir` once separators are normalized.
+_WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:")
+
+
 def _direct_dependencies(
     manifest: dict, workspace_deps: dict
-) -> Iterator[tuple[str, str | None]]:
-    """Yield `(location, package)`; `package` is None for a table Cargo would reject."""
+) -> Iterator[tuple[str, str | None, str]]:
+    """Yield `(location, package, problem)`; `package` is None for a declaration Cargo would reject."""
     scopes: list[tuple[str, object]] = [("", manifest)]
     targets = manifest.get("target", {})
     if isinstance(targets, dict):
         scopes.extend((f"target.{cfg}.", table) for cfg, table in targets.items())
     else:
-        yield "target", None
+        yield "target", None, _INVALID_TABLE
     for prefix, scope in scopes:
         if not isinstance(scope, dict):
-            yield prefix.rstrip("."), None
+            yield prefix.rstrip("."), None, _INVALID_TABLE
             continue
         for section, deps in scope.items():
             if section.replace("_", "-") not in {"dependencies", "build-dependencies", "dev-dependencies"}:
                 continue
             if not isinstance(deps, dict):
-                yield f"{prefix}{section}", None
+                yield f"{prefix}{section}", None, _INVALID_TABLE
                 continue
             for alias, spec in deps.items():
+                location = f"{prefix}{section}.{alias}"
                 if isinstance(spec, dict) and spec.get("workspace") is True:
                     spec = workspace_deps.get(alias)
+                    # Cargo rejects an inherited dependency the workspace does not define; reading
+                    # the alias as the crate name would let a renamed parser through (#1370).
+                    if not isinstance(spec, (dict, str)):
+                        yield location, None, _UNRESOLVED_INHERITED
+                        continue
                 package = spec.get("package", alias) if isinstance(spec, dict) else alias
-                yield f"{prefix}{section}.{alias}", package if isinstance(package, str) else None
+                yield location, package if isinstance(package, str) else None, _INVALID_TABLE
 
 
-def _workspace_root(rel: str, manifests: dict[str, dict]) -> str:
-    """Resolve the manifest `workspace = true` inherits from, the way Cargo does."""
+def _on_disk_workspace_root(repo_root: Path, candidate: str, roots: list[str]) -> str | None:
+    """Return the scanned `[workspace]` root the file system opens for `candidate`.
+
+    Symlinks and junctions are not walked when manifests are scanned, so a path through one is
+    only accepted when it is the very file of a scanned root. Returns None when nothing exists
+    at `candidate` (a case-folded spelling on a case-sensitive runner).
+    """
+    path = repo_root / candidate
+    if not path.exists():
+        parts = candidate.split("/")
+        for depth in range(1, len(parts) + 1):
+            prefix = repo_root.joinpath(*parts[:depth])
+            if os.path.lexists(prefix) and not prefix.exists():
+                raise ValueError("goes through a dangling symlink or junction")
+        return None
+
+    def same(key: str) -> bool:
+        try:
+            return os.path.samefile(path, repo_root / key)
+        except OSError:
+            return False
+
+    matches = [key for key in roots if same(key)]
+    if len(matches) != 1:
+        raise ValueError(
+            "opens a manifest that is not a scanned `[workspace]` root "
+            "(not a workspace, or reached through a symlink, junction or skipped directory)"
+        )
+    return matches[0]
+
+
+def _explicit_workspace_root(
+    rel: str, explicit: str, manifests: dict[str, dict], repo_root: Path | None
+) -> str:
+    def unresolved(why: str) -> ValueError:
+        return ValueError(
+            f"`package.workspace = {explicit!r}` {why}; "
+            "point it at the in-repo workspace root with a relative path"
+        )
+
+    posix = explicit.replace("\\", "/")
+    # Reject absolute targets before normalizing: Cargo on Windows reads `C:\..\..\ws` as
+    # `C:\ws`, but joined under the member `C:/../..` would fold back into the repository.
+    if posix.startswith("/") or _WINDOWS_DRIVE.match(posix):
+        raise unresolved("is an absolute path")
+    directory = posixpath.dirname(rel)
+    candidate = posixpath.normpath(posixpath.join(directory, explicit, "Cargo.toml"))
+    # Manifest keys use "/" even on Windows. Prefer an existing literal POSIX
+    # path, then resolve Windows separators independently of the CI runner.
+    if candidate not in manifests and "\\" in explicit:
+        candidate = posixpath.normpath(posixpath.join(directory, posix, "Cargo.toml"))
+    # Lexical normalization keeps a leading `..` once any step leaves the repository.
+    if candidate == ".." or candidate.startswith("../"):
+        raise unresolved("leaves the repository")
+    roots = [key for key, value in manifests.items() if isinstance(value.get("workspace"), dict)]
+    if repo_root is not None:
+        try:
+            resolved = _on_disk_workspace_root(repo_root, candidate, roots)
+        except ValueError as exc:
+            raise unresolved(str(exc)) from None
+        if resolved is not None:
+            return resolved
+    elif candidate in manifests:
+        if candidate in roots:
+            return candidate
+        raise unresolved("is not a `[workspace]` manifest")
+    # Windows and macOS file systems are case-insensitive, so Cargo accepts
+    # `..\..\CadPeek_rs` there. Fall back to a case-folded match, but only to a single
+    # scanned workspace root; an ambiguous fold fails closed.
+    folded = [key for key in roots if key.casefold() == candidate.casefold()]
+    if len(folded) == 1:
+        return folded[0]
+    raise unresolved("does not resolve to a `[workspace]` manifest in this repository")
+
+
+def _workspace_root(rel: str, manifests: dict[str, dict], repo_root: Path | None = None) -> str:
+    """Resolve the manifest `workspace = true` inherits from, the way Cargo does.
+
+    Raises ValueError when an explicit `package.workspace` does not name a workspace root
+    scanned in this repository (absolute, escaping, missing, not a `[workspace]`, or reached
+    through a link that is not a scanned root), so the caller fails closed instead of reading
+    inherited aliases as literal crate names. With `repo_root`, the file system decides which
+    manifest the path opens (symlinks, junctions, case-insensitive volumes).
+    """
     package = manifests[rel].get("package")
     explicit = package.get("workspace") if isinstance(package, dict) else None
+    if explicit is not None and not isinstance(explicit, str):
+        raise ValueError("`package.workspace` must be a path string")
     if isinstance(explicit, str):
-        return posixpath.normpath(posixpath.join(posixpath.dirname(rel), explicit, "Cargo.toml"))
+        return _explicit_workspace_root(rel, explicit, manifests, repo_root)
     directory = posixpath.dirname(rel)
     while True:
         candidate = posixpath.join(directory, "Cargo.toml") if directory else "Cargo.toml"
@@ -641,13 +745,20 @@ def check_shadow_parser_dependencies(repo_root: Path = REPO) -> list[str]:
     for rel, manifest in manifests.items():
         allowed = _PARSER_CONSUMERS.get(rel, frozenset())
         # A workspace entry is a shared definition, not a dependency until a member opts in.
-        workspace = manifests.get(_workspace_root(rel, manifests), {}).get("workspace", {})
+        try:
+            root = _workspace_root(rel, manifests, repo_root)
+        except ValueError as exc:
+            # Fail closed: an unresolvable workspace would let a renamed parser through under
+            # its alias. Still scan the manifest's own (non-inherited) declarations below.
+            errors.append(f"{tag} {rel}: {exc}")
+            root = None
+        workspace = manifests.get(root, {}).get("workspace", {}) if root is not None else {}
         workspace_deps = workspace.get("dependencies", {}) if isinstance(workspace, dict) else {}
         if not isinstance(workspace_deps, dict):
             workspace_deps = {}
-        for location, package in _direct_dependencies(manifest, workspace_deps):
+        for location, package, problem in _direct_dependencies(manifest, workspace_deps):
             if package is None:
-                errors.append(f"{tag} {rel} [{location}] is not a valid dependency table")
+                errors.append(f"{tag} {rel} [{location}] {problem}")
                 continue
             if _crate_key(package) in allowed:
                 continue
@@ -2426,6 +2537,10 @@ _HYGIENE_HOME_RE = re.compile(
     r"(?:/home/([A-Za-z0-9._-]+)/|/Users/([A-Za-z0-9._-]+)/|[A-Za-z]:\\\\Users\\\\([A-Za-z0-9._-]+)\\\\|[A-Za-z]:\\Users\\([A-Za-z0-9._-]+)\\)"
 )
 _HYGIENE_GPL_RE = re.compile(r"GNU General Public License", re.I)
+# A tool-output spill marker pasted back into a tracked file means the file was
+# rewritten from a truncated read: everything between the kept head and tail is
+# silently gone (PR #1263 lost ~4.8k lines of aec_rooms.rs this way).
+_HYGIENE_TRUNCATION_RE = re.compile(r"\[truncated; full output saved as output_id=")
 _HYGIENE_PLACEHOLDER_USERS = {"u", "user", "runner", "yourname", "username", "example"}
 _HYGIENE_TEXT_EXTS = {
     ".rs", ".py", ".toml", ".md", ".yml", ".yaml", ".json",
@@ -2465,6 +2580,7 @@ def check_public_repo_hygiene(repo_root: Path = REPO) -> list[str]:
                     and "/Users/" not in txt
                     and "Users\\" not in txt
                     and "general public license" not in txt.lower()
+                    and "full output saved as output_id=" not in txt
                 ):
                     continue
                 for ln, line in enumerate(txt.splitlines(), 1):
@@ -2478,6 +2594,11 @@ def check_public_repo_hygiene(repo_root: Path = REPO) -> list[str]:
                     if _HYGIENE_GPL_RE.search(line):
                         errors.append(
                             f"[P2-PUBLIC-REPO-HYGIENE] {rel}:{ln} contains GPL license header reference"
+                        )
+                    if _HYGIENE_TRUNCATION_RE.search(line):
+                        errors.append(
+                            f"[P2-PUBLIC-REPO-HYGIENE] {rel}:{ln} contains a truncated tool-output marker; "
+                            "the file was rewritten from a partial read, restore it from git"
                         )
     return errors
 

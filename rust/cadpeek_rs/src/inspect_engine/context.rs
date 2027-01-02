@@ -225,6 +225,9 @@ impl ProxyBanners {
 /// Mutable accumulator collected during the active layout entity pass.
 pub(crate) struct ExtractionAccum {
     pub visible_entities: usize,
+    /// Visible top-level entities that can frame the sheet: `visible_entities` minus those on
+    /// dimensional-constraint system layers, which never plot (#1329).
+    pub framing_entities: usize,
     pub tarch_decoded_count: usize,
     pub unknown_decoded_count: usize,
     pub proxy_fallback_extracted_count: usize,
@@ -258,6 +261,7 @@ impl ExtractionAccum {
     pub(crate) fn with_capacity(ent_count: usize, retain_rows: bool) -> Self {
         Self {
             visible_entities: 0,
+            framing_entities: 0,
             tarch_decoded_count: 0,
             unknown_decoded_count: 0,
             proxy_fallback_extracted_count: 0,

@@ -438,6 +438,7 @@ impl<'a> PreparedLayout<'a> {
             .collect();
 
         let mut visible_entities = 0usize;
+        let mut framing_entities = 0usize; // visible minus never-plotted constraints (#1329)
         let mut visible_texts = 0usize;
         let mut boxes = Vec::new();
         let mut box_is_text = Vec::new();
@@ -476,7 +477,10 @@ impl<'a> PreparedLayout<'a> {
                 EntityType::RasterImage(_) => has_image = true,
                 _ => {}
             }
-            if need_bbox {
+            // Constraints never reach a plotted sheet (#1329): no frame box, no sparse count.
+            let frames = !cad_kernel::is_dynamic_constraint_layer(&e.common().layer);
+            framing_entities += usize::from(frames);
+            if need_bbox && frames {
                 scan.push_visible(e, &anno, &mut boxes, &mut box_is_text)?;
             }
         }
@@ -484,7 +488,7 @@ impl<'a> PreparedLayout<'a> {
         let is_ps = !raw_layout.eq_ignore_ascii_case("Model");
         if need_bbox {
             append_ps_viewport_boxes(is_ps, &ps_viewports, &mut boxes, &mut box_is_text);
-            if visible_entities <= 4 {
+            if framing_entities <= 4 {
                 expand_sparse_inserts_into_boxes(
                     &BboxScanCtx {
                         doc,
@@ -806,6 +810,12 @@ fn expand_sparse_inserts_into_boxes(
     let mut replaced = Vec::new();
     let scale = cad_enablers::document_annotation_scale(doc).name;
     for &e in ents {
+        // A reference on a dimensional-constraint layer never plots (#1329): it framed nothing
+        // before expansion, so its expansion frames nothing either. Its whole subtree is dropped,
+        // unlike an OFF INSERT; see `geometry_core::block_entity_shown` for that trade-off.
+        if cad_kernel::is_dynamic_constraint_layer(&e.common().layer) {
+            continue;
+        }
         if cad_kernel::is_insert(e) {
             if crate::doc_loader::entity_blocks_container(e, layer_states) {
                 continue;
@@ -1045,6 +1055,12 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
         if !entity_is_visible(e, ctx.layer_states) {
             continue;
         }
+        // A reference or underlay on a dimensional-constraint layer never plots (#1329):
+        // `PreparedLayout::prepare` frames none of it, so its page, attribute and XREF boxes
+        // must not come back here either. Paper-space viewports are collected above on purpose.
+        if cad_kernel::is_dynamic_constraint_layer(&e.common().layer) {
+            continue;
+        }
         let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(ctx.doc, e, ctx.anno_scale) else {
             continue;
         };
@@ -1116,7 +1132,9 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
 }
 
 /// Fast smart-bbox finalizer for `inspect_doc_rs` reusing already-collected entity `boxes`
-/// without allocating `SortOrderIndex` or duplicating `ordered_ents`.
+/// without allocating `SortOrderIndex` or duplicating `ordered_ents`. `framing_entities` counts
+/// the visible top-level entities that can frame the sheet (dimensional constraints excluded,
+/// #1329), as [`PreparedLayout`] counts them for the same sparse-drawing threshold.
 ///
 /// `decode` is the inspect's own text context, so text inside recomputed blocks is measured with
 /// the same fonts that [`PreparedLayout::prepare`] frames the render with.
@@ -1133,7 +1151,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
-    visible_entities: usize,
+    framing_entities: usize,
     boxes: &mut Vec<(f64, f64, f64, f64)>,
     box_is_text: &mut Vec<bool>,
 ) -> Option<SmartBBoxResult> {
@@ -1191,7 +1209,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
         Vec::new()
     };
     append_ps_viewport_boxes(is_ps, &ps_viewports, boxes, box_is_text);
-    if visible_entities <= 4 {
+    if framing_entities <= 4 {
         expand_sparse_inserts_into_boxes(
             &BboxScanCtx {
                 doc,
@@ -1332,7 +1350,9 @@ impl<'a> PreparedXrefBboxNode<'a> {
             let mut local_entries = Vec::new();
             if let Some(model) = xr.doc.block_records.get("*Model_Space") {
                 for xe in model.entity_handles.iter().filter_map(|h| xr.doc.get_entity(*h)) {
-                    if !entity_is_visible(xe, &eff_layer_states) {
+                    if !entity_is_visible(xe, &eff_layer_states)
+                        || cad_kernel::is_dynamic_constraint_layer(&xe.common().layer)
+                    {
                         continue;
                     }
                     // XREF model space has instance semantics (SceneIR walks it with a
@@ -1648,7 +1668,9 @@ fn collect_prepared_xref_insert_boxes(
 fn can_emit_text(e: &EntityType) -> bool {
     matches!(
         e,
-        EntityType::Text(_)
+        // Label-only exports still need the masks in draw order.
+        EntityType::Wipeout(_)
+            | EntityType::Text(_)
             | EntityType::MText(_)
             | EntityType::AttributeEntity(_)
             | EntityType::AttributeDefinition(_)
@@ -4060,11 +4082,6 @@ impl<'a> RichBuildCtx<'a> {
             label.height,
             0.88,
         );
-        let v_align = match label.vertical_alignment {
-            AttVAlign::Top => 1.0f32,
-            AttVAlign::Middle => 0.5f32,
-            _ => 0.0f32,
-        };
         // Aligned/Fit run from the insertion point over the baseline span, as TEXT does (#1165).
         let fit = crate::geometry_core::attrib_fit_span(
             label.horizontal_alignment,
@@ -4078,14 +4095,13 @@ impl<'a> RichBuildCtx<'a> {
             }
             None => (width_factor, height),
         };
-        let (align_x, align_y) = match label.horizontal_alignment {
-            AttHAlign::Center => (0.5f32, v_align),
-            AttHAlign::Middle => (0.5f32, 0.5f32),
-            AttHAlign::Right => (1.0f32, v_align),
-            _ => (0.0f32, v_align),
-        };
-        // The same anchor query and extents use: an explicit origin alignment point is a
-        // real anchor, not a missing one (#1233).
+        // Share the exact DXF 72/74 justification and anchor rule with scene geometry,
+        // inspect, title-block join, and viewport culling (#1233, #980).
+        let justification = crate::geometry_core::attrib_justification(
+            label.horizontal_alignment,
+            label.vertical_alignment,
+        );
+        let (align_x, align_y) = (justification.align_x as f32, justification.align_y as f32);
         let pt = crate::geometry_core::attribute_anchor_ocs_point(
             label.horizontal_alignment,
             label.vertical_alignment,

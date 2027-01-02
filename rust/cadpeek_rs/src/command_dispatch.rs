@@ -371,6 +371,10 @@ pub fn parse_xy_str(pt_str: &str) -> Result<(f64, f64), CadError> {
 // Inspect: strongly-typed request & single-source layout/directory/dst helpers
 // ---------------------------------------------------------------------------
 
+/// JPEG size target of an `inspect --preview` overview when `max_kb` is not given. The Python
+/// `render_file` / `frames_file` bindings default to the same 98 KB target.
+pub const DEFAULT_INSPECT_PREVIEW_MAX_KB: usize = 98;
+
 #[derive(Debug, Clone, Copy)]
 pub struct InspectPreviewOpts<'a> {
     pub out: &'a str,
@@ -378,7 +382,6 @@ pub struct InspectPreviewOpts<'a> {
     pub ctb: Option<&'a str>,
     pub grid: bool,
     pub max_px: u32,
-    pub max_kb: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -405,6 +408,9 @@ pub struct InspectRequest<'a> {
     pub recursive: bool,
     pub max_files: Option<usize>,
     pub preview: Option<InspectPreviewOpts<'a>>,
+    /// Explicit JPEG size target. Only a `.jpg` preview reads it, so it lives on the request
+    /// (not the preview) to be refused when no preview is written at all.
+    pub max_kb: Option<usize>,
     pub ctx: ContextOpts<'a>,
 }
 
@@ -426,8 +432,39 @@ impl<'a> InspectRequest<'a> {
                 ));
             }
             error_classify::validate_theme_typed(preview.theme)?;
+            // Only the single-drawing branches render the overview; the `.dst` sheet-set and
+            // directory catalog branches never read `preview` (or `max_kb`), so the request is
+            // refused instead of exiting 0 with no image written (#1341, #1643).
+            if let Some(mode) = self.target_without_preview() {
+                return Err(CadError::invalid_args(format!(
+                    "--preview only applies to a single drawing; {mode} writes no preview, so omit --preview and --max-kb"
+                )));
+            }
         }
+        // The preview is written by `render::encode_pixmap` like a `render` raster, so the same
+        // rule applies: a `.png` preview is lossless and no preview writes no image (#1643).
+        let non_jpeg_output = match self.preview {
+            None => Some(self.target_without_preview().unwrap_or("inspect without --preview")),
+            Some(preview) if raster_out_is_png(preview.out, None) => Some(".png preview"),
+            Some(_) => None,
+        };
+        refuse_unused_max_kb(self.max_kb.is_some(), non_jpeg_output)?;
         Ok(())
+    }
+
+    /// The target modes that never render an overview, named for error messages; `None` for the
+    /// single-drawing modes (one layout or `--layout all`) that honour `--preview`.
+    fn target_without_preview(&self) -> Option<&'static str> {
+        match self.target_kind() {
+            InspectTarget::SheetSetDst => Some("a .dst sheet set inspect"),
+            InspectTarget::Directory => Some("a directory inspect"),
+            InspectTarget::FileAllLayouts | InspectTarget::FileSingleLayout => None,
+        }
+    }
+
+    /// JPEG size target the preview encoder uses: the explicit `max_kb` or the inspect default.
+    pub fn preview_max_kb(&self) -> usize {
+        self.max_kb.unwrap_or(DEFAULT_INSPECT_PREVIEW_MAX_KB)
     }
 
     /// Resolve the catalog output directory for directory mode (`out` or `<file>/.cadpeek_catalog`).
@@ -1656,6 +1693,7 @@ pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
 fn pyo3_query_flags<'a>(opts: &Pyo3QueryOpts<'a>, has_instances: bool) -> QueryFlagSpec<'a> {
     QueryFlagSpec {
         has_instances,
+        include_points: opts.include_points,
         include_blocks: opts.include_blocks,
         include_properties: opts.include_properties,
         all_layouts: opts.layout.eq_ignore_ascii_case("all"),
@@ -1710,14 +1748,15 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
         return pyo3_agent_json(value["snapshot_version"].as_str(), &value, &envelope);
     }
 
-    let instances = crate::scene_ir::instance_mode(opts.types, false, opts.group_by)?;
+    let group_hint = opts.group_by.and_then(canonical_query_group);
+    let instances = crate::scene_ir::instance_mode(opts.types, false, group_hint)?;
     if opts.include_blocks && (!instances || opts.count_only || opts.group_by.is_some()) {
         return Err(CadError::invalid_args(
             "include_blocks requires INSERT instance mode",
         ));
     }
-    pyo3_query_flags(opts, instances).validate()?;
-    if opts.count_only || opts.group_by.is_some() {
+    let group = pyo3_query_flags(opts, instances).validate()?;
+    if opts.count_only || group.is_some() {
         let value = crate::scene_ir::QueryPage::counts(
             opts.path,
             opts.layout,
@@ -1728,7 +1767,7 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
             opts.block_name,
             instances,
             opts.include_occluded,
-            opts.group_by,
+            group,
         )?;
         let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
             target_path: file_path,
@@ -2034,7 +2073,8 @@ pub struct RenderRequest<'a> {
     pub norm: Option<(f64, f64, f64, f64)>,
     pub layers: &'a [String],
     pub max_px: u32,
-    pub max_kb: usize,
+    /// Preserve an explicit limit, even when it equals the raster default.
+    pub max_kb: Option<usize>,
     pub ctb: Option<&'a str>,
     pub grid: bool,
     pub font: Option<&'a str>,
@@ -2177,12 +2217,52 @@ fn refuse_unconsumed_overlays(
     Ok(())
 }
 
+/// Only the JPEG encoder (`render::encode_pixmap`) reads `max_kb`. PNG is written lossless, and
+/// the PDF/SVG writers, the tile pyramid, the embedded DWG preview, source highlights (PNG) and
+/// CAD-only exports never see it. `output` names the non-JPEG output of the request, or is `None`
+/// when JPEG files are written. An explicit limit on any other output is refused instead of being
+/// dropped (#1341, #1643). Scripts and the CLI share this rule and message.
+pub(crate) fn refuse_unused_max_kb(specified: bool, output: Option<&str>) -> Result<(), CadError> {
+    match output {
+        Some(output) if specified => Err(CadError::invalid_args(format!(
+            "max_kb only applies to JPEG output; {output} does not use it, so omit max_kb or render a .jpg"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a single raster render writes PNG bytes: the extension of the path
+/// `render::resolve_raster_out_path` returns decides, exactly as `encode_pixmap` does
+/// (`.jpg`, `.jpeg` and extensionless paths are JPEG).
+pub(crate) fn raster_out_is_png(out: &str, format: Option<&str>) -> bool {
+    crate::render::resolve_raster_out_path(out, format)
+        .ok()
+        .and_then(|p| Path::new(&p).extension().map(|e| e.eq_ignore_ascii_case("png")))
+        .unwrap_or(false)
+}
+
 impl<'a> RenderRequest<'a> {
     /// Fail-closed validation and polymorphic route resolution shared by CLI `render` and MCP `cad_render`.
     ///
     /// An option the resolved route would drop is refused rather than ignored (#1341).
     pub fn validate_and_route(&self) -> Result<RenderRoute, CadError> {
         let route = self.resolve_route()?;
+        // Every split-frame plan writes one JPG per frame unless `--format png`; `--format pdf`
+        // adds the PDFs next to those JPGs. `export_cad_dir` without `--split-frames` writes no
+        // raster at all, whether or not it also writes a combined PDF.
+        let non_jpeg_output = match route {
+            RenderRoute::Raster if raster_out_is_png(self.out, self.format) => Some(".png output"),
+            RenderRoute::Raster
+            | RenderRoute::SplitFrames { format: SplitFramesFormat::Jpg | SplitFramesFormat::Pdf } => None,
+            RenderRoute::SplitFrames { format: SplitFramesFormat::Png } => Some("split_frames --format png"),
+            RenderRoute::Pdf => Some(".pdf output"),
+            RenderRoute::Svg => Some(".svg output"),
+            RenderRoute::Tiles => Some("tiles"),
+            RenderRoute::Preview => Some("preview"),
+            RenderRoute::Source => Some("source"),
+            RenderRoute::ExportCad => Some("export_cad_dir"),
+        };
+        refuse_unused_max_kb(self.max_kb.is_some(), non_jpeg_output)?;
         refuse_unconsumed_overlays(
             route,
             self.labels_json,
@@ -2765,6 +2845,7 @@ pub struct QueryFlagSpec<'a> {
     pub has_text: bool,
     pub has_like_bbox: bool,
     pub has_instances: bool,
+    pub include_points: bool,
     pub include_blocks: bool,
     pub include_properties: bool,
     pub all_layouts: bool,
@@ -2809,6 +2890,19 @@ impl<'a> QueryFlagSpec<'a> {
         if self.has_instances && self.has_text {
             return Err(CadError::invalid_args(
                 "`instances` cannot be combined with `text`; omit `instances` to filter entities by both `block` and `text`",
+            ));
+        }
+        // `include_points` only feeds expanded entity rows. Counts never read points, and an
+        // INSERT instance row (`instances`, or `type: INSERT`, which `instance_mode` turns into
+        // instance mode) already carries its insertion point.
+        if self.include_points && aggregate {
+            return Err(CadError::invalid_args(
+                "`include_points` cannot be combined with `count_only` or `group_by`; counts carry no point data, so omit `include_points`",
+            ));
+        }
+        if self.include_points && self.has_instances {
+            return Err(CadError::invalid_args(
+                "`include_points` does not apply to INSERT instance rows (`instances` or `type: INSERT`); each row already carries its insertion point as `x`/`y`, so omit `include_points`",
             ));
         }
         if self.include_blocks && (!self.has_instances || aggregate) {
@@ -3654,6 +3748,7 @@ mod tests {
             recursive: true,
             max_files: None,
             preview: None,
+            max_kb: None,
             ctx: ContextOpts::default(),
         }
     }
@@ -3669,7 +3764,7 @@ mod tests {
             norm: None,
             layers: &[],
             max_px: DEFAULT_RENDER_MAX_PX,
-            max_kb: DEFAULT_RENDER_MAX_KB,
+            max_kb: None,
             ctb: None,
             grid: false,
             font: None,
@@ -3722,10 +3817,84 @@ mod tests {
             ctb: None,
             grid: false,
             max_px: 980,
-            max_kb: 98,
         });
         let err = bad_preview.validate().unwrap_err();
         assert_eq!(err.code(), CadErrorCode::InvalidArgs);
+    }
+
+    #[test]
+    fn inspect_max_kb_is_kept_only_for_a_jpeg_preview() {
+        let preview = |out| InspectPreviewOpts {
+            out,
+            theme: "color",
+            ctb: None,
+            grid: false,
+            max_px: 980,
+        };
+        // Refused: no preview at all, or a PNG preview in any extension case. `max_kb: 0` is an
+        // explicit value too, so it is refused rather than read as "unset".
+        for (p, kb) in [(None, 50), (None, 0), (Some("a.png"), 50), (Some("a.PNG"), 98), (Some("dir/a.Png"), 0)] {
+            let req = InspectRequest {
+                preview: p.map(preview),
+                max_kb: Some(kb),
+                ..sample_inspect_req()
+            };
+            let err = req.validate().expect_err("max_kb is unused");
+            assert_eq!(err.code(), CadErrorCode::InvalidArgs);
+            assert!(String::from(err).contains("max_kb only applies to JPEG"), "{p:?}");
+            // Leaving it unset keeps every one of these requests valid.
+            assert!(InspectRequest { max_kb: None, ..req }.validate().is_ok(), "{p:?}");
+        }
+        // Kept: JPEG previews (`.jpg`, `.jpeg`, no extension) read it, down to `max_kb: 0`.
+        for p in ["a.jpg", "a.JPEG", "a"] {
+            for kb in [0, 1, usize::MAX] {
+                let req = InspectRequest {
+                    preview: Some(preview(p)),
+                    max_kb: Some(kb),
+                    ..sample_inspect_req()
+                };
+                assert!(req.validate().is_ok(), "{p} {kb}");
+                assert_eq!(req.preview_max_kb(), kb);
+            }
+        }
+        assert_eq!(sample_inspect_req().preview_max_kb(), DEFAULT_INSPECT_PREVIEW_MAX_KB);
+    }
+
+    #[test]
+    fn inspect_preview_and_max_kb_are_refused_where_no_preview_is_written() {
+        let jpg = InspectPreviewOpts {
+            out: "a.jpg",
+            theme: "color",
+            ctb: None,
+            grid: false,
+            max_px: 980,
+        };
+        let dir = std::env::temp_dir();
+        let dir = dir.to_str().expect("utf-8 temp dir");
+        // `.dst` is matched case-insensitively by extension; the directory must exist.
+        for (file, mode) in [("set.dst", ".dst sheet set"), ("SET.DST", ".dst sheet set"), (dir, "directory")] {
+            for layout in ["auto", "all"] {
+                for (preview, max_kb, needle) in [
+                    (Some(jpg), Some(50), "--preview only applies to a single drawing"),
+                    (Some(jpg), Some(0), "--preview only applies to a single drawing"),
+                    (Some(jpg), None, "--preview only applies to a single drawing"),
+                    (None, Some(50), "max_kb only applies to JPEG"),
+                ] {
+                    let req = InspectRequest { file, layout, preview, max_kb, ..sample_inspect_req() };
+                    let err = req.validate().expect_err("nothing reads it");
+                    assert_eq!(err.code(), CadErrorCode::InvalidArgs);
+                    let msg = String::from(err);
+                    assert!(msg.contains(needle) && msg.contains(mode), "{file} {layout}: {msg}");
+                }
+                let plain = InspectRequest { file, layout, ..sample_inspect_req() };
+                assert!(plain.validate().is_ok(), "{file} {layout}");
+            }
+        }
+        // A single drawing keeps both, including `--layout all`.
+        for layout in ["auto", "all"] {
+            let req = InspectRequest { layout, preview: Some(jpg), max_kb: Some(50), ..sample_inspect_req() };
+            assert!(req.validate().is_ok(), "{layout}");
+        }
     }
 
     #[test]
@@ -4144,6 +4313,21 @@ mod tests {
             ..Default::default()
         };
         assert!(blocks_without_inst.validate().is_err());
+
+        let points = QueryFlagSpec {
+            include_points: true,
+            ..Default::default()
+        };
+        assert!(points.validate().is_ok());
+        for (conflict, want) in [
+            (QueryFlagSpec { count_only: true, ..points }, "counts carry no point data"),
+            (QueryFlagSpec { group_by: Some("layer"), ..points }, "counts carry no point data"),
+            (QueryFlagSpec { group_by: Some("block_name"), has_instances: true, ..points }, "counts carry no point data"),
+            (QueryFlagSpec { has_instances: true, ..points }, "already carries its insertion point"),
+        ] {
+            let err = conflict.validate().unwrap_err().to_string();
+            assert!(err.contains(want), "{conflict:?}: {err}");
+        }
 
         let properties = QueryFlagSpec {
             include_properties: true,

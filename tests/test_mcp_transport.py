@@ -210,8 +210,10 @@ def test_render_mapping_matches_encoded_strokes(source_call, tmp_path, suffix, c
         doc.modelspace().add_line((x - 1, y), (x + 1, y))
         doc.modelspace().add_line((x, y - 1), (x, y + 1))
     doc.saveas(drawing)
+    # max_kb only applies to JPEG; PNG output refuses it instead of dropping it (#1643).
     view = source_call("render", None, drawing=drawing, out=str(target), max_px=801,
-                       max_kb=1, **({"bbox": [-10., -5., 120., 80.]} if crop else {}))
+                       max_kb=1 if suffix == "jpg" else None,
+                       **({"bbox": [-10., -5., 120., 80.]} if crop else {}))
     pixels = (points - view["scene_anchor"]) @ np.array(view["pixel_basis"]).T + view["pixel_anchor"]
     with Image.open(target) as image:
         assert image.size == (view["width"], view["height"])

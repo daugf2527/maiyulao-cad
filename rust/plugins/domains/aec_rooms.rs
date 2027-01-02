@@ -684,6 +684,35 @@ fn island_outside_net_room(
     })
 }
 
+/// A sloping wall can cut the island's axis-aligned box without touching the island.
+/// When exactly one ring edge meets the box, that edge is a chord of the box and no other
+/// part of the ring enters it, so each side of the chord within the box lies wholly inside
+/// or wholly outside the ring. The ring's winding names the outer side, so an island strictly
+/// beyond the chord is outside even in a concave room, and the test costs one edge scan
+/// instead of one orientation per ring vertex. A corner or jog (two edges) keeps clipping.
+fn separated_by_room_edge(face: &[[f64; 2]], face_ccw: bool, island: &PrecompIsland<'_>) -> bool {
+    use cad_kernel::orient2d;
+    use geo::Intersects;
+
+    let [x0, y0, x1, y1] = island.bb;
+    let rect = geo::Rect::new([x0, y0], [x1, y1]);
+    let mut chord = None;
+    for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
+        if rect.intersects(&geo::Line::new(a, b)) && chord.replace((a, b)).is_some() {
+            return false;
+        }
+    }
+    let Some((a, b)) = chord else { return false };
+    // The room lies left of every edge of a counter-clockwise ring. Strict separation keeps
+    // even a single touching corner, and a degenerate edge separates nothing.
+    let outward = if face_ccw { -1.0 } else { 1.0 };
+    !island.poly.is_empty()
+        && island.poly.iter().all(|&q| {
+            let d = orient2d(a, b, q) * outward;
+            d.is_finite() && d > 0.0
+        })
+}
+
 /// Only a child that already removes the *whole* island can own it. A column may
 /// cross the child's wall even when its interior point is well inside that child.
 fn covered_by_child(
@@ -4696,6 +4725,7 @@ fn extract_rooms_on_layers_with_budget(
         pts: Vec<[f64; 2]>,
         vcount: usize,
         gross_area: f64,
+        ccw: bool,
         perim: f64,
         bb: [f64; 4],
         interior_pt: [f64; 2],
@@ -4707,7 +4737,8 @@ fn extract_rooms_on_layers_with_budget(
             crate::cache_version::check_cancelled()?;
         }
         // Kernel faces are CCW. Reversing would invalidate edge provenance.
-        let gross_area = poly_signed_area(&pts).abs();
+        let signed_area = poly_signed_area(&pts);
+        let gross_area = signed_area.abs();
         if gross_area < min_island_area_cad {
             continue;
         }
@@ -4722,6 +4753,7 @@ fn extract_rooms_on_layers_with_budget(
             pts,
             vcount,
             gross_area,
+            ccw: signed_area > 0.0,
             perim,
             bb,
             interior_pt,
@@ -4987,10 +5019,10 @@ fn extract_rooms_on_layers_with_budget(
                 }
                 isl.area
             } else {
-                // Reject islands strictly outside the room or inside an already-subtracted child
-                // face before charging the overlay budget (#1069).
+                // Prove separation before charging the overlay budget (#1065).
                 let Some(&vertex) = ipoly.first() else { continue };
-                if island_outside_net_room(&cf.pts, &child_polys, vertex, ibb) {
+                if island_outside_net_room(&cf.pts, &child_polys, vertex, ibb)
+                    || separated_by_room_edge(&cf.pts, cf.ccw, isl) {
                     continue;
                 }
                 // Embedded / straddling / corner island: measure its in-room part while keeping

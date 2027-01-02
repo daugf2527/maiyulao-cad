@@ -153,6 +153,10 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
         anno_mat: SceneMat2D,
     ) -> Result<(), crate::CadError> {
         self.accum.visible_entities += 1;
+        // A dimensional constraint never plots (#1329): it stays a visible entity with its row,
+        // but neither its box nor its count takes part in auto-framing.
+        let frames = !cad_kernel::is_dynamic_constraint_layer(ly);
+        self.accum.framing_entities += usize::from(frames);
         let dt = dxftype_name(e);
         *self.accum.entity_types.entry(dt.to_string()).or_insert(0) += 1;
         *self.accum.layers_counts.entry(ly.to_string()).or_insert(0) += 1;
@@ -168,10 +172,12 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
         let view = BboxViewCtx { doc: self.ctx.doc, blk_bboxes: &self.ctx.blk_bboxes, layer_states: &self.ctx.layer_states, xclip_index: &self.ctx.xclip_index };
         let rot = (self.ctx.rotation.cos_a, self.ctx.rotation.sin_a, self.ctx.rotation.do_rot);
         if let Some(eb) = annotated_entity_bbox_with_decode(&view, e, &anno_mat, rot, Some(&*self.ctx.decode_ctx))? {
-            self.accum.boxes.push(eb);
-            self.accum
-                .box_is_text
-                .push(crate::geometry_core::is_text_like_entity(e));
+            if frames {
+                self.accum.boxes.push(eb);
+                self.accum
+                    .box_is_text
+                    .push(crate::geometry_core::is_text_like_entity(e));
+            }
             self.accum.entity_rows_total += 1;
             if self.retain_rows {
                 self.accum.entity_rows.push(EntityRow::from_bbox(
@@ -532,6 +538,10 @@ struct PaperSummaryInspectSink<'ctx, 'doc> {
 
 impl<'ctx, 'doc> PaperSummaryInspectSink<'ctx, 'doc> {
     fn record_top_box(&mut self, e: &EntityType, anno_mat: SceneMat2D) -> Result<(), crate::CadError> {
+        // Dimensional constraints never plot, so they never frame a sheet (#1329).
+        if cad_kernel::is_dynamic_constraint_layer(&e.common().layer) {
+            return Ok(());
+        }
         let view = BboxViewCtx { doc: self.ctx.doc, blk_bboxes: &self.ctx.blk_bboxes, layer_states: &self.ctx.layer_states, xclip_index: &self.ctx.xclip_index };
         if let Some(eb) = annotated_entity_bbox_with_decode(&view, e, &anno_mat, (1.0, 0.0, false), Some(&*self.ctx.decode_ctx))? {
             self.ps.boxes.push(eb);
