@@ -627,6 +627,111 @@ class TestReforgedFourDimGate(unittest.TestCase):
             missed_nod = oda_strict_compare_pair(nod_stray_before, nod_stray, {"100", "101"})
             self.assertEqual((missed_nod["strict_clean"], missed_nod["export_objects_left_in_place"]), (False, 1), missed_nod)
 
+    def test_oda_comparison_bounds_export_objects_by_the_source_handle_seed_1310(self) -> None:
+        """Handles the edit allocated before its first add sit below it; the export starts at the seed (#1310)."""
+        def pairs(*tags: object) -> str:
+            return "".join(f"{code}\n{value}\n" for code, value in zip(tags[::2], tags[1::2]))
+
+        def export(
+            path: Path,
+            first: int,
+            *,
+            seed: str = "",
+            prelude: tuple[str, ...] = (),
+            added: bool = False,
+            points_at: str = "",
+            notes: str = "notes",
+            line_x: str = "1.0",
+            line_tags: tuple[object, ...] = (),
+            rogue: str = "",
+        ) -> Path:
+            made, record = f"{first:X}", f"{first + 1:X}"
+            header = pairs(0, "SECTION", 2, "HEADER", 9, "$ACADVER", 1, "AC1032", 9, "$HANDSEED", 5, seed, 0, "ENDSEC")
+            # The edit's prelude makes table records, such as text styles, owned by their table.
+            styles = "".join(
+                pairs(0, "STYLE", 5, h, 330, "3", 100, "AcDbSymbolTableRecord", 2, f"STYLE_{h}") for h in prelude
+            )
+            line = pairs(0, "LINE", 5, "50", 102, "{ACAD_XDICTIONARY", 360, points_at or made, 102, "}")
+            line += pairs(330, "1F", 100, "AcDbEntity", 8, "0", *(line_tags or (10, line_x, 20, "0.0")))
+            if added:
+                line += pairs(0, "CIRCLE", 5, "100", 330, "1F", 100, "AcDbEntity", 8, "0")
+                line += pairs(0, "LINE", 5, "101", 330, "1F", 100, "AcDbEntity", 8, "0")
+            path.write_text(
+                (header if seed else "")
+                + pairs(0, "SECTION", 2, "TABLES", 0, "LAYER", 5, "10", 2, "0")
+                + styles
+                + pairs(0, "ENDSEC", 0, "SECTION", 2, "ENTITIES")
+                + line
+                + pairs(0, "ENDSEC", 0, "SECTION", 2, "OBJECTS")
+                + pairs(0, "DICTIONARY", 5, "60", 330, "0", 100, "AcDbDictionary", 3, "OWN", 360, "61")
+                + pairs(0, "XRECORD", 5, "61", 330, "60", 100, "AcDbXrecord", 1, "own")
+                + pairs(0, "DICTIONARY", 5, made, 330, "50", 100, "AcDbDictionary", 3, "NOTES", 360, record)
+                + pairs(0, "XRECORD", 5, record, 330, made, 100, "AcDbXrecord", 1, notes)
+                + (pairs(0, "XRECORD", 5, rogue, 330, "60", 100, "AcDbXrecord", 1, "rogue") if rogue else "")
+                + pairs(0, "ENDSEC", 0, "EOF"),
+                encoding="utf-8",
+            )
+            return path
+
+        added = {"100", "101"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # The source seed is FE: the export numbers its own objects FE and FF. The edit allocates two
+            # styles at FE and FF before its adds at 100 and 101, and the after export starts at 102.
+            before = export(root / "before.dxf", 0xFE, seed="FE")
+            after = export(root / "after.dxf", 0x102, seed="102", prelude=("FE", "FF"), added=True)
+            clean = oda_strict_compare_pair(before, after, added)
+            self.assertTrue(clean["strict_clean"], clean)
+            self.assertEqual(
+                (clean["source_handle_bound"], clean["edit_prelude_objects"], clean["deleted_handles"]),
+                ("FE", 2, 0),
+                clean,
+            )
+            self.assertEqual((clean["code_360_dict_drift"], clean["unexpected_after_objects"]), (0, 0), clean)
+            self.assertEqual(clean["untouched_geometry_drift_details"], [])
+            # Bounded by the first added handle alone, the same pair shows the false report of #1310.
+            seedless = export(root / "seedless.dxf", 0xFE)
+            blind = oda_strict_compare_pair(seedless, after, added)
+            self.assertFalse(blind["strict_clean"], blind)
+            self.assertEqual(blind["source_handle_bound"], "100")
+            self.assertGreater(blind["deleted_handles"] + blind["code_360_dict_drift"], 0, blind)
+            # A seed at or above the first added handle leaves the bound at it.
+            high = oda_strict_compare_pair(export(root / "high.dxf", 0xFE, seed="200"), after, added)
+            self.assertEqual((high["source_handle_bound"], high["edit_prelude_objects"]), ("100", 0), high)
+
+            # The prelude window hides no real change: an export object that changed, an untouched
+            # entity repointed at a prelude object, or a stray object of no known provenance.
+            changed = export(root / "changed.dxf", 0x102, seed="102", prelude=("FE", "FF"), added=True, notes="other")
+            moved = oda_strict_compare_pair(before, changed, added)
+            self.assertFalse(moved["strict_clean"], moved)
+            self.assertGreater(moved["export_objects_left_in_place"] + moved["code_360_dict_drift"], 0, moved)
+            repointed = export(root / "repointed.dxf", 0x102, seed="102", prelude=("FE", "FF"), added=True, points_at="FE")
+            bad_ref = oda_strict_compare_pair(before, repointed, added)
+            self.assertEqual((bad_ref["strict_clean"], bad_ref["code_360_dict_drift"]), (False, 1), bad_ref)
+            stray = export(root / "stray.dxf", 0x102, seed="102", prelude=("FE", "FF"), added=True, rogue="110")
+            bad_stray = oda_strict_compare_pair(before, stray, added)
+            self.assertEqual((bad_stray["strict_clean"], bad_stray["unexpected_after_objects"]), (False, 1), bad_stray)
+            # A seed below a source object keeps that object in place past it: a false failure, never a pass.
+            low = oda_strict_compare_pair(export(root / "low.dxf", 0xFE, seed="50"), after, added)
+            self.assertFalse(low["strict_clean"], low)
+            self.assertGreater(low["export_objects_left_in_place"], 0, low)
+
+            # Drift on an untouched handle is listed with the tags each side alone holds.
+            shifted = export(root / "shifted.dxf", 0x102, seed="102", prelude=("FE", "FF"), added=True, line_x="2.0")
+            drift = oda_strict_compare_pair(before, shifted, added)
+            self.assertEqual((drift["strict_clean"], drift["untouched_geometry_drift"]), (False, 1), drift)
+            self.assertEqual(
+                drift["untouched_geometry_drift_details"],
+                [{"handle": "50", "type": "LINE", "before_only": [[10, "1.0"]], "after_only": [[10, "2.0"]], "reordered": False}],
+            )
+            # The same tags in another order still drift, and say so.
+            swapped = export(
+                root / "swapped.dxf", 0x102, seed="102", prelude=("FE", "FF"), added=True, line_tags=(20, "0.0", 10, "1.0")
+            )
+            order = oda_strict_compare_pair(before, swapped, added)
+            self.assertEqual(order["untouched_geometry_drift"], 1, order)
+            self.assertEqual(order["untouched_geometry_drift_details"][0]["reordered"], True, order)
+
     def test_strict_edit_hands_the_receipts_added_handles_to_the_oda_audit_1306(self) -> None:
         """The corpus strict edit asks for its changes and audits with the two handles they list (#1306)."""
         receipts = {

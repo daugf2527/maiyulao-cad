@@ -8,6 +8,7 @@ Enforces project scoring discipline (`TEST_PLAN.md` & `paired-edit-v2/METHOD.md`
 """
 from __future__ import annotations
 
+import ast
 import bisect
 import hashlib
 import io
@@ -580,6 +581,88 @@ def _content_signature(grp: Any, *, drop_lineage_key: bool = False) -> str:
     return repr(tuple(tags))
 
 
+def _open_oda_dxf(dxf_path: Path, max_bytes: int | None) -> tuple[Any, Any]:
+    """Open an ODA DXF export for a streamed, size-bounded read: `(raw_stream, text_stream)`."""
+    raw_stream = dxf_path.open("rb")
+    try:
+        # Check the size of the opened file, then stream it: the tags are read line by line.
+        size = os.fstat(raw_stream.fileno()).st_size
+        if max_bytes is not None and size > max_bytes:
+            raise OdaDxfAuditError(f"ODA DXF export exceeds {max_bytes} bytes ({size}): {dxf_path}")
+        # The reader also stops at the limit if the file grows after the size check; no limit, no wrapper.
+        source = raw_stream if max_bytes is None else _BoundedBinaryReader(raw_stream, max_bytes, dxf_path)
+        return raw_stream, io.TextIOWrapper(source, encoding="utf-8", errors="surrogateescape")
+    except BaseException:
+        raw_stream.close()
+        raise
+
+
+def _dxf_header_handseed(dxf_path: Path, *, max_bytes: int | None = MAX_ODA_DXF_BYTES) -> int | None:
+    """`$HANDSEED` of a DXF's HEADER section, or None when the export has no usable one.
+
+    Only the HEADER section is read (it comes first), under the same size bound as the tag snapshot.
+    """
+    try:
+        raw_stream, stream = _open_oda_dxf(dxf_path, max_bytes)
+        with raw_stream:
+            section = None
+            pending_name = False
+            want_seed = False
+            for tag in ascii_tags_loader(stream):
+                if tag.code == 0:
+                    if section == "HEADER" and tag.value in {"ENDSEC", "SECTION"}:
+                        return None
+                    pending_name = tag.value == "SECTION"
+                    want_seed = False
+                    continue
+                if pending_name and tag.code == 2:
+                    section = str(tag.value)
+                    pending_name = False
+                    if section != "HEADER":
+                        return None
+                    continue
+                if section != "HEADER":
+                    continue
+                if tag.code == 9:
+                    want_seed = str(tag.value) == "$HANDSEED"
+                elif want_seed and tag.code == 5:
+                    value = _handle_value(str(tag.value).strip())
+                    return value if value is not None and value > 0 else None
+    except OSError as exc:
+        raise OdaDxfAuditError(f"Cannot read ODA DXF export {dxf_path}: {exc}") from exc
+    except DXFStructureError as exc:
+        raise OdaDxfAuditError(f"Malformed ODA DXF export {dxf_path}: {exc}") from exc
+    return None
+
+
+# How many drifted handles `oda_strict_compare_pair` details, and how many differing tags per side.
+MAX_DRIFT_DETAILS = 50
+MAX_DRIFT_TAGS = 8
+MAX_DRIFT_VALUE_CHARS = 80
+
+
+def _signature_diff(handle: str, kind: Any, before: str, after: str) -> dict[str, Any]:
+    """What differs between two `_content_signature`s of one handle: the tags only one side holds.
+
+    Both sides holding the same tags in another order is reported as `reordered`.
+    """
+    a = Counter(ast.literal_eval(before))
+    b = Counter(ast.literal_eval(after))
+
+    def side(only: Counter[tuple[int, str]]) -> list[list[Any]]:
+        tags = sorted(only.elements())
+        return [[code, value[:MAX_DRIFT_VALUE_CHARS]] for code, value in tags[:MAX_DRIFT_TAGS]]
+
+    before_only, after_only = a - b, b - a
+    return {
+        "handle": handle,
+        "type": kind,
+        "before_only": side(before_only),
+        "after_only": side(after_only),
+        "reordered": not before_only and not after_only,
+    }
+
+
 def _snapshot_dxf_tags(
     dxf_path: Path,
     first_new_handle: int | None = None,
@@ -601,14 +684,8 @@ def _snapshot_dxf_tags(
     # export without one has no journal key to trust: nothing in it is accepted as a lineage journal.
     nod_handle: str | None = None
     try:
-        with dxf_path.open("rb") as raw_stream:
-            # Check the size of the opened file, then stream it: the tags are read line by line.
-            size = os.fstat(raw_stream.fileno()).st_size
-            if max_bytes is not None and size > max_bytes:
-                raise OdaDxfAuditError(f"ODA DXF export exceeds {max_bytes} bytes ({size}): {dxf_path}")
-            # The reader also stops at the limit if the file grows after the size check; no limit, no wrapper.
-            source = raw_stream if max_bytes is None else _BoundedBinaryReader(raw_stream, max_bytes, dxf_path)
-            stream = io.TextIOWrapper(source, encoding="utf-8", errors="surrogateescape")
+        raw_stream, stream = _open_oda_dxf(dxf_path, max_bytes)
+        with raw_stream:
             for grp in group_tags(ascii_tags_loader(stream)):
                 last = grp[0].value
                 if last == "SECTION":
@@ -675,9 +752,10 @@ def _snapshot_dxf_tags(
     }
     # The export writes objects the DWG lacks, such as the round-trip data of tables, view styles and
     # attributes. It numbers them with the next free handles, so they move with every object an edit
-    # adds and an added entity can take the handle one of them had before. No handle from the first
-    # one an edit allocated up was in the source DWG, since an edit allocates past every handle of it:
-    # leave out such objects and the records they own, and compare what a reference to one points at.
+    # adds and an added entity can take the handle one of them had before. No handle from the bound up
+    # was in the source DWG (`oda_strict_compare_pair` passes the source's handle seed, or the first
+    # handle the edit allocated when the export names no seed below it): leave out such objects and
+    # the records they own, and compare what a reference to one points at.
     def made_by_export(handle: str) -> bool:
         value = _handle_value(handle) if first_new_handle is not None else None
         return handle in round_trip or (value is not None and value >= first_new_handle)
@@ -718,6 +796,9 @@ def _reconcile_export_objects(
     added: set[str],
 ) -> tuple[int, int]:
     """Verify objects past `first_new` moved cleanly and validate any unmatched `after` objects.
+
+    `first_new` is the lowest handle that was not in the source DWG, and `added` the objects the edit
+    made: the handles its receipt lists plus what it allocated before the first of them.
 
     Returns `(left_in_place, unexpected_after_objects)`:
     - `left_in_place`: how many `s0` objects from `first_new` up failed to reappear in `s1` in order
@@ -804,7 +885,11 @@ def oda_strict_compare_pair(
     allocates past every handle of the source DWG, so the first of them also bounds which handles
     in either export belong to objects the export made itself. `export_objects_left_in_place`
     counts the objects past it that kept their handle or changed, and `unexpected_after_objects`
-    counts extra `after` objects that lack verified structural provenance. `nod_lineage_key_lost`
+    counts extra `after` objects that lack verified structural provenance. The before export's
+    `$HANDSEED` lowers that bound when it is below the first added handle, and the `after` objects
+    between the two are the edit's own (`edit_prelude_objects`); `source_handle_bound` is the bound
+    used. `untouched_geometry_drift_details` lists, per drifted handle (at most `MAX_DRIFT_DETAILS`),
+    the content tags only one side holds. `nod_lineage_key_lost`
     is 1 when the named objects dictionary listed `MAIYULAO_LINEAGE_V1` before and no longer does;
     `lineage_entry_drift` is 1 for that and for a duplicated, hard-pointer or redirected entry.
     Each export's size is bounded by `oda_dxf_max_bytes()`.
@@ -813,8 +898,24 @@ def oda_strict_compare_pair(
     values = [v for v in map(_handle_value, excl) if v is not None]
     first_new = min(values) if values else None
     limit = oda_dxf_max_bytes()
-    s0 = _snapshot_dxf_tags(before_dxf, first_new, max_bytes=limit)
-    s1 = _snapshot_dxf_tags(after_dxf, first_new, max_bytes=limit)
+    # The edit can allocate handles before its first add (the text styles, dimension styles and
+    # linetypes of `apply_edit_prelude`), and the export numbers its own objects from the source's
+    # handle seed. So the before export's `$HANDSEED`, when below the first added handle, is the
+    # bound instead: nothing at or above it was in the source DWG. A seed set too low leaves source
+    # objects in place past it, which read as export objects left in place: a false failure, never a
+    # false pass. Without a seed below it the first added handle stays the bound.
+    seed = _dxf_header_handseed(before_dxf, max_bytes=limit) if first_new is not None else None
+    bound = seed if first_new is not None and seed is not None and seed < first_new else first_new
+    s0 = _snapshot_dxf_tags(before_dxf, bound, max_bytes=limit)
+    s1 = _snapshot_dxf_tags(after_dxf, bound, max_bytes=limit)
+    # Every `after` object from the bound to the first added handle is one the edit allocated before
+    # its first add (the export numbers its own past every handle of the edited DWG).
+    prelude = (
+        {h for h in s1["contents"] if (v := _handle_value(h)) is not None and bound <= v < first_new}
+        if bound is not None and first_new is not None and bound < first_new
+        else set()
+    )
+    edit_made = excl | prelude
     before_handles = set(s0["handles"]) - excl
     after_handles = set(s1["handles"]) - excl
     shared = before_handles & after_handles
@@ -838,7 +939,8 @@ def oda_strict_compare_pair(
     dstyle_lost = 0
     retyped_or_layer = 0
     geometry_drift = 0
-    for h in shared:
+    geometry_drift_details: list[dict[str, Any]] = []
+    for h in sorted(shared, key=lambda x: (_handle_value(x) is None, _handle_value(x) or 0, x)):
         a, b = s0["handles"][h], s1["handles"][h]
         if a["type"] != b["type"] or a["layer"] != b["layer"]:
             retyped_or_layer += 1
@@ -852,13 +954,15 @@ def oda_strict_compare_pair(
             dstyle_lost += 1
         if h not in lineage_handles and a["content"] != b["content"]:
             geometry_drift += 1
+            if len(geometry_drift_details) < MAX_DRIFT_DETAILS:
+                geometry_drift_details.append(_signature_diff(h, b["type"], a["content"], b["content"]))
 
     # Allow strictly newly added layers at the tail, but existing layer order/names must stay intact
     n0 = len(s0["layers"])
     layers_preserved = s1["layers"][:n0] == s0["layers"]
     lost_seqends = sum((s0["seqends"] - s1["seqends"]).values())
     left_in_place, unexpected_after = (
-        _reconcile_export_objects(s0, s1, first_new, excl) if first_new is not None else (0, 0)
+        _reconcile_export_objects(s0, s1, bound, edit_made) if bound is not None else (0, 0)
     )
     clean = (
         layers_preserved
@@ -882,6 +986,7 @@ def oda_strict_compare_pair(
         "deleted_handles": deleted_handles,
         "untouched_retyped_or_layer_drift": retyped_or_layer,
         "untouched_geometry_drift": geometry_drift,
+        "untouched_geometry_drift_details": geometry_drift_details,
         "lineage_entry_drift": lineage_drift,
         "code_370_lineweight_drift": lw_370_drift,
         "code_360_dict_drift": dict_360_drift,
@@ -891,4 +996,6 @@ def oda_strict_compare_pair(
         "unexpected_after_objects": unexpected_after,
         "nod_lineage_key_lost": nod_lineage_key_lost,
         "shared_handles_checked": len(shared),
+        "source_handle_bound": f"{bound:X}" if bound is not None else None,
+        "edit_prelude_objects": len(prelude),
     }
