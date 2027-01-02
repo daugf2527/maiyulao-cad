@@ -559,6 +559,10 @@ impl<'a> BuildCtx<'a> {
             |x, y| leaf.mat.apply(x, y),
         )?;
         let bbox = self.block_multileader_frame(ml, &leaf.world).unwrap_or(ex.bbox);
+        // The row reports a fixed 0 degree baseline, so its frame flag is relative to that
+        // baseline, as for table cells. Rows without text carry no frame.
+        let text_frame_mirrored =
+            !ex.text.is_empty() && leaf_visit::reported_baseline_frame_mirrored(&leaf.mat, 0.0);
         self.push_entity(
             SceneEntity {
                 representation: Representation::Leader,
@@ -577,6 +581,7 @@ impl<'a> BuildCtx<'a> {
                 closed: false,
                 height: ex.text_height,
                 rotation_deg: 0.0,
+                text_frame_mirrored,
                 ..Default::default()
             },
             leaf.clips,
@@ -1119,6 +1124,14 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
                     sub_id: e.sub_id.clone(),
                 }
             }).collect();
+            // The stitched row reports a 0 degree baseline. A contributor's up vector is its
+            // reported baseline turned +90 degrees, or -90 when its frame is mirrored; the row
+            // is mirrored only when every contributor's up vector points below that baseline.
+            let text_frame_mirrored = chain.iter().all(|&k| {
+                let e = &entities[indices[k]];
+                let up_y = e.rotation_deg.to_radians().cos();
+                if e.text_frame_mirrored { up_y > 0.0 } else { up_y < 0.0 }
+            });
             let h = st.height.abs().max(1e-12);
             let half_w = 0.5 * cad_kernel::estimate_cad_text_width(&st.text, h, 0.85).max(h * 0.5);
             let bbox = [st.cx - half_w, st.cy - h * 0.5, st.cx + half_w, st.cy + h * 0.5];
@@ -1142,6 +1155,7 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
                 closed: false,
                 height: h,
                 rotation_deg: 0.0,
+                text_frame_mirrored,
                 ..Default::default()
             });
         });

@@ -270,10 +270,14 @@ pub struct SceneEntity {
     pub closed: bool,
     pub height: f64,
     pub rotation_deg: f64,
-    /// The projected up vector of a text row (native, decoded custom, or proxy text) lies to
-    /// the right of its baseline. For an upright dimension label this is relative to the
-    /// reported baseline, after the turn. Internal layout information only. The reported
-    /// height remains unsigned.
+    /// The projected up vector of a text row lies to the right of its reported baseline
+    /// (`rotation_deg`). Set on native TEXT/MTEXT/ATTRIB/ATTDEF, decoded custom and proxy
+    /// text, TOLERANCE frames, TABLE cells, MULTILEADER rows with text and STITCHED_TOKEN
+    /// rows. Rows that report a fixed 0 degree baseline (TABLE cells, MULTILEADER,
+    /// STITCHED_TOKEN) are judged against that baseline, and an upright dimension label
+    /// against its baseline after the turn. MTEXT, TABLE and MULTILEADER extrusions are not
+    /// folded in yet (#1865). Internal layout information only. The reported height remains
+    /// unsigned.
     pub text_frame_mirrored: bool,
     /// True when this text row was recovered from a decoded custom/proprietary object rather
     /// than authored as a native text entity. Query type widening keys off this provenance flag

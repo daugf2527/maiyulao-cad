@@ -27,6 +27,21 @@ fn placement_frame_mirrored(mat: &SceneMat2D, local_rot: f64) -> bool {
     oriented_text_height_wcs(mat, acadrust::Vector3::UNIT_Z, local_rot, 1.0) < 0.0
 }
 
+/// Frame orientation for a text row that reports a fixed WCS baseline angle instead of the
+/// projection of its own baseline (table cells and MULTILEADER rows report 0 degrees). The
+/// flag is relative to the reported baseline, as [`SceneEntity::text_frame_mirrored`] says:
+/// it is set when the placement sends local +Y to the right of that baseline. This is not
+/// the placement's determinant sign: at a fixed 0 degree baseline `sx=-1` keeps local +Y
+/// pointing up (unmirrored) while a half-turn points it down (mirrored), which is what keeps
+/// two such rows of one block stacking in their authored order. The row's own extrusion is
+/// not folded in, as for MTEXT (#1865).
+pub(super) fn reported_baseline_frame_mirrored(mat: &SceneMat2D, reported_rot_rad: f64) -> bool {
+    let (ux, uy) = mat.apply_vec(0.0, 1.0);
+    let (sin, cos) = reported_rot_rad.sin_cos();
+    let side = cos * uy - sin * ux;
+    side.is_finite() && side < 0.0
+}
+
 /// The layout a scene build is native to. Model identity comes from the layout's block
 /// record (`*Model_Space`), never from its tab label, which writers localize ("模型",
 /// "Modelo") and which a paper tab may itself spell "Model".
@@ -802,10 +817,11 @@ impl<'a> BuildCtx<'a> {
         let Some(layout) = layout_opt else {
             return Some(bbox);
         };
-        // Cells report a 0 degree baseline in the placement frame, so a reflecting INSERT
-        // mirrors them exactly as it mirrors an unrotated TEXT in the same block. The table's
-        // own extrusion is not folded in, as for MTEXT (#1865).
-        let cell_frame_mirrored = placement_frame_mirrored(&mat, 0.0);
+        // Cells report a fixed 0 degree WCS baseline, so their frame flag is relative to that
+        // baseline: `sy=-1` mirrors them (and they agree with an unrotated TEXT in the same
+        // block), while `sx=-1` does not, since local +Y still points up. The table's own
+        // extrusion is not folded in, as for MTEXT (#1865).
+        let cell_frame_mirrored = reported_baseline_frame_mirrored(&mat, 0.0);
         for (r_idx, row) in tbl.rows.iter().enumerate() {
             let rh = (layout.ys[r_idx + 1] - layout.ys[r_idx]).abs();
             for (c_idx, cell) in row.cells.iter().enumerate() {
@@ -2031,6 +2047,31 @@ mod tests {
                 assert_eq!(row.text_frame_mirrored, mirrored, "{mat:?}");
                 assert!(row.height > 0.0, "{}", row.height);
             }
+        }
+    }
+
+    /// A row that reports a fixed baseline is judged against it, not by the placement's
+    /// determinant: at 0 degrees `sx=-1` keeps local +Y up and a half-turn turns it down.
+    #[test]
+    fn fixed_baseline_rows_judge_the_frame_against_the_reported_baseline() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        for (arr, rot, mirrored) in [
+            ([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0.0, false),
+            ([-1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0.0, false),
+            ([1.0, 0.0, 0.0, -1.0, 0.0, 0.0], 0.0, true),
+            ([-1.0, 0.0, 0.0, -1.0, 0.0, 0.0], 0.0, true),
+            // Survey-scale placement: magnitude and origin do not change the side.
+            ([-250.0, 0.0, 0.0, -250.0, 4.0e6, -2.5e6], 0.0, true),
+            ([250.0, 0.0, 0.0, -250.0, 4.0e6, -2.5e6], 0.0, true),
+            // A reported baseline that is the projected one agrees with the determinant.
+            ([-1.0, 0.0, 0.0, 1.0, 0.0, 0.0], PI, true),
+            ([0.0, -1.0, 1.0, 0.0, 0.0, 0.0], FRAC_PI_2, false),
+            // Collapsed or nonfinite placements carry no frame.
+            ([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0, false),
+            ([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0], 0.0, false),
+        ] {
+            let mat = SceneMat2D::from_array(arr);
+            assert_eq!(reported_baseline_frame_mirrored(&mat, rot), mirrored, "{arr:?} rot={rot}");
         }
     }
 

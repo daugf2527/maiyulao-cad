@@ -1,7 +1,10 @@
 //! A stack follows the local line direction even when its projected baseline is reflected.
 use super::report_from_entities;
 use crate::scene_ir::spatial::Representation;
-use acadrust::entities::{EntityType, Insert, MText, Table, Text, Tolerance};
+use acadrust::entities::{
+    EntityType, Insert, LeaderContentType, LeaderLine, LeaderRoot, MText, MultiLeader, Table,
+    Text, Tolerance,
+};
 use acadrust::tables::BlockRecord;
 use acadrust::{CadDocument, Vector3};
 
@@ -114,9 +117,11 @@ fn a_nearer_header_with_the_opposite_up_direction_cannot_claim_the_row() {
     }
 }
 
-/// Table cells and tolerance frames have no extrusion of their own, so they take the frame
-/// orientation of their placement. Inside a reflecting INSERT they must agree with an
-/// unrotated TEXT in the same block, or a header TEXT over a cell stops pairing at sy=-1.
+/// Table cells and tolerance frames have no extrusion of their own, so only the placement can
+/// reflect them. A TOLERANCE reports its projected baseline and mirrors like TEXT; a cell
+/// reports a fixed 0 degree baseline and is judged against it, so it mirrors at sy=-1 (where it
+/// must agree with an unrotated TEXT in the same block, or a header TEXT over a cell stops
+/// pairing) and stays unmirrored at sx=-1, where local +Y still points up.
 #[test]
 fn table_cells_and_tolerances_share_the_insert_frame_with_text() {
     let mut doc = CadDocument::new();
@@ -168,7 +173,11 @@ fn table_cells_and_tolerances_share_the_insert_frame_with_text() {
         let i = placement(row).expect("row inside a placement");
         let (sx, sy) = scalings[i];
         let kind = row.representation;
-        assert_eq!(row.text_frame_mirrored, sx * sy < 0., "{kind:?} at sx={sx} sy={sy}");
+        let expected = match kind {
+            Representation::TableCell => sy < 0.,
+            _ => sx * sy < 0.,
+        };
+        assert_eq!(row.text_frame_mirrored, expected, "{kind:?} at sx={sx} sy={sy}");
         seen[i] += 1;
     }
     assert_eq!(seen, [3; 4], "TEXT, one cell and one TOLERANCE per placement");
@@ -196,4 +205,50 @@ fn table_cells_and_tolerances_share_the_insert_frame_with_text() {
         paired += 1;
     }
     assert_eq!(paired, 2);
+}
+
+/// A MULTILEADER row reports a fixed 0 degree baseline, so its frame flag follows local +Y
+/// against that baseline, as a table cell's does. It mirrors at sy=-1, where an unrotated TEXT
+/// in the same block also mirrors, instead of always reading as unmirrored; at sx=-1 local +Y
+/// still points up and the row stays unmirrored.
+#[test]
+fn multileader_rows_record_the_frame_against_their_fixed_baseline() {
+    let mut doc = CadDocument::new();
+    let mut block = BlockRecord::new("CALLOUT");
+    block.handle = doc.allocate_handle();
+    let owner = block.handle;
+    doc.block_records.add(block).unwrap();
+    let mut ml = MultiLeader::new();
+    ml.content_type = LeaderContentType::MText;
+    ml.context.set_text_content("KL4(3) 250×400", Vector3::new(20., 30., 0.));
+    ml.context.text_height = 10.;
+    let mut root = LeaderRoot::new(0);
+    root.connection_point = Vector3::new(15., 30., 0.);
+    root.direction = Vector3::new(1., 0., 0.);
+    root.landing_distance = 5.;
+    root.add_line(LeaderLine::from_points(0, vec![Vector3::new(0., 0., 0.)]));
+    ml.context.leader_roots.push(root);
+    ml.common.owner_handle = owner;
+    doc.add_entity(EntityType::MultiLeader(Box::new(ml))).unwrap();
+    let scalings = [(1., 1.), (-1., 1.), (1., -1.), (-1., -1.)];
+    for (i, (sx, sy)) in scalings.into_iter().enumerate() {
+        let mut insert = Insert::new("CALLOUT", Vector3::new(i as f64 * 300., 100., 0.));
+        insert.set_x_scale(sx);
+        insert.set_y_scale(sy);
+        doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
+    }
+    let scene =
+        crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+    let mut seen = [0usize; 4];
+    for row in scene.entities.iter().filter(|e| e.representation == Representation::Leader) {
+        let cx = 0.5 * (row.bbox[0] + row.bbox[2]);
+        let i = (0..scalings.len())
+            .find(|&i| (cx - i as f64 * 300.).abs() <= 100.)
+            .expect("row inside a placement");
+        let (sx, sy) = scalings[i];
+        assert!(row.text.is_some(), "MULTILEADER at sx={sx} sy={sy} lost its text");
+        assert_eq!(row.text_frame_mirrored, sy < 0., "MULTILEADER at sx={sx} sy={sy}");
+        seen[i] += 1;
+    }
+    assert_eq!(seen, [1; 4], "one MULTILEADER row per placement");
 }

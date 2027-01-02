@@ -4855,3 +4855,47 @@ fn entity_block_filter_orphaned_by_xclip_falls_back_to_raw_block_path_only() {
         );
     }
 }
+
+/// A STITCHED_TOKEN reports a 0 degree baseline, so its frame flag is read from where its
+/// contributors' up vectors point against that baseline. Contributors that disagree leave it
+/// unmirrored.
+#[test]
+fn stitched_tokens_carry_the_contributors_frame_against_their_fixed_baseline() {
+    let digit = |text: &str, x: f64, rotation_deg: f64, mirrored: bool| SceneEntity {
+        handle_hex: format!("{:X}", 0x40 + x as u64).into(),
+        etype: "TEXT".to_string(),
+        layer: "0".into(),
+        space: "Model".to_string(),
+        bbox: [x, 40., x + 1.5, 43.],
+        text: Some(text.to_string()),
+        points: vec![[x, 40.]],
+        height: 3.,
+        rotation_deg,
+        text_frame_mirrored: mirrored,
+        ..Default::default()
+    };
+    // (rotation, mirrored) per contributor, then the stitched row's expected flag.
+    for (frames, expected) in [
+        ([(0., false); 3], false),
+        // sy=-1: baseline kept, up turned below it.
+        ([(0., true); 3], true),
+        // sx=-1: baseline reported at 180 degrees and mirrored, up still above 0 degrees.
+        ([(180., true); 3], false),
+        // Half-turn: baseline at 180 degrees, unmirrored, up below 0 degrees.
+        ([(180., false); 3], true),
+        // Contributors that disagree do not claim a mirrored frame.
+        ([(0., true), (0., false), (0., true)], false),
+    ] {
+        let mut rows: Vec<SceneEntity> = ["7", "8", "4"]
+            .iter()
+            .zip([40., 42., 44.])
+            .zip(frames)
+            .map(|((t, x), (rot, m))| digit(t, x, rot, m))
+            .collect();
+        stitch_collinear_scene_text_tokens(&mut rows);
+        let stitched: Vec<_> = rows.iter().filter(|e| e.etype == "STITCHED_TOKEN").collect();
+        assert_eq!(stitched.len(), 1, "{frames:?}");
+        assert_eq!(stitched[0].text_frame_mirrored, expected, "{frames:?}");
+        assert_eq!(stitched[0].rotation_deg, 0.0);
+    }
+}
