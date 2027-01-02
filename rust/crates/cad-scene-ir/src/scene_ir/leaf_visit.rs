@@ -591,6 +591,9 @@ impl<'a> BuildCtx<'a> {
         );
         let (ox, oy) = crate::geometry_core::attrib_anchor_xy(&placed);
         let (wx, wy) = leaf.mat.apply(ox, oy);
+        if !wx.is_finite() || !wy.is_finite() {
+            return None;
+        }
         let corners = crate::attrib_visual_corners_2d_with_font(&placed, &self.decode_ctx, font)
             .and_then(|corners| {
                 let wpts: Vec<[f64; 2]> = corners
