@@ -842,8 +842,17 @@ pub fn spline_controls(
 }
 
 /// Controls for comparing revisions, separate from the degree-one spans used for measurement.
+#[derive(Debug)]
 pub struct SplineComparison {
     pub controls: SplineControls,
+    /// `true` when `controls` is the degree-elevated cubic net of a natural
+    /// open two-point fit: a cubic fit with no stored controls, not closed or
+    /// periodic, and no usable end tangents, whose single linear span was
+    /// elevated to the clamped cubic a DXF writer materializes for it. That net
+    /// comes from direct interpolation rather than a fit solve, so callers that
+    /// compare it with a materialized cubic hold it to ULP-level rounding.
+    /// Every other spline, including a two-point fit with a tangent or a
+    /// closed flag, keeps its traced net and reports `false`.
     pub elevated_fit_line: bool,
 }
 
@@ -2069,7 +2078,7 @@ mod tests {
         let xyz = |c: &[f64; 4]| Vector3::new(c[0], c[1], c[2]);
         let line = Spline::from_fit_points(vec![a, b]);
         let elevated = spline_comparison(&line, |p| p).unwrap();
-        assert!(elevated.elevated_fit_line);
+        assert!(elevated.elevated_fit_line, "{elevated:?}");
         // The same segment as the clamped cubic a writer materializes from the fit.
         let cubic = fit_cubic_to_clamped_nurbs(&line.fit_points, false, None, None, 0).unwrap();
         let [part] = elevated.controls.as_slice() else { panic!("{:?}", elevated.controls) };
