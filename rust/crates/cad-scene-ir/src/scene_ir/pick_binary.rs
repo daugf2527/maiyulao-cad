@@ -357,6 +357,78 @@ fn entity_part_range(buf: &[u8], o: &PickOffsets, entity_idx: usize) -> Result<(
     Ok((p_start, p_end))
 }
 
+/// Liang–Barsky closed-segment vs. axis-aligned rectangle test (mirrors `segTouches` in `web/src/lib/pickBinary.ts`).
+fn segment_touches_rect(bbox: [f64; 4], a: [f64; 2], b: [f64; 2]) -> bool {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for (p, q) in [
+        (-dx, a[0] - bbox[0]),
+        (dx, bbox[2] - a[0]),
+        (-dy, a[1] - bbox[1]),
+        (dy, bbox[3] - a[1]),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else if p < 0.0 {
+            t0 = t0.max(q / p);
+        } else {
+            t1 = t1.min(q / p);
+        }
+    }
+    t0 <= t1
+}
+
+/// Crossing test for one part: bbox overlap, then exact polyline/ring geometry for linework parts.
+fn part_intersects_bbox(
+    buf: &[u8],
+    o: &PickOffsets,
+    pi: usize,
+    bbox: [f64; 4],
+) -> Result<bool, CadError> {
+    let pb = read_world_bbox(
+        buf,
+        checked_region_end(o.pbox_off, pi, 16, "pick")?,
+        o.rtc_x,
+        o.rtc_y,
+    )?;
+    if pb[0] > bbox[2] || pb[2] < bbox[0] || pb[1] > bbox[3] || pb[3] < bbox[1] {
+        return Ok(false);
+    }
+    let pm = checked_region_end(o.pm_off, pi, 16, "pick")?;
+    let flags = read_u32_le(buf, pm + 12, "pick")?;
+    let pps_i = checked_region_end(o.pps_off, pi, 4, "pick")?;
+    let pt_start = read_u32_le(buf, pps_i, "pick")? as usize;
+    let pt_end = read_u32_le(buf, checked_region_end(pps_i, 1, 4, "pick")?, "pick")? as usize;
+    if pt_start > pt_end || pt_end > o.ptc {
+        return Err(CadError::runtime("pick part point range out of bounds"));
+    }
+    if flags & 2 == 0 || pt_end - pt_start < 2 {
+        return Ok(true);
+    }
+    let point = |ti: usize| -> Result<[f64; 2], CadError> {
+        let off = checked_region_end(o.coords_off, ti, 8, "pick")?;
+        Ok([
+            f64::from(read_f32_le(buf, off, "pick")?) + o.rtc_x,
+            f64::from(read_f32_le(buf, off + 4, "pick")?) + o.rtc_y,
+        ])
+    };
+    let mut prev = point(pt_start)?;
+    for ti in pt_start + 1..pt_end {
+        let cur = point(ti)?;
+        if segment_touches_rect(bbox, prev, cur) {
+            return Ok(true);
+        }
+        prev = cur;
+    }
+    if flags & 1 != 0 {
+        return Ok(segment_touches_rect(bbox, prev, point(pt_start)?));
+    }
+    Ok(false)
+}
+
+/// Window pick (`inside_only`) needs every part inside `bbox`; crossing pick needs any part to touch it.
 pub(super) fn pick_entity_parts_match_bbox(
     buf: &[u8],
     entity_idx: usize,
@@ -365,18 +437,26 @@ pub(super) fn pick_entity_parts_match_bbox(
 ) -> Result<bool, CadError> {
     let o = parse_pick_offsets(buf)?;
     let (p_start, p_end) = entity_part_range(buf, &o, entity_idx)?;
+    if inside_only && p_start == p_end {
+        return Ok(false);
+    }
     for pi in p_start..p_end {
-        let pb = read_world_bbox(buf, checked_region_end(o.pbox_off, pi, 16, "pick")?, o.rtc_x, o.rtc_y)?;
         let hit = if inside_only {
+            let pb = read_world_bbox(
+                buf,
+                checked_region_end(o.pbox_off, pi, 16, "pick")?,
+                o.rtc_x,
+                o.rtc_y,
+            )?;
             pb[0] >= bbox[0] && pb[1] >= bbox[1] && pb[2] <= bbox[2] && pb[3] <= bbox[3]
         } else {
-            pb[0] <= bbox[2] && pb[2] >= bbox[0] && pb[1] <= bbox[3] && pb[3] >= bbox[1]
+            part_intersects_bbox(buf, &o, pi, bbox)?
         };
-        if hit {
-            return Ok(true);
+        if hit != inside_only {
+            return Ok(hit);
         }
     }
-    Ok(false)
+    Ok(inside_only)
 }
 
 pub(super) fn decode_pick_entity_v1(
@@ -505,5 +585,72 @@ mod tests {
         assert_eq!((u32_at(&buf, pm_off + 12), u32_at(&buf, pm_off + 28)), (2, 1));
         assert!((f64::from(f32_at(&buf, coords_off)) + rtc_x - 100.0).abs() < 1e-4);
         assert!((f64::from(f32_at(&buf, coords_off + 4)) + rtc_y - 200.0).abs() < 1e-4);
+    }
+
+    fn line_part(pts: [[f64; 2]; 2]) -> WebPartDto {
+        let bbox = [
+            pts[0][0].min(pts[1][0]),
+            pts[0][1].min(pts[1][1]),
+            pts[0][0].max(pts[1][0]),
+            pts[0][1].max(pts[1][1]),
+        ];
+        WebPartDto {
+            etype: "LINE".to_owned(),
+            layer: "0".to_owned(),
+            bbox,
+            points: pts.to_vec(),
+            closed: false,
+        }
+    }
+
+    fn entity_of(etype: &str, parts: Vec<WebPartDto>) -> WebEntityDto {
+        let mut bbox = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        for p in &parts {
+            bbox = [
+                bbox[0].min(p.bbox[0]),
+                bbox[1].min(p.bbox[1]),
+                bbox[2].max(p.bbox[2]),
+                bbox[3].max(p.bbox[3]),
+            ];
+        }
+        WebEntityDto {
+            handle_hex: "1".to_owned(),
+            space: None,
+            etype: etype.to_owned(),
+            layer: "0".to_owned(),
+            bbox,
+            text: None,
+            length: 0.0,
+            area: 0.0,
+            block: None,
+            parts,
+        }
+    }
+
+    #[test]
+    fn window_pick_requires_every_part_inside_bbox() {
+        let units = crate::scene_ir::drawing_units_from_code(0);
+        let block = entity_of(
+            "INSERT",
+            vec![
+                line_part([[5.0, 5.0], [15.0, 15.0]]),
+                line_part([[900.0, 900.0], [1000.0, 1000.0]]),
+            ],
+        );
+        let small = entity_of("LINE", vec![line_part([[5.0, 10.0], [15.0, 10.0]])]);
+        let buf = encode_pick_binary_v1(&units, &[block, small]).unwrap();
+        let win = [0.0, 0.0, 20.0, 20.0];
+        assert!(!pick_entity_parts_match_bbox(&buf, 0, win, true).unwrap());
+        assert!(pick_entity_parts_match_bbox(&buf, 1, win, true).unwrap());
+        assert!(pick_entity_parts_match_bbox(&buf, 0, win, false).unwrap());
+    }
+
+    #[test]
+    fn crossing_pick_uses_segment_geometry_not_part_bbox() {
+        let units = crate::scene_ir::drawing_units_from_code(0);
+        let diag = entity_of("LINE", vec![line_part([[0.0, 100.0], [100.0, 0.0]])]);
+        let buf = encode_pick_binary_v1(&units, &[diag]).unwrap();
+        assert!(!pick_entity_parts_match_bbox(&buf, 0, [0.0, 0.0, 10.0, 10.0], false).unwrap());
+        assert!(pick_entity_parts_match_bbox(&buf, 0, [45.0, 45.0, 55.0, 55.0], false).unwrap());
     }
 }
