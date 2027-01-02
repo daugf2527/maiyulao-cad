@@ -720,6 +720,24 @@ class TestStandardsRatchetGatesP2(unittest.TestCase):
             self.assertEqual(len(errs), 4)
             self.assertTrue(all("[P2-PUBLIC-REPO-HYGIENE]" in e for e in errs))
 
+    def test_p2_public_repo_hygiene_truncated_tool_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Ordinary prose about truncation / output ids must PASS
+            _write(root, "rust/cadpeek_rs/src/ok.rs", "// output truncated; see output_id in the log\nfn f() {}\n")
+            _write(root, "docs/ok.md", "Large output is saved under an output_id.\n")
+            self.assertEqual(vag.check_public_repo_hygiene(root), [])
+
+            # A spill marker pasted into source must FAIL with its exact line (marker built by concatenation)
+            marker = "...[trunc" + "ated; full output saved as output_" + "id=out_981375c5efed (6397 lines)]..."
+            _write(root, "rust/plugins/domains/cut.rs", "fn a() {\n    max_clips_per\n" + marker + "\n}\n")
+            _write(root, "scripts/cut.py", "x = 1  " + marker + "\n")
+            errs = vag.check_public_repo_hygiene(root)
+            self.assertEqual(len(errs), 2, errs)
+            self.assertIn("rust/plugins/domains/cut.rs:3 ", errs[0])
+            self.assertIn("scripts/cut.py:1 ", errs[1])
+            self.assertTrue(all("[P2-PUBLIC-REPO-HYGIENE]" in e and "truncated tool-output marker" in e for e in errs))
+
 
 def _governance(rows: str) -> str:
     return (

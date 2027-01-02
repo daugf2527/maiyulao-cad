@@ -2426,6 +2426,10 @@ _HYGIENE_HOME_RE = re.compile(
     r"(?:/home/([A-Za-z0-9._-]+)/|/Users/([A-Za-z0-9._-]+)/|[A-Za-z]:\\\\Users\\\\([A-Za-z0-9._-]+)\\\\|[A-Za-z]:\\Users\\([A-Za-z0-9._-]+)\\)"
 )
 _HYGIENE_GPL_RE = re.compile(r"GNU General Public License", re.I)
+# A tool-output spill marker pasted back into a tracked file means the file was
+# rewritten from a truncated read: everything between the kept head and tail is
+# silently gone (PR #1263 lost ~4.8k lines of aec_rooms.rs this way).
+_HYGIENE_TRUNCATION_RE = re.compile(r"\[truncated; full output saved as output_id=")
 _HYGIENE_PLACEHOLDER_USERS = {"u", "user", "runner", "yourname", "username", "example"}
 _HYGIENE_TEXT_EXTS = {
     ".rs", ".py", ".toml", ".md", ".yml", ".yaml", ".json",
@@ -2465,6 +2469,7 @@ def check_public_repo_hygiene(repo_root: Path = REPO) -> list[str]:
                     and "/Users/" not in txt
                     and "Users\\" not in txt
                     and "general public license" not in txt.lower()
+                    and "full output saved as output_id=" not in txt
                 ):
                     continue
                 for ln, line in enumerate(txt.splitlines(), 1):
@@ -2478,6 +2483,11 @@ def check_public_repo_hygiene(repo_root: Path = REPO) -> list[str]:
                     if _HYGIENE_GPL_RE.search(line):
                         errors.append(
                             f"[P2-PUBLIC-REPO-HYGIENE] {rel}:{ln} contains GPL license header reference"
+                        )
+                    if _HYGIENE_TRUNCATION_RE.search(line):
+                        errors.append(
+                            f"[P2-PUBLIC-REPO-HYGIENE] {rel}:{ln} contains a truncated tool-output marker; "
+                            "the file was rewritten from a partial read, restore it from git"
                         )
     return errors
 
