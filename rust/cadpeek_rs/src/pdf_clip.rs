@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use geo::algorithm::bool_ops::{FillRule, OpType};
 use geo::kernels::{Kernel, Orientation, RobustKernel};
-use geo::{BooleanOps, BoundingRect, Coord, Intersects, LineString, MultiPolygon, Point, Polygon};
+use geo::{Area, BooleanOps, BoundingRect, Coord, Intersects, LineString, MultiPolygon, Point, Polygon};
 use hayro_interpret::kurbo::{self, BezPath, PathEl, Rect};
 
 /// Clip boundaries with more vertices than this keep the bounding box only and are reported.
@@ -145,6 +145,8 @@ impl ClipRegion {
         in_box && self.shape.as_deref().is_none_or(|s| shape_contains(s, p))
     }
 
+    /// `Crossing` only when a boundary edge really meets the box (boundary inclusive); a box that
+    /// merely lies inside an oblique edge's bounding box is `Inside` or `Outside` (#1720).
     pub(crate) fn rect_relation(&self, r: Rect) -> RectRelation {
         if !self.bbox.overlaps(r) {
             return RectRelation::Outside;
@@ -152,8 +154,13 @@ impl ClipRegion {
         let Some(shape) = self.shape.as_deref() else {
             return if self.bbox.contains_rect(r) { RectRelation::Inside } else { RectRelation::Crossing };
         };
+        let probe = geo::Rect::new(coord([r.x0, r.y0]), coord([r.x1, r.y1]));
         let crosses = shape_edges(shape).iter().any(|&(a, b)| {
-            a[0].min(b[0]) <= r.x1 && a[0].max(b[0]) >= r.x0 && a[1].min(b[1]) <= r.y1 && a[1].max(b[1]) >= r.y0
+            a[0].min(b[0]) <= r.x1
+                && a[0].max(b[0]) >= r.x0
+                && a[1].min(b[1]) <= r.y1
+                && a[1].max(b[1]) >= r.y0
+                && geo::Line::new(coord(a), coord(b)).intersects(&probe)
         });
         if crosses {
             RectRelation::Crossing
@@ -162,6 +169,40 @@ impl ClipRegion {
         } else {
             RectRelation::Outside
         }
+    }
+
+    /// Whether any part of a simple closed ring (e.g. a rotated glyph box) is visible, boundary
+    /// inclusive. Tests the ring itself rather than its bounding box, so a glyph beside an
+    /// oblique clip edge is not kept just because its box reaches across that edge (#1720).
+    pub(crate) fn ring_visible(&self, ring: &[[f64; 2]]) -> bool {
+        let Some(bb) = rings_bbox(&[&ring.to_vec()]) else {
+            return false;
+        };
+        match self.rect_relation(bb) {
+            RectRelation::Outside => false,
+            RectRelation::Inside => true,
+            RectRelation::Crossing => self
+                .shape
+                .as_deref()
+                .is_none_or(|s| ring.len() < 3 || s.intersects(&ring_polygon(ring))),
+        }
+    }
+
+    /// Area of a simple closed ring (e.g. a placed image rectangle) inside the exact region.
+    /// `None` when the region is a plain rectangle (callers keep their rectangle clip) or the
+    /// exact intersection exceeds [`MAX_EXACT_CLIP_VERTICES`] (callers fall back and report).
+    pub(crate) fn ring_visible_area(&self, ring: &[[f64; 2]]) -> Option<f64> {
+        let shape = self.shape.as_deref()?;
+        let Some(bb) = rings_bbox(&[&ring.to_vec()]).filter(|_| ring.len() >= 3) else {
+            return Some(0.0);
+        };
+        if self.rect_relation(bb) == RectRelation::Outside {
+            return Some(0.0);
+        }
+        if ring.len() + shape_vertex_count(shape) > MAX_EXACT_CLIP_VERTICES {
+            return None;
+        }
+        Some(shape.intersection(&ring_polygon(ring)).unsigned_area())
     }
 
     /// Split a stroked polyline at every crossing with the exact boundary and keep the visible
@@ -625,6 +666,42 @@ mod tests {
         let (d, exact) = page().intersect_path(&[star], ClipRule::NonZero);
         assert!(!exact && d.exact().is_none());
         assert!((d.bbox().x0 - 94.0).abs() < 1e-6 && (d.bbox().x1 - 194.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn oblique_edge_bbox_does_not_make_outside_boxes_cross_1720() {
+        // Only y <= x is visible; the hypotenuse's bounding box spans the whole page.
+        let tri = [vec![[0.0, 0.0], [300.0, 0.0], [300.0, 300.0]]];
+        let (t, exact) = ClipRegion::from_rect(Rect::new(0.0, 0.0, 300.0, 300.0)).intersect_path(&tri, ClipRule::NonZero);
+        assert!(exact && t.exact().is_some());
+        assert_eq!(t.rect_relation(Rect::new(20.0, 240.0, 110.0, 252.0)), RectRelation::Outside);
+        assert_eq!(t.rect_relation(Rect::new(200.0, 60.0, 260.0, 72.0)), RectRelation::Inside);
+        assert_eq!(t.rect_relation(Rect::new(100.0, 90.0, 120.0, 110.0)), RectRelation::Crossing);
+        assert_eq!(t.rect_relation(Rect::new(140.0, 150.0, 150.0, 160.0)), RectRelation::Crossing, "corner on edge");
+
+        // A rotated box along the hypotenuse: its bounds cross the edge, the box itself does not.
+        let beside = [[0.0, 10.0], [50.0, 60.0], [45.0, 65.0], [-5.0, 15.0]];
+        assert_eq!(t.rect_relation(Rect::new(-5.0, 10.0, 50.0, 65.0)), RectRelation::Crossing);
+        assert!(!t.ring_visible(&beside));
+        let straddling = [[0.0, -5.0], [50.0, 45.0], [45.0, 50.0], [-5.0, 0.0]];
+        assert!(t.ring_visible(&straddling));
+        assert!(t.ring_visible(&[[200.0, 60.0], [260.0, 60.0], [260.0, 72.0], [200.0, 72.0]]));
+        assert!(!t.ring_visible(&[[20.0, 240.0], [110.0, 240.0], [110.0, 252.0], [20.0, 252.0]]));
+    }
+
+    #[test]
+    fn ring_visible_area_is_the_exact_area_inside_the_clip_1720() {
+        let page = ClipRegion::from_rect(Rect::new(0.0, 0.0, 300.0, 300.0));
+        assert_eq!(page.ring_visible_area(&rect_ring(0.0, 0.0, 10.0, 10.0)), None, "plain rectangle");
+        let (r, _) = page.intersect_path(&[rect_ring(0.0, 0.0, 300.0, 300.0), rect_ring(30.0, 30.0, 270.0, 270.0)], ClipRule::EvenOdd);
+        assert_eq!(r.ring_visible_area(&rect_ring(40.0, 40.0, 260.0, 260.0)), Some(0.0), "inside the hole");
+        let mut flipped = rect_ring(40.0, 40.0, 260.0, 260.0);
+        flipped.reverse();
+        assert_eq!(r.ring_visible_area(&flipped), Some(0.0));
+        let full = r.ring_visible_area(&rect_ring(0.0, 0.0, 300.0, 300.0)).unwrap();
+        assert!((full - (300.0 * 300.0 - 240.0 * 240.0)).abs() < 1e-6, "{full}");
+        let corner = r.ring_visible_area(&rect_ring(10.0, 10.0, 50.0, 50.0)).unwrap();
+        assert!((corner - (40.0 * 40.0 - 20.0 * 20.0)).abs() < 1e-6, "{corner}");
     }
 
     #[test]

@@ -656,13 +656,9 @@ impl<'b> PdfVectorCollector<'b> {
         }
     }
 
+    /// The exact clipping region (ISO 32000-2 §8.5.4); [`ClipRegion::bbox`] is its bounding box.
     /// hayro's initial transform maps the rotated crop box to page space.
     /// Each explicit clip narrows that page, including when the result is empty.
-    fn current_clip(&self) -> Rect {
-        self.clip_stack.last().map_or(self.page_bbox_mm, ClipRegion::bbox)
-    }
-
-    /// The exact clipping region (ISO 32000-2 §8.5.4); `current_clip` is its bounding box.
     fn current_region(&self) -> ClipRegion {
         self.clip_stack
             .last()
@@ -1989,9 +1985,9 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let up = kurbo::Vec2::new(vx * height_mm, vy * height_mm);
             let glyph_bounds = Rect::from_points(origin, endpoint)
                 .union(Rect::from_points(origin + up, endpoint + up));
-            if !clip.overlaps(glyph_bounds)
-                || region.exact().is_some_and(|r| r.rect_relation(glyph_bounds) == RectRelation::Outside)
-            {
+            // Test the glyph box itself against W/W* clips, not its axis-aligned bounds (#1720).
+            let glyph_quad = [origin, endpoint, endpoint + up, origin + up].map(|p| [p.x, p.y]);
+            if !clip.overlaps(glyph_bounds) || region.exact().is_some_and(|r| !r.ring_visible(&glyph_quad)) {
                 continue;
             }
             // Count only glyphs that survive the same clip as visible text.
@@ -2030,16 +2026,29 @@ impl Device<'_> for PdfVectorCollector<'_> {
     fn draw_image(&mut self, image: Image<'_, '_>, mut props: ImageDrawProps<'_>) {
         props.transform = DEVICE_TO_MM * props.transform;
         self.last_fill_glyph_run = None;
-        let clip_rect = self.current_clip();
+        let region = self.current_region();
+        let clip_rect = region.bbox();
         if clip_rect.is_zero_area() {
             return;
         }
-        let area = crate::pdf_guard::image_rect_intersection_area(
-            props.transform,
-            image.width() as f64,
-            image.height() as f64,
-            clip_rect,
-        );
+        let (img_w, img_h) = (image.width() as f64, image.height() as f64);
+        let rect_area =
+            crate::pdf_guard::image_rect_intersection_area(props.transform, img_w, img_h, clip_rect);
+        // Under a W/W* clip the bounding box overstates coverage: an image inside an even-odd
+        // hole is fully hidden. Measure the exact visible area (#1720).
+        let exact_area = match (region.exact(), rect_area > 0.0) {
+            (Some(r), true) => crate::pdf_guard::image_quad(props.transform, img_w, img_h)
+                .map(|quad| r.ring_visible_area(&quad)),
+            _ => None,
+        };
+        let area = match exact_area {
+            Some(Some(visible)) => visible.min(rect_area),
+            Some(None) => {
+                self.note_approximate_clips(1);
+                rect_area
+            }
+            None => rect_area,
+        };
         if area <= 0.0 {
             return;
         }
@@ -4318,6 +4327,44 @@ pub(crate) mod tests {
         );
         assert!(text.doc.entities().any(|e| matches!(e, EntityType::Text(t) if t.value == "KEPT")));
         assert!(!text.doc.entities().any(|e| matches!(e, EntityType::Text(t) if t.value.contains("HOLE"))));
+    }
+
+    #[test]
+    fn oblique_and_even_odd_clips_hide_text_and_rasters_outside_them_1720() {
+        // Only y <= x is visible; the hypotenuse's bounding box covers the outside text too.
+        let tri = import_clipped_page(
+            "q 0 0 m 180 0 l 180 180 l h W n \
+             1 w 20 150 m 80 150 l S BT /F1 12 Tf 20 150 Td (OUTSIDE_LEAK) Tj ET \
+             1 w 120 20 m 170 20 l S BT /F1 12 Tf 100 40 Td (INSIDE_OK) Tj ET Q",
+            0,
+        );
+        let texts: Vec<&str> = tri.doc.entities().filter_map(|e| match e {
+            EntityType::Text(t) => Some(t.value.as_str()),
+            _ => None,
+        }).collect();
+        assert!(texts.contains(&"INSIDE_OK"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("OUTSIDE") || t.contains("LEAK")), "{texts:?}");
+        assert_eq!(tri.doc.entities().filter(|e| matches!(e, EntityType::Line(_))).count(), 1);
+        assert_eq!(tri.approximate_clips, 0);
+
+        // An image wholly inside the even-odd hole is invisible: no raster, no coverage.
+        let hole = "0 0 360 180 re 30 30 300 120 re W* n";
+        let hidden = import_clipped_page(
+            &format!("q {hole} q 280 0 0 100 40 40 cm /Im0 Do Q 1 w 5 5 m 355 5 l 355 25 l 5 25 l h S Q"),
+            0,
+        );
+        assert_eq!(hidden.raster_images, 0);
+        assert!(hidden.images.is_empty());
+        assert_eq!(hidden.raster_coverage_ratio, 0.0);
+        assert!(!hidden.has_raster_underlay);
+        assert_eq!(hidden.approximate_clips, 0);
+
+        // Partly visible: coverage counts only the frame part (40² − 20² of 360 × 180 pt).
+        let partial = import_clipped_page(&format!("q {hole} q 40 0 0 40 10 10 cm /Im0 Do Q Q"), 0);
+        assert_eq!(partial.raster_images, 1);
+        assert_eq!(partial.images.len(), 1);
+        let want = (40.0 * 40.0 - 20.0 * 20.0) / (360.0 * 180.0);
+        assert!((partial.raster_coverage_ratio - want).abs() < 1e-6, "{}", partial.raster_coverage_ratio);
     }
 
     #[test]
