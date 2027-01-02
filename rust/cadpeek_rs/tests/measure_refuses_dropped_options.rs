@@ -11,7 +11,8 @@ use acadrust::{
 };
 use serde_json::Value;
 use std::path::Path;
-mod support;
+
+pub mod support;
 
 /// `plan.dxf`: one wall line and one `DOOR` placement in Model.
 fn drawing() -> tempfile::TempDir {
