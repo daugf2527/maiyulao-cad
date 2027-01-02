@@ -181,34 +181,70 @@ fn edges_boundary(mut loops: Vec<Vec<Value>>) -> Value {
     b
 }
 
-fn line_edges(ring: &Ring) -> Vec<Value> {
-    let pts = &ring.0;
+/// The edges of a ring: a line for each straight span, an arc for each bulged one.
+fn ring_edges(ring: &Ring) -> Vec<Value> {
+    let (pts, bulges) = ring;
     pts.iter()
         .zip(pts.iter().cycle().skip(1))
-        .filter(|(from, to)| from != to)
-        .map(|(from, to)| json!({ "type": "line", "from": from, "to": to }))
+        .zip(bulges)
+        .filter(|((from, to), _)| from != to)
+        .map(|((&from, &to), &bulge)| bulge_edge(from, to, bulge))
         .collect()
+}
+
+/// The span `from`→`to` with `bulge` as a `d.hatch` edge. Like `Path.toEdges`, a
+/// clockwise arc stores its angles mirrored about the X axis (acadrust `CircularArcEdge`).
+fn bulge_edge(from: [f64; 2], to: [f64; 2], bulge: f64) -> Value {
+    let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+    let chord = dx.hypot(dy);
+    if !bulge.is_finite() || bulge.abs() <= 1e-12 || !chord.is_finite() || chord <= 1e-12 {
+        return json!({ "type": "line", "from": from, "to": to });
+    }
+    // Half of the included angle `4·atan(bulge)`; positive turns counter-clockwise.
+    let half = 2.0 * bulge.atan();
+    let radius = chord * 0.5 / half.sin().abs();
+    let apothem = chord * 0.5 / half.tan();
+    let center = [
+        0.5 * (from[0] + to[0]) - dy / chord * apothem,
+        0.5 * (from[1] + to[1]) + dx / chord * apothem,
+    ];
+    let angle = |p: [f64; 2]| (p[1] - center[1]).atan2(p[0] - center[0]).to_degrees();
+    let ccw = bulge > 0.0;
+    let sign = if ccw { 1.0 } else { -1.0 };
+    json!({
+        "type": "arc",
+        "center": center,
+        "radius": radius,
+        "start_deg": sign * angle(from),
+        "end_deg": sign * angle(to),
+        "ccw": ccw,
+    })
 }
 
 /// The boundary in plan view, in a form that `d.hatch` accepts, or `None` if there is none.
 fn hatch_boundary(h: &acadrust::entities::Hatch, plan: HatchPlan) -> Option<Value> {
-    let rings: Option<Vec<Ring>> = h.paths.iter().map(|path| polyline_ring(path, plan)).collect();
+    // `d.hatch` marks its first loop as the outer one, so the path the file
+    // flags external goes first, wherever it is stored.
+    let mut paths: Vec<&BoundaryPath> = h.paths.iter().collect();
+    if let Some(outer) = paths.iter().position(|path| path.flags.is_external()) {
+        paths[..=outer].rotate_right(1);
+    }
+    let rings: Option<Vec<Ring>> = paths.iter().map(|path| polyline_ring(path, plan)).collect();
     let boundary = if let Some(rings) = rings {
         let (outer, others) = rings.split_first()?;
         let by_points = points_boundary(outer, others);
         if accepts_hatch_boundary(&by_points) {
             return Some(by_points);
         }
-        if by_points.get("bulges").or_else(|| by_points.get("hole_bulges")).is_some() {
-            return None;
-        }
-        // `holes` have to lie inside `points`. Edges may form separate areas and islands.
-        edges_boundary(rings.iter().map(line_edges).collect())
+        // `holes` have to lie inside `points`, apart from each other. Edges may
+        // form separate areas, islands in holes and touching loops; bulged
+        // spans become arcs there.
+        edges_boundary(rings.iter().map(ring_edges).collect())
     } else {
-        let edges = |path: &BoundaryPath| -> Option<Vec<Value>> {
+        let edges = |path: &&BoundaryPath| -> Option<Vec<Value>> {
             path.edges.iter().map(|edge| hatch_edge_json(edge, plan)).collect()
         };
-        edges_boundary(h.paths.iter().map(edges).collect::<Option<Vec<_>>>()?)
+        edges_boundary(paths.iter().map(edges).collect::<Option<Vec<_>>>()?)
     };
     accepts_hatch_boundary(&boundary).then_some(boundary)
 }

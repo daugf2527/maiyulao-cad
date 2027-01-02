@@ -11,7 +11,7 @@ use acadrust::{
         },
         Hatch, Line,
     },
-    types::Vector2,
+    types::{Vector2, Vector3},
     CadDocument, Color, DxfWriter, EntityType,
 };
 use serde_json::{json, Value};
@@ -29,6 +29,14 @@ fn polygon(points: &[(f64, f64)]) -> BoundaryPath {
 
 fn square(x: f64, y: f64, size: f64) -> BoundaryPath {
     polygon(&[(x, y), (x + size, y), (x + size, y + size), (x, y + size)])
+}
+
+/// A circle as a two-vertex bulged polyline loop; `bulge` -1 runs it clockwise.
+fn circle(x: f64, y: f64, radius: f64, bulge: f64) -> BoundaryPath {
+    let vertices = vec![Vector3::new(x - radius, y, bulge), Vector3::new(x + radius, y, bulge)];
+    let mut path = BoundaryPath::with_flags(BoundaryPathFlags::POLYLINE);
+    path.add_edge(BoundaryEdge::Polyline(PolylineEdge { vertices, is_closed: true }));
+    path
 }
 
 fn write_hatches(path: &Path, hatches: Vec<Vec<BoundaryPath>>) {
@@ -120,6 +128,51 @@ fn hatches_with_separate_areas_and_islands_are_drawn_again() {
     assert!(hatches[..3].iter().all(|h| h["hole_edges"].is_array() && h["points"].is_null()));
     assert_eq!(hatches[3]["holes"][0].as_array().map(Vec::len), Some(4));
     assert!(hatches[3]["edges"].is_null());
+}
+
+#[test]
+fn bulged_hatches_keep_islands_separate_areas_touching_loops_and_a_late_outer_loop() {
+    let ws = hermetic_tempdir();
+    let source = ws.path().join("bulged.dxf");
+    let mut late_outer = square(0.0, 0.0, 100.0);
+    late_outer.flags.set_external(true);
+    write_hatches(
+        &source,
+        vec![
+            // The outer loop is stored after its clockwise circular hole.
+            vec![circle(50.0, 50.0, 20.0, -1.0), late_outer],
+            // A circular island inside a circular hole (Normal style).
+            vec![square(0.0, 200.0, 100.0), circle(50.0, 250.0, 30.0, 1.0), circle(50.0, 250.0, 10.0, 1.0)],
+            // Two separate round areas.
+            vec![circle(250.0, 50.0, 20.0, 1.0), circle(350.0, 50.0, 20.0, 1.0)],
+            // A circular hole that touches its outline.
+            vec![square(200.0, 200.0, 100.0), circle(220.0, 250.0, 20.0, 1.0)],
+        ],
+    );
+    let got = eval(ws.path(), r#"return cad.open("bulged.dxf").decompile();"#);
+    assert_eq!(got["loss_report"]["skipped_count"], 0, "{}", got["loss_report"]);
+    let code = got["code"].as_str().expect("code");
+    let saved = eval(ws.path(), &format!("{code}\nreturn d.save(\"again.dxf\").ok;"));
+    assert_eq!(saved, true);
+    let before = loops(&source);
+    assert_eq!(before.as_array().map(Vec::len), Some(4), "{before}");
+    assert_eq!(loops(&ws.path().join("again.dxf")), before);
+
+    let hatches: Vec<&Value> = got["entities"]
+        .as_array()
+        .expect("entities")
+        .iter()
+        .filter(|e| e["type"] == "hatch")
+        .collect();
+    assert_eq!(hatches.len(), 4);
+    // Once the outer loop leads, the circle is an ordinary bulged hole.
+    assert_eq!(hatches[0]["points"].as_array().map(Vec::len), Some(4), "{}", hatches[0]);
+    assert_eq!(hatches[0]["hole_bulges"], json!([[-1.0, -1.0]]), "{}", hatches[0]);
+    // The rest are edge loops whose bulged spans became arcs.
+    for h in &hatches[1..] {
+        assert!(h["points"].is_null() && h["hole_edges"].is_array(), "{h}");
+        assert!(h.to_string().contains(r#""type":"arc""#), "{h}");
+    }
 }
 
 #[test]

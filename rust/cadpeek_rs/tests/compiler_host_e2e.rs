@@ -68,23 +68,36 @@ fn drawing_validation_checks_each_ring_even_with_circular_holes() {
         const box = [[0,0],[10,0],[10,10],[0,10]];
         const circle = [[3,5],[7,5]];
         const curved = {holes:[circle], holeBulges:[[1,1]]};
+        // Each rejection has to name the ring or the pair of rings at fault.
         const cases = [
-            () => d.hatch([[0,0],[10,10],[0,10],[10,0]], curved),
-            () => d.hatch([[0,0],[10,0]], curved),
-            () => d.hatch(box, {holes:[[[12,5],[14,5]]],holeBulges:[[1,1]]}),
-            () => d.hatch(box, {holes:[circle,[[5,5],[9,5]]],holeBulges:[[1,1],[1,1]]}),
-            () => d.hatch(box, {holes:[circle],holeBulges:[[1,-1]]}),
-            () => d.hatch(box, {holes:[circle,[[1,1],[2,1]]],holeBulges:[[1,1],[0,0]]})
+            // self-intersecting outer ring
+            ["hatch ring[0]", () => d.hatch([[0,0],[10,10],[0,10],[10,0]], curved)],
+            // two-vertex straight outer ring
+            ["hatch ring[0]", () => d.hatch([[0,0],[10,0]], curved)],
+            // circular hole outside the outer ring
+            ["hatch rings[0,1]", () => d.hatch(box, {holes:[[[12,5],[14,5]]],holeBulges:[[1,1]]})],
+            // two overlapping circular holes
+            ["hatch rings[1,2]", () => d.hatch(box, {holes:[circle,[[5,5],[9,5]]],holeBulges:[[1,1],[1,1]]})],
+            // a hole that goes out on an arc and returns on the same arc (no area)
+            ["hatch ring[1]", () => d.hatch(box, {holes:[circle],holeBulges:[[1,-1]]})],
+            // two-vertex straight hole next to a circular one
+            ["hatch ring[2]", () => d.hatch(box, {holes:[circle,[[1,1],[2,1]]],holeBulges:[[1,1],[0,0]]})]
         ];
-        const rejected = cases.map(f => {
-            try { f(); return false; } catch (e) { return true; }
+        const rejected = cases.map(([expected, f]) => {
+            try { f(); return "accepted"; } catch (e) {
+                const msg = String(e && e.message);
+                return msg.includes(expected) || msg;
+            }
         });
         const p = "bulged.dwg";
+        // A circular hole drawn clockwise, and a curved outer ring around a straight hole.
+        d.hatch(box, {holes:[circle], holeBulges:[[-1,-1]]});
+        d.hatch(box, {bulges:[0,0,0.5,0], holes:[[[3,3],[6,3],[6,6],[3,6]]]});
         const saved = d.hatch(box, curved).save(p);
         return [rejected, saved.readback_verified, cad.open(p).entities({type:"HATCH"}).length];
     "#;
     let out = eval_cad_script(code, &opts_in(ws.path())).unwrap();
-    assert_eq!(out["result"], serde_json::json!([vec![true; 6], true, 1]), "{out}");
+    assert_eq!(out["result"], serde_json::json!([vec![true; 6], true, 3]), "{out}");
 }
 
 #[test]
