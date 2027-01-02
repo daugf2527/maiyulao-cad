@@ -2394,8 +2394,9 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
             }
             lp
         };
-        // A repeated vertex is merged by `polyline`, which would shift the widths.
-        assert_eq!(decompiler_ext::lwpolyline_width_opt(&wide(&[[0.0, 0.0], [0.0, 0.0], [10.0, 0.0]], 2.0)), Err(()));
+        // Consecutive duplicate vertices collapse like `normalize_polyline` (keeping the last
+        // vertex's outgoing widths); non-finite widths are still refused.
+        assert_eq!(decompiler_ext::lwpolyline_width_opt(&wide(&[[0.0, 0.0], [0.0, 0.0], [10.0, 0.0]], 2.0)).as_deref(), Ok(", widths: [[2, 2], [2, 2]]"));
         assert_eq!(decompiler_ext::lwpolyline_width_opt(&wide(&[[0.0, 0.0], [10.0, 0.0]], f64::INFINITY)), Err(()));
         // Drawn by absolute value, like the renderer.
         assert_eq!(decompiler_ext::lwpolyline_width_opt(&wide(&[[0.0, 0.0], [10.0, 0.0]], -2.0)).as_deref(), Ok(", widths: [[2, 2], [2, 2]]"));
@@ -2405,13 +2406,13 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         assert_eq!(decompiler_ext::lwpolyline_width_opt(&wide(&[[0.0, 0.0], [10.0, 0.0]], 0.0)).as_deref(), Ok(""));
 
         // The `entities` record reads the same width as the code option: nothing where
-        // the code writes nothing (merged vertices, a non-finite width), never `null`.
+        // the code writes nothing (a non-finite width), never `null`.
         let record = |lp: LwPolyline| {
             let mut rec = json!({});
             decompiler_ext::record_stroke(&acadrust::EntityType::LwPolyline(lp), &mut rec);
             rec
         };
-        assert_eq!(record(wide(&[[0.0, 0.0], [0.0, 0.0], [10.0, 0.0]], 2.0)), json!({}));
+        assert_eq!(record(wide(&[[0.0, 0.0], [0.0, 0.0], [10.0, 0.0]], 2.0)), json!({"widths": [[2.0, 2.0], [2.0, 2.0]]}));
         assert_eq!(record(wide(&[[0.0, 0.0], [10.0, 0.0]], f64::NAN)), json!({}));
         assert_eq!(record(wide(&[[0.0, 0.0], [10.0, 0.0]], -2.0)), json!({"widths": [[2.0, 2.0], [2.0, 2.0]]}));
         assert_eq!(record(constant), json!({"width": 1.5}));
