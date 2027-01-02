@@ -219,7 +219,12 @@ pub fn parse_area_m2_cell(raw: &str) -> Option<f64> {
     }
     let st = start?;
     let tok = &s[st..end];
-    let val = cad_kernel::format_units::parse_grouped_decimal(tok)?;
+    let Some(val) = cad_kernel::format_units::parse_grouped_decimal(tok) else {
+        // A numeric span the shared grouping rules reject (`1,23,456`, `12,34.50`) leaves the
+        // cell unparsed; count it so audits can see schedule rows dropped for ambiguous grouping.
+        crate::rule_telemetry::record_hit("room_reconcile.area_cell_grouping_rejected");
+        return None;
+    };
     if val.is_finite() && val > 0.05 && val < 1.0e7 {
         Some(val)
     } else {

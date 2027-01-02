@@ -1,11 +1,12 @@
 """A 40 m × 30 m room and its area schedule must agree across number formats (#1812)."""
 
 import json
-import os
 import subprocess
 
-import ezdxf
 import pytest
+from common import cad_bin
+
+ezdxf = pytest.importorskip("ezdxf")
 
 
 @pytest.mark.parametrize("cell", ["1,200", "1,200 m²", "1,200m2", "1.200,00 m²"])
@@ -34,7 +35,7 @@ def test_room_schedule_grouped_area(tmp_path, cell):
     path = tmp_path / "schedule.dxf"
     doc.saveas(path)
     result = subprocess.run(
-        [os.environ["CAD_BIN"], "measure", str(path), "--rooms", "--json"],
+        [cad_bin(), "measure", str(path), "--rooms", "--json"],
         check=True, capture_output=True, text=True, timeout=60,
     )
     report = json.loads(result.stdout)
