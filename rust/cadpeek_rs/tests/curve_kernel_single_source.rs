@@ -187,7 +187,7 @@ fn b2_raster_vpclip_handles_multipart_penup_splines_and_projected_conics() {
         ],
     );
     sp.knots = vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 5.0, 6.0, 7.0, 8.0, 8.0];
-    let sp_h = doc.add_entity(EntityType::Spline(sp)).expect("add spline");
+    let sp_h = doc.add_entity(EntityType::Spline(Box::new(sp))).expect("add spline");
     let mut vp = Viewport::new();
     vp.clip_boundary_handle = sp_h;
     let clip = extract_viewport_clip_polygon(&doc, &vp).expect("dominant clip loop");
@@ -208,7 +208,7 @@ fn b2_raster_vpclip_handles_multipart_penup_splines_and_projected_conics() {
 
     let mut el = Ellipse::from_center_axes(Vector3::new(5.0, 6.0, 0.0), Vector3::new(20.0, 0.0, 0.0), 0.5);
     el.normal = Vector3::new(0.0, 0.0, -1.0);
-    let el_h = doc.add_entity(EntityType::Ellipse(el)).expect("add ellipse");
+    let el_h = doc.add_entity(EntityType::Ellipse(Box::new(el))).expect("add ellipse");
     vp.clip_boundary_handle = el_h;
     let el_pts = extract_viewport_clip_polygon(&doc, &vp).expect("flipped ellipse clip");
     assert_eq!(el_pts.len(), 128);
@@ -298,7 +298,7 @@ fn explode_bridge_conics_honor_flipped_ellipse_normal_and_3d_camera() {
     el.normal = Vector3::new(0.0, 0.0, -1.0);
     el.start_parameter = 0.0;
     el.end_parameter = FRAC_PI_2;
-    let polys = project_exploded_entity_2d(&EntityType::Ellipse(el), &top);
+    let polys = project_exploded_entity_2d(&EntityType::Ellipse(Box::new(el)), &top);
     assert_eq!(polys.len(), 1);
     let (pts, closed) = &polys[0];
     assert!(!closed);

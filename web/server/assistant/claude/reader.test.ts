@@ -29,6 +29,13 @@ test('thinking, other agents and other tools are not part of the answer', () => 
   assert.deepEqual(read([start('a'), thinking, { ...piece('No'), parent_tool_use_id: 'x' }, whole('a', use('Bash'))]), [])
 })
 
+test('the input of one of our tools comes on piece by piece', () => {
+  const begin = (name: string) => ({ type: 'stream_event', event: { type: 'content_block_start', content_block: { type: 'tool_use', id: 'u1', name, input: {} } } })
+  const input = (partial_json: string) => ({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json } } })
+  assert.deepEqual(read([start('a'), begin('mcp__drawing__look'), input('{"a"'), input(':1}')]), [{ tool: 'look', use: 'u1', piece: '{"a"' }, { tool: 'look', use: 'u1', piece: ':1}' }])
+  assert.deepEqual(read([start('a'), begin('Bash'), input('{"a"'), { ...input('x'), parent_tool_use_id: 'x' }]), [])
+})
+
 test('a search on the web starts and ends', () => {
   const result = (more = {}) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'x', content: 'Links', ...more }] } })
   const search = { type: 'tool_use', id: 'x', name: 'WebSearch', input: { query: 'door width' } }

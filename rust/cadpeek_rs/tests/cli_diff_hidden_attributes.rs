@@ -42,7 +42,7 @@ fn drawing(path: &Path, kind: &str) {
         ins.attributes.push(a);
         ins.seqend_handle = Some(doc.allocate_handle());
     }
-    doc.add_entity(EntityType::Insert(ins)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
     DxfWriter::new(&doc).write_to_file(path).unwrap();
 }
 

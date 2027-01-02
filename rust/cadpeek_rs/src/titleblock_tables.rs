@@ -3605,8 +3605,8 @@ mod tests {
         // Two identical frame blocks touching edge-to-edge at x=300.
         let i1 = Insert::new("FRAME_WITH_TB", Vector3::new(0.0, 0.0, 0.0));
         let i2 = Insert::new("FRAME_WITH_TB", Vector3::new(300.0, 0.0, 0.0));
-        doc.add_entity(EntityType::Insert(i1)).unwrap();
-        doc.add_entity(EntityType::Insert(i2)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(i1))).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(i2))).unwrap();
 
         let texts = vec![
             mk_text(240.0, 10.0, 3.0, "A"),

@@ -143,7 +143,7 @@ mod tests {
             (v.start_width, v.end_width) = (width, width);
             p.vertices.push(v);
         }
-        let (strokes, fills) = drawn_one(EntityType::Polyline2D(p));
+        let (strokes, fills) = drawn_one(EntityType::Polyline2D(Box::new(p)));
         assert_eq!((strokes, fills), (vec![vec![[0., 0.], [100., 0.]]], 1));
     }
 
@@ -159,7 +159,7 @@ mod tests {
         let mut ins = Insert::new("B", Vector3::new(5., 7., 0.));
         ins.set_x_scale(2.);
         ins.set_y_scale(3.);
-        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         let (strokes, fills) = drawn(&doc);
         assert_eq!((strokes, fills), (vec![vec![[5., 7.], [205., 7.]]], 1));
     }
@@ -219,7 +219,7 @@ mod tests {
     #[test]
     fn a_wide_spline_fit_polyline_leaves_out_its_frame() {
         for flags in [4, 5] {
-            let drawn = drawn_one(EntityType::Polyline2D(fitted(flags, 5.)));
+            let drawn = drawn_one(EntityType::Polyline2D(Box::new(fitted(flags, 5.))));
             assert_eq!(drawn, (vec![], 1), "70={flags}");
         }
     }
@@ -231,7 +231,7 @@ mod tests {
             let mut p = fitted(4, width);
             p.vertices[0].location.x = f64::NAN;
             let mut doc = CadDocument::new();
-            doc.add_entity(EntityType::Polyline2D(p)).unwrap();
+            doc.add_entity(EntityType::Polyline2D(Box::new(p))).unwrap();
             let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new("thin.dxf"), "Model", false, None).unwrap();
             assert!(ir.primitives.is_empty(), "width {width}: {:?}", ir.primitives);
         }
@@ -240,16 +240,16 @@ mod tests {
     #[test]
     fn a_thin_spline_fit_polyline_leaves_out_its_frame() {
         let fit: Vec<[f64; 2]> = FIT.iter().map(|&(x, y)| [x, y]).collect();
-        let open = drawn_one(EntityType::Polyline2D(fitted(4, 0.)));
+        let open = drawn_one(EntityType::Polyline2D(Box::new(fitted(4, 0.))));
         assert_eq!(open, (vec![fit.clone()], 0));
-        let (closed, _) = drawn_one(EntityType::Polyline2D(fitted(5, 0.)));
+        let (closed, _) = drawn_one(EntityType::Polyline2D(Box::new(fitted(5, 0.))));
         let [path] = closed.as_slice() else { panic!("{closed:?}") };
         assert!(path.starts_with(&fit) && path[fit.len()..].iter().all(|p| *p == fit[0]), "{path:?}");
     }
 
     #[test]
     fn a_curve_fit_polyline_keeps_all_its_vertices() {
-        let (strokes, _) = drawn_one(EntityType::Polyline2D(fitted(2, 0.)));
+        let (strokes, _) = drawn_one(EntityType::Polyline2D(Box::new(fitted(2, 0.))));
         assert_eq!(strokes, vec![FIT.iter().map(|&(x, y)| [x, y]).collect::<Vec<_>>()]);
     }
 
@@ -282,4 +282,3 @@ mod tests {
         assert!(strokes.iter().flatten().all(|p| p[1] == 0. && (0. ..=100.).contains(&p[0])), "{strokes:?}");
     }
 }
-

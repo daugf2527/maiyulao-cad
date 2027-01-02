@@ -310,6 +310,7 @@ impl<'a> WritebackTransaction<'a> {
         encode_budget: Option<crate::memory_budget::Reservation<'_>>,
         verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
     ) -> Result<(), crate::CadError> {
+        refuse_duplicate_entity_handles(doc)?;
         let is_dwg = self.is_dwg;
         let storage = match (is_dwg, self.source, self.edit_source) {
             (true, Some(src), Some((original, labels))) => {
@@ -490,6 +491,139 @@ pub(crate) fn publish_annotation(
     tx.commit(|| Ok(())).map(|_| ()).map_err(String::from)
 }
 
+/// Refuse a document whose records do not carry pairwise distinct handles (#1204).
+///
+/// A handle is the record's identity in both formats: the DXF writer emits both records
+/// under one group code 5, and the DWG writer keeps only one object per handle. Every
+/// lookup by handle (`get_entity`, edits, `rawEntities`, the readback checks) reaches one
+/// of them only, so no readback can prove that the other was written intact.
+///
+/// Entities with their sub-records, block records, the entries of every symbol table,
+/// each table's own control record and the objects all share one handle space.
+///
+/// The refusal names the kind of both records, so two entities read
+/// `Duplicate entity handle 0x32: an earlier entity already carries it`.
+fn refuse_duplicate_entity_handles(doc: &CadDocument) -> Result<(), crate::CadError> {
+    use acadrust::{EntityType, Handle};
+    let mut seen: std::collections::HashMap<Handle, &'static str> =
+        std::collections::HashMap::new();
+    let mut check = |handle: Handle, kind: &'static str| -> Result<(), crate::CadError> {
+        if handle.is_null() {
+            return Ok(());
+        }
+        match seen.entry(handle) {
+            std::collections::hash_map::Entry::Occupied(first) => {
+                Err(crate::CadError::lossy_write_refused(format!(
+                    "Duplicate {kind} handle {handle}: an earlier {} already carries it, so the written drawing could not keep both",
+                    first.get()
+                )))
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(kind);
+                Ok(())
+            }
+        }
+    };
+    for entity in doc.entities() {
+        check(entity.common().handle, "entity")?;
+        if let Some(ins) = cad_kernel::as_insert(entity) {
+            for attr in &ins.attributes {
+                check(attr.common.handle, "insert attribute")?;
+            }
+            if let Some(h) = ins.seqend_handle {
+                check(h, "insert seqend")?;
+            }
+            continue;
+        }
+        match entity {
+            EntityType::Polyline2D(poly) => {
+                for v in &poly.vertices {
+                    check(v.handle, "polyline2d vertex")?;
+                }
+                if let Some(h) = poly.seqend_handle {
+                    check(h, "polyline2d seqend")?;
+                }
+            }
+            EntityType::Polyline3D(poly) => {
+                for v in &poly.vertices {
+                    check(v.handle, "polyline3d vertex")?;
+                }
+                if let Some(h) = poly.seqend_handle {
+                    check(h, "polyline3d seqend")?;
+                }
+            }
+            EntityType::PolyfaceMesh(mesh) => {
+                for v in &mesh.vertices {
+                    check(v.common.handle, "polyface vertex")?;
+                }
+                for f in &mesh.faces {
+                    check(f.common.handle, "polyface face")?;
+                }
+                if let Some(h) = mesh.seqend_handle {
+                    check(h, "polyface seqend")?;
+                }
+            }
+            EntityType::PolygonMesh(mesh) => {
+                for v in &mesh.vertices {
+                    check(v.common.handle, "polygon mesh vertex")?;
+                }
+                if let Some(h) = mesh.seqend_handle {
+                    check(h, "polygon mesh seqend")?;
+                }
+            }
+            _ => {}
+        }
+    }
+    for br in doc.block_records.iter() {
+        check(br.handle, "block record")?;
+        check(br.block_entity_handle, "block header")?;
+        check(br.block_end_handle, "block end")?;
+    }
+    for h in doc
+        .layers
+        .iter()
+        .map(|e| e.handle)
+        .chain(doc.line_types.iter().map(|e| e.handle))
+        .chain(doc.text_styles.iter().map(|e| e.handle))
+        .chain(doc.dim_styles.iter().map(|e| e.handle))
+        .chain(doc.app_ids.iter().map(|e| e.handle))
+        .chain(doc.views.iter().map(|e| e.handle))
+        .chain(doc.vports.iter().map(|e| e.handle))
+        .chain(doc.ucss.iter().map(|e| e.handle))
+        // The R13-R2000 viewport-entity table: the DWG writer emits each record under its
+        // own handle, as it does the entries of the eight symbol tables above.
+        .chain(doc.vx_table.iter().map(|e| e.handle))
+    {
+        check(h, "table entry")?;
+    }
+    // Each table's own control record: the DXF writer emits it under group code 5 in
+    // `write_table_header` and the DWG writer under its handle in `write_table_control`.
+    // DXF reads reassign colliding control handles in `resolve_references`, but DWG reads
+    // and API-built documents keep whatever the control carries.
+    for h in [
+        doc.layers.handle(),
+        doc.line_types.handle(),
+        doc.text_styles.handle(),
+        doc.dim_styles.handle(),
+        doc.app_ids.handle(),
+        doc.views.handle(),
+        doc.vports.handle(),
+        doc.ucss.handle(),
+        doc.block_records.handle(),
+        doc.vx_table.handle(),
+    ] {
+        check(h, "table")?;
+    }
+    // `objects` is a hash map whose walk order changes from one document to the next:
+    // walk it in handle order so the refusal names the same record on every run.
+    let mut object_handles: Vec<Handle> = doc.objects.keys().copied().collect();
+    object_handles.sort_unstable();
+    for h in object_handles {
+        check(h, "object")?;
+    }
+    Ok(())
+}
+
 /// A decoded document cannot prove preservation of records absent from the IR.
 pub(crate) fn incomplete_source(probe: &crate::doc_loader::ProbeInfo) -> bool {
     probe.skipped_records != 0
@@ -657,6 +791,227 @@ pub(crate) fn publish_new(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn two_lines(first: u64, second: u64) -> CadDocument {
+        use acadrust::{EntityType, Handle, Line};
+        let mut doc = CadDocument::with_version(acadrust::DxfVersion::AC1015);
+        for (handle, x) in [(first, 0.0), (second, 10.0)] {
+            let mut line = Line::from_coords(x, 0.0, 0.0, x + 1.0, 1.0, 0.0);
+            line.common.handle = Handle::new(handle);
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        }
+        doc
+    }
+
+    #[test]
+    fn stage_document_refuses_duplicate_entity_handles_before_writing() {
+        let dup = two_lines(0x4000, 0x4000);
+        assert_eq!(dup.entities().count(), 2, "the document holds both records");
+        for name in ["dup.dxf", "dup.dwg"] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join(name);
+            let mut verified = false;
+            let mut tx =
+                WritebackTransaction::new(&target, name.ends_with(".dwg"), PublishMode::CreateNew);
+            let err = tx
+                .stage_document(&dup, |_| {
+                    verified = true;
+                    Ok(())
+                })
+                .expect_err("duplicate entity handles must be refused");
+            assert_eq!(err.code(), crate::CadErrorCode::LossyWriteRefused, "{err}");
+            assert!(
+                err.to_string().contains(
+                    "Duplicate entity handle 0x4000: an earlier entity already carries it"
+                ),
+                "{err}"
+            );
+            assert!(!verified, "the refusal comes before any write or readback");
+            assert!(tx.staged_path().is_none() && !target.exists());
+        }
+    }
+
+    #[test]
+    fn stage_document_accepts_distinct_entity_handles() {
+        for (first, second) in [(0x4000, 0x4001), (0x4001, 0x4000)] {
+            let doc = two_lines(first, second);
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("ok.dxf");
+            let mut tx = WritebackTransaction::new(&target, false, PublishMode::CreateNew);
+            tx.stage_document(&doc, |read| {
+                let handles: std::collections::BTreeSet<u64> =
+                    read.entities().map(|e| e.common().handle.value()).collect();
+                assert_eq!(handles, [0x4000, 0x4001].into_iter().collect());
+                Ok(())
+            })
+            .expect("distinct handles stage normally");
+            tx.commit(|| Ok(())).expect("publish");
+            assert!(target.exists());
+        }
+    }
+
+    #[test]
+    fn stage_document_refuses_duplicate_subentity_and_block_handles() {
+        use acadrust::entities::{AttributeEntity, Insert};
+        use acadrust::{EntityType, Handle};
+
+        let mut doc = two_lines(0x4100, 0x4101);
+        let mut ins = Insert::new("NONEXIST", acadrust::Vector3::ZERO);
+        let mut attr = AttributeEntity::new("TAG".to_string(), "VAL".to_string());
+        attr.common.handle = Handle::new(0x4100);
+        ins.attributes.push(attr);
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dup_attr_path = dir.path().join("dup_attr.dxf");
+        let mut tx = WritebackTransaction::new(&dup_attr_path, false, PublishMode::CreateNew);
+        let err = tx
+            .stage_document(&doc, |_| Ok(()))
+            .expect_err("dup attrib handle must be refused");
+        assert_eq!(err.code(), crate::CadErrorCode::LossyWriteRefused, "{err}");
+        assert!(
+            err.to_string().contains(
+                "Duplicate insert attribute handle 0x4100: an earlier entity already carries it"
+            ),
+            "{err}"
+        );
+        assert!(!dup_attr_path.exists());
+
+        let mut doc_blk = two_lines(0x4200, 0x4201);
+        if let Some(br) = doc_blk.block_records.get_mut("*Model_Space") {
+            br.block_entity_handle = Handle::new(0x4200);
+        }
+        let dup_blk_path = dir.path().join("dup_blk.dxf");
+        let mut tx_blk = WritebackTransaction::new(&dup_blk_path, false, PublishMode::CreateNew);
+        let err_blk = tx_blk
+            .stage_document(&doc_blk, |_| Ok(()))
+            .expect_err("dup block handle must be refused");
+        assert_eq!(err_blk.code(), crate::CadErrorCode::LossyWriteRefused, "{err_blk}");
+        assert!(
+            err_blk.to_string().contains(
+                "Duplicate block header handle 0x4200: an earlier entity already carries it"
+            ),
+            "{err_blk}"
+        );
+        assert!(!dup_blk_path.exists());
+    }
+
+    #[test]
+    fn duplicate_object_handles_are_refused_in_handle_order() {
+        let fresh = CadDocument::with_version(acadrust::DxfVersion::AC1015);
+        refuse_duplicate_entity_handles(&fresh).expect("a new document has distinct handles");
+        // Each document seeds its own object map, so its walk order differs from run to run.
+        for _ in 0..32 {
+            let mut doc = CadDocument::with_version(acadrust::DxfVersion::AC1015);
+            let mut keys: Vec<acadrust::Handle> = doc.objects.keys().copied().collect();
+            keys.sort_unstable();
+            assert!(keys.len() >= 2, "a new R2000 document carries several objects: {keys:?}");
+            let (low, high) = (keys[0], keys[keys.len() - 1]);
+            doc.layers.iter_mut().next().expect("layer 0").handle = high;
+            doc.line_types.iter_mut().next().expect("a linetype").handle = low;
+            let err = refuse_duplicate_entity_handles(&doc)
+                .expect_err("objects sharing table entry handles must be refused");
+            assert_eq!(err.code(), crate::CadErrorCode::LossyWriteRefused, "{err}");
+            assert!(
+                err.to_string().contains(&format!(
+                    "Duplicate object handle {low}: an earlier table entry already carries it"
+                )),
+                "the lowest colliding object is named first: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_vx_table_entry_handles_are_refused() {
+        let with_vx = |handle: u64| {
+            let mut doc = two_lines(0x4300, 0x4301);
+            let mut record = acadrust::tables::VxTableRecord::new("1");
+            record.handle = acadrust::Handle::new(handle);
+            doc.vx_table.add(record).expect("a new document has no VX record");
+            doc
+        };
+        refuse_duplicate_entity_handles(&with_vx(0x4302))
+            .expect("a VX record with its own handle stages normally");
+
+        let dup = with_vx(0x4301);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dup_vx.dwg");
+        let mut tx = WritebackTransaction::new(&target, true, PublishMode::CreateNew);
+        let err = tx
+            .stage_document(&dup, |_| Ok(()))
+            .expect_err("a VX record sharing an entity handle must be refused");
+        assert_eq!(err.code(), crate::CadErrorCode::LossyWriteRefused, "{err}");
+        assert!(
+            err.to_string().contains(
+                "Duplicate table entry handle 0x4301: an earlier entity already carries it"
+            ),
+            "{err}"
+        );
+        assert!(tx.staged_path().is_none() && !target.exists());
+    }
+
+    #[test]
+    fn table_control_handles_take_part_in_the_check() {
+        use acadrust::DxfVersion;
+        for version in [
+            DxfVersion::AC1015,
+            DxfVersion::AC1018,
+            DxfVersion::AC1024,
+            DxfVersion::AC1032,
+        ] {
+            let fresh = CadDocument::with_version(version);
+            if let Err(e) = refuse_duplicate_entity_handles(&fresh) {
+                panic!("a new {version:?} document has distinct handles: {e}");
+            }
+        }
+
+        // A control sharing an entity's handle: both writers emit the control under it.
+        for name in ["dup_ctrl.dxf", "dup_ctrl.dwg"] {
+            let mut doc = two_lines(0x4400, 0x4401);
+            doc.layers.set_handle(acadrust::Handle::new(0x4401));
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join(name);
+            let mut tx =
+                WritebackTransaction::new(&target, name.ends_with(".dwg"), PublishMode::CreateNew);
+            let err = tx
+                .stage_document(&doc, |_| Ok(()))
+                .expect_err("a table control sharing an entity handle must be refused");
+            assert_eq!(err.code(), crate::CadErrorCode::LossyWriteRefused, "{err}");
+            assert!(
+                err.to_string().contains(
+                    "Duplicate table handle 0x4401: an earlier entity already carries it"
+                ),
+                "{err}"
+            );
+            assert!(tx.staged_path().is_none() && !target.exists());
+        }
+
+        // Two controls sharing one handle, the VX control included.
+        let mut doc = two_lines(0x4500, 0x4501);
+        let ucs = doc.ucss.handle();
+        assert!(!ucs.is_null(), "a new document gives the UCS control a handle");
+        doc.vx_table.set_handle(ucs);
+        let err = refuse_duplicate_entity_handles(&doc)
+            .expect_err("two table controls sharing a handle must be refused");
+        assert!(
+            err.to_string().contains(&format!(
+                "Duplicate table handle {ucs}: an earlier table already carries it"
+            )),
+            "{err}"
+        );
+
+        // A control sharing a table entry's handle.
+        let mut doc = two_lines(0x4600, 0x4601);
+        let layer0 = doc.layers.iter().next().expect("layer 0").handle;
+        doc.line_types.set_handle(layer0);
+        let err = refuse_duplicate_entity_handles(&doc)
+            .expect_err("a table control sharing an entry handle must be refused");
+        assert!(
+            err.to_string().contains(&format!(
+                "Duplicate table handle {layer0}: an earlier table entry already carries it"
+            )),
+            "{err}"
+        );
+    }
 
     #[test]
     fn code_page_drift_rejects_staging_before_publication() {

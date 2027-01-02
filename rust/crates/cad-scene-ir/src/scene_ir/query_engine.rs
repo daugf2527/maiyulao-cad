@@ -35,7 +35,7 @@ const KNOWN_ENTITY_TYPES: &[&str] = &[
     "design_note", "stitched_token", "ole2meta", "ole2table", "placeholder", "proxy", "segments",
     "table", "linetype",
     // aliases understood by the type filter
-    "any_text", "dim", "mleader", "native_table",
+    "any_text", "dim", "mleader", "native_table", "acad_table_cell_direct",
 ];
 
 /// Requested `--type` values that are neither known entity types nor present in `observed`
@@ -349,6 +349,170 @@ pub fn query_entity_view<'a>(
     )
 }
 
+/// Whether a lower-cased `--block` pattern has the shape of an anonymous block reference
+/// (`*U4`, `*D12`, `*X3`, `*T1`, `*E7`, `*A9`: `*`, one of `UDXTEA`, then only digits).
+///
+/// Such names are always matched literally in entity mode. They are drawing-local, so a name
+/// copied from another layout or drawing that is absent here matches nothing rather than
+/// globbing its leading `*` onto unrelated blocks such as `LU4`.
+fn is_anonymous_block_ref(pat_lower: &str) -> bool {
+    let b = pat_lower.as_bytes();
+    b.len() >= 3
+        && b[0] == b'*'
+        && matches!(b[1], b'u' | b'd' | b'x' | b't' | b'e' | b'a')
+        && b[2..].iter().all(u8::is_ascii_digit)
+}
+
+/// Match `text` against a glob `pattern` where `*` matches any sequence of characters and `?`
+/// matches any single character (a whole Unicode scalar). `pattern` must already be
+/// ASCII-lower-cased; `text` is compared ASCII case-insensitively without allocating, the same
+/// folding as the raw INSERT listings ([`crate::text_decode::block_name_filter_matches`]).
+fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    let next_char_len = |idx: usize| {
+        text.get(idx..).and_then(|s| s.chars().next()).map_or(1, char::len_utf8)
+    };
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'?' {
+            pi += 1;
+            ti += next_char_len(ti);
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if pi < p.len() && p[pi] == t[ti].to_ascii_lowercase() {
+            pi += 1;
+            ti += 1;
+        } else if let Some((sp, st)) = star {
+            // `text` is valid UTF-8 and every advance steps a whole `char` from a char boundary
+            // via `char::len_utf8()`, so `next` stays on a boundary and `next <= t.len()`.
+            let next = st + next_char_len(st);
+            pi = sp + 1;
+            ti = next;
+            star = Some((sp, next));
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Entity-mode `--block`, resolving dynamic block names via [`BlockInstanceRow`] placements
+/// without silently widening entity mode to substring matching.
+///
+/// Names compare ASCII case-insensitively, like instance mode and the raw INSERT listings
+/// ([`crate::text_decode::block_name_filter_matches`]). A pattern is an exact name unless it
+/// contains `*`/`?`; it still matches literally when it equals a block name present in the scene
+/// or has the shape of an anonymous reference ([`is_anonymous_block_ref`]); otherwise it is a
+/// `*`/`?` glob. An empty pattern matches nothing.
+///
+/// `SceneEntity::block_path` carries only raw reference names, so a dynamic block's children
+/// read `*U40` there and its resolved name lives on the instance row alone. An entity belongs to
+/// every instance whose complete placement path prefixes its own `insert_handle_path`, which also
+/// reaches entities nested any depth below a matching ancestor. Rows without an instance (no
+/// placement row was produced for them) still match on their raw `block_path` names.
+///
+/// All per-name work happens once in [`BlockFilter::new`]: literal mode compares without
+/// allocating, and glob mode evaluates each distinct `block_path` name once, so
+/// [`BlockFilter::matches_entity`] on the hot path is only slice/set lookups or a byte compare.
+///
+/// Combined filtering notes:
+/// - `placements` is collected from all `scene.block_instances` rows before `--layer` and `--bbox`
+///   are applied to individual entities in [`entity_page`]. Thus `--block Window --layer A-TEXT`
+///   matches a child entity on `A-TEXT` even when its enclosing `Window` INSERT resides on
+///   `A-WALL`, and `--bbox` tests individual entity envelopes via `entity_rtree` rather than
+///   instance envelopes via `block_rtree`.
+/// - Under an enclosing XCLIP (`model_vp_cache.rs`), an empty/fully-clipped insert cell whose
+///   origin falls outside the clip boundary is dropped from `scene.block_instances` (and emits no
+///   entities); any entity still present without an instance row falls back to raw `block_path`,
+///   so it matches its `*U` name but not its dynamic name (pinned by the scene test
+///   `entity_block_filter_orphaned_by_xclip_falls_back_to_raw_block_path_only`).
+struct BlockFilter<'a> {
+    /// ASCII-lower-cased pattern.
+    pat: String,
+    /// `Some` in glob mode: the distinct raw `block_path` names the glob matches.
+    glob_hits: Option<HashSet<&'a str>>,
+    placements: HashSet<&'a [String]>,
+}
+
+impl<'a> BlockFilter<'a> {
+    fn new(scene: &'a NormalizedScene, pattern: &str) -> Self {
+        let pat = pattern.to_ascii_lowercase();
+        let mut glob_hits = None;
+        if !pat.is_empty() && pat.contains(['*', '?']) && !is_anonymous_block_ref(&pat) {
+            let names: HashSet<&'a str> = scene
+                .entities
+                .iter()
+                .flat_map(|ent| ent.block_path.iter().map(String::as_str))
+                .collect();
+            let literal_present = names.iter().any(|n| n.eq_ignore_ascii_case(&pat))
+                || scene.block_instances.iter().any(|inst| {
+                    inst.block_name.eq_ignore_ascii_case(&pat)
+                        || inst.raw_block_name.eq_ignore_ascii_case(&pat)
+                });
+            if !literal_present {
+                glob_hits = Some(
+                    names
+                        .into_iter()
+                        .filter(|n| wildcard_matches(&pat, n))
+                        .collect::<HashSet<_>>(),
+                );
+            }
+        }
+        let placements = if pat.is_empty() {
+            HashSet::new()
+        } else {
+            let glob = glob_hits.is_some();
+            let hit = |name: &str| {
+                if glob {
+                    wildcard_matches(&pat, name)
+                } else {
+                    name.eq_ignore_ascii_case(&pat)
+                }
+            };
+            scene
+                .block_instances
+                .iter()
+                .filter(|inst| hit(&inst.block_name) || hit(&inst.raw_block_name))
+                .map(|inst| &*inst.insert_handle_path)
+                .collect()
+        };
+        Self {
+            pat,
+            glob_hits,
+            placements,
+        }
+    }
+
+    fn matches_entity(&self, ent: &SceneEntity) -> bool {
+        if self.pat.is_empty() {
+            return false;
+        }
+        let path = &*ent.insert_handle_path;
+        if !self.placements.is_empty()
+            && (1..=path.len()).any(|depth| self.placements.contains(&path[..depth]))
+        {
+            return true;
+        }
+        match &self.glob_hits {
+            Some(hits) => {
+                !hits.is_empty() && ent.block_path.iter().any(|n| hits.contains(n.as_str()))
+            }
+            None => ent.block_path.iter().any(|n| n.eq_ignore_ascii_case(&self.pat)),
+        }
+    }
+}
+
+/// Whether a row's etype is an `ACAD_TABLE_CELL`, normalized the same way the
+/// `--type` filter normalizes etypes (trimmed, ASCII case-insensitive).
+fn is_table_cell_etype(etype: &str) -> bool {
+    etype.trim().eq_ignore_ascii_case("ACAD_TABLE_CELL")
+}
+
 pub fn entity_page<'a, Row>(
     scene: &'a NormalizedScene,
     filter: &SceneQueryFilter<'_>,
@@ -367,8 +531,9 @@ pub fn entity_page<'a, Row>(
     } = *filter;
     let PageCursor { offset, limit } = cursor;
     let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let etype_set: HashSet<String> = etypes.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let blk_filter = block_name.map(|s| s.to_ascii_lowercase());
+    let etype_set: HashSet<String> = etypes.iter().map(|s| s.trim().to_ascii_lowercase()).collect();
+    let direct_cells = etype_set.contains("acad_table_cell_direct");
+    let blk_filter = block_name.map(|s| BlockFilter::new(scene, s));
     let compiled_re = match text_filter {
         Some((pat, true)) => {
             if pat.len() > 2048 {
@@ -408,19 +573,22 @@ pub fn entity_page<'a, Row>(
         } else {
             ent.etype.as_str()
         };
-        if !crate::entity_matches_type_filter_with_text(
-            type_filter_name,
-            ent.text.as_deref(),
-            &etype_set,
-        ) {
+        // For mixed type lists a direct cell matches in addition to the
+        // ordinary filters. Exclude projections before counting and paging.
+        let direct_cell = direct_cells
+            && is_table_cell_etype(&ent.etype)
+            && source::viewport(scene, idx).is_none();
+        if !direct_cell
+            && !crate::entity_matches_type_filter_with_text(
+                type_filter_name,
+                ent.text.as_deref(),
+                &etype_set,
+            )
+        {
             return;
         }
-        if let Some(ref bn) = blk_filter {
-            if !ent
-                .block_path
-                .iter()
-                .any(|p| p.to_ascii_lowercase() == *bn)
-            {
+        if let Some(ref blk) = blk_filter {
+            if !blk.matches_entity(ent) {
                 return;
             }
         }
@@ -839,9 +1007,11 @@ pub fn block_instance_page<'a, Row>(
     let mut duplicate_attrib_inserts = 0usize;
     let mut visit = |inst: &'a BlockInstanceRow| {
         if let Some(pat) = &blk_pat {
-            if !inst.block_name.to_ascii_lowercase().contains(pat)
-                && !inst.raw_block_name.to_ascii_lowercase().contains(pat)
-            {
+            if !crate::text_decode::block_name_filter_matches(
+                &inst.block_name,
+                &inst.raw_block_name,
+                pat,
+            ) {
                 return;
             }
         }
@@ -990,7 +1160,7 @@ pub fn list_block_instances_rs(
 
 #[cfg(test)]
 mod type_filter_tests {
-    use super::{closest_entity_type, edit_distance, unknown_entity_types};
+    use super::{closest_entity_type, edit_distance, is_table_cell_etype, unknown_entity_types};
     use std::collections::HashSet;
 
     fn types(v: &[&str]) -> Vec<String> {
@@ -1013,5 +1183,90 @@ mod type_filter_tests {
         assert_eq!(closest_entity_type("LWPOLYLIN"), Some("lwpolyline"));
         assert_eq!(closest_entity_type("NOPE_TYPE"), None);
         assert_eq!(edit_distance("kitten", "sitting"), 3);
+    }
+
+    #[test]
+    fn direct_table_cell_etype_match_is_case_insensitive() {
+        let hits = ["ACAD_TABLE_CELL", "acad_table_cell", "Acad_Table_Cell", " ACAD_TABLE_CELL "];
+        for etype in hits {
+            assert!(is_table_cell_etype(etype), "{etype:?}");
+        }
+        let other = [
+            "",
+            "ACAD_TABLE",
+            "ACAD_TABLE_FIELD",
+            "ACAD_TABLE_CELL_DIRECT",
+            "ACAD_TABLE_CELLS",
+            "TEXT",
+        ];
+        for etype in other {
+            assert!(!is_table_cell_etype(etype), "{etype:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod block_match_tests {
+    use super::{is_anonymous_block_ref, wildcard_matches};
+
+    #[test]
+    fn wildcard_matches_star_and_question_without_regex() {
+        assert!(wildcard_matches("window*", "window"));
+        assert!(wildcard_matches("window*", "window2"));
+        assert!(wildcard_matches("window*", "window_frame"));
+        assert!(!wildcard_matches("window", "window2"));
+        assert!(wildcard_matches("win?ow", "window"));
+        assert!(!wildcard_matches("win?ow", "win12ow"));
+        assert!(!wildcard_matches("*u4", "*u40"));
+        assert!(wildcard_matches("*u4*", "*u40"));
+        assert!(wildcard_matches("a*b*c", "axbbybzbc"));
+        // As a raw glob, `*u7` matches `my_u7`; BlockFilter keeps anonymous-shaped `*U7` literal.
+        assert!(wildcard_matches("*u7", "my_u7"));
+        assert!(wildcard_matches("t\u{fc}r*", "t\u{fc}r_900"));
+        assert!(wildcard_matches("", ""));
+        assert!(!wildcard_matches("", "a"));
+        assert!(wildcard_matches("*", ""));
+    }
+
+    #[test]
+    fn wildcard_matches_folds_ascii_text_case_and_steps_whole_utf8_chars() {
+        assert!(wildcard_matches("win?ow*", "WINDOW_Frame"));
+        assert!(wildcard_matches("*u7", "MY_U7"));
+        // `?` consumes one whole character, never a lone UTF-8 byte.
+        assert!(wildcard_matches("t?r", "t\u{fc}r"));
+        assert!(!wildcard_matches("t??r", "t\u{fc}r"));
+        assert!(wildcard_matches("*?", "\u{20ac}"));
+        assert!(wildcard_matches("*r", "t\u{fc}r"));
+        // ASCII folding only, matching `block_name_filter_matches`: `\u{dc}` is not folded.
+        assert!(!wildcard_matches("t\u{fc}r*", "T\u{dc}R"));
+        assert!(wildcard_matches("t\u{dc}r*", "T\u{dc}R"));
+    }
+
+    /// #1328 review: star backtracking re-reads `t[st]` and steps whole UTF-8 sequences, so a
+    /// multibyte char under `*` is never split and the backtrack index never reaches `t.len()`.
+    #[test]
+    fn wildcard_matches_backtracks_over_multibyte_chars_in_bounds() {
+        assert!(wildcard_matches("*\u{20ac}x", "a\u{20ac}\u{20ac}x"));
+        assert!(wildcard_matches("*?x", "\u{20ac}\u{20ac}x"));
+        assert!(!wildcard_matches("*\u{20ac}", "a\u{20ac}b"));
+        assert!(!wildcard_matches("*a", "\u{20ac}"));
+        assert!(!wildcard_matches("*a", "\u{1f6aa}\u{fc}"));
+        assert!(wildcard_matches("*\u{1f6aa}?", "x\u{1f6aa}\u{1f6aa}\u{fc}"));
+        // Anonymous-block globs from the review: `*7`, `*`, `*U?`, `*U7` vs `*U70`.
+        assert!(wildcard_matches("*7", "*u7"));
+        assert!(wildcard_matches("*", "*u70"));
+        assert!(wildcard_matches("*u?", "*u7"));
+        assert!(!wildcard_matches("*u?", "*u70"));
+        assert!(!wildcard_matches("*u7", "*u70"));
+    }
+
+    #[test]
+    fn anonymous_block_ref_shape() {
+        for pat in ["*u4", "*u40", "*d12", "*x3", "*t1", "*e7", "*a9"] {
+            assert!(is_anonymous_block_ref(pat), "{pat}");
+        }
+        for pat in ["*u", "*u4*", "*u?", "*lu4", "*b4", "u4", "*u4a", "", "*", "**4"] {
+            assert!(!is_anonymous_block_ref(pat), "{pat}");
+        }
     }
 }

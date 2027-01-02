@@ -1149,7 +1149,7 @@ fn add_revcloud_callout(
         for vertex in cloud.vertices {
             native.add_vertex(Vertex2D::from_point(vertex.location).with_bulge(vertex.bulge));
         }
-        EntityType::Polyline2D(native)
+        EntityType::Polyline2D(Box::new(native))
     } else {
         EntityType::LwPolyline(cloud)
     };
@@ -1179,7 +1179,7 @@ fn add_revcloud_callout(
     label.common.layer = layer.to_string();
     label.common.color = color;
     label.style = text_style.to_string();
-    let label_h = add_entity_in_target_layout(doc, EntityType::Text(label), raw_layout)?;
+    let label_h = add_entity_in_target_layout(doc, EntityType::Text(Box::new(label)), raw_layout)?;
     Ok([cloud_h, leader_h, label_h])
 }
 
@@ -2220,7 +2220,7 @@ mod tests {
                 Vector3::new((i as f64) * 40.0, 200.0, 0.0),
             )
             .with_height(3.5);
-            messy_doc.add_entity(EntityType::Text(txt)).unwrap();
+            messy_doc.add_entity(EntityType::Text(Box::new(txt))).unwrap();
         }
         DxfWriter::new(&messy_doc).write_to_file(&messy_p).unwrap();
         let rep_messy = compute_health_rs(messy_p.to_str().unwrap(), "auto", false).unwrap();
@@ -2785,7 +2785,7 @@ mod tests {
             def.handle = def_h;
             doc.objects.insert(def_h, ObjectType::ImageDefinition(def));
             img.definition_handle = Some(def_h);
-            doc.add_entity(EntityType::RasterImage(img)).unwrap();
+            doc.add_entity(EntityType::RasterImage(Box::new(img))).unwrap();
             DxfWriter::new(&doc).write_to_file(path).unwrap();
         };
 
@@ -2876,7 +2876,7 @@ mod tests {
         attr_xd.add_value(XDataValue::Handle(line_h));
         attr.common.extended_data.add_record(attr_xd);
         ins.attributes.push(attr);
-        let _ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let _ins_h = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
         // Entity carrying live XDATA 1005 handles to entity, layer, block_record, object, and inline ATTRIB
         let mut carrier = Line::from_coords(10.0, 10.0, 0.0, 100.0, 10.0, 0.0);

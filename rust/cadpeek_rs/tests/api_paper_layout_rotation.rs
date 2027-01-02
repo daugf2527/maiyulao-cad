@@ -26,9 +26,9 @@ fn sheet(plot_rotation: i16, width: f64, angle: f64) -> CadDocument {
         .unwrap();
     let mut text = Text::with_value("A long rotated column heading", Vector3::new(80., 60., 0.));
     text.rotation = angle;
-    doc.add_entity_to_layout(EntityType::Text(text.clone()), "Print")
+    doc.add_entity_to_layout(EntityType::Text(Box::new(text.clone())), "Print")
         .unwrap();
-    doc.add_entity(EntityType::Text(text)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
     doc
 }
 

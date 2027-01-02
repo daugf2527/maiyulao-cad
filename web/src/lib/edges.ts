@@ -1,15 +1,13 @@
 import type { Arc, Box, Edge, Point, Vec } from '../../shared/types.ts'
 import { boxAround } from '../../shared/box.ts'
+import { ROUNDING, toPoint, toVec } from '../../shared/sizes.ts'
 import { distance } from './points.ts'
+
+export { ROUNDING, toPoint, toVec }
 
 type Line = Exclude<Edge, Arc>
 
 const TURN = 2 * Math.PI
-/** Allowance for rounding only. It is a share of a line's length or an angle in radians, never drawing units. */
-export const ROUNDING = 1e-9
-
-export const toPoint = ([x, y]: Vec): Point => ({ x, y })
-export const toVec = ({ x, y }: Point): Vec => [x, y]
 export const isArc = <T extends Edge>(edge: T): edge is T & Arc => 'sweep' in edge
 export const isCircle = (edge: Edge) => isArc(edge) && Math.abs(edge.sweep) >= TURN - ROUNDING
 
