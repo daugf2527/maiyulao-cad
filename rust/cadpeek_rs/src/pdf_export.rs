@@ -1854,9 +1854,11 @@ fn page_options(
     }
 }
 
+/// The page's target bbox and viewport, and whether a --plot page shows the layout's whole
+/// sheet (always false without --plot).
 fn resolve_pdf_page_target(
     ctx: &PdfPageRenderCtx<'_, '_>,
-) -> Result<((f64, f64, f64, f64), PdfViewport), crate::CadError> {
+) -> Result<((f64, f64, f64, f64), PdfViewport, bool), crate::CadError> {
     let target_bbox = if let Some((x0, y0, x1, y1)) = ctx.bbox_opt {
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
             return Err(crate::CadError::InvalidBBox(
@@ -1871,13 +1873,15 @@ fn resolve_pdf_page_target(
             "Empty drawing: no drawable bounding box".to_string(),
         ));
     };
-    let vp = if let Some(p) = ctx.plot {
-        p.viewport(ctx.doc, ctx.prepared)
-            .map_err(|e| crate::CadError::from_message(&e))?
+    let (vp, plot_whole_sheet) = if let Some(p) = ctx.plot {
+        let page = p
+            .viewport(ctx.doc, ctx.prepared)
+            .map_err(|e| crate::CadError::from_message(&e))?;
+        (page.vp, page.whole_sheet)
     } else {
-        PdfViewport::from_bbox(target_bbox, ctx.prepared.ucs_deg)
+        (PdfViewport::from_bbox(target_bbox, ctx.prepared.ucs_deg), false)
     };
-    Ok((target_bbox, vp))
+    Ok((target_bbox, vp, plot_whole_sheet))
 }
 
 fn draw_pdf_revcloud_boxes(
@@ -1913,7 +1917,8 @@ fn render_prepared_into_pdf_doc(
     ctx: PdfPageRenderCtx<'_, '_>,
     layers: &mut Layers,
 ) -> Result<PdfPageInfo, String> {
-    let (target_bbox, vp) = resolve_pdf_page_target(&ctx).map_err(|e| e.message().to_string())?;
+    let (target_bbox, vp, plot_whole_sheet) =
+        resolve_pdf_page_target(&ctx).map_err(|e| e.message().to_string())?;
     let PdfPageRenderCtx {
         doc,
         parent_path,
@@ -2039,11 +2044,13 @@ fn render_prepared_into_pdf_doc(
         frame_scale::FrameScale::NoViewport
     } else {
         let region = if plot.is_some() {
-            // The plotted paper is what the page shows, and it is the sheet: a plot is never
-            // cropped (`validate_pdf_export_mem_opts` rejects --plot with --bbox).
+            // The plotted paper is what the page shows, so it bounds the views (a plot is never
+            // --bbox cropped: `validate_pdf_export_mem_opts` rejects the pair). It is the sheet
+            // frame only for a layout plot; a window, limits or extents plot is a region of the
+            // sheet and passes `None`, like a crop, so it cannot pick a sheet-bound scale.
             debug_assert!(ctx.bbox_opt.is_none(), "--plot cannot be combined with --bbox");
             let paper = frame_scale::page_paper_bounds(vp);
-            frame_scale::FrameRegion { bounds: paper, sheet_frame: Some(paper) }
+            frame_scale::FrameRegion { bounds: paper, sheet_frame: plot_whole_sheet.then_some(paper) }
         } else {
             frame_scale::FrameRegion {
                 bounds: scale_bbox_opt.unwrap_or(target_bbox).into(),

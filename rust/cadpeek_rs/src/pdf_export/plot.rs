@@ -25,6 +25,15 @@ fn read_plot_style(path: &Path) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
+/// A --plot page: its viewport, and whether the plotted paper is the layout's whole sheet.
+pub(super) struct PlotPage {
+    pub vp: PdfViewport,
+    /// Only a layout plot (the default `plot_type` 5 branch) puts the layout's own paper on the
+    /// page. A window (4), limits (2) or extents (1) plot shows a region or the drawing's
+    /// extents, which must not pass for the original sheet frame (#1866 review).
+    pub whole_sheet: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Plot {
     filename: Option<String>,
@@ -85,7 +94,7 @@ impl Plot {
         &self,
         doc: &CadDocument,
         prepared: &PreparedLayout,
-    ) -> Result<PdfViewport, String> {
+    ) -> Result<PlotPage, String> {
         let l = doc
             .objects
             .values()
@@ -156,31 +165,40 @@ impl Plot {
         let print_w_mm = l.paper_width - ml - mr;
         let print_h_mm = l.paper_height - mb - mt;
 
-        let src = match l.plot_type {
+        // `whole_sheet` is true only on the layout branch. An invalid window or limits falls back
+        // to it and so does plot the layout paper; extents stay false even without a smart bbox,
+        // so a witness never trusts a frame it cannot tell apart from a crop (fail closed).
+        let (src, whole_sheet) = match l.plot_type {
             4 if l.plot_window_max_x > l.plot_window_min_x
                 && l.plot_window_max_y > l.plot_window_min_y =>
             {
-                [
-                    l.plot_window_min_x,
-                    l.plot_window_min_y,
-                    l.plot_window_max_x,
-                    l.plot_window_max_y,
-                ]
+                (
+                    [
+                        l.plot_window_min_x,
+                        l.plot_window_min_y,
+                        l.plot_window_max_x,
+                        l.plot_window_max_y,
+                    ],
+                    false,
+                )
             }
-            2 if l.max_limits.0 > l.min_limits.0 && l.max_limits.1 > l.min_limits.1 => [
-                l.min_limits.0,
-                l.min_limits.1,
-                l.max_limits.0,
-                l.max_limits.1,
-            ],
+            2 if l.max_limits.0 > l.min_limits.0 && l.max_limits.1 > l.min_limits.1 => (
+                [
+                    l.min_limits.0,
+                    l.min_limits.1,
+                    l.max_limits.0,
+                    l.max_limits.1,
+                ],
+                false,
+            ),
             1 => {
                 if let Some(sb) = prepared.smart_bbox {
-                    [sb.0, sb.1, sb.2, sb.3]
+                    ([sb.0, sb.1, sb.2, sb.3], false)
                 } else {
-                    [0.0, 0.0, print_w_mm / mm_per_unit, print_h_mm / mm_per_unit]
+                    ([0.0, 0.0, print_w_mm / mm_per_unit, print_h_mm / mm_per_unit], false)
                 }
             }
-            _ => [0.0, 0.0, print_w_mm / mm_per_unit, print_h_mm / mm_per_unit],
+            _ => ([0.0, 0.0, print_w_mm / mm_per_unit, print_h_mm / mm_per_unit], true),
         };
 
         let (do_rot, cos_a, sin_a, out_w_mm, out_h_mm) = match l.plot_rotation {
@@ -208,7 +226,7 @@ impl Plot {
             let (off_x_mm, off_y_mm) = (out_ml + ox, out_mb + oy);
             (rmin_x - off_x_mm / mm_per_unit, rmin_y - off_y_mm / mm_per_unit)
         };
-        Ok(PdfViewport {
+        let vp = PdfViewport {
             xmin,
             ymin,
             scale,
@@ -220,7 +238,8 @@ impl Plot {
             sin_a,
             lineweights: l.plot_flags.print_lineweights,
             to_scale: true,
-        })
+        };
+        Ok(PlotPage { vp, whole_sheet })
     }
 
     pub fn pen(&self, s: &StyleEntry, weights: bool, bw: bool) -> (Rgb, f32) {

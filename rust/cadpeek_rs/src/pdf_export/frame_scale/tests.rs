@@ -989,7 +989,9 @@ fn rotated_plot_pages_clip_views_in_the_rotated_paper_frame() {
     let tmp = tempfile::tempdir().unwrap();
     // A 1:50 view on the paper and a 1:20 view past its right edge: only the rotated paper
     // frame keeps the first and drops the second, so the page is calibrated, not mixed or bare.
-    for rotation in [1, 3] {
+    // Rotation 2 (cos = -1) keeps the paper's shape but flips both axes through the same
+    // min/max ordering, so it must drop the off-paper view just the same.
+    for rotation in [1, 2, 3] {
         let mut doc = plot_sheet(
             (1., 1.),
             &[((200., 150.), (20000., 20000.), 10000.), ((700., 150.), (42500., 20000.), 4000.)],
@@ -998,7 +1000,8 @@ fn rotated_plot_pages_clip_views_in_the_rotated_paper_frame() {
         set_plot(&mut doc, (1., 1.), |l| l.plot_rotation = rotation);
         let (pdf, info) = export_page(&tmp, &format!("rot{rotation}"), &doc, true);
         let w_mm = info.width_pt as f64 * 25.4 / 72.;
-        assert!((w_mm - 297.).abs() < 0.5, "rotation {rotation}: {w_mm} mm wide");
+        let want_w_mm = if rotation == 2 { 420. } else { 297. };
+        assert!((w_mm - want_w_mm).abs() < 0.5, "rotation {rotation}: {w_mm} mm wide");
         assert!(!info.ambiguous_frame_scale, "rotation {rotation}");
         assert!(info.detail_measures.is_empty(), "rotation {rotation}");
         assert!(info.model_mm_per_paper_mm.is_some(), "rotation {rotation}");
@@ -1037,4 +1040,41 @@ fn window_plot_page_is_calibrated_by_the_views_on_its_paper_only() {
     assert_eq!(source, "pdf_vp_measure");
     assert_eq!(units, 4);
     assert!(lines.iter().any(|l| (l - 1000.).abs() < 1.), "{lines:?}");
+}
+
+#[test]
+fn unitless_region_plots_do_not_pass_their_paper_off_as_the_sheet() {
+    let tmp = tempfile::tempdir().unwrap();
+    // The unitless A1 sheet whose layout plot is calibrated above, plotted half-size through a
+    // window, then through limits, covering exactly the 841 x 594 frame. The page then shows the
+    // same 840 x 594 paper mm as the layout plot, but a region is no sheet frame: the
+    // `@ A1` alternative has no witness and the page stays uncalibrated.
+    let region_plots: [(&str, fn(&mut Layout)); 2] = [
+        ("window", |l| {
+            l.plot_type = 4;
+            l.plot_window_min_x = 0.;
+            l.plot_window_min_y = 0.;
+            l.plot_window_max_x = 841.;
+            l.plot_window_max_y = 594.;
+        }),
+        ("limits", |l| {
+            l.plot_type = 2;
+            l.min_limits.0 = 0.;
+            l.min_limits.1 = 0.;
+            l.max_limits.0 = 841.;
+            l.max_limits.1 = 594.;
+        }),
+    ];
+    for (name, region) in region_plots {
+        let mut doc = sheet_bound_label(40000.);
+        set_plot(&mut doc, (1., 2.), region);
+        let (pdf, info) = export_page(&tmp, &format!("unitless-{name}"), &doc, true);
+        assert!(info.ambiguous_frame_scale, "{name}");
+        assert_eq!(info.model_mm_per_paper_mm, None, "{name}");
+        assert!(page_dict_has(&pdf, 1, b"MaiyulaoUncalibratedFrame"), "{name}");
+        let (_, ratio, source, units) = import_page(&pdf);
+        assert_eq!(ratio, None, "{name}");
+        assert_eq!(source, "frame_viewport_uncalibrated", "{name}");
+        assert_eq!(units, 0, "{name}");
+    }
 }

@@ -138,10 +138,12 @@ fn mixed_measures(model_mm: Option<f64>, page: PdfViewport, views: Vec<([f64; 4]
 /// Neither a viewport ratio nor a metric drawing convention establishes millimetres.
 ///
 /// Sheet-bound alternatives (`SCALE 1:100 @ A1 / 1:200 @ A3`) pick their ratio by the original
-/// unrotated sheet frame in paper millimetres: the PDF page is fitted (A3 whatever the sheet)
-/// and the layout's paper is the plot media, which an A1 sheet plotted half-size onto A3 does not
-/// share with its paper space. User `--bbox` crops pass `sheet_frame: None`, and rotated frames
-/// omit `sheet_mm`, so neither can accidentally masquerade as an ISO sheet.
+/// unrotated sheet frame in paper millimetres, never by the PDF page or the plot media: a fitted
+/// page is A3 whatever the sheet, and a --plot page is the plot media at the layout's plot scale
+/// (an A1 sheet plotted half-size onto A3), so the frame is the fitted sheet's bbox, or for a
+/// layout plot the paper the page shows (`page_paper_bounds`, 840 x 594 paper mm in that case).
+/// User `--bbox` crops and window, limits or extents plots pass `sheet_frame: None`, and rotated
+/// frames omit `sheet_mm`, so none of them can accidentally masquerade as an ISO sheet.
 fn unitless_witness(ctx: &UnitlessWitnessCtx<'_>) -> Option<f64> {
     if ctx.doc.header.insertion_units != 0 {
         return None;
