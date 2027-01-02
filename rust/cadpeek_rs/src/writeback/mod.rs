@@ -19,9 +19,9 @@ mod table_fields;
 mod table_roundtrip;
 
 pub(crate) use conservation::{
-    close, near, normalize_table_roundtrip_common, same_attributes, same_block_identity,
-    same_common, same_entity_geometry, same_owned, same_review, same_spline_shape,
-    same_viewport_projection,
+    close, mtext_is_annotative, near, normalize_table_roundtrip_common, same_attributes,
+    same_block_identity, same_common, same_entity_geometry, same_owned, same_review,
+    same_spline_shape, same_viewport_projection,
 };
 pub(crate) use fidelity::{
     verify_doc_settings, writeback_differences, writeback_fidelity_report,
