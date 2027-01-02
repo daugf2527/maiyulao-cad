@@ -1194,22 +1194,31 @@ impl AxisGrid {
             || !self.arc_axes.is_empty()
     }
 
-    fn locate_1d(axes: &[AxisLine], val: f64, snap_tol: f64) -> Option<(String, String, f64)> {
-        // A non-finite coordinate matches no snap/side branch and would fall through to the
-        // interval branch, indexing `axes[i + 1]` past the end of a single-axis grid.
-        if axes.is_empty() || !val.is_finite() {
+    fn finite_offset(val: f64, ref_coord: f64) -> f64 {
+        let diff = val - ref_coord;
+        let finite = if diff.is_finite() {
+            diff
+        } else if val < ref_coord {
+            -f64::MAX
+        } else {
+            f64::MAX
+        };
+        reported_offset(finite)
+    }
+
+    fn locate_1d_sorted(axes: &[&AxisLine], val: f64, snap_tol: f64) -> Option<(String, String, f64)> {
+        if axes.is_empty() {
             return None;
         }
-        // `axes` is sorted ascending by `coord` -> O(log A) binary search for both snap and interval.
         let pos = axes.partition_point(|a| a.coord < val);
         let nearest = if pos == 0 {
-            &axes[0]
+            axes[0]
         } else if pos >= axes.len() {
-            &axes[axes.len() - 1]
+            axes[axes.len() - 1]
         } else if (val - axes[pos - 1].coord).abs() <= (axes[pos].coord - val).abs() {
-            &axes[pos - 1]
+            axes[pos - 1]
         } else {
-            &axes[pos]
+            axes[pos]
         };
         // Snapping is a purely geometric decision: the grid's snap tolerance, floored only by
         // floating-point noise at this magnitude (so a degenerate, zero-scale grid still treats
@@ -1223,20 +1232,17 @@ impl AxisGrid {
             return Some((
                 format!("<{}", axes[0].label),
                 axes[0].label.clone(),
-                reported_offset(val - axes[0].coord),
+                Self::finite_offset(val, axes[0].coord),
             ));
         }
-        let last = &axes[axes.len() - 1];
+        let last = axes[axes.len() - 1];
         if val > last.coord {
             return Some((
                 format!(">{}", last.label),
                 last.label.clone(),
-                reported_offset(val - last.coord),
+                Self::finite_offset(val, last.coord),
             ));
         }
-        // With a finite `val` and finite coords, reaching here means `axes[0] < val < last`, so two
-        // neighbours exist. `get` keeps the function total (no `axes[i + 1]` panic) even when the
-        // axis data itself is non-finite and every comparison above was false.
         let i = pos.saturating_sub(1).min(axes.len().saturating_sub(2));
         let (Some(lo), Some(hi)) = (axes.get(i), axes.get(i + 1)) else {
             return None;
@@ -1244,17 +1250,39 @@ impl AxisGrid {
         Some((
             format!("{}-{}", lo.label, hi.label),
             lo.label.clone(),
-            reported_offset(val - lo.coord),
+            Self::finite_offset(val, lo.coord),
         ))
     }
 
+    fn locate_1d(axes: &[AxisLine], val: f64, snap_tol: f64) -> Option<(String, String, f64)> {
+        if axes.is_empty() || !val.is_finite() {
+            return None;
+        }
+        // Normal extraction yields finite axes sorted ascending; handle manually constructed
+        // grids containing unsorted or non-finite coords safely via a sorted finite view.
+        let is_clean_sorted = axes.iter().all(|a| a.coord.is_finite())
+            && axes.windows(2).all(|w| w[0].coord <= w[1].coord);
+        if is_clean_sorted {
+            let refs: Vec<&AxisLine> = axes.iter().collect();
+            return Self::locate_1d_sorted(&refs, val, snap_tol);
+        }
+        let mut refs: Vec<&AxisLine> = axes.iter().filter(|a| a.coord.is_finite()).collect();
+        refs.sort_by(|a, b| a.coord.total_cmp(&b.coord));
+        Self::locate_1d_sorted(&refs, val, snap_tol)
+    }
+
     /// Why [`Self::locate_point`] cannot resolve `(x, y)` on this grid, if it structurally
-    /// cannot: a non-finite query point, or no Cartesian (X/Y) axis to measure against.
+    /// cannot: a non-finite query point, or no finite Cartesian (X/Y) axis to measure against.
     /// `None` means the point is locatable.
     pub fn locate_unresolved_reason(&self, x: f64, y: f64) -> Option<&'static str> {
         if !x.is_finite() || !y.is_finite() {
             Some("坐标非有限值")
-        } else if !self.x_axes.is_empty() || !self.y_axes.is_empty() {
+        } else if self
+            .x_axes
+            .iter()
+            .chain(&self.y_axes)
+            .any(|a| a.coord.is_finite())
+        {
             None
         } else if self.has_grid() {
             Some("无正交轴，仅有斜轴或弧形轴")
@@ -3149,5 +3177,29 @@ mod tests {
             let json = serde_json::to_value(&loc).expect("serialize location");
             assert!(json["x_offset"].is_f64(), "{json}");
         }
+    }
+
+    #[test]
+    fn test_locate_handles_unsorted_nan_only_and_overflowing_finite_diffs() {
+        // Unsorted manually constructed grid still snaps to the coincident axis.
+        let unsorted = locator_grid(
+            vec![locator_axis("A", "vertical", 10.0), locator_axis("B", "vertical", 0.0)],
+            vec![],
+        );
+        let hit = unsorted.locate_point(0.0, 0.0).expect("hit B");
+        assert_eq!((hit.x_interval.as_str(), hit.x_offset), ("B", 0.0));
+
+        // NaN-only manually constructed grid reports an unresolved reason consistently.
+        let nan_only = locator_grid(vec![locator_axis("X", "vertical", f64::NAN)], vec![]);
+        assert!(nan_only.locate_unresolved_reason(0.0, 0.0).is_some());
+        assert!(nan_only.locate_point(0.0, 0.0).is_none());
+
+        // Extreme opposite finite coordinates (-f64::MAX vs f64::MAX) yield finite signed offsets.
+        let extreme = locator_grid(vec![locator_axis("E", "vertical", f64::MAX)], vec![]);
+        let left = extreme.locate_point(-f64::MAX, 0.0).expect("left of E");
+        assert!(left.x_offset.is_finite() && left.x_offset < 0.0, "{left:?}");
+        let extreme_neg = locator_grid(vec![locator_axis("W", "vertical", -f64::MAX)], vec![]);
+        let right = extreme_neg.locate_point(f64::MAX, 0.0).expect("right of W");
+        assert!(right.x_offset.is_finite() && right.x_offset > 0.0, "{right:?}");
     }
 }
