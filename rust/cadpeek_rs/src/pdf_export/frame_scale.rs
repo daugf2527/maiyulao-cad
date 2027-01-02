@@ -96,10 +96,16 @@ pub(super) fn resolve(
 /// The paper area a page shows, in the (rotated) paper frame its viewports are clipped in: a
 /// --plot draws the layout's plot window onto the media, so this, not the drawing bbox, bounds
 /// which views the page carries (#1719).
+///
+/// This is the exact inverse of `PdfViewport::world_to_pt_f64` after its rotation: x runs
+/// `pad + (rx - xmin) * scale`, y is flipped, `height_pt - pad - (ry - ymin) * scale`, so each
+/// axis is inverted on its own and the two page edges are ordered afterwards, whatever the pad.
 pub(super) fn page_paper_bounds(page: PdfViewport) -> [f64; 4] {
+    let (w, h) = (f64::from(page.width_pt), f64::from(page.height_pt));
     let x = |pt: f64| page.xmin + (pt - page.pad) / page.scale;
-    let y = |pt: f64| page.ymin + (pt - page.pad) / page.scale;
-    [x(0.), y(0.), x(f64::from(page.width_pt)), y(f64::from(page.height_pt))]
+    let y = |pt: f64| page.ymin + (h - page.pad - pt) / page.scale;
+    let (x0, x1, y0, y1) = (x(0.), x(w), y(0.), y(h));
+    [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
 }
 
 /// Preserve independent ISO /Measure dictionaries without assigning a

@@ -2039,9 +2039,11 @@ fn render_prepared_into_pdf_doc(
         frame_scale::FrameScale::NoViewport
     } else {
         let region = if plot.is_some() {
-            // The plotted paper is what the page shows, whatever --bbox culls.
+            // The plotted paper is what the page shows, and it is the sheet: a plot is never
+            // cropped (`validate_pdf_export_mem_opts` rejects --plot with --bbox).
+            debug_assert!(ctx.bbox_opt.is_none(), "--plot cannot be combined with --bbox");
             let paper = frame_scale::page_paper_bounds(vp);
-            frame_scale::FrameRegion { bounds: paper, sheet_frame: ctx.bbox_opt.is_none().then_some(paper) }
+            frame_scale::FrameRegion { bounds: paper, sheet_frame: Some(paper) }
         } else {
             frame_scale::FrameRegion {
                 bounds: scale_bbox_opt.unwrap_or(target_bbox).into(),
