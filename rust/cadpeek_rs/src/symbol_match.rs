@@ -15,10 +15,11 @@ use crate::scene_ir::NormalizedScene;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use serde::Serialize;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{hash_map::Entry, BTreeSet, HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 const MAX_TEMPLATE_SEGMENTS: usize = 512;
 const MAX_TEMPLATE_CIRCLES: usize = 128;
@@ -26,6 +27,23 @@ const MAX_TEMPLATE_SAMPLES: usize = 180;
 const MAX_CANDIDATE_HYPOTHESES: usize = 4_000;
 const DEFAULT_MATCH_WORK_BUDGET: usize = 250_000;
 const MAX_RETURNED_MATCHES: usize = 2_000;
+/// Hypothesis dedup cell, as a fraction of the scaled template diagonal: proposals whose
+/// template centers land in one cell (same rotation/scale bin) are one hypothesis.
+const HYPOTHESIS_CELL_FRAC: f64 = 0.15;
+/// Floor on the hypothesis dedup cell so a degenerate template diagonal cannot make it vanish.
+const MIN_HYPOTHESIS_CELL: f64 = 1e-3;
+
+/// How a hypothesis was proposed, weakest first. In one dedup cell a stronger proposal displaces
+/// a weaker one, so a lone circle's zero-angle guess cannot shadow an evidenced fit nearby.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Proposal {
+    /// Rotation-invariant guess from one circle with no orientation partner.
+    Fallback,
+    /// Transform pinned by a segment or circle pair (or the identity at the sample).
+    Located,
+    /// Every template ring found around one center.
+    CompleteRing,
+}
 
 /// Lock-free geometric evaluation budget shared across sequential or parallel `rayon` template
 /// matching calls, replacing ad-hoc per-density magic thresholds.
@@ -190,6 +208,7 @@ pub(crate) struct SceneGeomIndex {
     pub layers: Vec<String>,
     pub seg_tree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
     pub circ_tree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+    circles_by_center_grid: OnceLock<CenterGrid>,
 }
 
 /// Matching options for [`match_template_from_geoms`] and [`match_symbol_in_scene`].
@@ -371,6 +390,7 @@ impl SceneGeomIndex {
             layers,
             seg_tree,
             circ_tree,
+            circles_by_center_grid: OnceLock::new(),
         }
     }
 
@@ -753,6 +773,172 @@ pub(crate) fn match_bbox_in_index(
     match_template_from_geoms_with_budget(index, sb, tpl_segs, tpl_circs, request, &budget)
 }
 
+fn center_key(center: [f64; 2]) -> [u64; 2] {
+    // Signed zero denotes the same coordinate in geometric comparisons.
+    center.map(|v| if v == 0.0 { 0 } else { v.to_bits() })
+}
+
+/// Scene circles bucketed by radius octave, then by a center grid whose cell is at
+/// least the largest [`RING_CENTER_REL_TOL`] tolerance in that octave. A ring-group
+/// lookup therefore probes 3x3 cells per octave (more only where the coordinate rounding
+/// floor of [`circles_share_center`] outgrows a cell) instead of every circle whose bounds
+/// overlap the center. Building it is one linear pass over the circles.
+#[derive(Debug, Default)]
+struct CenterGrid {
+    cells: HashMap<(i32, i64, i64), Vec<usize>>,
+    /// Octaves holding at least one circle. A probe only visits these, so a wide scale band
+    /// over a drawing with few circle sizes is not charged for octaves that cannot match.
+    levels: BTreeSet<i32>,
+}
+
+impl CenterGrid {
+    fn level(r: f64) -> i32 {
+        r.log2().floor() as i32
+    }
+
+    /// Radii in `level` are below `2^(level + 1)`, so no [`RING_CENTER_REL_TOL`] offset there
+    /// exceeds this cell.
+    fn size(level: i32) -> f64 {
+        (RING_CENTER_REL_TOL * 2_f64.powi(level.saturating_add(1))).max(Sim2D::MIN_PAIR_LEN)
+    }
+
+    /// `as i64` saturates far from the origin, which only merges buckets.
+    fn cell(level: i32, c: [f64; 2]) -> (i32, i64, i64) {
+        let size = Self::size(level);
+        (level, (c[0] / size).floor() as i64, (c[1] / size).floor() as i64)
+    }
+
+    fn build(circs: &[Circ2]) -> Self {
+        let mut cells: HashMap<_, Vec<usize>> = HashMap::new();
+        let mut levels = BTreeSet::new();
+        for (i, c) in circs.iter().enumerate() {
+            if c.r > 0.0 && c.r.is_finite() && c.c.iter().all(|v| v.is_finite()) {
+                let level = Self::level(c.r);
+                levels.insert(level);
+                cells.entry(Self::cell(level, c.c)).or_default().push(i);
+            }
+        }
+        Self { cells, levels }
+    }
+}
+
+/// Complete concentric fits of `template` built from the drawing circles in one ring group with
+/// `probe` (see [`circles_in_one_ring_group`], so drafting noise on a copy's center still counts),
+/// outermost first. `None` means the budget ran out.
+///
+/// Cost per probe: one unit per cell scanned (3x3 unless the coordinate rounding floor outgrows
+/// the cell) in each occupied octave of the scaled radius range,
+/// one per circle in those cells, and one per template ring checked against a candidate.
+///
+/// Every fit is returned, not just the outermost: with a 10/5 template and 20/10/5 drawn on one
+/// center both 20/10 and 10/5 are complete, and scoring decides which one the drawing shows.
+fn ring_seeds(
+    index: &SceneGeomIndex,
+    probe: &Circ2,
+    template: &[Circ2],
+    scale_band: (f64, f64),
+    budget: &MatchWorkBudget,
+) -> Option<Vec<Sim2D>> {
+    let Some(anchor) = template.first() else {
+        return Some(Vec::new());
+    };
+    let smallest = template.iter().map(|c| c.r).fold(anchor.r, f64::min);
+    let slack = 16.0 * f64::EPSILON;
+    let r_lo = (scale_band.0 * smallest * (1.0 - slack)).max(f64::MIN_POSITIVE);
+    let r_hi = scale_band.1 * anchor.r * (1.0 + slack);
+    if !(r_lo <= r_hi && r_hi.is_finite() && probe.c.iter().all(|v| v.is_finite())) {
+        return Some(Vec::new());
+    }
+    // Shared across every template matched against this scene.
+    let grid = index
+        .circles_by_center_grid
+        .get_or_init(|| CenterGrid::build(&index.circs));
+    let mut rings: Vec<Circ2> = Vec::new();
+    let (level_lo, level_hi) = (CenterGrid::level(r_lo), CenterGrid::level(r_hi));
+    // `circles_share_center` also accepts offsets up to the coordinate rounding floor, which far
+    // from the origin can exceed a small-radius cell; widen the window to cover it there.
+    let coord = probe.c[0].abs().max(probe.c[1].abs());
+    let rounding_reach = 4.0 * f64::EPSILON * coord * (1.0 + 8.0 * f64::EPSILON);
+    for &level in grid.levels.range(level_lo..=level_hi) {
+        let size = CenterGrid::size(level);
+        let reach = ((rounding_reach / size).ceil() as i64).max(1);
+        let (_, gx, gy) = CenterGrid::cell(level, probe.c);
+        for x in gx.saturating_sub(reach)..=gx.saturating_add(reach) {
+            for y in gy.saturating_sub(reach)..=gy.saturating_add(reach) {
+                if !budget.try_consume(1) {
+                    return None;
+                }
+                let Some(ids) = grid.cells.get(&(level, x, y)) else {
+                    continue;
+                };
+                for &i in ids {
+                    if !budget.try_consume(1) {
+                        return None;
+                    }
+                    let circle = index.circs[i];
+                    if (r_lo..=r_hi).contains(&circle.r)
+                        && circles_in_one_ring_group(probe, &circle)
+                    {
+                        rings.push(circle);
+                    }
+                }
+            }
+        }
+    }
+    // Saturated cells can repeat across probes; duplicates carry equal radii.
+    rings.sort_by(|a, b| a.r.total_cmp(&b.r));
+    rings.dedup_by(|b, a| a.r == b.r);
+    let mut seeds = Vec::new();
+    // The outermost drawing ring can be unrelated. Check all template radii
+    // before giving a candidate priority, allowing only scaling roundoff.
+    // Radius noise is deliberately not tolerated here: a copy whose ring radii carry drafting
+    // noise gets no ring seed and falls back to the per-circle rotation-invariant proposal in
+    // the caller, which still finds it, only without complete-ring priority in the grid.
+    'outer: for outer in rings.iter().rev() {
+        let scale = outer.r / anchor.r;
+        if !(scale_band.0..=scale_band.1).contains(&scale) {
+            continue;
+        }
+        for ring in &template[1..] {
+            if !budget.try_consume(1) {
+                return None;
+            }
+            let expected = scale * ring.r;
+            let roundoff = 8.0 * f64::EPSILON * expected;
+            let i = rings.partition_point(|c| c.r < expected - roundoff);
+            if i == rings.len() || rings[i].r > expected + roundoff {
+                continue 'outer;
+            }
+        }
+        seeds.push(Sim2D {
+            scale,
+            cos_t: 1.0,
+            sin_t: 0.0,
+            mirror_y: false,
+            tx: outer.c[0] - scale * anchor.c[0],
+            ty: outer.c[1] - scale * anchor.c[1],
+            rot_rad: 0.0,
+        });
+    }
+    Some(seeds)
+}
+
+/// Center offset, as a fraction of the smaller radius, below which a drawing circle still
+/// belongs to the ring group around a probe in [`ring_seeds`]. Only used to group the rings of a
+/// copy of an exactly concentric (rotation-invariant) template, whose seeds are zero-angle
+/// anyway, so it can never collapse an orientation: which template circle carries an angle is
+/// decided by [`circles_share_center`] alone.
+const RING_CENTER_REL_TOL: f64 = 1e-3;
+
+/// Whether drawing circle `b` counts as one of the rings around `a` when seeding a concentric
+/// template: coincident centers (see [`circles_share_center`]) or drafting noise up to
+/// [`RING_CENTER_REL_TOL`] of the smaller radius, so a large ring cannot swallow a small
+/// eccentric circle.
+fn circles_in_one_ring_group(a: &Circ2, b: &Circ2) -> bool {
+    let distance = (b.c[0] - a.c[0]).hypot(b.c[1] - a.c[1]);
+    circles_share_center(a, b) || distance < RING_CENTER_REL_TOL * a.r.abs().min(b.r.abs())
+}
+
 /// Whether `a` and `b` coincide within the IEEE-754 coordinate-rounding floor (or
 /// [`Sim2D::MIN_PAIR_LEN`]), so no valid non-degenerate orientation vector exists between them.
 /// Avoids heuristic radius-fraction cutoffs that collapse small real offsets between large rings.
@@ -872,33 +1058,84 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
         &[false]
     };
 
-    // Propose candidate similarity transforms using highest-discriminability anchor primitive
+    // Propose candidate similarity transforms using highest-discriminability anchor primitive.
+    // Keep one primary slot per dedup cell across the whole drawing so a dense concentric cell
+    // cannot exhaust `MAX_CANDIDATE_HYPOTHESES` and drop valid matches elsewhere; secondary
+    // complete-ring fits sharing an occupied cell fill only the remaining capacity.
     let mut hypotheses: Vec<Sim2D> = Vec::new();
-    let mut seen_grid: HashSet<(i64, i64, i16, i16, bool)> = HashSet::new();
-    let mut push_hyp = |sim: Sim2D| -> bool {
+    let mut extra_ring_hyps: Vec<Sim2D> = Vec::new();
+    let mut extra_ring_capped = false;
+    // Same shared-center test as `offset_circle` below: a template is a ring stack exactly when
+    // no circle carries an orientation. A template whose rings are off-center by drafting noise
+    // is eccentric and is proposed from circle pairs, which outrank zero-angle fallbacks.
+    let rings = local_segs.is_empty()
+        && local_circs.len() > 1
+        && local_circs.iter().all(|c| circles_share_center(&local_circs[0], c))
+        && local_circs.iter().any(|c| c.r != local_circs[0].r);
+    let mut seeded = HashSet::new();
+    let mut seen_grid: HashMap<_, (usize, Proposal)> = HashMap::new();
+    // Complete ring fits already proposed, by exact transform. Two different fits can share a
+    // grid cell: 10.2/5.1 and 10/5 around one center fall in one scale bin. Seed order says
+    // nothing about which one is the symbol, so every distinct fit is scored and NMS keeps the
+    // best; only a repeat of the same fit (e.g. from another noisy probe) is skipped.
+    let mut ring_fits: HashSet<(u64, [u64; 2])> = HashSet::new();
+    let mut propose = |sim: Sim2D, kind: Proposal| -> bool {
         if !sim.scale.is_finite() || sim.scale < scale_min || sim.scale > scale_max {
             return true;
         }
-        let cell = (tpl_diag * sim.scale * 0.15).max(1e-3);
+        let fit = (sim.scale.to_bits(), center_key([sim.tx, sim.ty]));
+        if kind == Proposal::CompleteRing && !ring_fits.insert(fit) {
+            return true;
+        }
+        let scale_bin = (sim.scale * 20.0).round() as i16;
+        // Ring proposals in one scale bin need one spatial grid. Dividing by
+        // each radius ratio instead can alias centers arbitrarily far apart.
+        let grid_scale = if rings {
+            f64::from(scale_bin) / 20.0
+        } else {
+            sim.scale
+        };
+        let cell = (tpl_diag * grid_scale * HYPOTHESIS_CELL_FRAC).max(MIN_HYPOTHESIS_CELL);
         let c_w = sim.apply([0.0, 0.0]);
         let key = (
             (c_w[0] / cell).round() as i64,
             (c_w[1] / cell).round() as i64,
             (normalize_deg(sim.rot_rad) / 5.0).round() as i16,
-            (sim.scale * 20.0).round() as i16,
+            scale_bin,
             sim.mirror_y,
         );
-        if seen_grid.insert(key) {
-            if hypotheses.len() == MAX_CANDIDATE_HYPOTHESES {
-                return false;
+        match seen_grid.entry(key) {
+            Entry::Vacant(cell) => {
+                if hypotheses.len() == MAX_CANDIDATE_HYPOTHESES {
+                    return false;
+                }
+                cell.insert((hypotheses.len(), kind));
+                hypotheses.push(sim);
             }
-            hypotheses.push(sim);
+            Entry::Occupied(mut cell) => {
+                let (slot, held) = cell.get_mut();
+                if kind > *held {
+                    // A weaker proposal (e.g. a lone nearby circle's zero-angle fallback)
+                    // claimed this cell first.
+                    hypotheses[*slot] = sim;
+                    *held = kind;
+                } else if kind == Proposal::CompleteRing && *held == Proposal::CompleteRing {
+                    // Another distinct complete fit in an already-occupied cell: hold in the
+                    // secondary queue so it never crowds out primary cells elsewhere on the sheet.
+                    if extra_ring_hyps.len() < MAX_CANDIDATE_HYPOTHESES {
+                        extra_ring_hyps.push(sim);
+                    } else {
+                        extra_ring_capped = true;
+                    }
+                }
+                // Otherwise proposals of one kind in one cell are interchangeable.
+            }
         }
         true
     };
 
     // Always seed the exact identity hypothesis at the original sample center
-    push_hyp(Sim2D {
+    propose(Sim2D {
         scale: 1.0,
         cos_t: 1.0,
         sin_t: 0.0,
@@ -906,7 +1143,7 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
         tx: tpl_center[0],
         ty: tpl_center[1],
         rot_rad: 0.0,
-    });
+    }, if rings { Proposal::CompleteRing } else { Proposal::Located });
 
     let mut capped = 'propose: {
     if let Some(&anchor_c) = local_circs.first() {
@@ -933,6 +1170,19 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
             if s < scale_min || s > scale_max {
                 continue;
             }
+            // Exact duplicates share one seed; a noisy center gets its own, charged per probe.
+            if rings && seeded.insert(center_key(dc.c)) {
+                let band = (scale_min, scale_max);
+                let Some(seeds) = ring_seeds(index, dc, &local_circs, band, budget) else {
+                    break 'propose true;
+                };
+                for seed in seeds {
+                    if !propose(seed, Proposal::CompleteRing) {
+                        break 'propose true;
+                    }
+                }
+            }
+            let mut push_hyp = |sim| propose(sim, Proposal::Located);
             if let Some(aseg) = anchor_seg_opt {
                 // Find nearby drawing segments around this circle to lock rotation
                 let search_r = tpl_diag * s * 1.15;
@@ -1010,9 +1260,10 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
                     }
                 }
                 // Fall back to the rotation-invariant seed when no non-degenerate partner matched
-                // (e.g. a template with tiny drafting drift vs an exactly concentric copy).
+                // (e.g. a template with tiny drafting drift vs an exactly concentric copy). It is
+                // a guess, so a located pair or complete ring fit in the same cell displaces it.
                 if !paired_for_dc {
-                    if !push_hyp(Sim2D {
+                    if !propose(Sim2D {
                         scale: s,
                         cos_t: 1.0,
                         sin_t: 0.0,
@@ -1020,12 +1271,13 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
                         tx: dc.c[0] - s * anchor_c.c[0],
                         ty: dc.c[1] - s * anchor_c.c[1],
                         rot_rad: 0.0,
-                    }) { break 'propose true; }
+                    }, Proposal::Fallback) { break 'propose true; }
                 }
             }
         }
     } else if let Some(&anchor_s) = local_segs.first() {
         // Segment-anchored proposal (longest feature segment)
+        let mut push_hyp = |sim| propose(sim, Proposal::Located);
         for ds in all_segs {
             let s = ds.len / anchor_s.len;
             if s < scale_min || s > scale_max {
@@ -1066,8 +1318,25 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
 
     false
     };
-    // Score every hypothesis via symmetric nearest-neighbor verification
-    let mut raw_matches = Vec::new();
+    let remaining_hyps = MAX_CANDIDATE_HYPOTHESES.saturating_sub(hypotheses.len());
+    if extra_ring_capped || extra_ring_hyps.len() > remaining_hyps {
+        capped = true;
+    }
+    hypotheses.extend(extra_ring_hyps.into_iter().take(remaining_hyps));
+    // Score every hypothesis via symmetric nearest-neighbor verification.
+    // Source handle/layer provenance is collected *after* NMS picks winning matches,
+    // so dense overlapping cells never materialize millions of discarded handle copies.
+    struct PendingMatch {
+        item: SymbolMatchItem,
+        reported: [f64; 4],
+        sim: Sim2D,
+        tol: f64,
+        bx0: f64,
+        by0: f64,
+        bx1: f64,
+        by1: f64,
+    }
+    let mut raw_matches: Vec<PendingMatch> = Vec::new();
     for sim in hypotheses {
         if !budget.try_consume(8) {
             capped = true;
@@ -1136,6 +1405,11 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
             .locate_in_envelope_intersecting(query_env)
             .map(|n| n.data)
             .collect();
+        // Charge the shared work budget for the actual neighbor candidates scanned in this box.
+        if !budget.try_consume(local_seg_idxs.len().saturating_add(local_circ_idxs.len())) {
+            capped = true;
+            break;
+        }
         if local_seg_idxs.is_empty() && local_circ_idxs.is_empty() {
             continue;
         }
@@ -1240,52 +1514,6 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
                 && center[1] <= tb[3] + pad
         });
 
-        // Deterministic sorted handle & layer provenance from matched scene primitives
-        let mut handle_set: BTreeSet<String> = BTreeSet::new();
-        let mut layer_set: BTreeSet<String> = BTreeSet::new();
-        if !index.handles.is_empty() {
-            for s in &tight_d_segs {
-                let Some(ei) = s.entity_idx else {
-                    continue;
-                };
-                let hits_tpl = mapped_segs
-                    .iter()
-                    .any(|ms| {
-                        point_to_segment_dist_sq(s.mid, ms) <= tol_sq
-                            && (point_to_segment_dist_sq(s.a, ms) <= tol_sq * 2.0
-                                || point_to_segment_dist_sq(s.b, ms) <= tol_sq * 2.0)
-                    })
-                    || mapped_circs
-                        .iter()
-                        .any(|mc| point_near_circle(s.mid, mc, tol));
-                if hits_tpl {
-                    if let Some(h) = index.handles.get(ei).filter(|h| !h.is_empty()) {
-                        handle_set.insert(h.clone());
-                    }
-                    if let Some(l) = index.layers.get(ei).filter(|l| !l.is_empty()) {
-                        layer_set.insert(l.clone());
-                    }
-                }
-            }
-            for c in &tight_d_circs {
-                let Some(ei) = c.entity_idx else {
-                    continue;
-                };
-                let hits_tpl = mapped_circs.iter().any(|mc| {
-                    (c.c[0] - mc.c[0]).hypot(c.c[1] - mc.c[1]) <= tol * 1.5
-                        && (c.r - mc.r).abs() <= tol * 1.5
-                });
-                if hits_tpl {
-                    if let Some(h) = index.handles.get(ei).filter(|h| !h.is_empty()) {
-                        handle_set.insert(h.clone());
-                    }
-                    if let Some(l) = index.layers.get(ei).filter(|l| !l.is_empty()) {
-                        layer_set.insert(l.clone());
-                    }
-                }
-            }
-        }
-
         let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
         let item = SymbolMatchItem {
             index: 0,
@@ -1299,8 +1527,8 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
             local_precision: (local_precision * 10_000.0).round() / 10_000.0,
             is_sample,
             in_legend,
-            source_handles: handle_set.into_iter().collect(),
-            source_layers: layer_set.into_iter().collect(),
+            source_handles: Vec::new(),
+            source_layers: Vec::new(),
         };
         // Sampling may miss circle extrema or skip a segment endpoint. Use the
         // unrounded transform, not the rounded scale and angle in the response.
@@ -1312,12 +1540,47 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
         } else {
             item.bbox
         };
-        raw_matches.push((item, reported));
+        raw_matches.push(PendingMatch {
+            item,
+            reported,
+            sim,
+            tol,
+            bx0,
+            by0,
+            bx1,
+            by1,
+        });
     }
 
-    let kept = suppress_overlapping_matches(raw_matches);
+    // Run NMS on lightweight candidates first, then populate provenance only for winners.
+    let mut kept_pending = suppress_overlapping_matches(raw_matches, |p| (&p.item, p.reported));
+    for p in &mut kept_pending {
+        p.item.bbox = p.reported;
+    }
+    if !index.handles.is_empty() {
+        for p in &mut kept_pending {
+            let (handles, layers) = collect_match_provenance(
+                index,
+                &local_segs,
+                &local_circs,
+                p.sim,
+                p.tol,
+                tpl_diag,
+                [p.bx0, p.by0, p.bx1, p.by1],
+            );
+            p.item.source_handles = handles;
+            p.item.source_layers = layers;
+        }
+    }
+    let kept: Vec<SymbolMatchItem> = kept_pending.into_iter().map(|p| p.item).collect();
     let total_matches = kept.len();
     let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    // Reuse the registered frozen reason code for both candidate-count and work-budget limits.
+    let degraded_reasons = if capped {
+        vec!["hypothesis_cap_reached"]
+    } else {
+        Vec::new()
+    };
     Ok(SymbolMatchOutcome {
         ok: true,
         layout: index.active_layout.clone(),
@@ -1335,16 +1598,115 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
         total_matches,
         returned: total_matches,
         truncated: capped,
-        degraded_reasons: if capped { vec!["hypothesis_cap_reached"] } else { Vec::new() },
+        degraded_reasons,
         matches: kept,
     })
 }
 
-fn suppress_overlapping_matches(
-    mut raw_matches: Vec<(SymbolMatchItem, [f64; 4])>,
-) -> Vec<SymbolMatchItem> {
+fn collect_match_provenance(
+    index: &SceneGeomIndex,
+    local_segs: &[Seg2],
+    local_circs: &[Circ2],
+    sim: Sim2D,
+    tol: f64,
+    tpl_diag: f64,
+    box_bounds: [f64; 4],
+) -> (Vec<String>, Vec<String>) {
+    let [bx0, by0, bx1, by1] = box_bounds;
+    let tol_sq = tol * tol;
+    let query_env = AABB::from_corners([bx0 - tol, by0 - tol], [bx1 + tol, by1 + tol]);
+    let mapped_segs: Vec<Seg2> = local_segs
+        .iter()
+        .map(|s| {
+            let a = sim.apply(s.a);
+            let b = sim.apply(s.b);
+            Seg2 {
+                a,
+                b,
+                len: s.len * sim.scale,
+                mid: [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])],
+                entity_idx: None,
+                in_block: false,
+            }
+        })
+        .collect();
+    let mapped_circs: Vec<Circ2> = local_circs
+        .iter()
+        .map(|c| Circ2 {
+            c: sim.apply(c.c),
+            r: c.r * sim.scale,
+            entity_idx: None,
+            in_block: false,
+        })
+        .collect();
+    let mut handle_set: BTreeSet<String> = BTreeSet::new();
+    let mut layer_set: BTreeSet<String> = BTreeSet::new();
+    for node in index.seg_tree.locate_in_envelope_intersecting(query_env) {
+        let s = index.segs[node.data];
+        if !(s.mid[0] >= bx0 - tol
+            && s.mid[0] <= bx1 + tol
+            && s.mid[1] >= by0 - tol
+            && s.mid[1] <= by1 + tol
+            && s.len <= tpl_diag * sim.scale * 1.45)
+        {
+            continue;
+        }
+        let Some(ei) = s.entity_idx else {
+            continue;
+        };
+        let hits_tpl = mapped_segs.iter().any(|ms| {
+            point_to_segment_dist_sq(s.mid, ms) <= tol_sq
+                && (point_to_segment_dist_sq(s.a, ms) <= tol_sq * 2.0
+                    || point_to_segment_dist_sq(s.b, ms) <= tol_sq * 2.0)
+        }) || mapped_circs
+            .iter()
+            .any(|mc| point_near_circle(s.mid, mc, tol));
+        if hits_tpl {
+            if let Some(h) = index.handles.get(ei).filter(|h| !h.is_empty()) {
+                handle_set.insert(h.clone());
+            }
+            if let Some(l) = index.layers.get(ei).filter(|l| !l.is_empty()) {
+                layer_set.insert(l.clone());
+            }
+        }
+    }
+    for node in index.circ_tree.locate_in_envelope_intersecting(query_env) {
+        let c = index.circs[node.data];
+        if !(c.c[0] >= bx0 - tol
+            && c.c[0] <= bx1 + tol
+            && c.c[1] >= by0 - tol
+            && c.c[1] <= by1 + tol
+            && c.r <= tpl_diag * sim.scale * 0.8)
+        {
+            continue;
+        }
+        let Some(ei) = c.entity_idx else {
+            continue;
+        };
+        let hits_tpl = mapped_circs.iter().any(|mc| {
+            (c.c[0] - mc.c[0]).hypot(c.c[1] - mc.c[1]) <= tol * 1.5
+                && (c.r - mc.r).abs() <= tol * 1.5
+        });
+        if hits_tpl {
+            if let Some(h) = index.handles.get(ei).filter(|h| !h.is_empty()) {
+                handle_set.insert(h.clone());
+            }
+            if let Some(l) = index.layers.get(ei).filter(|l| !l.is_empty()) {
+                layer_set.insert(l.clone());
+            }
+        }
+    }
+    (handle_set.into_iter().collect(), layer_set.into_iter().collect())
+}
+
+fn suppress_overlapping_matches<T>(
+    mut raw_matches: Vec<T>,
+    view: impl Fn(&T) -> (&SymbolMatchItem, [f64; 4]),
+) -> Vec<T> {
     // Sort highest score first (tie-break: non-mirrored & closest to 0° rotation)
-    raw_matches.sort_by(|(a, _), (b, _)| {
+    raw_matches.sort_by(|lhs, rhs| {
+        let (a, _) = view(lhs);
+        let (b, _) = view(rhs);
         b.score
             .total_cmp(&a.score)
             .then_with(|| a.mirrored.cmp(&b.mirrored))
@@ -1352,24 +1714,23 @@ fn suppress_overlapping_matches(
     });
 
     // Non-Maximum Suppression (NMS)
-    let mut kept: Vec<(SymbolMatchItem, [f64; 4])> = Vec::new();
-    for (m, reported) in raw_matches {
+    let mut kept: Vec<T> = Vec::new();
+    for cand in raw_matches {
+        let (m, _) = view(&cand);
         let diag_m = (m.bbox[2] - m.bbox[0]).hypot(m.bbox[3] - m.bbox[1]).max(1e-6);
-        let suppressed = kept.iter().any(|(k, _)| {
+        let suppressed = kept.iter().any(|prev| {
+            let (k, _) = view(prev);
             let d = (m.center[0] - k.center[0]).hypot(m.center[1] - k.center[1]);
             d < diag_m * 0.45 || bbox_iou(m.bbox, k.bbox) > 0.35
         });
         if !suppressed {
-            kept.push((m, reported));
+            kept.push(cand);
         }
     }
-    let mut kept: Vec<_> = kept.into_iter().map(|(mut item, reported)| {
-        item.bbox = reported;
-        item
-    }).collect();
-
-    // Deterministic ordering after NMS: score desc, center_x asc, center_y asc (#5.20).
-    kept.sort_by(|a, b| {
+    // Sort deterministically (score desc, center_x asc, center_y asc); callers apply `reported` bbox.
+    kept.sort_by(|lhs, rhs| {
+        let (a, _) = view(lhs);
+        let (b, _) = view(rhs);
         b.score
             .total_cmp(&a.score)
             .then_with(|| a.center[0].total_cmp(&b.center[0]))
@@ -1471,6 +1832,338 @@ mod tests {
     use super::*;
     use acadrust::entities::{Circle, Line};
     use acadrust::{CadDocument, EntityType, Vector3};
+
+    #[test]
+    fn ring_seeds_charge_only_occupied_radius_octaves() {
+        // Template 10/5 over a 0.1..10 scale band spans about nine radius octaves, but the
+        // drawing only has circles in three of them (5, 10 and a far-off 60).
+        let mut doc = CadDocument::new();
+        for (cx, radius) in [(0., 5.), (0., 10.), (1000., 60.)] {
+            let ring = Circle::from_coords(cx, 0., 0., radius);
+            doc.add_entity(EntityType::Circle(ring)).unwrap();
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let index = SceneGeomIndex::from_rich_ir(&ir, None);
+        let circle = |r: f64| Circ2 { c: [0., 0.], r, entity_idx: None, in_block: false };
+        let template = [circle(10.), circle(5.)];
+        let probe = circle(10.);
+        let limit = 1_000;
+        let budget = MatchWorkBudget::new(limit);
+        let seeds = ring_seeds(&index, &probe, &template, (0.1, 10.0), &budget).unwrap();
+        assert_eq!(seeds.len(), 1);
+        assert_eq!(seeds[0].scale, 1.);
+        // 3 occupied octaves x 9 cells, the 2 rings in the probe's cells, and one template
+        // ring check for each of the 2 candidate outer rings (10 fits, 5 misses 2.5).
+        let used = limit - budget.remaining.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(used, 3 * 9 + 2 + 2);
+        assert!(!budget.is_exhausted());
+    }
+
+    #[test]
+    fn overlapping_single_circles_do_not_exhaust_the_ring_budget() {
+        let mut doc = CadDocument::new();
+        for x in [0., 300.] {
+            for r in [5., 10.] {
+                let ring = Circle::from_coords(x, 0., 0., r);
+                doc.add_entity(EntityType::Circle(ring)).unwrap();
+            }
+        }
+        // Every bounding box contains all 500 centers, but no two share a center.
+        for i in 0..500 {
+            let x = 100. + f64::from(i) / 100.;
+            let circle = Circle::from_coords(x, 0., 0., 10.);
+            doc.add_entity(EntityType::Circle(circle)).unwrap();
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let result = match_symbol_in_ir(
+            &ir, [-11., -11., 11., 11.], 0.99, false, false, &[], 0,
+        ).unwrap();
+        assert_eq!(result.total_matches, 2);
+        assert_eq!(result.matches[0].center, [0., 0.]);
+        assert_eq!(result.matches[1].center, [300., 0.]);
+        assert!(!result.truncated);
+    }
+
+    #[test]
+    fn close_ring_radii_do_not_exhaust_the_budget_before_the_last_copy() {
+        let mut doc = CadDocument::new();
+        for group in 0..8 {
+            for i in (0..128).rev() {
+                let radius = 10. - f64::from(i) / 100_000.;
+                let ring = Circle::from_coords(100. * f64::from(group), 0., 0., radius);
+                doc.add_entity(EntityType::Circle(ring)).unwrap();
+            }
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let result = match_symbol_in_ir(
+            &ir, [-11., -11., 11., 11.], 0.99, true, false, &[], 0,
+        ).unwrap();
+        assert_eq!(result.total_matches, 8);
+        assert!(!result.truncated);
+        for m in &result.matches {
+            let x = m.center[0];
+            assert_eq!(m.bbox, [x - 10., -10., x + 10., 10.]);
+        }
+    }
+
+    #[test]
+    fn concentric_copies_keep_their_scale_and_bounds_in_either_ring_order() {
+        for radii in [[8., 9., 10.], [9.8, 9.9, 10.]] {
+            for reversed in [false, true] {
+                let mut doc = CadDocument::new();
+                // A 0.98 fallback at 4900 and an exact fit at 5000 used to
+                // share a key because each used its own spatial cell width.
+                let copies = [
+                    (0., 1.), (100., 1.), (200., 1.5), (300., 0.5),
+                    (400., 1.), (4900., 1.), (5000., 1.),
+                ];
+                for (x, scale) in copies {
+                    let mut rings = radii.to_vec();
+                    if x == 400. {
+                        rings.push(10.1); // A nearby outer ring is not part of the symbol.
+                    }
+                    if reversed {
+                        rings.reverse();
+                    }
+                    for radius in rings {
+                        let ring = Circle::from_coords(x, 0., 0., radius * scale);
+                        doc.add_entity(EntityType::Circle(ring)).unwrap();
+                    }
+                }
+                let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+                    .unwrap();
+                let result = match_symbol_in_ir(
+                    &ir, [-11., -11., 11., 11.], 0.99, true, false, &[], 0,
+                ).unwrap();
+                assert_eq!(result.total_matches, copies.len());
+                assert!(!result.truncated);
+                for (m, (x, scale)) in result.matches.iter().zip(copies) {
+                    let r = 10. * scale;
+                    assert_eq!(m.center, [x, 0.]);
+                    assert_eq!(m.score, 1.);
+                    assert_eq!(m.scale, scale, "x={x}, radii={radii:?}, reversed={reversed}");
+                    assert_eq!(m.bbox, [x - r, -r, x + r, r]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_nearby_single_circle_cannot_displace_a_complete_ring_fit() {
+        for x in [100.5, 102.] {
+            let mut doc = CadDocument::new();
+            for (cx, radius) in [(0., 5.), (0., 10.), (x, 10.2), (103.5, 5.), (103.5, 10.)] {
+                let ring = Circle::from_coords(cx, 0., 0., radius);
+                doc.add_entity(EntityType::Circle(ring)).unwrap();
+            }
+            let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+                .unwrap();
+            let result = match_symbol_in_ir(
+                &ir, [-11., -11., 11., 11.], 0.8, false, false, &[], 0,
+            ).unwrap();
+            assert_eq!(result.total_matches, 2, "distractor at {x}");
+            assert_eq!(result.matches[1].center, [103.5, 0.]);
+            assert_eq!(result.matches[1].scale, 1.);
+            assert!(!result.truncated);
+        }
+    }
+
+    #[test]
+    fn ring_seed_accepts_drafting_noise_on_a_copy_of_an_exact_template() {
+        // The template 10/5 is exactly concentric; the copy's 5 ring sits 0.0036 off, inside
+        // the 0.005 ring-group tolerance of the 5 ring. Without it the copy gets no complete
+        // seed and the distractor's zero-angle guess can hold the copy's grid cell.
+        for x in [100.5, 102.] {
+            let mut doc = CadDocument::new();
+            let rings = [
+                (0., 0., 10.),
+                (0., 0., 5.),
+                (x, 0., 10.2),
+                (103.5, 0., 10.),
+                (103.503, -0.002, 5.),
+            ];
+            for (cx, cy, radius) in rings {
+                let ring = Circle::from_coords(cx, cy, 0., radius);
+                doc.add_entity(EntityType::Circle(ring)).unwrap();
+            }
+            let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+                .unwrap();
+            let result = match_symbol_in_ir(
+                &ir, [-11., -11., 11., 11.], 0.8, false, false, &[], 0,
+            ).unwrap();
+            assert_eq!(result.total_matches, 2, "distractor at {x}: {:?}", result.matches);
+            assert_eq!(result.matches[1].center, [103.5, 0.]);
+            assert_eq!(result.matches[1].scale, 1.);
+            assert!(!result.truncated);
+        }
+    }
+
+    #[test]
+    fn ring_group_window_covers_the_rounding_floor_far_from_the_origin() {
+        // At x = 1e13 the shared-center rounding floor (~8.9e-3) spans about nine 1e-3 cells of
+        // the 0.5..1 octave, so a 3x3 window would miss a ring `circles_share_center` accepts.
+        let x = 1e13;
+        let ring = |cx: f64, r: f64| Circ2 { c: [cx, 0.], r, entity_idx: None, in_block: false };
+        let (probe, partner) = (ring(x, 0.8), ring(x + 6e-3, 0.6));
+        let index = SceneGeomIndex::build_trees(
+            String::new(), Vec::new(), vec![probe, partner], Vec::new(), Vec::new(),
+        );
+        let distance = (partner.c[0] - probe.c[0]).hypot(partner.c[1] - probe.c[1]);
+        assert!(distance > 3. * CenterGrid::size(-1), "{distance}");
+        assert!(circles_share_center(&probe, &partner));
+        let circle = |r: f64| Circ2 { c: [0., 0.], r, entity_idx: None, in_block: false };
+        let budget = MatchWorkBudget::default();
+        let seeds = ring_seeds(&index, &probe, &[circle(0.8), circle(0.6)], (0.94, 1.06), &budget)
+            .unwrap();
+        assert_eq!(seeds.len(), 1);
+        assert_eq!(seeds[0].scale, 1.);
+    }
+
+    #[test]
+    fn neighbor_scan_consumes_work_budget_on_dense_ring_cell() {
+        let mut doc = CadDocument::new();
+        // Template 10/5 at origin, plus a tight cluster of slightly varying concentric 10/5 pairs
+        // around x = 200 sharing one hypothesis cell.
+        for (cx, r) in [(0., 10.), (0., 5.)] {
+            doc.add_entity(EntityType::Circle(Circle::from_coords(cx, 0., 0., r))).unwrap();
+        }
+        for i in 0..40 {
+            let s = 1.0 + (i as f64) * 0.0005;
+            doc.add_entity(EntityType::Circle(Circle::from_coords(200., 0., 0., 10. * s))).unwrap();
+            doc.add_entity(EntityType::Circle(Circle::from_coords(200., 0., 0., 5. * s))).unwrap();
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let index = SceneGeomIndex::from_rich_ir(&ir, None);
+        let tpl_segs = Vec::new();
+        let tpl_circs = vec![
+            Circ2 { c: [0., 0.], r: 10., entity_idx: None, in_block: false },
+            Circ2 { c: [0., 0.], r: 5., entity_idx: None, in_block: false },
+        ];
+        // Budget covers proposal + flat 8-unit checks, so only charging neighbor scans caps it.
+        let opts = MatchOptions {
+            min_score: 0.8,
+            allow_scale: true,
+            scale_band: (0.8, 1.25),
+            allow_mirror: false,
+            strict_local_precision: false,
+            legend_bboxes: &[],
+        };
+        let budget = MatchWorkBudget::new(1_200);
+        let out = match_template_from_geoms_with_budget(
+            &index, [-11., -11., 11., 11.], tpl_segs, tpl_circs, MatchRequest::Example(opts), &budget,
+        )
+        .unwrap();
+        assert!(out.truncated, "dense cell neighbor scans must trip budget: {out:?}");
+        assert!(budget.is_exhausted(), "neighbor scan must exhaust the shared budget");
+        assert_eq!(out.degraded_reasons, ["hypothesis_cap_reached"]);
+    }
+
+    #[test]
+    fn a_located_pair_displaces_a_lone_circle_fallback_in_its_cell() {
+        // Template and copy both draw the 5 ring 0.0036 off the 10 ring, a real offset under
+        // `circles_share_center`, so the template is eccentric and the copy is proposed from the
+        // circle pair. The distractor's zero-angle guess lands in the same cell at x = 102 and
+        // must not shadow that located fit.
+        let (dx, dy) = (0.003, -0.002);
+        for x in [100.5, 102.] {
+            let mut doc = CadDocument::new();
+            let rings = [
+                (0., 0., 10.),
+                (dx, dy, 5.),
+                (x, 0., 10.2),
+                (103.5, 0., 10.),
+                (103.5 + dx, dy, 5.),
+            ];
+            for (cx, cy, radius) in rings {
+                let ring = Circle::from_coords(cx, cy, 0., radius);
+                doc.add_entity(EntityType::Circle(ring)).unwrap();
+            }
+            let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+                .unwrap();
+            let result = match_symbol_in_ir(
+                &ir, [-11., -11., 11., 11.], 0.8, false, false, &[], 0,
+            ).unwrap();
+            assert_eq!(result.total_matches, 2, "distractor at {x}");
+            assert_eq!(result.matches[1].center, [103.5, 0.]);
+            assert_eq!(result.matches[1].scale, 1.);
+            assert!(!result.truncated);
+        }
+    }
+
+    #[test]
+    fn proportionally_nested_rings_count_once_at_their_best_fit() {
+        // Template 10/5; the copy at 200 draws 20/10/5, so 20/10 (scale 2) and 10/5 (scale 1)
+        // are both complete seeds. Scoring, not seed order, picks one: 20/10 leaves only the
+        // 5 ring unexplained, 10/5 leaves the 20 ring. Without scaling only 10/5 is in band.
+        for (allow_scale, scale) in [(false, 1.), (true, 2.)] {
+            for reversed in [false, true] {
+                let mut rings = vec![(0., 10.), (0., 5.), (200., 20.), (200., 10.), (200., 5.)];
+                if reversed {
+                    rings.reverse();
+                }
+                let mut doc = CadDocument::new();
+                for (cx, radius) in rings {
+                    let ring = Circle::from_coords(cx, 0., 0., radius);
+                    doc.add_entity(EntityType::Circle(ring)).unwrap();
+                }
+                let ir = crate::rich_ir::build_rich_scene_ir(
+                    &doc, Path::new(""), "Model", false, None,
+                )
+                .unwrap();
+                let result = match_symbol_in_ir(
+                    &ir, [-11., -11., 11., 11.], 0.8, allow_scale, false, &[], 0,
+                ).unwrap();
+                let ctx = format!("allow_scale={allow_scale}, reversed={reversed}");
+                assert_eq!(result.total_matches, 2, "{ctx}");
+                assert!(!result.truncated, "{ctx}");
+                for (m, (x, s)) in result.matches.iter().zip([(0., 1.), (200., scale)]) {
+                    let r = 10. * s;
+                    assert_eq!(m.center, [x, 0.], "{ctx}");
+                    assert_eq!(m.scale, s, "{ctx}");
+                    assert_eq!(m.bbox, [x - r, -r, x + r, r], "{ctx}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn same_bin_complete_ring_fits_are_all_scored() {
+        // Template 10/5. At 200 the drawing has 10/5/3.5 and, 0.001 off, 10.2/5.1. Both are
+        // complete seeds (scale 1.00 and 1.02) in one scale bin, center cell and rotation, and
+        // the larger outer ring seeds first. Keeping only the first fit per cell lost 10/5 under
+        // the default 0.94..1.06 band; every distinct fit must reach scoring.
+        for reversed in [false, true] {
+            let mut rings = vec![
+                (0., 10.), (0., 5.),
+                (200., 10.), (200., 5.), (200., 3.5),
+                (200.001, 10.2), (200.001, 5.1),
+            ];
+            if reversed {
+                rings.reverse();
+            }
+            let mut doc = CadDocument::new();
+            for (cx, radius) in rings {
+                let ring = Circle::from_coords(cx, 0., 0., radius);
+                doc.add_entity(EntityType::Circle(ring)).unwrap();
+            }
+            let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+                .unwrap();
+            let result = match_symbol_in_ir(
+                &ir, [-11., -11., 11., 11.], 0.99, false, false, &[], 0,
+            ).unwrap();
+            let ctx = format!("reversed={reversed}, matches={:?}", result.matches);
+            assert_eq!(result.total_matches, 2, "{ctx}");
+            assert!(!result.truncated, "{ctx}");
+            let copy = &result.matches[1];
+            assert_eq!(copy.center, [200., 0.], "{ctx}");
+            assert_eq!(copy.scale, 1., "{ctx}");
+            assert_eq!(copy.score, 1., "{ctx}");
+        }
+    }
 
     #[test]
     fn segment_distances_agree_for_dimensions_and_symbols() {

@@ -2392,8 +2392,11 @@ impl<'a> RichBuildCtx<'a> {
                             height_world: txt.height,
                             width_factor: 0.85,
                             rotation_rad: txt.rotation_rad,
-                            align_x: 0.5,
-                            align_y: 0.5,
+                            // AutoCAD lays linetype text out from its baseline start (or, once
+                            // `U=` turns it, from the opposite corner); centring would push it
+                            // back over the dash and below the line.
+                            align_x: txt.align_x,
+                            align_y: txt.align_y,
                             underlined: false,
                             primary_font: String::new(),
                             big_font: String::new(),
