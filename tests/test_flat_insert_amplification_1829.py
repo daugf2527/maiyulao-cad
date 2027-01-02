@@ -67,7 +67,6 @@ def test_flat_heavy_block_dwg_saves_and_opens_like_its_dxf(tmp_path):
         assert json.loads(q.stdout)["total"] == 900, name
 
 
-
 def test_nested_heavy_block_is_still_refused(tmp_path):
     binary = _binary()
     # 30 x Row, each Row = 30 x Car (100 entities): multiplicative, ~91k from a small file.
