@@ -1402,21 +1402,25 @@ pub(crate) fn gcp_epsg_conflict_message(epsg: u32) -> String {
     )
 }
 
-/// Largest accepted ratio of the similarity fit's residual RMS to the control points' own RMS
-/// spread (both in Web Mercator). Above it the points contradict each other so badly that the fit
-/// collapses or distorts the drawing instead of georeferencing it.
-const GCP_MAX_RESIDUAL_RATIO: f64 = 0.5;
-/// Mirror diagnosis: the orientation-preserving fit must leave at least this residual ratio ...
-const GCP_MIRROR_MIN_RESIDUAL_RATIO: f64 = 0.05;
-/// ... and a reflected (axis-flipped) similarity must cut that residual RMS to at most this fraction.
-const GCP_MIRROR_RESIDUAL_GAIN: f64 = 0.5;
+/// Cancellation-free smaller eigenvalue of a symmetric positive-semidefinite 2x2 scatter matrix
+/// `[[xx, xy], [xy, yy]]`, using the rationalized quadratic `det / lambda_max`.
+fn minor_principal_energy(xx: f64, yy: f64, xy: f64) -> f64 {
+    let trace = xx + yy;
+    let diff = xx - yy;
+    let max_eig = 0.5 * (trace + diff.hypot(2.0 * xy));
+    if max_eig <= 0.0 {
+        return 0.0;
+    }
+    ((xx * yy - xy * xy) / max_eig).max(0.0)
+}
 
 /// Solve 4-parameter Helmert similarity transform from CAD `(x, y)` to Web Mercator `(mx, my)`:
 /// `mx = a * x - b * y + tx`, `my = b * x + a * y + ty`.
 ///
-/// The transform preserves orientation and cannot represent a reflection, so control points that
-/// are mirrored against the CAD axes (flipped axis, swapped corners) or otherwise inconsistent are
-/// rejected with `InvalidGCP` instead of being fitted into a collapsed or flipped mapping.
+/// Uses the 2D Procrustes / Umeyama cross-covariance determinant (`det(P^T Q) < 0`) to detect
+/// orientation-reversing reflections monotonically at any aspect ratio or noise level, and checks
+/// minor-axis explained variance (`resid_sq >= q_minor` for 2D sets, `R^2 <= 0.5` for collinear
+/// 3+ point sets) so swapped corners and inconsistent pairs fail closed as `InvalidGCP`.
 fn fit_gcp_mercator(gcps: &[GcpPoint]) -> Result<(GeoMappingMode, GcpFitInfo), String> {
     if gcps.len() < 2 {
         return Err(format!(
@@ -1443,46 +1447,57 @@ fn fit_gcp_mercator(gcps: &[GcpPoint]) -> Result<(GeoMappingMode, GcpFitInfo), S
     qmy /= n;
     let cos_lat = (lat_sum / n).to_radians().cos().abs().max(0.01);
 
-    let mut den = 0.0;
-    let mut num_a = 0.0;
-    let mut num_b = 0.0;
-    // Reflected similarity `mx = ar * x + br * y`, `my = br * x - ar * y` (centered).
-    let mut num_ar = 0.0;
-    let mut num_br = 0.0;
-    let mut spread_sq = 0.0;
+    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+    let (mut txx, mut tyy, mut txy) = (0.0, 0.0, 0.0);
+    let (mut h00, mut h01, mut h10, mut h11) = (0.0, 0.0, 0.0, 0.0);
     for (g, &(mx, my)) in gcps.iter().zip(mercs.iter()) {
         let dpx = g.cad_x - pmx;
         let dpy = g.cad_y - pmy;
         let dqx = mx - qmx;
         let dqy = my - qmy;
-        den += dpx * dpx + dpy * dpy;
-        num_a += dpx * dqx + dpy * dqy;
-        num_b += dpx * dqy - dpy * dqx;
-        num_ar += dpx * dqx - dpy * dqy;
-        num_br += dpx * dqy + dpy * dqx;
-        spread_sq += dqx * dqx + dqy * dqy;
+        sxx += dpx * dpx;
+        syy += dpy * dpy;
+        sxy += dpx * dpy;
+        txx += dqx * dqx;
+        tyy += dqy * dqy;
+        txy += dqx * dqy;
+        h00 += dpx * dqx;
+        h01 += dpx * dqy;
+        h10 += dpy * dqx;
+        h11 += dpy * dqy;
     }
+    let den = sxx + syy;
+    let spread_sq = txx + tyy;
+    let num_a = h00 + h11;
+    let num_b = h01 - h10;
     if den <= 1e-12 {
         return Err("DegenerateGCP: control points have identical CAD coordinates".to_string());
     }
-    // Least-squares residual energy of each model: spread - |num|^2 / den.
-    let resid_sq = (spread_sq - (num_a * num_a + num_b * num_b) / den).max(0.0);
-    let resid_refl_sq = (spread_sq - (num_ar * num_ar + num_br * num_br) / den).max(0.0);
-    let resid_ratio = (resid_sq / spread_sq).sqrt();
-    let resid_refl_ratio = (resid_refl_sq / spread_sq).sqrt();
+    let explained_sq = (num_a * num_a + num_b * num_b) / den;
+    let resid_sq = (spread_sq - explained_sq).max(0.0);
     let spread_rms_m = (spread_sq / n).sqrt() * cos_lat;
     let resid_rms_m = (resid_sq / n).sqrt() * cos_lat;
-    if spread_sq > 0.0
-        && resid_ratio > GCP_MIRROR_MIN_RESIDUAL_RATIO
-        && resid_refl_ratio <= resid_ratio * GCP_MIRROR_RESIDUAL_GAIN
-    {
+    let resid_ratio = if spread_sq > 0.0 {
+        (resid_sq / spread_sq).sqrt()
+    } else {
+        0.0
+    };
+    let roundoff = 64.0 * f64::EPSILON;
+    let p_minor = minor_principal_energy(sxx, syy, sxy);
+    let q_minor = minor_principal_energy(txx, tyy, txy);
+    let cad_is_2d = gcps.len() >= 3 && p_minor > roundoff * den;
+    let geo_is_2d = q_minor > roundoff * spread_sq;
+    let det_h = h00 * h11 - h01 * h10;
+    if cad_is_2d && spread_sq > 0.0 && det_h < -roundoff * den * spread_sq {
         return Err(format!(
             "InvalidGCP: control points are mirrored against the CAD axes (only a reflection fits them; \
              rotation+scale leaves residual rms {resid_rms_m:.3} m over a control-point spread of \
              {spread_rms_m:.3} m). Check for a flipped CAD axis or swapped corner coordinates"
         ));
     }
-    if spread_sq > 0.0 && resid_ratio > GCP_MAX_RESIDUAL_RATIO {
+    let fails_2d_minor = cad_is_2d && geo_is_2d && resid_sq >= q_minor;
+    let fails_collinear = !cad_is_2d && gcps.len() >= 3 && resid_sq >= explained_sq;
+    if spread_sq > 0.0 && (fails_2d_minor || fails_collinear) {
         return Err(format!(
             "InvalidGCP: control points are inconsistent (residual rms {resid_rms_m:.3} m is {:.0}% of \
              the control-point spread {spread_rms_m:.3} m). Check each --gcp for typos or mismatched pairs",
@@ -4096,6 +4111,60 @@ mod tests {
         ]);
         let err = gcp_mapper(&swapped, None).unwrap_err();
         assert!(err.starts_with("InvalidGCP:") && err.contains("inconsistent"), "err={err}");
+
+        // Exact Procrustes determinant & minor-axis variance checks across aspect ratios & noise:
+        let (mx0, my0) = lonlat_to_mercator(114.057868, 22.543099);
+        let s = 1.0 / 22.543099_f64.to_radians().cos();
+        let make = |pairs: &[(f64, f64, f64, f64)]| -> Vec<GcpPoint> {
+            pairs
+                .iter()
+                .map(|&(cx, cy, gx, gy)| {
+                    let (lon, lat) = mercator_to_lonlat(mx0 + gx * s, my0 + gy * s);
+                    GcpPoint { cad_x: cx, cad_y: cy, lon, lat }
+                })
+                .collect()
+        };
+        // 1. Mirrored 500x12 road corridor (N<->S inversion) fails closed as mirrored.
+        let road_mirrored = make(&[
+            (0.0, 0.0, 0.0, 12.0),
+            (500.0, 0.0, 500.0, 12.0),
+            (500.0, 12.0, 500.0, 0.0),
+            (0.0, 12.0, 0.0, 0.0),
+        ]);
+        let err = gcp_mapper(&road_mirrored, None).unwrap_err();
+        assert!(err.starts_with("InvalidGCP:") && err.contains("mirrored"), "road={err}");
+        // 2. Adding +/-10m noise to a mirrored 100x15 building must stay rejected (monotonic).
+        let noisy_mirrored = make(&[
+            (0.0, 0.0, 100.0, 10.0),
+            (100.0, 0.0, 0.0, -10.0),
+            (100.0, 15.0, 0.0, 25.0),
+            (0.0, 15.0, 100.0, 5.0),
+        ]);
+        let err = gcp_mapper(&noisy_mirrored, None).unwrap_err();
+        assert!(err.starts_with("InvalidGCP:") && err.contains("mirrored"), "noisy={err}");
+        // 3. Bowtie 100x30 rectangle with West corners swapped fails closed as inconsistent.
+        let bowtie = make(&[
+            (0.0, 0.0, 0.0, 30.0),
+            (100.0, 0.0, 100.0, 0.0),
+            (100.0, 30.0, 100.0, 30.0),
+            (0.0, 30.0, 0.0, 0.0),
+        ]);
+        let err = gcp_mapper(&bowtie, None).unwrap_err();
+        assert!(err.starts_with("InvalidGCP:") && err.contains("inconsistent"), "bowtie={err}");
+        // 4. Valid slightly noisy 500x12 corridor and 3-point collinear jitter still succeed.
+        let road_ok = make(&[
+            (0.0, 0.0, 0.3, -0.4),
+            (500.0, 0.0, 499.6, 0.5),
+            (500.0, 12.0, 500.4, 11.7),
+            (0.0, 12.0, -0.2, 12.3),
+        ]);
+        assert!(gcp_mapper(&road_ok, None).is_ok());
+        let collinear_ok = make(&[(0.0, 0.0, 0.0, 0.5), (50.0, 0.0, 50.0, -0.5), (100.0, 0.0, 100.0, 0.5)]);
+        assert!(gcp_mapper(&collinear_ok, None).is_ok());
+        // 5. Collinear 3-point swap fails closed as inconsistent.
+        let collinear_swap = make(&[(0.0, 0.0, 0.0, 0.0), (50.0, 0.0, 100.0, 0.0), (100.0, 0.0, 50.0, 0.0)]);
+        let err = gcp_mapper(&collinear_swap, None).unwrap_err();
+        assert!(err.starts_with("InvalidGCP:") && err.contains("inconsistent"), "col_swap={err}");
     }
 
     /// #1777: `--gcp` used to silently override `--epsg` (even an unsupported `--epsg 99999`).
