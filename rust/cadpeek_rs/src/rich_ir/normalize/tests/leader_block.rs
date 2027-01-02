@@ -277,11 +277,16 @@ fn multileader_block_placement_validates_group_47_matrix() {
     doc.block_records.add(block).unwrap();
     let boxes = HashMap::from([("BUBBLE".to_owned(), (3., 4., 6., 4.))]);
 
-    // Group 47 per the MLEADER DXF reference: unset (all-zero), identity, and the exact
+    // Group 47 per the MLEADER DXF reference: unset (all-zero), identity, and the
     // placement composed from groups 14/15/16/46 (with or without `-base`, row- or
     // column-major) agree with those groups without moving or scaling the block twice.
-    // Contradicting non-identity matrices (e.g. stale translation or extra shear) fail loudly
-    // with `UnsupportedBlockTransform` instead of silently drawing at the wrong position.
+    // AutoCAD leaves group 47's translation stale after the content moves (#1822), so a
+    // matrix that differs only there still places the block at group 15; an identity linear
+    // part passes with any translation, like the bare identity. The storage order follows
+    // the translation slot (`tm[12..15]` set means column-major), and only that reading is
+    // compared. A linear part that contradicts groups 16/46 (the transposed rotation read
+    // row-major, extra shear) or a translation in both slots fails loudly with
+    // `UnsupportedBlockTransform` instead of silently drawing at the wrong scale.
     let p = ml.context.block_content_location;
     let composed = Mat4::translation(p.x, p.y, p.z)
         .mul(&Mat4::rotation_z(ml.context.block_rotation))
@@ -295,9 +300,31 @@ fn multileader_block_placement_validates_group_47_matrix() {
     let transposed: [f64; 16] = std::array::from_fn(|i| full[(i % 4) * 4 + i / 4]);
     let identity: [f64; 16] = std::array::from_fn(|i| if i % 5 == 0 { 1. } else { 0. });
     let zeros = [0.0; 16];
-    let mut stale = identity;
-    stale[3] = 999.;
-    stale[7] = -999.;
+    // Translation does not take part: the identity linear part with a far translation
+    // places the block exactly like the bare identity, in either storage order.
+    let mut identity_linear_moved = identity;
+    identity_linear_moved[3] = 999.;
+    identity_linear_moved[7] = -999.;
+    let mut identity_linear_moved_transposed = identity;
+    identity_linear_moved_transposed[12] = 999.;
+    identity_linear_moved_transposed[13] = -999.;
+    // The offsets of the real AutoCAD sample in #1822, in both storage orders.
+    let mut moved = full;
+    moved[3] -= 0.315;
+    moved[7] += 0.914;
+    let mut moved_transposed = transposed;
+    moved_transposed[12] += 0.171;
+    moved_transposed[13] -= 0.315;
+    // Column-major `transposed` with its translation cleared reads row-major, so its
+    // linear part is the reverse rotation: rejected even though the translation is zero.
+    // With zero translation the storage order cannot be told apart (a row-major matrix
+    // with the reverse rotation is bit-identical), so this deliberately tightens the
+    // pre-#1822 behaviour, which accepted it through the transposed comparison.
+    let mut transposed_linear_at_origin = transposed;
+    transposed_linear_at_origin[12..15].fill(0.);
+    // Translation in both slots has no affine reading.
+    let mut both_slots = full;
+    both_slots[12] = 1.;
     let mut shear = composed;
     shear[1] = 0.5;
     let mut nonfinite = identity;
@@ -310,14 +337,27 @@ fn multileader_block_placement_validates_group_47_matrix() {
     // (3, 4) is the base point: the line starts at the WCS anchor and runs along +Y.
     assert_eq!(expected_draw.1, [vec![[110., 220.], [110., 226.]]]);
     assert_eq!(expected_draw.0, [("T42".to_owned(), [104., 222.])]);
-    for matrix in [zeros, composed, full, transposed] {
+    for matrix in [
+        zeros,
+        composed,
+        full,
+        transposed,
+        moved,
+        moved_transposed,
+        identity_linear_moved,
+        identity_linear_moved_transposed,
+    ] {
         let mut variant = ml.clone();
         variant.context.transform_matrix = matrix;
         assert_eq!(frame(&doc, &variant, &boxes), expected_frame, "{matrix:?}");
         assert_eq!(labels_and_lines(&draw(&doc, variant, false)), expected_draw, "{matrix:?}");
     }
     for (matrix, expected_issue) in [
-        (stale, crate::entity_geom::leader::BlockContentIssue::UnsupportedBlockTransform),
+        (
+            transposed_linear_at_origin,
+            crate::entity_geom::leader::BlockContentIssue::UnsupportedBlockTransform,
+        ),
+        (both_slots, crate::entity_geom::leader::BlockContentIssue::UnsupportedBlockTransform),
         (shear, crate::entity_geom::leader::BlockContentIssue::UnsupportedBlockTransform),
         (nonfinite, crate::entity_geom::leader::BlockContentIssue::NonFinitePlacement),
     ] {
@@ -655,7 +695,8 @@ fn multileader_block_issues_leave_the_leader_drawn() {
     let mut far = ml.clone();
     far.context.block_content_location = Vector3::new(f64::INFINITY, 0., 0.);
     let mut bad_tm = ml.clone();
-    bad_tm.context.transform_matrix[3] = 999.;
+    // Only a contradicting scale fails: a stale translation alone is AutoCAD's own (#1822).
+    bad_tm.context.transform_matrix[0] = 999.;
     let mut text = ml.clone();
     text.content_type = acadrust::entities::LeaderContentType::MText;
     for (variant, issue, reason) in [

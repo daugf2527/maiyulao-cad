@@ -32,7 +32,8 @@ pub enum BlockContentIssue {
     UnresolvedBlock,
     /// Group 11 (the block normal) cannot define an OCS.
     InvalidNormal,
-    /// Group 47 (the block transformation matrix) disagrees with groups 14/15/16/46.
+    /// Group 47 (the block transformation matrix) contradicts the scale, rotation or
+    /// normal of groups 11/16/46, or shears the block.
     UnsupportedBlockTransform,
     /// Location, rotation, scale or transform matrix overflow or contain non-finite values.
     NonFinitePlacement,
@@ -58,21 +59,63 @@ fn matrix_approx_eq(a: &[f64; 16], b: &[f64; 16]) -> bool {
     })
 }
 
-fn block_transform_matches_or_unset(tm: &[f64; 16], composed: &[f64; 16], with_base: &[f64; 16]) -> bool {
-    if tm.iter().all(|&v| v == 0.0) || matrix_approx_eq(tm, &crate::transform::Mat4::IDENTITY.0) {
+/// The same row-major matrix with its translation column cleared.
+fn without_translation(m: &[f64; 16]) -> [f64; 16] {
+    let mut m = *m;
+    for i in [3, 7, 11] {
+        m[i] = 0.0;
+    }
+    m
+}
+
+/// Group 47 agrees with the placement when it is unset (all-zero), or when its linear part
+/// (scale, rotation, normal) is the identity or equals the one composed from groups
+/// 11/16/46. Its translation is never compared: AutoCAD leaves it stale after the content
+/// moves (#1822), while group 15 always holds the current location, so group 15 wins. A
+/// block base point only shifts the translation too, so matrices with or without `-base`
+/// are both accepted, and an identity linear part passes with any translation, exactly as
+/// the bare identity does.
+///
+/// The storage order is read from where the translation sits, and only that one reading
+/// is compared: a column-major matrix (the transpose) carries it in `tm[12..15]`, which a
+/// row-major affine matrix keeps zero. With nothing there the matrix is row-major, so a
+/// transposed linear part (the reverse rotation) is rejected whatever its translation.
+///
+/// When the translation is zero in both slots (content stored at the WCS origin) the
+/// storage order cannot be told apart, and the matrix is read row-major. A column-major
+/// matrix with a non-zero rotation and exactly zero translation therefore reads as the
+/// reverse rotation and is rejected (`UnsupportedBlockTransform`, a block skip). Before
+/// #1822 it passed through the transposed comparison; it is refused on purpose, since
+/// accepting it would also accept a row-major matrix carrying the reverse rotation, and
+/// the two are bit-identical. The case is pinned by `transposed_linear_at_origin` in
+/// `multileader_block_placement_validates_group_47_matrix`.
+fn block_transform_matches_or_unset(tm: &[f64; 16], composed: &[f64; 16]) -> bool {
+    if tm.iter().all(|&v| v == 0.0) {
         return true;
     }
-    let transposed: [f64; 16] = std::array::from_fn(|i| tm[(i % 4) * 4 + i / 4]);
-    matrix_approx_eq(tm, composed)
-        || matrix_approx_eq(tm, with_base)
-        || matrix_approx_eq(&transposed, composed)
-        || matrix_approx_eq(&transposed, with_base)
+    // An absolute bound (about 1.4e-14) that does not grow with the coordinates: the same
+    // floor `matrix_approx_eq` uses against 0. It only picks the storage order, and a wrong
+    // pick fails closed: noise in `tm[12..15]` of a row-major matrix moves its translation
+    // (`tm[3]/[7]/[11]`) into the bottom row, where a non-zero value matches neither
+    // comparison, so the leader is refused rather than silently misplaced. The caller has
+    // already refused non-finite entries.
+    let column_major = tm[12..15].iter().any(|&v| v.abs() > 64.0 * f64::EPSILON);
+    let row_major: [f64; 16] = if column_major {
+        std::array::from_fn(|i| tm[(i % 4) * 4 + i / 4])
+    } else {
+        *tm
+    };
+    // A bottom row still non-zero here means both translation slots were set: no affine
+    // reading exists, and both comparisons fail on those entries.
+    let linear = without_translation(&row_major);
+    matrix_approx_eq(&linear, &crate::transform::Mat4::IDENTITY.0)
+        || matrix_approx_eq(&linear, &without_translation(composed))
 }
 
 /// Placement of the leader's content block, before subtracting its definition base point.
-/// Group 47 is validated: unset (all-zero), identity, or matrices matching the placement
-/// composed from groups 14/15/16/46 (with or without `-base`, row- or column-major) are
-/// accepted; contradicting non-identity matrices fail loudly with `UnsupportedBlockTransform`.
+/// Groups 11/15/16/46 place the block. Group 47 is only checked for contradictions: a
+/// matrix whose scale, rotation or normal disagrees with them, or that shears, fails
+/// loudly with `UnsupportedBlockTransform`; a stale translation alone does not.
 pub fn block_content_placement<'a>(
     doc: &'a acadrust::CadDocument,
     ml: &MultiLeader,
@@ -109,9 +152,7 @@ pub fn block_content_placement<'a>(
     if !mat.0.iter().all(|v| v.is_finite()) || !content.transform_matrix.iter().all(|v| v.is_finite()) {
         return Err(BlockContentIssue::NonFinitePlacement);
     }
-    let base = cad_kernel::block_base_point(doc, &record.name);
-    let with_base = mat.mul(&Mat4::translation(-base.x, -base.y, -base.z));
-    if !block_transform_matches_or_unset(&content.transform_matrix, &mat.0, &with_base.0) {
+    if !block_transform_matches_or_unset(&content.transform_matrix, &mat.0) {
         return Err(BlockContentIssue::UnsupportedBlockTransform);
     }
     Ok((record.name.as_str(), mat))
