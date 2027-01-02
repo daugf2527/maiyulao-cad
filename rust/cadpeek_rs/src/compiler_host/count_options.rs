@@ -85,14 +85,12 @@ impl From<InvalidCount> for String {
     }
 }
 
-/// A count or page bound: absent or `null` means the default; otherwise an integer from 0
-/// to `MAX_EXACT_JSON_INTEGER`. JSON does not tell `2` from `2.0` (RFC 8259 §6), so an
-/// integral float in that range counts. A count past `usize::MAX` saturates: no window or
-/// file list can be that long.
-pub(super) fn count_option(
+/// Exact nonnegative integer from 0 to `MAX_EXACT_JSON_INTEGER`; absent or `null` gives `None`.
+/// JSON does not tell `2` from `2.0` (RFC 8259 §6), so an integral float in that range counts.
+fn exact_json_count(
     opts: Option<&Map<String, Value>>,
     key: &'static str,
-) -> Result<Option<usize>, InvalidCount> {
+) -> Result<Option<u64>, InvalidCount> {
     let Some(value) = opts.and_then(|o| o.get(key)).filter(|v| !v.is_null()) else {
         return Ok(None);
     };
@@ -106,19 +104,29 @@ pub(super) fn count_option(
         })
         .filter(|n| *n <= MAX_EXACT_JSON_INTEGER);
     exact
-        .map(|n| Some(usize::try_from(n).unwrap_or(usize::MAX)))
+        .map(Some)
         .ok_or_else(|| InvalidCount::new(key, value))
 }
 
+/// A count or page bound: absent or `null` means the default; otherwise an integer from 0
+/// to `MAX_EXACT_JSON_INTEGER`. A count past `usize::MAX` saturates: no window or file list
+/// can be that long.
+pub(super) fn count_option(
+    opts: Option<&Map<String, Value>>,
+    key: &'static str,
+) -> Result<Option<usize>, InvalidCount> {
+    Ok(exact_json_count(opts, key)?.map(|n| usize::try_from(n).unwrap_or(usize::MAX)))
+}
+
 /// A pixel size such as `max_px`: absent or `null` means the default; otherwise an integer
-/// from 0 to `u32::MAX`, the type the renderer takes. A larger value is refused rather than
-/// cut down with `as u32`, which turns `2^32` into 0 and `2^32 + 10` into 10 (#1736).
+/// from 0 to `u32::MAX`, the type the renderer takes. Checked directly from `u64` (never via a
+/// saturating `usize`) so 32-bit/WASM targets refuse values past `u32::MAX` too (#1736).
 pub(super) fn pixel_option(
     opts: Option<&Map<String, Value>>,
     key: &'static str,
 ) -> Result<Option<u32>, InvalidCount> {
     let max = u64::from(u32::MAX);
-    let Some(n) = count_option(opts, key).map_err(|e| e.up_to(max))? else {
+    let Some(n) = exact_json_count(opts, key).map_err(|e| e.up_to(max))? else {
         return Ok(None);
     };
     u32::try_from(n).map(Some).map_err(|_| {
