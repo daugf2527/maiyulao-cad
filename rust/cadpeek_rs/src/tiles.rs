@@ -1417,10 +1417,11 @@ fn minor_principal_energy(xx: f64, yy: f64, xy: f64) -> f64 {
 /// Solve 4-parameter Helmert similarity transform from CAD `(x, y)` to Web Mercator `(mx, my)`:
 /// `mx = a * x - b * y + tx`, `my = b * x + a * y + ty`.
 ///
-/// Uses the 2D Procrustes / Umeyama cross-covariance determinant (`det(P^T Q) < 0`) to detect
-/// orientation-reversing reflections monotonically at any aspect ratio or noise level, and checks
-/// minor-axis explained variance (`resid_sq >= q_minor` for 2D sets, `R^2 <= 0.5` for collinear
-/// 3+ point sets) so swapped corners and inconsistent pairs fail closed as `InvalidGCP`.
+/// Uses the 2D Procrustes / Umeyama cross-covariance determinant (`-4 det(P^T Q) >= den * q_minor`)
+/// to detect observable orientation-reversing reflections without a discontinuous collinearity cliff,
+/// and decomposes residuals along the Mercator principal axes (`ep_par` vs `q_major`, `ep_perp` vs
+/// `q_minor`) so narrow corridors and rotated slightly-bent streets stay accepted while bowties
+/// and swapped points fail closed as `InvalidGCP`.
 fn fit_gcp_mercator(gcps: &[GcpPoint]) -> Result<(GeoMappingMode, GcpFitInfo), String> {
     if gcps.len() < 2 {
         return Err(format!(
@@ -1447,17 +1448,14 @@ fn fit_gcp_mercator(gcps: &[GcpPoint]) -> Result<(GeoMappingMode, GcpFitInfo), S
     qmy /= n;
     let cos_lat = (lat_sum / n).to_radians().cos().abs().max(0.01);
 
-    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
-    let (mut txx, mut tyy, mut txy) = (0.0, 0.0, 0.0);
+    let (mut den, mut txx, mut tyy, mut txy) = (0.0, 0.0, 0.0, 0.0);
     let (mut h00, mut h01, mut h10, mut h11) = (0.0, 0.0, 0.0, 0.0);
     for (g, &(mx, my)) in gcps.iter().zip(mercs.iter()) {
         let dpx = g.cad_x - pmx;
         let dpy = g.cad_y - pmy;
         let dqx = mx - qmx;
         let dqy = my - qmy;
-        sxx += dpx * dpx;
-        syy += dpy * dpy;
-        sxy += dpx * dpy;
+        den += dpx * dpx + dpy * dpy;
         txx += dqx * dqx;
         tyy += dqy * dqy;
         txy += dqx * dqy;
@@ -1466,46 +1464,65 @@ fn fit_gcp_mercator(gcps: &[GcpPoint]) -> Result<(GeoMappingMode, GcpFitInfo), S
         h10 += dpy * dqx;
         h11 += dpy * dqy;
     }
-    let den = sxx + syy;
     let spread_sq = txx + tyy;
     let num_a = h00 + h11;
     let num_b = h01 - h10;
     if den <= 1e-12 {
         return Err("DegenerateGCP: control points have identical CAD coordinates".to_string());
     }
+    let a = num_a / den;
+    let b = num_b / den;
     let explained_sq = (num_a * num_a + num_b * num_b) / den;
     let resid_sq = (spread_sq - explained_sq).max(0.0);
     let spread_rms_m = (spread_sq / n).sqrt() * cos_lat;
     let resid_rms_m = (resid_sq / n).sqrt() * cos_lat;
-    let resid_ratio = if spread_sq > 0.0 {
-        (resid_sq / spread_sq).sqrt()
+    let resid_pct = if spread_sq > 0.0 {
+        (resid_sq / spread_sq).sqrt() * 100.0
     } else {
         0.0
     };
-    let roundoff = 64.0 * f64::EPSILON;
-    let p_minor = minor_principal_energy(sxx, syy, sxy);
+    let q_major = 0.5 * (spread_sq + (txx - tyy).hypot(2.0 * txy));
     let q_minor = minor_principal_energy(txx, tyy, txy);
-    let cad_is_2d = gcps.len() >= 3 && p_minor > roundoff * den;
-    let geo_is_2d = q_minor > roundoff * spread_sq;
     let det_h = h00 * h11 - h01 * h10;
-    if cad_is_2d && spread_sq > 0.0 && det_h < -roundoff * den * spread_sq {
+    // Observable reflection: reflection energy gain `E_+ - E_- = -4 det(P^T Q) / den >= q_minor`.
+    if spread_sq > 0.0 && q_minor > 0.0 && -4.0 * det_h >= den * q_minor {
         return Err(format!(
             "InvalidGCP: control points are mirrored against the CAD axes (only a reflection fits them; \
              rotation+scale leaves residual rms {resid_rms_m:.3} m over a control-point spread of \
              {spread_rms_m:.3} m). Check for a flipped CAD axis or swapped corner coordinates"
         ));
     }
-    let fails_2d_minor = cad_is_2d && geo_is_2d && resid_sq >= q_minor;
-    let fails_collinear = !cad_is_2d && gcps.len() >= 3 && resid_sq >= explained_sq;
-    if spread_sq > 0.0 && (fails_2d_minor || fails_collinear) {
+    let theta = 0.5 * (2.0 * txy).atan2(txx - tyy);
+    let (ux, uy) = (theta.cos(), theta.sin());
+    let (vx, vy) = (-uy, ux);
+    let (mut ep_par, mut ep_perp, mut pred_perp_sq) = (0.0, 0.0, 0.0);
+    for (g, &(mx, my)) in gcps.iter().zip(mercs.iter()) {
+        let dpx = g.cad_x - pmx;
+        let dpy = g.cad_y - pmy;
+        let dqx = mx - qmx;
+        let dqy = my - qmy;
+        let px = a * dpx - b * dpy;
+        let py = b * dpx + a * dpy;
+        let rx = px - dqx;
+        let ry = py - dqy;
+        ep_par += (rx * ux + ry * uy).powi(2);
+        ep_perp += (rx * vx + ry * vy).powi(2);
+        pred_perp_sq += (px * vx + py * vy).powi(2);
+    }
+    let fails_total = resid_sq >= explained_sq;
+    let fails_major = q_major > 0.0 && ep_par >= 0.5 * q_major;
+    let fails_minor = gcps.len() >= 3 && q_minor > 0.0 && pred_perp_sq >= 0.5 * q_minor && ep_perp > q_minor;
+    if spread_sq > 0.0 && (fails_total || fails_major || fails_minor) {
+        let pct_str = if resid_pct < 1.0 {
+            format!("{resid_pct:.2}%")
+        } else {
+            format!("{resid_pct:.0}%")
+        };
         return Err(format!(
-            "InvalidGCP: control points are inconsistent (residual rms {resid_rms_m:.3} m is {:.0}% of \
-             the control-point spread {spread_rms_m:.3} m). Check each --gcp for typos or mismatched pairs",
-            resid_ratio * 100.0
+            "InvalidGCP: control points are inconsistent (residual rms {resid_rms_m:.3} m is {pct_str} of \
+             the control-point spread {spread_rms_m:.3} m). Check each --gcp for typos or mismatched pairs"
         ));
     }
-    let a = num_a / den;
-    let b = num_b / den;
     let scale_merc = a.hypot(b);
     if !scale_merc.is_finite() || scale_merc <= 1e-9 {
         return Err("DegenerateGCP: control points have zero geographic span".to_string());
@@ -4165,6 +4182,29 @@ mod tests {
         let collinear_swap = make(&[(0.0, 0.0, 0.0, 0.0), (50.0, 0.0, 100.0, 0.0), (100.0, 0.0, 50.0, 0.0)]);
         let err = gcp_mapper(&collinear_swap, None).unwrap_err();
         assert!(err.starts_with("InvalidGCP:") && err.contains("inconsistent"), "col_swap={err}");
+        // 6. Rotation-invariant collinear street (30 deg, 1 mm rounding), 5 cm bend + 0.4 m GPS
+        //    jitter, and 1000x2 corridor with 1.2 m longitudinal jitter must all remain accepted.
+        let (c30, s30) = (30.0_f64.to_radians().cos(), 30.0_f64.to_radians().sin());
+        let rot = |x: f64, y: f64| {
+            (
+                ((x * c30 - y * s30) * 1000.0).round() / 1000.0,
+                ((x * s30 + y * c30) * 1000.0).round() / 1000.0,
+            )
+        };
+        let p0 = rot(0.0, 0.0);
+        let p1 = rot(50.0, 0.0);
+        let p2 = rot(100.0, 0.0);
+        let col_rot30 = make(&[(p0.0, p0.1, 0.0, 0.5), (p1.0, p1.1, 50.0, -0.5), (p2.0, p2.1, 100.0, 0.5)]);
+        assert!(gcp_mapper(&col_rot30, None).is_ok(), "col_rot30");
+        let bent_road = make(&[(0.0, 0.0, 0.0, 0.4), (50.0, 0.05, 50.0, -0.4), (100.0, 0.0, 100.0, 0.4)]);
+        assert!(gcp_mapper(&bent_road, None).is_ok(), "bent_road");
+        let corridor_1000x2 = make(&[
+            (0.0, 0.0, 1.2, 0.0),
+            (1000.0, 0.0, 998.8, 0.0),
+            (1000.0, 2.0, 1001.2, 2.0),
+            (0.0, 2.0, -1.2, 2.0),
+        ]);
+        assert!(gcp_mapper(&corridor_1000x2, None).is_ok(), "corridor_1000x2");
     }
 
     /// #1777: `--gcp` used to silently override `--epsg` (even an unsupported `--epsg 99999`).
