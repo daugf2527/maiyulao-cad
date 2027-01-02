@@ -1081,8 +1081,8 @@ fn keeps_geometry(op: &Value) -> bool {
         "op", "handle_hex", "id", "layer", "lineweight", "color", "linetype", "transparency",
         "linetype_scale",
     ];
-    // Widths and linetype generation leave the curve in place.
-    const SHAPE_KEPT: [&str; 2] = ["constant_width", "plinegen"];
+    // Widths, linetype generation and the stored tolerance of a fit leave the curve in place.
+    const SHAPE_KEPT: [&str; 3] = ["constant_width", "plinegen", "fit_tolerance"];
     let kept = |k: &str, v: &Value| {
         LOOKS.contains(&k)
             || SHAPE_KEPT.contains(&k)
@@ -1375,6 +1375,10 @@ fn execute_extended_edit(
         std::mem::take(&mut req.operations), (dwg, allow_lossy, ent_cap, geom_budget),
     )?;
     degraded_reasons.extend(assoc_notes);
+    if !allow_lossy {
+        batch.refuse_losses()?;
+    }
+    degraded_reasons.append(&mut batch.losses);
     super::lineage::append(&mut working, Some(version), std::mem::take(&mut batch.lineage))?;
     check_prewrite_protect(original, &working, &batch, protect)?;
     if !allow_lossy {

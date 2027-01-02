@@ -15,6 +15,7 @@ pub(crate) mod r12;
 mod r12_handles;
 pub(crate) mod references;
 pub mod spec_audit;
+mod spline_net;
 mod table_fields;
 mod table_roundtrip;
 
@@ -23,6 +24,7 @@ pub(crate) use conservation::{
     same_block_identity, same_common, same_entity_geometry, same_owned, same_review,
     same_spline_shape, same_viewport_projection,
 };
+pub(crate) use spline_net::dxf_spline_from_fit;
 pub(crate) use fidelity::{
     verify_doc_settings, writeback_differences, writeback_fidelity_report,
 };
