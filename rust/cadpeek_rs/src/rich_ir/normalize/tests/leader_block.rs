@@ -680,3 +680,76 @@ fn multileader_block_issues_leave_the_leader_drawn() {
         assert!(lines.iter().all(|l| placed.contains(l)), "{lines:?}");
     }
 }
+
+/// Moves `h` out of model space, leaving it only where a block record lists it.
+fn out_of_model_space(doc: &mut CadDocument, h: acadrust::Handle) {
+    if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
+        ms.entity_handles.retain(|&eh| eh != h);
+    }
+}
+
+/// #1375: the query/inspect row of a block MULTILEADER frames what render draws (leader
+/// lines, landing, the content block and its shown value), never the bare content anchor,
+/// both at the top level and placed again by an INSERT. Before, the scene row kept the kernel
+/// box: the leader plus the anchor (10, 20), without the symbol or the value.
+#[test]
+fn multileader_block_scene_row_frames_like_render_1375() {
+    use acadrust::entities::multileader::{LeaderLine, LeaderRoot};
+    let mut doc = CadDocument::new();
+    let mut ml = valued_leader(&mut doc, "0");
+    let members = doc.block_records.get("TAG").expect("TAG").entity_handles.clone();
+    for h in members {
+        out_of_model_space(&mut doc, h);
+    }
+    let mut line = LeaderLine::new(0);
+    line.points = vec![Vector3::new(-5., 1., 0.)];
+    let mut root = LeaderRoot::new(0);
+    root.connection_point = Vector3::new(8., 21., 0.);
+    root.direction = Vector3::new(1., 0., 0.);
+    root.landing_distance = 2.;
+    root.lines = vec![line];
+    ml.context.leader_roots = vec![root];
+
+    let top_h = doc
+        .add_entity(EntityType::MultiLeader(Box::new(ml.clone())))
+        .expect("add leader");
+    let mut host = BlockRecord::new("HOST");
+    host.handle = doc.allocate_handle();
+    let nested_h = doc
+        .add_entity(EntityType::MultiLeader(Box::new(ml.clone())))
+        .expect("add hosted leader");
+    out_of_model_space(&mut doc, nested_h);
+    host.entity_handles.push(nested_h);
+    doc.block_records.add(host).expect("add host");
+    doc.add_entity(EntityType::Insert(Box::new(acadrust::entities::Insert::new(
+        "HOST",
+        Vector3::new(100., 0., 0.),
+    ))))
+    .expect("add insert");
+
+    // Render's frame: the leader from (-5, 1), the symbol (12..14, 22..24) and the value
+    // (x 31.., y 24..25.5).
+    let wf = AttributeDefinition::simple("ID").width_factor;
+    let w = cad_kernel::mtext::estimate_cad_text_width("T42", 1.5, wf).max(1.5 * 0.25);
+    let boxes = crate::geometry_core::compute_block_bboxes(&doc, &HashMap::new());
+    let rendered = frame(&doc, &ml, &boxes).expect("render frame");
+    assert_box(Some(rendered), (-5., 1., 31. + w, 25.5));
+
+    let scene = crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+        .expect("scene");
+    let row = |h: acadrust::Handle| {
+        let rows: Vec<_> = scene
+            .entities
+            .iter()
+            .filter(|e| e.etype == "MULTILEADER" && e.handle == h.value())
+            .collect();
+        assert_eq!(rows.len(), 1, "one row for {h:?}");
+        let b = rows[0].bbox;
+        (b[0], b[1], b[2], b[3])
+    };
+    assert_box(Some(row(top_h)), rendered);
+    assert_box(
+        Some(row(nested_h)),
+        (rendered.0 + 100., rendered.1, rendered.2 + 100., rendered.3),
+    );
+}
