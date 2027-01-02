@@ -16,6 +16,7 @@ mod classes;
 mod generators;
 #[path = "compiler_ts.rs"]
 mod ts;
+pub(crate) use ts::{MAX_SOURCE_NESTING, nesting_overflow};
 
 struct Compiler {
     map: Lrc<SourceMap>,
@@ -181,6 +182,9 @@ pub fn required_libraries(source: &str) -> Vec<String> {
 pub fn probe_as_entry(source: &str, entry: &str, params: &[String]) -> Option<String> {
     let map: Lrc<SourceMap> = Default::default();
     let file = map.new_source_file(FileName::Custom("agent-program.js".into()).into(), source.to_owned());
+    if ts::nesting_overflow(source, ts::MAX_SOURCE_NESTING).is_some() {
+        return None;
+    }
     let syntax = Syntax::Es(EsSyntax { allow_return_outside_function: true, ..Default::default() });
     let mut parser = Parser::new_from(Lexer::new(syntax, Default::default(), StringInput::from(&*file), None));
     let module = parser.parse_module().ok()?;
@@ -1134,6 +1138,17 @@ fn compile_inner(
         };
         match ts::parse_module_ts_or_es(&file, !refinement, internal) {
             ts::ParseOutcome::Ok { module, comments } => break (map, file, comments, module),
+            ts::ParseOutcome::TooDeep { offset } => {
+                let p = map.lookup_char_pos(swc_common::BytePos(file.start_pos.0 + offset as u32));
+                let col = p.col.0 + 1;
+                bail!(
+                    "TS_PROGRAM {}:{}: SyntaxError: brackets nest deeper than {} levels here; the parser would exhaust its stack. Flatten the expression or move inner parts into named helpers{}",
+                    p.line,
+                    col,
+                    ts::MAX_SOURCE_NESTING,
+                    format_snippet(p.line, col)
+                );
+            }
             ts::ParseOutcome::Err { errors } => {
                 if repairs < 64 {
                     if let Some(repaired) = repair_template_legacy_octals(&active_source, base_pos, &errors) {

@@ -33,6 +33,147 @@ pub(super) enum ParseOutcome {
     Err {
         errors: Vec<swc_ecma_parser::error::Error>,
     },
+    /// Brackets nest deeper than [`MAX_SOURCE_NESTING`]; the source was not
+    /// handed to SWC. `offset` is the byte offset of the first opener past it.
+    TooDeep { offset: usize },
+}
+
+/// Deepest `(`, `[`, `{` or `${` nesting a source may reach before it is
+/// handed to SWC. SWC's recursive-descent parser spends several stack frames
+/// per level, the instruction budget never sees parsing, and a few thousand
+/// `(` overflow the thread stack and abort the process. Real programs stay far
+/// below this.
+pub(crate) const MAX_SOURCE_NESTING: usize = 512;
+
+/// Byte offset of the first `(`, `[`, `{` or template `${` that nests deeper
+/// than `limit`, found in one lexical pass before parsing. Brackets inside
+/// string literals, template text, regular expression literals and comments do
+/// not count. A `/` is read as a regular expression where an operand may begin
+/// (after an operator, an opening bracket or an operator keyword) and as
+/// division after an operand; a string or regular expression that reaches a
+/// line end stops there, as an unterminated one does in the real grammar.
+/// Unbalanced closers are ignored: reporting them is the parser's job.
+pub(crate) fn nesting_overflow(source: &str, limit: usize) -> Option<usize> {
+    const OPERATOR_WORDS: &[&[u8]] = &[
+        b"return", b"typeof", b"case", b"do", b"else", b"in", b"of", b"new", b"delete", b"void",
+        b"throw", b"instanceof", b"yield", b"await",
+    ];
+    let b = source.as_bytes();
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c == b'\\' || c >= 0x80;
+    // Template text from `i` up to its closing backtick or the next `${`.
+    // True when it stopped at `${`, with `i` just past it.
+    let template_text = |i: &mut usize| -> bool {
+        while *i < b.len() {
+            match b[*i] {
+                b'\\' => *i += 2,
+                b'`' => {
+                    *i += 1;
+                    return false;
+                }
+                b'$' if b.get(*i + 1) == Some(&b'{') => {
+                    *i += 2;
+                    return true;
+                }
+                _ => *i += 1,
+            }
+        }
+        false
+    };
+    let mut stack: Vec<u8> = Vec::new();
+    let mut regex_allowed = true;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c => i += 1,
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i = source[i + 2..].find("*/").map_or(b.len(), |end| i + 2 + end + 2);
+            }
+            b'\'' | b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != c && b[i] != b'\n' && b[i] != b'\r' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                regex_allowed = false;
+            }
+            b'`' => {
+                let start = i;
+                i += 1;
+                if template_text(&mut i) {
+                    stack.push(b'$');
+                    if stack.len() > limit {
+                        return Some(start);
+                    }
+                    regex_allowed = true;
+                } else {
+                    regex_allowed = false;
+                }
+            }
+            b'/' if regex_allowed => {
+                i += 1;
+                let mut class = false;
+                while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
+                    match b[i] {
+                        b'\\' => i += 1,
+                        b'[' => class = true,
+                        b']' => class = false,
+                        b'/' if !class => break,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                i += 1;
+                regex_allowed = false;
+            }
+            b'(' | b'[' | b'{' => {
+                stack.push(c);
+                if stack.len() > limit {
+                    return Some(i);
+                }
+                i += 1;
+                regex_allowed = true;
+            }
+            b'}' if stack.last() == Some(&b'$') => {
+                stack.pop();
+                i += 1;
+                if template_text(&mut i) {
+                    stack.push(b'$');
+                    regex_allowed = true;
+                } else {
+                    regex_allowed = false;
+                }
+            }
+            b')' | b']' | b'}' => {
+                if stack.last().is_some_and(|open| *open != b'$') {
+                    stack.pop();
+                }
+                i += 1;
+                regex_allowed = false;
+            }
+            b'+' | b'-' if b.get(i + 1) == Some(&c) => {
+                i += 2;
+                regex_allowed = false;
+            }
+            c if is_word(c) => {
+                let start = i;
+                while i < b.len() && is_word(b[i]) {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                regex_allowed = OPERATOR_WORDS.contains(&&b[start..i.min(b.len())]);
+            }
+            _ => {
+                i += 1;
+                regex_allowed = true;
+            }
+        }
+    }
+    None
 }
 
 fn try_parse_once(
@@ -78,6 +219,9 @@ pub(super) fn parse_module_ts_or_es(
     allow_top_level_return: bool,
     strict_es_only: bool,
 ) -> ParseOutcome {
+    if let Some(offset) = nesting_overflow(&file.src, MAX_SOURCE_NESTING) {
+        return ParseOutcome::TooDeep { offset };
+    }
     let es_syntax = Syntax::Es(EsSyntax {
         allow_return_outside_function: allow_top_level_return,
         ..Default::default()

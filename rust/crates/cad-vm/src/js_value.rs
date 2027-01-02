@@ -2,7 +2,7 @@
 //! ToPrimitive and loose equality. Each follows the specification algorithm
 //! for the value kinds this runtime has; nothing is approximated through JSON.
 use super::heap::{Heap, HeapId, HeapNode, VmValue};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use std::collections::BTreeSet;
 
 pub(super) fn from_utf16(units: Vec<u16>) -> VmValue {
@@ -159,30 +159,51 @@ pub(super) fn string_to_number(s: &str) -> f64 {
     s.parse::<f64>().unwrap_or(f64::NAN)
 }
 
+/// Deepest chain of nested values a native ToString walks (an array inside an
+/// array, an Error whose `name` is an array, ...). The conversion recurses on
+/// the Rust stack, which the instruction budget never sees, so the chain is
+/// bounded here, as `Heap::export_json` bounds JSON export, and a deeper one
+/// is a catchable RangeError instead of a thread stack overflow.
+pub(super) const MAX_TO_STRING_DEPTH: usize = 128;
+
 /// Error.prototype.toString for objects created by an Error constructor.
-fn error_string(heap: &Heap, id: HeapId) -> Result<Option<String>> {
+/// `name` and `message` are converted within the same cycle set and depth as
+/// the value holding the error, so an error reachable from its own `name` or
+/// `message` ends instead of recursing without bound.
+fn error_string(heap: &Heap, id: HeapId, active: &mut BTreeSet<HeapId>, depth: usize) -> Result<Option<String>> {
     let Some(class) = heap.class_of(id) else {
         return Ok(None);
     };
-    let name = match heap.property(id, "name")? {
-        VmValue::Undefined => class.to_owned(),
-        value => to_string(heap, &value)?,
-    };
-    let message = match heap.property(id, "message")? {
-        VmValue::Undefined => String::new(),
-        value => to_string(heap, &value)?,
-    };
-    Ok(Some(match (name.is_empty(), message.is_empty()) {
-        (true, _) => message,
-        (false, true) => name,
-        (false, false) => format!("{name}: {message}"),
-    }))
+    // Engines overflow their call stack on an error that names itself; report
+    // the same RangeError rather than recursing.
+    ensure!(active.insert(id), "RangeError: Maximum call stack size exceeded (cyclic Error name or message)");
+    let converted = (|| -> Result<String> {
+        let name = match heap.property(id, "name")? {
+            VmValue::Undefined => class.to_owned(),
+            value => to_string_inner(heap, &value, active, depth + 1)?,
+        };
+        let message = match heap.property(id, "message")? {
+            VmValue::Undefined => String::new(),
+            value => to_string_inner(heap, &value, active, depth + 1)?,
+        };
+        Ok(match (name.is_empty(), message.is_empty()) {
+            (true, _) => message,
+            (false, true) => name,
+            (false, false) => format!("{name}: {message}"),
+        })
+    })();
+    active.remove(&id);
+    converted.map(Some)
 }
 
-fn to_string_inner(heap: &Heap, value: &VmValue, active: &mut BTreeSet<HeapId>) -> Result<String> {
+fn to_string_inner(heap: &Heap, value: &VmValue, active: &mut BTreeSet<HeapId>, depth: usize) -> Result<String> {
+    ensure!(
+        depth <= MAX_TO_STRING_DEPTH,
+        "RangeError: Maximum call stack size exceeded (value nesting exceeds {MAX_TO_STRING_DEPTH} levels)"
+    );
     if let VmValue::Reference(id) = value {
         if let Some(value) = heap.boxed_value(*id) {
-            return to_string_inner(heap, value, active);
+            return to_string_inner(heap, value, active, depth + 1);
         }
     }
     Ok(match value {
@@ -201,23 +222,14 @@ fn to_string_inner(heap: &Heap, value: &VmValue, active: &mut BTreeSet<HeapId>) 
                 if !active.insert(*id) {
                     return Ok(String::new());
                 }
-                let mut parts = Vec::with_capacity(items.len());
-                for (index, item) in items.iter().enumerate() {
-                    if !heap.has_array_index(*id, index)?
-                        || matches!(item, VmValue::Null | VmValue::Undefined)
-                    {
-                        parts.push(String::new());
-                    } else {
-                        parts.push(to_string_inner(heap, item, active)?);
-                    }
-                }
+                let joined = join_elements(heap, *id, items, ",", active, depth);
                 active.remove(id);
-                parts.join(",")
+                joined?
             }
             HeapNode::Object(_) => {
                 if let Some(ms) = heap.date_value(*id) {
                     super::js_date::display(ms)
-                } else if let Some(text) = error_string(heap, *id)? {
+                } else if let Some(text) = error_string(heap, *id, active, depth)? {
                     text
                 } else if let Some((pattern, flags)) = heap.regex_parts(*id) {
                     format!("/{pattern}/{flags}")
@@ -240,6 +252,36 @@ fn to_string_inner(heap: &Heap, value: &VmValue, active: &mut BTreeSet<HeapId>) 
     })
 }
 
+/// The elements of the array `id` joined by `separator`, each converted one
+/// level below the array itself. The caller has put `id` in `active`.
+fn join_elements(
+    heap: &Heap,
+    id: HeapId,
+    items: &[VmValue],
+    separator: &str,
+    active: &mut BTreeSet<HeapId>,
+    depth: usize,
+) -> Result<String> {
+    let mut parts = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        if !heap.has_array_index(id, index)? || matches!(item, VmValue::Null | VmValue::Undefined) {
+            parts.push(String::new());
+        } else {
+            parts.push(to_string_inner(heap, item, active, depth + 1)?);
+        }
+    }
+    Ok(parts.join(separator))
+}
+
+/// ToString of a value read from inside the heap object `owner` (an array
+/// element being joined, a property of an Error being printed). `owner` is
+/// already being converted, so it counts as the outer level: reaching it
+/// again is a cycle, not a fresh conversion.
+pub(super) fn to_string_within(heap: &Heap, value: &VmValue, owner: HeapId) -> Result<String> {
+    let mut active = BTreeSet::from([owner]);
+    to_string_inner(heap, value, &mut active, 1)
+}
+
 /// The `name` of a function value: "outer/inner@3:5" is "inner", "Math.max"
 /// is "max", "tool:read_file" is "read_file"; anonymous functions have "".
 pub(super) fn function_name(id: &str) -> &str {
@@ -253,7 +295,7 @@ pub(super) fn function_name(id: &str) -> &str {
 
 /// ToString, including ToPrimitive for objects and arrays.
 pub(super) fn to_string(heap: &Heap, value: &VmValue) -> Result<String> {
-    to_string_inner(heap, value, &mut BTreeSet::new())
+    to_string_inner(heap, value, &mut BTreeSet::new(), 0)
 }
 
 /// Bounded inspection options for the ordinary `console.dir` compatibility
