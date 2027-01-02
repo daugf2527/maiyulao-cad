@@ -16,11 +16,14 @@ import subprocess
 import tempfile
 import threading
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 import numpy as np
+from ezdxf.lldxf.const import DXFStructureError
 from ezdxf.lldxf.tagger import ascii_tags_loader
 from ezdxf.lldxf.tags import group_tags
 from PIL import Image
@@ -435,11 +438,53 @@ def rasterize_pdf_multi_engine(pdf_path: Path, work_dir: Path, *, dpi: int = 120
 # ODA DWG -> ACAD2018 DXF Strict Handle & Group-Code Tag Auditor
 # Specifically tracks historical bugs: 370 lineweight, 360 dict, SEQEND, XDATA 1001, DSTYLE
 # ---------------------------------------------------------------------------
+class OdaDxfAuditError(ValueError):
+    """An ODA DXF export the strict tag audit cannot read: unreadable, malformed, incomplete, or
+    holding one handle twice. A `ValueError`, so a caller that caught that before still does."""
+
+
 def _handle_value(handle: str) -> int | None:
     try:
         return int(handle, 16)
     except ValueError:
         return None
+
+
+@contextmanager
+def _open_oda_dxf(dxf_path: Path) -> Iterator[TextIO]:
+    """Open an ODA DXF export; a read or structure error while it is open is raised as `OdaDxfAuditError`."""
+    try:
+        with dxf_path.open(encoding="utf-8", errors="surrogateescape") as stream:
+            yield stream
+    except OSError as exc:
+        raise OdaDxfAuditError(f"Cannot read ODA DXF export {dxf_path}: {exc}") from exc
+    except DXFStructureError as exc:
+        raise OdaDxfAuditError(f"Malformed ODA DXF export {dxf_path}: {exc}") from exc
+
+
+def _dxf_header_handseed(dxf_path: Path) -> int | None:
+    """`$HANDSEED` of a DXF's HEADER section, or None when the export has no usable one.
+
+    The HEADER section comes first, so reading stops at its end.
+    """
+    with _open_oda_dxf(dxf_path) as stream:
+        section = None
+        pending_name = want_seed = False
+        for tag in ascii_tags_loader(stream):
+            if tag.code == 0:
+                if section == "HEADER" or tag.value == "EOF":
+                    return None
+                pending_name, want_seed = tag.value == "SECTION", False
+            elif pending_name and tag.code == 2:
+                section, pending_name = str(tag.value), False
+                if section != "HEADER":
+                    return None
+            elif section == "HEADER" and tag.code == 9:
+                want_seed = str(tag.value) == "$HANDSEED"
+            elif section == "HEADER" and want_seed and tag.code == 5:
+                value = _handle_value(str(tag.value).strip())
+                return value if value is not None and value > 0 else None
+    return None
 
 
 def added_handles_from_receipt(receipt: dict[str, Any]) -> set[str]:
@@ -476,8 +521,8 @@ def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> d
     entries: dict[str, list[tuple[str, str]]] = {}
     xdicts: dict[str, str] = {}
     last = None
-
-    with dxf_path.open(encoding="utf-8", errors="surrogateescape") as stream:
+    seen_values: set[int] = set()
+    with _open_oda_dxf(dxf_path) as stream:
         for grp in group_tags(ascii_tags_loader(stream)):
             last = grp[0].value
             handle = str(grp.get_first_value(5, "") or "").upper()
@@ -486,6 +531,13 @@ def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> d
             elif last == "SEQEND":
                 seqends[(handle, str(grp.get_first_value(330, "")).upper())] += 1
             if handle and last not in {"SECTION", "ENDSEC", "EOF", "TABLE", "ENDTAB"}:
+                # Each handle is one object. A second one under it would overwrite the first in every map
+                # below and hide its drift, so the export is refused instead ("1A" and "01A" are one handle).
+                value = _handle_value(handle)
+                if handle in types or (value is not None and value in seen_values):
+                    raise OdaDxfAuditError(f"Duplicate DXF handle {handle} in {dxf_path}")
+                if value is not None:
+                    seen_values.add(value)
                 lw_370 = tuple(t.value for t in grp if t.code == 370)
                 dict_360 = tuple(str(t.value).upper() for t in grp if t.code == 360)
                 xdata_apps = tuple(str(t.value).upper() for t in grp if t.code == 1001)
@@ -501,7 +553,6 @@ def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> d
                         xdicts[handle] = str(t.value).upper()
                     elif t.code == 330 and not in_xdict:
                         owners[handle] = str(t.value).upper()
-
                 keys = sorted(str(t.value) for t in grp if t.code == 3)
                 contents[handle] = _content_signature(grp)
                 types[handle] = str(last)
@@ -527,7 +578,7 @@ def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> d
                     "has_dstyle": has_dstyle,
                 }
     if last != "EOF" or not layers:
-        raise ValueError(f"Incomplete ODA DXF export: {dxf_path}")
+        raise OdaDxfAuditError(f"Incomplete ODA DXF export: {dxf_path}")
     # The export writes objects the DWG lacks, such as the round-trip data of tables, view styles and
     # attributes. It numbers them with the next free handles, so they move with every object an edit
     # adds and an added entity can take the handle one of them had before. No handle from the first
@@ -563,7 +614,6 @@ def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> d
         "entries": entries,
         "xdicts": xdicts,
     }
-
 
 
 # The named XRECORDs the drawing writes into the named objects dictionary besides the entities an
@@ -639,11 +689,9 @@ def _objects_the_edit_wrote(s0: dict[str, Any], s1: dict[str, Any], added: set[s
     return heads | {h for h in s1["types"] if under_head(h)}
 
 
-
 def _export_objects_left_in_place(
     s0: dict[str, Any], s1: dict[str, Any], first_new: int, edit_objects: set[str]
 ) -> tuple[int, int]:
-
     """How many objects past `first_new` do not behave as objects the export made, and how many
     objects past it in the after export are neither one of those nor anything the edit wrote.
 
@@ -684,7 +732,6 @@ def _export_objects_left_in_place(
     return misplaced, unexplained
 
 
-
 def oda_batch_convert_to_dxf(oda_bin: str, dwg_map: dict[str, Path], timeout: int = 90) -> dict[str, Path]:
     """Batch-convert multiple DWGs to ACAD2018 DXF in a single ODAFileConverter invocation."""
     td = Path(tempfile.mkdtemp(prefix="oda_batch_"))
@@ -719,15 +766,29 @@ def oda_strict_compare_pair(
     An untouched object may list an object the edit wrote among its 360 references, as the named
     objects dictionary does when it owns its entries hard. Such references are left out of the after
     export's list before the lists are compared; every other 360 reference must stay as it was.
+
+    The edit may allocate handles before its first add, which the receipt does not list. The before
+    export's `$HANDSEED` bounds the source DWG's handles too, so when it is below the first added
+    handle it is the bound instead (`source_handle_bound`), and the after objects from it up to the
+    first added handle are the edit's own (`edit_prelude_objects`). A seed set too low leaves source
+    objects past it, which read as export objects left in place: a false failure, never a false pass.
+
+    Raises `OdaDxfAuditError` for an export it cannot audit, such as one holding a handle twice.
     """
     excl = {h.upper() for h in added_handles}
     values = [v for v in map(_handle_value, excl) if v is not None]
     first_new = min(values) if values else None
-    s0 = _snapshot_dxf_tags(before_dxf, first_new)
-    s1 = _snapshot_dxf_tags(after_dxf, first_new)
+    seed = _dxf_header_handseed(before_dxf) if first_new is not None else None
+    bound = seed if first_new is not None and seed is not None and seed < first_new else first_new
+    s0 = _snapshot_dxf_tags(before_dxf, bound)
+    s1 = _snapshot_dxf_tags(after_dxf, bound)
+    prelude = (
+        {h for h in s1["contents"] if (v := _handle_value(h)) is not None and bound <= v < first_new}
+        if bound is not None and first_new is not None and bound < first_new
+        else set()
+    )
     shared = (set(s0["handles"]) & set(s1["handles"])) - excl
-    edit_objects = _objects_the_edit_wrote(s0, s1, excl)
-
+    edit_objects = _objects_the_edit_wrote(s0, s1, excl | prelude)
 
     lw_370_drift = 0
     dict_360_drift = 0
@@ -743,7 +804,6 @@ def oda_strict_compare_pair(
         kept_360 = tuple(ref for raw, ref in zip(b["dict_360_raw"], b["dict_360"]) if raw not in edit_objects)
         if a["dict_360"] != kept_360:
             dict_360_drift += 1
-
         if a["xdata_1001"] != b["xdata_1001"]:
             xdata_drift += 1
         if a["has_dstyle"] and not b["has_dstyle"]:
@@ -754,8 +814,7 @@ def oda_strict_compare_pair(
     layers_preserved = s1["layers"][:n0] == s0["layers"]
     lost_seqends = sum((s0["seqends"] - s1["seqends"]).values())
     left_in_place, unexplained = (
-        _export_objects_left_in_place(s0, s1, first_new, edit_objects) if first_new is not None else (0, 0)
-
+        _export_objects_left_in_place(s0, s1, bound, edit_objects) if bound is not None else (0, 0)
     )
     clean = (
         layers_preserved
@@ -779,5 +838,7 @@ def oda_strict_compare_pair(
         "dim_dstyle_lost": dstyle_lost,
         "export_objects_left_in_place": left_in_place,
         "unexplained_new_objects": unexplained,
+        "source_handle_bound": f"{bound:X}" if bound is not None else None,
+        "edit_prelude_objects": len(prelude),
         "shared_handles_checked": len(shared),
     }

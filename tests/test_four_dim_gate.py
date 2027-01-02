@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PIL import Image, ImageDraw
 
@@ -13,11 +13,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "eval"))
 
 from edit_fidelity_spike import ATTR_VALUE
-from four_dim_draw_suite import _check_apartment_move, _check_block_attributes
+import four_dim_draw_suite
+from four_dim_draw_suite import _STRICT_EDIT_ADDS, _check_apartment_move, _check_block_attributes
 from four_dim_gate import evaluate_ratchet, observed_limits, read_limits, structure_summary_lines
 from four_dim_takeoff_pdf_suite import _check_canteen_dimensions, _eval_corpus_pdf_roundtrip_fidelity
 from four_dim_metrics import (
     CorpusItem,
+    OdaDxfAuditError,
     Tally,
     added_handles_from_receipt,
     classify_cad_file,
@@ -367,7 +369,6 @@ class TestReforgedFourDimGate(unittest.TestCase):
                 + pairs(0, "DICTIONARY", 5, "60", 330, "C", 100, "AcDbDictionary", 3, "OWN", 360, "61")
                 + (pairs(3, "LINK", 360, link) if link else "")
                 + journal
-
                 + pairs(0, "XRECORD", 5, "61", 330, "60", 100, "AcDbXrecord", 1, "own")
                 + pairs(0, "DICTIONARY", 5, notes, 330, "50", 100, "AcDbDictionary", 3, "NOTES", 360, record)
                 + pairs(0, "XRECORD", 5, record, 330, notes, 100, "AcDbXrecord", 1, "notes")
@@ -562,8 +563,110 @@ class TestReforgedFourDimGate(unittest.TestCase):
                     self.assertGreaterEqual(other["unexplained_new_objects"], 1, other)
                     self.assertEqual(other["export_objects_left_in_place"], 0, other)
 
-    def test_sampler_excludes_libredwg_tokens_and_assigns_tiers(self) -> None:
+    def test_oda_comparison_bounds_export_objects_by_the_handle_seed_1306(self) -> None:
+        """An edit may allocate before its first add; the before export's `$HANDSEED` bounds the source."""
+        def pairs(*tags: object) -> str:
+            return "".join(f"{code}\n{value}\n" for code, value in zip(tags[::2], tags[1::2]))
 
+        def export(path: Path, seed: str, objects: list[tuple[str, str]], extra: str = "", added: bool = False) -> Path:
+            header = pairs(0, "SECTION", 2, "HEADER", 9, "$ACADVER", 1, "AC1032")
+            header += (pairs(9, "$HANDSEED", 5, seed) if seed else "") + pairs(0, "ENDSEC")
+            entities = pairs(0, "LINE", 5, "50", 330, "1F", 100, "AcDbEntity", 8, "0") + extra
+            if added:
+                entities += pairs(0, "CIRCLE", 5, "101", 330, "1F", 100, "AcDbEntity", 8, "0")
+                entities += pairs(0, "LINE", 5, "102", 330, "1F", 100, "AcDbEntity", 8, "0")
+            body = "".join(pairs(0, "XRECORD", 5, h, 330, "C", 100, "AcDbXrecord", 1, text) for h, text in objects)
+            path.write_text(
+                header
+                + pairs(0, "SECTION", 2, "TABLES", 0, "LAYER", 5, "10", 2, "0", 0, "ENDSEC")
+                + pairs(0, "SECTION", 2, "ENTITIES") + entities + pairs(0, "ENDSEC")
+                + pairs(0, "SECTION", 2, "OBJECTS", 0, "DICTIONARY", 5, "C", 330, "0", 100, "AcDbDictionary")
+                + body
+                + pairs(0, "ENDSEC", 0, "EOF"),
+                encoding="utf-8",
+            )
+            return path
+
+        added = {"101", "102"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # The edit took 100 before its adds (a text style, say); the export's objects move past all three.
+            after = export(root / "after.dxf", "105", [("100", "prelude"), ("103", "a"), ("104", "b")], added=True)
+            before = export(root / "before.dxf", "100", [("100", "a"), ("101", "b")])
+            ok = oda_strict_compare_pair(before, after, added)
+            self.assertTrue(ok["strict_clean"], ok)
+            self.assertEqual(
+                (ok["source_handle_bound"], ok["edit_prelude_objects"], ok["export_objects_left_in_place"],
+                 ok["unexplained_new_objects"]),
+                ("100", 1, 0, 0),
+                ok,
+            )
+            # Bounded by the first added handle alone, the prelude object reads as an unexplained one; so
+            # it does when the seed is missing or not below the first added handle.
+            for seed in ("", "200"):
+                with self.subTest(seed=seed):
+                    other = oda_strict_compare_pair(export(root / "b.dxf", seed, [("100", "a"), ("101", "b")]), after, added)
+                    self.assertEqual((other["strict_clean"], other["source_handle_bound"]), (False, "101"), other)
+            # A seed set below an object of the source DWG leaves it in place past the bound: a failure.
+            stray = pairs(0, "POINT", 5, "F5", 330, "1F", 100, "AcDbEntity", 8, "0")
+            low_before = export(root / "low_before.dxf", "F0", [("100", "a"), ("101", "b")], extra=stray)
+            low_after = export(root / "low_after.dxf", "105", [("100", "prelude"), ("103", "a"), ("104", "b")],
+                               extra=stray, added=True)
+            low = oda_strict_compare_pair(low_before, low_after, added)
+            self.assertEqual((low["strict_clean"], low["export_objects_left_in_place"]), (False, 1), low)
+            # An object past the first added handle the edit does not account for is still unexplained.
+            extra_after = export(root / "extra.dxf", "106", [("100", "prelude"), ("103", "a"), ("104", "?"), ("105", "b")],
+                                 added=True)
+            extra = oda_strict_compare_pair(before, extra_after, added)
+            self.assertEqual((extra["strict_clean"], extra["unexplained_new_objects"]), (False, 1), extra)
+
+            # An export holding one handle twice would let one object hide the other's drift: refused, as is
+            # a truncated or unreadable one. Each is a `ValueError`, as before.
+            for name, objects in (("dup", [("103", "a"), ("103", "b")]), ("padded", [("103", "a"), ("0103", "b")])):
+                with self.subTest(duplicate=name):
+                    dup = export(root / f"{name}.dxf", "105", [("100", "prelude"), *objects], added=True)
+                    with self.assertRaisesRegex(OdaDxfAuditError, "Duplicate DXF handle"):
+                        oda_strict_compare_pair(before, dup, added)
+            truncated = root / "truncated.dxf"
+            truncated.write_text(after.read_text(encoding="utf-8").rsplit("0\nENDSEC", 1)[0], encoding="utf-8")
+            with self.assertRaisesRegex(OdaDxfAuditError, "Incomplete"):
+                oda_strict_compare_pair(before, truncated, added)
+            with self.assertRaises(ValueError):
+                oda_strict_compare_pair(before, root / "missing.dxf", added)
+
+    def test_strict_edit_suite_records_a_broken_oda_export_as_that_samples_failure(self) -> None:
+        """One unreadable ODA export fails its sample; the suite goes on to the next one."""
+        receipt = {"changes": [{"op": "add", "handle_hex": f"{0x101 + i:X}"} for i in range(len(_STRICT_EDIT_ADDS))]}
+        scripts: list[str] = []
+
+        def runner(args):
+            scripts.append(args[-1])
+            (Path(args[args.index("--workspace") + 1]) / "edited.dwg").write_bytes(b"AC1032" + b"\x00" * 64)
+            return 0, {"result": receipt}, ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            items = []
+            for name in ("broken.dwg", "fine.dwg"):
+                (root / name).write_bytes(b"AC1032" + b"\x00" * 64)
+                items.append(CorpusItem(root / name, name, ".dwg", "AC1032", "tier1_core", 1))
+            good = root / "good.dxf"
+            good.write_text("0\nSECTION\n2\nTABLES\n0\nLAYER\n5\n10\n2\n0\n0\nENDSEC\n0\nEOF\n", encoding="utf-8")
+            broken = root / "broken.dxf"
+            broken.write_text("0\nSECTION\n2\nTABLES\n0\nLAYER\n5\n10\n2\n0\n", encoding="utf-8")
+
+            def convert(_oda, dwg_map, timeout=0):
+                return {k: broken if k == "a_0" else good for k in dwg_map}
+
+            tally = Tally()
+            with patch.object(four_dim_draw_suite, "oda_batch_convert_to_dxf", convert):
+                four_dim_draw_suite._eval_corpus_strict_edits(runner, items, "oda", lambda _p: None, root / "w", tally)
+        self.assertEqual([(r["id"], r["status"]) for r in tally.records],
+                         [("strict_edit::broken.dwg", "fail"), ("strict_edit::fine.dwg", "strict_pass")])
+        self.assertIn("ODA tag audit", tally.records[0]["reason"])
+        self.assertTrue(all(add in scripts[0] for add in _STRICT_EDIT_ADDS))
+
+    def test_sampler_excludes_libredwg_tokens_and_assigns_tiers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "clean").mkdir()
