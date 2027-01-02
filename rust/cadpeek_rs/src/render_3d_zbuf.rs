@@ -281,13 +281,11 @@ struct ZBufTarget<'a> {
 /// for a TrueColor result, which plot styles leave alone.
 fn resolve_source_aci(doc: &CadDocument, source: &EntityRef) -> Option<u8> {
     let mut color = Color::Index(7);
-    let mut layer: Option<&str> = None;
-    for h in source.insert_path.iter().chain(std::iter::once(&source.handle)) {
+    let mut layer = "";
+    for (depth, h) in source.insert_path.iter().chain(std::iter::once(&source.handle)).enumerate() {
         let common = doc.get_entity(*h)?.common();
-        let eff_layer = match layer {
-            Some(parent) if common.layer == "0" => parent,
-            _ => common.layer.as_str(),
-        };
+        // Single-source layer-0 rule shared with the 2D walkers (#1727).
+        let eff_layer = cad_kernel::effective_child_layer(common.layer.as_str(), layer, depth);
         color = match common.color {
             Color::ByBlock | Color::Index(0) => color,
             Color::ByLayer | Color::None => doc
@@ -297,7 +295,7 @@ fn resolve_source_aci(doc: &CadDocument, source: &EntityRef) -> Option<u8> {
                 .unwrap_or(Color::Index(7)),
             other => other,
         };
-        layer = Some(eff_layer);
+        layer = eff_layer;
     }
     match color {
         Color::Index(idx @ 1..=255) => Some(idx),
@@ -629,5 +627,48 @@ mod tests {
         let blue_rgb = face_rgb_of_box(blue, &plain).map(i32::from);
         assert!(blue_rgb[2] > blue_rgb[0] + 40, "ACI 5 solid must shade blue: {blue_rgb:?}");
         assert_eq!(face_rgb_of_box(blue, &mono), face_rgb_of_box(blue, &plain));
+    }
+
+    /// `resolve_source_aci` follows the shared layer-0 rule (`effective_child_layer`): a block
+    /// child on layer `0` (or with an empty layer) takes the insert's layer, a child on its own
+    /// layer keeps it, `ByBlock` takes the insert's color, and a top-level entity keeps its layer.
+    #[test]
+    fn resolve_source_aci_inherits_layer_zero_through_the_insert_chain() {
+        use acadrust::entities::{Insert, Line};
+        use acadrust::tables::{BlockRecord, Layer};
+        use acadrust::Color;
+
+        let mut doc = CadDocument::new();
+        for (name, aci) in [("RED", 1u8), ("BLUE", 5u8)] {
+            let mut ly = Layer::new(name);
+            ly.color = Color::Index(aci);
+            doc.layers.add(ly).expect("add layer");
+        }
+        let mut blk = BlockRecord::new("B");
+        blk.handle = doc.allocate_handle();
+        doc.block_records.add(blk).expect("add block");
+        let mut ins = Insert::new("B", Vector3::new(0.0, 0.0, 0.0));
+        ins.common.layer = "RED".to_string();
+        ins.common.color = Color::ByLayer;
+        let ins_h = doc.add_entity(EntityType::Insert(Box::new(ins))).expect("add insert");
+        let mut add_line = |layer: &str, color: Color| {
+            let mut ln = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            ln.common.layer = layer.to_string();
+            ln.common.color = color;
+            doc.add_entity(EntityType::Line(ln)).expect("add line")
+        };
+        let on_zero = add_line("0", Color::ByLayer);
+        let on_empty = add_line("", Color::ByLayer);
+        let on_blue = add_line("BLUE", Color::ByLayer);
+        let by_block = add_line("0", Color::ByBlock);
+        let top_blue = add_line("BLUE", Color::ByLayer);
+
+        let in_block = |h: Handle| EntityRef { handle: h, insert_path: vec![ins_h].into() };
+        assert_eq!(resolve_source_aci(&doc, &in_block(on_zero)), Some(1), "layer 0 child takes RED");
+        assert_eq!(resolve_source_aci(&doc, &in_block(on_empty)), Some(1), "empty layer child takes RED");
+        assert_eq!(resolve_source_aci(&doc, &in_block(on_blue)), Some(5), "own layer wins over insert");
+        assert_eq!(resolve_source_aci(&doc, &in_block(by_block)), Some(1), "ByBlock takes the insert color");
+        let top = EntityRef { handle: top_blue, insert_path: Vec::<Handle>::new().into() };
+        assert_eq!(resolve_source_aci(&doc, &top), Some(5), "top-level entity keeps its layer");
     }
 }
