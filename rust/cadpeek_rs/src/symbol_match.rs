@@ -32,6 +32,10 @@ const MAX_RETURNED_MATCHES: usize = 2_000;
 const HYPOTHESIS_CELL_FRAC: f64 = 0.15;
 /// Floor on the hypothesis dedup cell so a degenerate template diagonal cannot make it vanish.
 const MIN_HYPOTHESIS_CELL: f64 = 1e-3;
+/// Forward-recall tolerance, as a fraction of the scaled template diagonal: a mapped template
+/// sample within this distance of drawing geometry counts as a hit. Shared by hypothesis
+/// scoring and the per-cell located-fit comparison so the two can never disagree.
+const FWD_RECALL_TOL_FRAC: f64 = 0.055;
 
 /// How a hypothesis was proposed, weakest first. In one dedup cell a stronger proposal displaces
 /// a weaker one, so a lone circle's zero-angle guess cannot shadow an evidenced fit nearby.
@@ -1111,7 +1115,7 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
         if !budget.try_consume(8) {
             return None;
         }
-        let tol = (tpl_diag * sim.scale * 0.055).max(1e-3);
+        let tol = (tpl_diag * sim.scale * FWD_RECALL_TOL_FRAC).max(1e-3);
         let tol_sq = tol * tol;
         let mut hits = 0usize;
         let mut residual = 0.0_f64;
@@ -1430,7 +1434,7 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
             capped = true;
             break;
         }
-        let tol = (tpl_diag * sim.scale * 0.055).max(1e-3);
+        let tol = (tpl_diag * sim.scale * FWD_RECALL_TOL_FRAC).max(1e-3);
         let tol_sq = tol * tol;
 
         // Sample envelope for scoring and suppression only.
@@ -1791,7 +1795,11 @@ fn suppress_overlapping_matches<T>(
     mut raw_matches: Vec<T>,
     view: impl Fn(&T) -> (&SymbolMatchItem, [f64; 4]),
 ) -> Vec<T> {
-    // Sort highest score first (tie-break: non-mirrored & closest to 0° rotation)
+    // Sort highest score first (tie-break: non-mirrored & closest to 0° rotation). Scores are
+    // discrete hit rates, so equal-score, equal-pose overlapping candidates from neighbouring
+    // cells are common; they fall back to a geometric order (center, as in the final `kept`
+    // sort, then scale and bbox), so which one survives NMS never follows hypothesis insertion
+    // order, i.e. the drawing scan order.
     raw_matches.sort_by(|lhs, rhs| {
         let (a, _) = view(lhs);
         let (b, _) = view(rhs);
@@ -1799,6 +1807,14 @@ fn suppress_overlapping_matches<T>(
             .total_cmp(&a.score)
             .then_with(|| a.mirrored.cmp(&b.mirrored))
             .then_with(|| a.rotation_deg.total_cmp(&b.rotation_deg))
+            .then_with(|| a.center[0].total_cmp(&b.center[0]))
+            .then_with(|| a.center[1].total_cmp(&b.center[1]))
+            .then_with(|| a.scale.total_cmp(&b.scale))
+            .then_with(|| {
+                a.bbox.iter().zip(&b.bbox).fold(std::cmp::Ordering::Equal, |acc, (x, y)| {
+                    acc.then_with(|| x.total_cmp(y))
+                })
+            })
     });
 
     // Non-Maximum Suppression (NMS)
@@ -2801,5 +2817,32 @@ mod tests {
             "INVALID_ARGS",
             "InvalidArgs: EmptyTemplate: failed to sample template geometry",
         );
+    }
+
+    #[test]
+    fn nms_tie_between_overlapping_equal_candidates_ignores_insertion_order() {
+        // PR #1850 review: two neighbouring-cell candidates with the same score, pose and
+        // mirroring overlap; which one NMS keeps must follow geometry, not scan order.
+        let item = |cx: f64| SymbolMatchItem {
+            index: 0,
+            center: [cx, 0.0],
+            bbox: [cx - 5.0, -5.0, cx + 5.0, 5.0],
+            rotation_deg: 0.0,
+            scale: 1.0,
+            mirrored: false,
+            score: 0.9,
+            forward_recall: 0.9,
+            local_precision: 0.9,
+            is_sample: false,
+            in_legend: false,
+            source_handles: Vec::new(),
+            source_layers: Vec::new(),
+        };
+        for order in [[1.0, 0.0], [0.0, 1.0]] {
+            let raw: Vec<SymbolMatchItem> = order.iter().map(|&cx| item(cx)).collect();
+            let kept = suppress_overlapping_matches(raw, |m| (m, m.bbox));
+            let centers: Vec<[f64; 2]> = kept.iter().map(|m| m.center).collect();
+            assert_eq!(centers, vec![[0.0, 0.0]], "input order {order:?}");
+        }
     }
 }
