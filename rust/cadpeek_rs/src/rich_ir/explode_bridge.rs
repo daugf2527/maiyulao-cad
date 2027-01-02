@@ -54,7 +54,7 @@ pub(crate) fn acis_render_compile_stage3(
                 let mut pl = Polyline3D::from_points(pts);
                 pl.common = common.clone();
                 pl.common.handle = Handle::NULL;
-                out.push(EntityType::Polyline3D(pl));
+                out.push(EntityType::Polyline3D(Box::new(pl)));
             }
         }
     }
@@ -86,7 +86,7 @@ pub fn compile_underlay_primitives(
         }
         let mut cloned = underlay.clone();
         cloned.common.handle = Handle::NULL;
-        if single.add_entity(EntityType::Underlay(cloned)).is_ok() {
+        if single.add_entity(EntityType::Underlay(Box::new(cloned))).is_ok() {
             let mut opts = acadrust::render::CompileOptions::default();
             opts.max_vertices = Some(MAX_EXPLODE_PRIMITIVES * 4);
             let scene = acadrust::render::compile(&single, &opts);

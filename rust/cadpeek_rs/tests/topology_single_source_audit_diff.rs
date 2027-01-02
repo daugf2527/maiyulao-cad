@@ -126,7 +126,7 @@ fn audit_minsert_gt_256_cells_not_truncated_and_conserves_with_query() {
     ins.column_count = 17;
     ins.row_spacing = 200.0;
     ins.column_spacing = 200.0;
-    doc.add_entity(EntityType::Insert(ins)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
     DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
 
@@ -193,7 +193,7 @@ fn audit_xclip_excludes_clipped_out_dimensions_and_matches_query() {
         .unwrap();
 
     let ins = Insert::new("CLIPPED_DIMS", Vector3::new(0.0, 0.0, 0.0));
-    let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+    let ins_h = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
     attach_xclip(
         &mut doc,
         ins_h,
@@ -276,7 +276,7 @@ fn audit_total_dims_conserves_with_query_across_filters_wipeout_and_nonuniform_b
     let mut ins = Insert::new("NONUNIF_BLK", Vector3::new(0.0, 100.0, 0.0))
         .with_scale(2.0, 1.0, 1.0);
     ins.common.layer = "DIM_A".to_string();
-    doc.add_entity(EntityType::Insert(ins)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
     // 4. Occluded dimension behind a higher-draw-order WIPEOUT at x=[1000..1100], y=[0..20]
     let mut d_occ =
@@ -297,7 +297,7 @@ fn audit_total_dims_conserves_with_query_across_filters_wipeout_and_nonuniform_b
         ],
         0.0,
     );
-    doc.add_entity(EntityType::Wipeout(mask)).unwrap();
+    doc.add_entity(EntityType::Wipeout(Box::new(mask))).unwrap();
 
     DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
 
@@ -410,7 +410,7 @@ fn build_diff_geom_doc(v: DiffVariant) -> CadDocument {
     el.minor_axis_ratio = v.ellipse_ratio;
     el.start_parameter = 0.0;
     el.end_parameter = TAU;
-    doc.add_entity(EntityType::Ellipse(el)).unwrap();
+    doc.add_entity(EntityType::Ellipse(Box::new(el))).unwrap();
 
     // 3. Bulge LWPOLYLINE (closed 100x60 box with bulged right edge)
     let mut lw = LwPolyline::new();
@@ -445,7 +445,7 @@ fn build_diff_geom_doc(v: DiffVariant) -> CadDocument {
         Vertex2D::from_point(Vector2::new(580.0, 50.0)),
         Vertex2D::from_point(Vector2::new(500.0, 50.0)),
     ];
-    doc.add_entity(EntityType::Polyline2D(p2)).unwrap();
+    doc.add_entity(EntityType::Polyline2D(Box::new(p2))).unwrap();
 
     // 5. HATCH with outer polyline + circular arc hole
     let mut hat = Hatch::new();
@@ -502,7 +502,7 @@ fn build_diff_geom_doc(v: DiffVariant) -> CadDocument {
             Vector3::new(v.solid_top_right_x, 100.0, 0.0),
         )
     };
-    doc.add_entity(EntityType::Solid(solid)).unwrap();
+    doc.add_entity(EntityType::Solid(Box::new(solid))).unwrap();
 
     // 7. WIPEOUT: concave 5-vertex mask whose outer bbox is ALWAYS [1100..1200, 0..100],
     //    while the interior notch vertex moves from (1140, 50) to (1175, 50)!
@@ -516,7 +516,7 @@ fn build_diff_geom_doc(v: DiffVariant) -> CadDocument {
     if v.reverse_winding {
         w_pts.reverse();
     }
-    doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&w_pts, 0.0)))
+    doc.add_entity(EntityType::Wipeout(Box::new(Wipeout::polygonal(&w_pts, 0.0))))
         .unwrap();
 
     // 8. MULTILEADER: same text & same outer bbox [1300..1400, 0..100], middle bend shifts in Y

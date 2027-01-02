@@ -1,4 +1,4 @@
-//! Zero-code AutoCAD enterprise standards reuse powered by `acadrust` 0.6.9:
+//! Zero-code AutoCAD enterprise standards reuse powered by `acadrust` 0.7.0:
 //! 1. [`dws_importer`]: Load `.dws` / `.dwt` (DWG or ASCII DXF) and `.toml` rule
 //!    packs (supporting `inherits_dws`, `[semantic_layers]` virtual `0`-layer rules,
 //!    and `[[compliance_rules]]`) and run `CHECKSTANDARDS` compliance audits.

@@ -46,9 +46,10 @@ pub(super) fn resolve_style_font<'a>(style_fonts: &'a HashMap<String, String>, s
 /// SHX fonts next to the drawing).
 pub fn decoded_text_value(doc: &CadDocument, t: &acadrust::entities::Text) -> String {
     let style_fonts = build_style_font_map(doc);
-    crate::decode_ctx::DocDecodeCtx::from_doc(doc, None)
-        .decode_text(&t.value, resolve_style_font(&style_fonts, &t.style))
-        .trim()
+    let decoded = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None)
+        .decode_text(&t.value, resolve_style_font(&style_fonts, &t.style));
+    crate::decode_ctx::single_line_visible_text(&decoded)
+        .unwrap_or_default()
         .to_string()
 }
 
@@ -227,7 +228,9 @@ pub fn extract_viewport_clip_polygon(doc: &CadDocument, vp: &Viewport) -> Option
         }
         EntityType::Polyline2D(pl) => {
             crate::curves::viewport_bulge_poly(
-                pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+                cad_kernel::entity_geom::polyline::polyline2d_curve(pl)
+                    .iter()
+                    .map(|v| ([v.location.x, v.location.y], v.bulge)),
                 pl.flags.is_closed(), pl.elevation, pl.normal,
             )
         }
@@ -271,8 +274,7 @@ pub fn extract_viewport_clip_polygon(doc: &CadDocument, vp: &Viewport) -> Option
             .filter(|v| v.location.x.is_finite() && v.location.y.is_finite())
             .map(|v| [v.location.x, v.location.y])
             .collect(),
-        EntityType::Polyline3D(pl) => pl
-            .vertices
+        EntityType::Polyline3D(pl) => cad_kernel::entity_geom::polyline::polyline3d_curve(pl)
             .iter()
             .filter(|v| v.position.x.is_finite() && v.position.y.is_finite())
             .map(|v| [v.position.x, v.position.y])
@@ -595,7 +597,7 @@ mod tests {
             }
             p.vertices[0].location.z = z;
             p.vertices[0].bulge = bulge;
-            EntityType::Polyline2D(p)
+            EntityType::Polyline2D(Box::new(p))
         };
         let circle = |center: Vector3, radius: f64, normal: Vector3| {
             let mut ci = Circle::new();
@@ -611,7 +613,7 @@ mod tests {
             el.minor_axis_ratio = 0.5;
             el.start_parameter = 0.;
             el.end_parameter = TAU;
-            EntityType::Ellipse(el)
+            EntityType::Ellipse(Box::new(el))
         };
         let p3 = |x0: f64| {
             let mut p = Polyline3D::new();
@@ -619,7 +621,7 @@ mod tests {
                 .into_iter()
                 .map(|(x, y)| Vertex3DPolyline::new(Vector3::new(x, y, 0.)))
                 .collect();
-            EntityType::Polyline3D(p)
+            EntityType::Polyline3D(Box::new(p))
         };
         let z = Vector3::new(0., 0., 1.);
         let o = Vector3::new(0., 0., 0.);

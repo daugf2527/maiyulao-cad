@@ -15,7 +15,7 @@ export type Waiting = {
 
 /** Shows the person something that the AI wants to know, and waits for the reply. `signal` ends with the answer. */
 export function personFor(chat: Waiting, search: boolean, signal: AbortSignal, send: (event: ChatEvent) => void): Person {
-  const show = (about: { kind: 'questions'; questions: PersonQuestion[] } | { kind: 'search'; words: string }, gone: AbortSignal) =>
+  const show = (about: { kind: 'questions'; questions: PersonQuestion[] } | { kind: 'search'; words: string } | { kind: 'more'; drawn: number }, gone: AbortSignal) =>
     new Promise<Reply>((resolve, reject) => {
       // Not a number that starts again in each chat, or the page could take a reply for another question.
       const id = randomUUID()
@@ -41,6 +41,7 @@ export function personFor(chat: Waiting, search: boolean, signal: AbortSignal, s
             throw new CliError('BAD_REQUEST', 'Answer or skip each question.')
           }
         }
+        if (about.kind === 'more' && 'permission' in said && said.permission === 'always') throw new CliError('BAD_REQUEST', 'This can only be allowed once.')
         end(said)
         resolve(said)
       }
@@ -49,6 +50,10 @@ export function personFor(chat: Waiting, search: boolean, signal: AbortSignal, s
     })
   return {
     ask: (questions, gone) => show({ kind: 'questions', questions }, gone),
+    allowMore: async (drawn, gone) => {
+      const reply = await show({ kind: 'more', drawn }, gone)
+      return 'permission' in reply && reply.permission === 'once'
+    },
     allowSearch: search ? async (words, gone) => {
       if (chat.canAlwaysSearch) return true
       const reply = await show({ kind: 'search', words }, gone)

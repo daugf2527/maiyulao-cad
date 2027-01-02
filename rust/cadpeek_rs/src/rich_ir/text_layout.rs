@@ -4,10 +4,32 @@ use crate::lazy_font::LazyFont;
 use acadrust::entities::mtext_format::MTextDocument;
 use acadrust::entities::MText;
 use cad_scene_ir::mtext_layout::{self, padded_space};
+pub(crate) use cad_scene_ir::mtext_layout::StyleShx;
 pub(crate) use cad_scene_ir::mtext_layout::{
     collect_linked_mtext_column_widths, horizontal_scale, mtext_rotation, Layout, EM_PER_HEIGHT,
     MTEXT_DEFAULT_WIDTH,
 };
+
+/// Text drawn as part of a complex linetype is dropped below this screen em height.
+pub(crate) const LINETYPE_TEXT_MIN_PX_H: f64 = 1.5;
+/// With subpixel / mega culling active, text is dropped below this screen em height.
+pub(crate) const SUBPIXEL_TEXT_MIN_PX_H: f64 = 0.35;
+
+/// Screen em height in pixels of a text run with cap height `height_world`.
+#[inline]
+pub(crate) fn screen_em_px(height_world: f64, px_per_unit: f64) -> f64 {
+    height_world.abs() * px_per_unit * EM_PER_HEIGHT
+}
+
+/// The one size cull shared by the binary draw stream, the SVG text emitter and
+/// the labels sidecar, so a run is never drawn while its label is dropped (#1366).
+/// `cull_tiny` is the emitter's subpixel / mega-guard state.
+#[inline]
+pub(crate) fn text_run_culled(etype: &str, px_h: f64, cull_tiny: bool) -> bool {
+    !(px_h.is_finite() && px_h > 0.0)
+        || (etype == "LINETYPE" && px_h < LINETYPE_TEXT_MIN_PX_H)
+        || (cull_tiny && px_h < SUBPIXEL_TEXT_MIN_PX_H)
+}
 
 /// Conservative run bounds in the output's Y-down coordinate system.
 /// An anchor can be outside the window while some glyphs are inside.
@@ -118,11 +140,17 @@ pub(crate) fn pixel_advance(chars: &[char], i: usize, advance: f32, height: u16,
 pub(crate) struct LayoutOpts<'a> {
     pub font: Option<&'a LazyFont>,
     pub linked_column_width: Option<f64>,
+    /// The style's SHX fonts, from the registry the backends stroke text with.
+    pub shx: Option<StyleShx<'a>>,
 }
 
 impl<'a> LayoutOpts<'a> {
-    pub(crate) fn new(font: Option<&'a LazyFont>, linked_column_width: Option<f64>) -> Self {
-        Self { font, linked_column_width }
+    pub(crate) fn new(
+        font: Option<&'a LazyFont>,
+        linked_column_width: Option<f64>,
+        shx: Option<StyleShx<'a>>,
+    ) -> Self {
+        Self { font, linked_column_width, shx }
     }
 }
 
@@ -142,6 +170,7 @@ pub(crate) fn layout<'a>(
         LayoutOpts {
             font,
             linked_column_width: None,
+            shx: None,
         },
     )
 }
@@ -157,6 +186,7 @@ pub(crate) fn layout_with_opts<'a>(
     let opts = mtext_layout::LayoutOpts {
         font_advance: Some(&font_advance),
         linked_column_width: opts.linked_column_width,
+        shx: opts.shx,
     };
     mtext_layout::layout_mtext(m, doc, base, base_width, opts)
 }
@@ -171,6 +201,23 @@ mod tests {
     use acadrust::xdata::XDataValue;
     use acadrust::{CadDocument, Color};
     use cad_scene_ir::mtext_layout::{MAX_RUNS, RUN_CHARS};
+
+    #[test]
+    fn text_run_cull_keeps_small_text_unless_linetype_or_subpixel() {
+        for px_h in [0.2, 0.35, 1.0, 1.49, 1.5, 1.92, 40.0] {
+            assert!(!text_run_culled("TEXT", px_h, false), "TEXT {px_h}px");
+            assert!(!text_run_culled("MTEXT", px_h, false), "MTEXT {px_h}px");
+        }
+        assert!(text_run_culled("LINETYPE", 1.49, false));
+        assert!(!text_run_culled("LINETYPE", 1.5, false));
+        assert!(text_run_culled("TEXT", 0.34, true));
+        assert!(!text_run_culled("TEXT", 0.35, true));
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(text_run_culled("TEXT", bad, false), "{bad}");
+        }
+        let px = screen_em_px(-2.5, 0.5);
+        assert!((px - 2.5 * 0.5 * EM_PER_HEIGHT).abs() < 1e-12);
+    }
 
     #[test]
     fn aligned_rotated_runs_can_enter_from_outside() {
@@ -371,6 +418,7 @@ mod tests {
             LayoutOpts {
                 font: None,
                 linked_column_width: map.get(&cont_h).copied(),
+                shx: None,
             },
         );
         let other_layout = layout(&unrelated, &parsed, 10.0, 1.0, None);

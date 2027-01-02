@@ -305,14 +305,30 @@ fn end_to_end_http_session_guard_upload_drawing_and_disconnect_cancel() {
         ("POST", format!("/api/docs/{doc_id}/ask")),
         ("POST", "/api/chats/c1/requests/r1".to_string()),
         ("POST", "/api/chats/c1/rest".to_string()),
+        ("POST", "/api/chats/c1/drafts/d1".to_string()),
+        ("DELETE", "/api/chats/c1/drafts/d1".to_string()),
         ("DELETE", "/api/chats/c1".to_string()),
     ] {
         let stub_req = format!(
             "{method} {path} HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
         );
         let (st, _, body) = send_raw_http(addr, stub_req.as_bytes());
-        assert_eq!(st, 503);
+        assert_eq!(st, 503, "{method} {path}");
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["code"], "ASSISTANT_UNAVAILABLE");
+    }
+    // Not routes of the Node helper either, so they stay unknown.
+    for (method, path) in [
+        ("GET", "/api/chats/c1/drafts/d1"),
+        ("POST", "/api/chats/c1/drafts/"),
+        ("DELETE", "/api/chats/c1/drafts/d1/x"),
+        ("DELETE", "/api/chats/c1/rest"),
+    ] {
+        let stub_req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        let (st, _, body) = send_raw_http(addr, stub_req.as_bytes());
+        assert_eq!(st, 404, "{method} {path}");
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["code"], "NOT_FOUND");
     }
 
     let snap_req = format!(

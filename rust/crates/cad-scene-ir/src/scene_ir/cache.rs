@@ -41,6 +41,15 @@ pub(super) fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
         + scene.path.capacity() + scene.active_layout.capacity()
         + scene.doc_id().map_or(0, str::len)
         + strings(&scene.doc_reasons) + strings(&scene.missing_xref_blocks)
+        + [
+            &scene.unresolved_blocks,
+            &scene.view_inputs.missing,
+            &scene.view_inputs.cycles,
+            &scene.view_inputs.depth,
+        ].iter().map(|refs| {
+            strings(&refs.names) + refs.gate_layers.keys()
+                .map(|gates| strings(gates) + 4 * std::mem::size_of::<usize>()).sum::<usize>()
+        }).sum::<usize>()
         + storage(&scene.xref_issues) + scene.xref_issues.iter()
             .map(|i| i.block_name.capacity() + strings(&i.first_insert_handle_path)).sum::<usize>()
         + storage(&scene.entities) + storage(&scene.block_instances) + storage(&scene.viewport_rows)
@@ -79,7 +88,11 @@ pub(super) fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
             bytes += std::mem::size_of::<InsertFields>() + 2 * std::mem::size_of::<usize>()
                 + b.handle_hex.capacity() + b.block_name.capacity() + b.raw_block_name.capacity()
                 + b.canonical_block.as_ref().map_or(0, String::capacity)
-                + b.layer.capacity() + b.space.capacity();
+                + b.layer.capacity() + b.space.capacity()
+                + std::mem::size_of_val(b.attrib_entries.as_ref())
+                + b.attrib_entries.iter()
+                    .map(|e| e.tag.capacity() + e.value.capacity() + e.handle_hex.capacity())
+                    .sum::<usize>();
         }
         bytes += path_bytes(&b.insert_handle_path)
             + if attributes.insert(Arc::as_ptr(&b.attribs)) {
@@ -96,6 +109,7 @@ pub(super) use crate::cache_version::{FileVersion, KeyLocks, MAX_LOAD_ATTEMPTS};
 pub(super) struct SceneKey {
     pub(super) path: String,
     pub(super) layout: String,
+    pub(super) exact_layout: bool,
     pub(super) auto_rotate: bool,
     pub(super) policy: crate::fidelity_ext::XrefSandboxPolicy,
     pub(super) include_hidden_layers: bool,
@@ -325,6 +339,21 @@ pub fn load_or_build_scene_with_rotate(
     load_scene_snapshot(path_str, layout, auto_rotate, None)
 }
 
+/// Load a scene by exact raw DXF layout name (never treating `"auto"` or `""` as selector syntax).
+pub fn load_or_build_scene_exact_with_rotate(
+    path_str: &str,
+    raw_layout: &str,
+    auto_rotate: bool,
+) -> Result<Arc<NormalizedScene>, crate::CadError> {
+    load_snapshot_with_selector(
+        path_str,
+        crate::LayoutSelector::ExactRaw(raw_layout),
+        auto_rotate,
+        None,
+        false,
+    )
+}
+
 // XREF search starts in the directory used to open the drawing. Resolve that
 // directory once, without following a symlink at the drawing's own filename.
 pub fn scene_host_path(path: &Path) -> PathBuf {
@@ -400,15 +429,84 @@ pub(super) fn load_snapshot_with_hidden(
     window: Option<&QueryWindow>,
     include_hidden_layers: bool,
 ) -> Result<Arc<NormalizedScene>, String> {
-    let host = scene_host_path(Path::new(path_str));
-    let path = host.as_path();
-    let key = SceneKey {
+    load_snapshot_core(LoadSnapshotOpts {
+        path_str,
+        selector: crate::LayoutSelector::Selector(layout),
+        auto_rotate,
+        snapshot,
+        window,
+        include_hidden_layers,
+    })
+    .map_err(String::from)
+}
+
+pub(super) fn load_snapshot_with_selector(
+    path_str: &str,
+    selector: crate::LayoutSelector<'_>,
+    auto_rotate: bool,
+    window: Option<&QueryWindow>,
+    include_hidden_layers: bool,
+) -> Result<Arc<NormalizedScene>, crate::CadError> {
+    load_snapshot_core(LoadSnapshotOpts {
+        path_str,
+        selector,
+        auto_rotate,
+        snapshot: None,
+        window,
+        include_hidden_layers,
+    })
+}
+
+struct LoadSnapshotOpts<'a> {
+    path_str: &'a str,
+    selector: crate::LayoutSelector<'a>,
+    auto_rotate: bool,
+    snapshot: Option<(&'a Arc<crate::doc_loader::CachedCadDoc>, FileVersion)>,
+    window: Option<&'a QueryWindow>,
+    include_hidden_layers: bool,
+}
+
+fn build_scene_key(
+    path: &Path,
+    selector: crate::LayoutSelector<'_>,
+    auto_rotate: bool,
+    include_hidden_layers: bool,
+) -> SceneKey {
+    let layout = selector.as_layout_arg();
+    let exact_layout = selector.is_exact();
+    SceneKey {
         path: path.to_string_lossy().into_owned(),
-        layout: if layout.trim().is_empty() { "auto" } else { layout }.to_owned(),
+        layout: if !exact_layout && layout.trim().is_empty() {
+            "auto"
+        } else {
+            layout
+        }
+        .to_owned(),
+        exact_layout,
         auto_rotate,
         policy: crate::fidelity_ext::current_xref_sandbox_policy(path),
         include_hidden_layers,
-    };
+    }
+}
+
+fn can_record_request_scene(layout: &str, exact_layout: bool) -> bool {
+    !(exact_layout && (layout.trim().is_empty() || layout.eq_ignore_ascii_case("auto")))
+}
+
+fn load_snapshot_core(opts: LoadSnapshotOpts<'_>) -> Result<Arc<NormalizedScene>, crate::CadError> {
+    let LoadSnapshotOpts {
+        path_str,
+        selector,
+        auto_rotate,
+        snapshot,
+        window,
+        include_hidden_layers,
+    } = opts;
+    let layout = selector.as_layout_arg();
+    let exact_layout = selector.is_exact();
+    let host = scene_host_path(Path::new(path_str));
+    let path = host.as_path();
+    let key = build_scene_key(path, selector, auto_rotate, include_hidden_layers);
     let budget = scene_cache_budget_bytes();
     let cache = scene_cache();
     let generation = lock_scene_cache(cache).generation;
@@ -445,7 +543,10 @@ pub(super) fn load_snapshot_with_hidden(
                     } else {
                         crate::doc_loader::derive_request_identity(path_str, version, &deps, &key.policy, path)?;
                     }
-                    if window.is_none() && !include_hidden_layers {
+                    if window.is_none()
+                        && !include_hidden_layers
+                        && can_record_request_scene(layout, exact_layout)
+                    {
                         crate::doc_loader::record_request_scene(path_str, layout, auto_rotate, &hit);
                     }
                     record_scene_build_flow(&hit, layout, include_hidden_layers, "hit");
@@ -470,8 +571,13 @@ pub(super) fn load_snapshot_with_hidden(
             &cached.doc, path, crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH, &key.policy,
             Some(&mut deps), Some(&mut failures),
         );
+        let build_selector = if key.exact_layout {
+            crate::LayoutSelector::ExactRaw(&key.layout)
+        } else {
+            crate::LayoutSelector::Selector(&key.layout)
+        };
         let mut scene = build_scene_with_diagnostics(
-            &cached.doc, Some(path), &key.layout, auto_rotate, &[], &xrefs,
+            &cached.doc, Some(path), build_selector, auto_rotate, &[], &xrefs,
             Some(&failures), window.filter(|_| known.is_none()), include_hidden_layers,
         )?;
         drop(failures);
@@ -520,13 +626,18 @@ pub(super) fn load_snapshot_with_hidden(
         drop(evicted);
         crate::maybe_trim_heap(if large { 60_000 } else { scene.entities.len() });
         crate::doc_loader::record_request_identity(path_str, &doc_id, legacy.as_deref())?;
-        if window.is_none() && !include_hidden_layers {
+        if window.is_none()
+            && !include_hidden_layers
+            && can_record_request_scene(layout, exact_layout)
+        {
             crate::doc_loader::record_request_scene(path_str, layout, auto_rotate, &scene);
         }
         record_scene_build_flow(&scene, layout, include_hidden_layers, "built");
         return Ok(scene);
     }
-    Err("InputChanged: file changed repeatedly during scene construction".to_owned())
+    Err(crate::CadError::from(
+        "InputChanged: file changed repeatedly during scene construction",
+    ))
 }
 
 /// Load (or hit [`SCENE_CACHE`]) with `auto_rotate = true`.
@@ -547,6 +658,7 @@ pub fn peek_cached_query_enrich_any<T: Send + Sync + 'static>(
     let key = SceneKey {
         path: path.to_string_lossy().into_owned(),
         layout: if layout.trim().is_empty() { "auto" } else { layout }.to_owned(),
+        exact_layout: false,
         auto_rotate,
         policy: crate::fidelity_ext::current_xref_sandbox_policy(path),
         include_hidden_layers: false,
@@ -610,6 +722,7 @@ pub fn get_or_init_cached_query_enrich_any<T: Send + Sync + 'static>(
     let key = SceneKey {
         path: path.to_string_lossy().into_owned(),
         layout: if layout.trim().is_empty() { "auto" } else { layout }.to_owned(),
+        exact_layout: false,
         auto_rotate,
         policy: crate::fidelity_ext::current_xref_sandbox_policy(path),
         include_hidden_layers: false,
@@ -712,6 +825,7 @@ mod weak_cache_tests {
         let key = SceneKey {
             path: path.to_string_lossy().into_owned(),
             layout: "Model".to_owned(),
+            exact_layout: false,
             auto_rotate: true,
             policy: crate::fidelity_ext::current_xref_sandbox_policy(&path),
             include_hidden_layers: false,
@@ -749,6 +863,48 @@ mod weak_cache_tests {
         drop(scene);
         assert!(lru.hint_for_key(&key).is_none());
         assert!(lru.live.is_empty());
+    }
+
+    #[test]
+    fn exact_raw_auto_layout_does_not_collide_with_selector_auto_in_scene_cache() {
+        use acadrust::{entities::Line, CadDocument, DxfWriter, EntityType};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auto_tab.dxf");
+        let mut doc = CadDocument::new();
+        doc.header.show_model_space = true;
+        doc.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0)))
+            .unwrap();
+        doc.add_layout("auto").unwrap();
+        let paper_line = Line::from_coords(100.0, 0.0, 0.0, 120.0, 0.0, 0.0);
+        doc.add_entity_to_layout(EntityType::Line(paper_line), "auto")
+            .unwrap();
+        DxfWriter::new(&doc).write_to_file(&path).unwrap();
+        let p = path.to_str().unwrap();
+
+        let (sel_first, exact_after, cached_after) = crate::doc_loader::with_request_snapshot(p, || {
+            let sel = load_or_build_scene_with_rotate(p, "auto", false).unwrap();
+            let exact = load_or_build_scene_exact_with_rotate(p, "auto", false).unwrap();
+            let cached = crate::doc_loader::request_cached_scene(p, "auto", false).unwrap();
+            (sel, exact, cached)
+        });
+        assert!(sel_first.active_layout.eq_ignore_ascii_case("Model"));
+        assert_eq!(exact_after.active_layout, "auto");
+        assert!(cached_after.active_layout.eq_ignore_ascii_case("Model"));
+        assert!(!Arc::ptr_eq(&sel_first, &exact_after));
+
+        // Reverse order: exact `"auto"` cached first must not poison selector `"auto"`.
+        clear_scene_cache();
+        let (exact_first, cached_before_sel, sel_after) =
+            crate::doc_loader::with_request_snapshot(p, || {
+                let exact = load_or_build_scene_exact_with_rotate(p, "auto", false).unwrap();
+                let before = crate::doc_loader::request_cached_scene(p, "auto", false);
+                let sel = load_or_build_scene_with_rotate(p, "auto", false).unwrap();
+                (exact, before, sel)
+            });
+        assert_eq!(exact_first.active_layout, "auto");
+        assert!(cached_before_sel.is_none());
+        assert!(sel_after.active_layout.eq_ignore_ascii_case("Model"));
+        assert!(!Arc::ptr_eq(&exact_first, &sel_after));
     }
 }
 

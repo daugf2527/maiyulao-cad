@@ -39,7 +39,7 @@ fn add_text(doc: &mut CadDocument, s: &str, x: f64, y: f64) {
     t.value = s.to_string();
     t.insertion_point = Vector3::new(x, y, 0.0);
     t.height = 2.5;
-    doc.add_entity(EntityType::Text(t)).expect("add text");
+    doc.add_entity(EntityType::Text(Box::new(t))).expect("add text");
 }
 
 /// 只含图号文字的文档：sidecar 旧正则能从中取出 "A-01"。

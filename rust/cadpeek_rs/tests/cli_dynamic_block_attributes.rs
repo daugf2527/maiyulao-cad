@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -242,4 +243,192 @@ fn dynamic_block_plain_attributes_edit_losslessly_while_field_attributes_refuse(
         Some(&bad_expr_spec),
     );
     assert!(!ok_expr && !bad_expr_out.exists());
+}
+
+fn query_rows(src: &Path, extra: &[&str]) -> Value {
+    query_rows_in(src, "Model", extra)
+}
+
+fn query_rows_in(src: &Path, layout: &str, extra: &[&str]) -> Value {
+    let mut args = vec!["query", src.to_str().unwrap(), "--layout", layout, "--no-rotate"];
+    args.extend_from_slice(extra);
+    args.extend_from_slice(&["--limit", "0", "--json"]);
+    let (ok, v, err) = run_cli(&args, None);
+    assert!(ok, "query {layout} {extra:?} failed: {err}");
+    v
+}
+
+fn handle_path(row: &Value) -> Vec<String> {
+    row.get("insert_handle_path")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().map(|s| s.as_str().unwrap().to_string()).collect())
+        .unwrap_or_default()
+}
+
+fn owned_by(placements: &HashSet<Vec<String>>, row: &Value) -> bool {
+    let path = handle_path(row);
+    (1..=path.len()).any(|depth| placements.contains(&path[..depth].to_vec()))
+}
+
+/// Entity-mode `--block pattern` on `layout` returns exactly the entity rows owned (by
+/// `insert_handle_path` prefix) by the `--instances` rows of the same layout that `pred` accepts
+/// on (`block_name`, `raw_block_name`). Returns that count.
+fn assert_block_case(
+    src: &Path,
+    layout: &str,
+    all: &[Value],
+    all_inst: &[Value],
+    pattern: &str,
+    pred: &dyn Fn(&str, &str) -> bool,
+    expect_nonempty: bool,
+) -> usize {
+    let placements: HashSet<Vec<String>> = all_inst
+        .iter()
+        .filter(|i| {
+            let bn = i["block_name"].as_str().unwrap_or_default();
+            let raw = i["raw_block_name"].as_str().unwrap_or_default();
+            pred(bn, raw)
+        })
+        .map(handle_path)
+        .collect();
+    let expected = all.iter().filter(|row| owned_by(&placements, row)).count();
+    let got = query_rows_in(src, layout, &["--block", pattern]);
+    assert_eq!(got["total"].as_u64(), Some(expected as u64), "{layout} {pattern}");
+    assert_eq!(got["degraded"], json!(false), "{layout} {pattern}");
+    assert!(
+        got["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| owned_by(&placements, row)),
+        "{layout} {pattern}"
+    );
+    if expect_nonempty {
+        assert!(expected > 0, "{layout} {pattern}: fixture has no matching rows");
+    } else {
+        assert_eq!(expected, 0, "{layout} {pattern}: expected zero rows");
+    }
+    expected
+}
+
+/// Issue #1325: on a real drawing whose `Window` dynamic block is placed through 14 anonymous
+/// `*U` representations, entity-mode `--block` resolves dynamic block names via instance
+/// placements with exact matching by default (so `Door` excludes `Door - Bifold`/`Door - French`
+/// and `*U4` does not match `*U40`..`*U49`), explicit `*`/`?` wildcards, and empty-matches-nothing.
+#[test]
+fn entity_block_filter_follows_dynamic_block_names_like_instance_mode() {
+    let src = fixture("blocks_and_tables_-_metric.dwg");
+    assert!(src.is_file(), "missing fixture {src:?}");
+    let all = query_rows(&src, &[]);
+    let all = all["entities"].as_array().expect("entities");
+    let all_inst = query_rows(&src, &["--instances"]);
+    let all_inst = all_inst["instances"].as_array().expect("instances");
+
+    let check_case = |pattern: &str, pred: &dyn Fn(&str, &str) -> bool, expect_nonempty: bool| {
+        assert_block_case(&src, "Model", all, all_inst, pattern, pred, expect_nonempty)
+    };
+
+    for pattern in ["Window", "window", "Sink", "*U40"] {
+        let pat_low = pattern.to_lowercase();
+        check_case(
+            pattern,
+            &|bn, raw| bn.to_lowercase() == pat_low || raw.to_lowercase() == pat_low,
+            true,
+        );
+    }
+    let door_exact = check_case(
+        "Door",
+        &|bn, raw| bn.eq_ignore_ascii_case("Door") || raw.eq_ignore_ascii_case("Door"),
+        true,
+    );
+    let door_glob = check_case(
+        "Door*",
+        &|bn, raw| {
+            bn.to_lowercase().starts_with("door") || raw.to_lowercase().starts_with("door")
+        },
+        true,
+    );
+    assert!(door_glob > door_exact, "Door* must include Door - Bifold/French");
+    check_case(
+        "*U4*",
+        &|bn, raw| bn.to_lowercase().contains("*u4") || raw.to_lowercase().contains("*u4"),
+        true,
+    );
+    for pattern in ["NoSuchBlock_1325", "*U4", ""] {
+        let pat_low = pattern.to_lowercase();
+        check_case(
+            pattern,
+            &|bn, raw| {
+                !pat_low.is_empty()
+                    && (bn.to_lowercase() == pat_low || raw.to_lowercase() == pat_low)
+            },
+            false,
+        );
+    }
+
+    // The dynamic block's rows carry only anonymous names in `block_path`, yet match `Window`.
+    let windows = query_rows(&src, &["--block", "Window"]);
+    let rows = windows["entities"].as_array().unwrap();
+    assert!(rows.iter().all(|row| row["block_path"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|name| name.as_str().unwrap().starts_with("*U"))));
+    let listed = query_rows(&src, &["--instances", "--block", "Window"]);
+    let attribs = query_rows(&src, &["--block", "Window", "--type", "ATTRIB"]);
+    assert_eq!(attribs["total"], listed["total"], "one visible attribute per window");
+    assert!(attribs["entities"].as_array().unwrap().iter().all(|r| r["etype"] == "ATTRIB"));
+}
+
+/// #1328 review: the paper layout `ISO A1` shows the same dynamic blocks through its viewport, so
+/// entity rows are projected into paper space (`space` is `ISO A1:VP..`). Entity-mode `--block`
+/// must still resolve dynamic names via the `--instances` placements of that layout: every
+/// entity row's `insert_handle_path` is prefixed by its owning instance's complete placement
+/// path there too, so exact names, globs, raw `*U` names, absent anonymous names and the empty
+/// pattern behave as in `Model`.
+#[test]
+fn entity_block_filter_follows_dynamic_block_names_through_paper_viewports() {
+    let src = fixture("blocks_and_tables_-_metric.dwg");
+    assert!(src.is_file(), "missing fixture {src:?}");
+    let layout = "ISO A1";
+    let all = query_rows_in(&src, layout, &[]);
+    let all = all["entities"].as_array().expect("entities");
+    let all_inst = query_rows_in(&src, layout, &["--instances"]);
+    let all_inst = all_inst["instances"].as_array().expect("instances");
+    assert!(!all_inst.is_empty(), "paper layout shows no block instances");
+
+    let eq = |pat: &'static str| {
+        move |bn: &str, raw: &str| bn.eq_ignore_ascii_case(pat) || raw.eq_ignore_ascii_case(pat)
+    };
+    let window = assert_block_case(&src, layout, all, all_inst, "Window", &eq("Window"), true);
+    assert_block_case(&src, layout, all, all_inst, "*U40", &eq("*U40"), true);
+    let door = assert_block_case(&src, layout, all, all_inst, "Door", &eq("Door"), true);
+    let door_glob = assert_block_case(
+        &src,
+        layout,
+        all,
+        all_inst,
+        "Door*",
+        &|bn, raw| {
+            bn.to_ascii_lowercase().starts_with("door")
+                || raw.to_ascii_lowercase().starts_with("door")
+        },
+        true,
+    );
+    assert!(door_glob > door, "Door* must include Door - Bifold/French");
+    assert_block_case(&src, layout, all, all_inst, "*U4", &eq("*U4"), false);
+    assert_block_case(&src, layout, all, all_inst, "", &|_, _| false, false);
+
+    // The rows really come through the paper viewport, and the viewport shows every `Window`
+    // child that model space has.
+    let rows = query_rows_in(&src, layout, &["--block", "Window"]);
+    let rows = rows["entities"].as_array().unwrap();
+    assert!(
+        rows.iter().all(|row| row["space"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("ISO A1:"))),
+        "Window rows must be paper-viewport projections"
+    );
+    let model = query_rows(&src, &["--block", "Window"]);
+    assert_eq!(model["total"].as_u64(), Some(window as u64));
 }

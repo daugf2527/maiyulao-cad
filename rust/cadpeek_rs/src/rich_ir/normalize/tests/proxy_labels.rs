@@ -12,7 +12,7 @@ fn proxy(class: &str, raw: &str) -> EntityType {
         (40, "10".into()),
         (1, raw.into()),
     ]);
-    EntityType::Unknown(obj)
+    EntityType::Unknown(Box::new(obj))
 }
 
 #[test]
