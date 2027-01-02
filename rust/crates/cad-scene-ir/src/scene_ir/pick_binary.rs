@@ -361,7 +361,12 @@ fn entity_part_range(buf: &[u8], o: &PickOffsets, entity_idx: usize) -> Result<(
 fn segment_touches_rect(bbox: [f64; 4], a: [f64; 2], b: [f64; 2]) -> bool {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
-    for (p, q) in [(-dx, a[0] - bbox[0]), (dx, bbox[2] - a[0]), (-dy, a[1] - bbox[1]), (dy, bbox[3] - a[1])] {
+    for (p, q) in [
+        (-dx, a[0] - bbox[0]),
+        (dx, bbox[2] - a[0]),
+        (-dy, a[1] - bbox[1]),
+        (dy, bbox[3] - a[1]),
+    ] {
         if p == 0.0 {
             if q < 0.0 {
                 return false;
@@ -376,8 +381,18 @@ fn segment_touches_rect(bbox: [f64; 4], a: [f64; 2], b: [f64; 2]) -> bool {
 }
 
 /// Crossing test for one part: bbox overlap, then exact polyline/ring geometry for linework parts.
-fn part_intersects_bbox(buf: &[u8], o: &PickOffsets, pi: usize, bbox: [f64; 4]) -> Result<bool, CadError> {
-    let pb = read_world_bbox(buf, checked_region_end(o.pbox_off, pi, 16, "pick")?, o.rtc_x, o.rtc_y)?;
+fn part_intersects_bbox(
+    buf: &[u8],
+    o: &PickOffsets,
+    pi: usize,
+    bbox: [f64; 4],
+) -> Result<bool, CadError> {
+    let pb = read_world_bbox(
+        buf,
+        checked_region_end(o.pbox_off, pi, 16, "pick")?,
+        o.rtc_x,
+        o.rtc_y,
+    )?;
     if pb[0] > bbox[2] || pb[2] < bbox[0] || pb[1] > bbox[3] || pb[3] < bbox[1] {
         return Ok(false);
     }
@@ -427,7 +442,12 @@ pub(super) fn pick_entity_parts_match_bbox(
     }
     for pi in p_start..p_end {
         let hit = if inside_only {
-            let pb = read_world_bbox(buf, checked_region_end(o.pbox_off, pi, 16, "pick")?, o.rtc_x, o.rtc_y)?;
+            let pb = read_world_bbox(
+                buf,
+                checked_region_end(o.pbox_off, pi, 16, "pick")?,
+                o.rtc_x,
+                o.rtc_y,
+            )?;
             pb[0] >= bbox[0] && pb[1] >= bbox[1] && pb[2] <= bbox[2] && pb[3] <= bbox[3]
         } else {
             part_intersects_bbox(buf, &o, pi, bbox)?
@@ -568,25 +588,55 @@ mod tests {
     }
 
     fn line_part(pts: [[f64; 2]; 2]) -> WebPartDto {
-        let bbox = [pts[0][0].min(pts[1][0]), pts[0][1].min(pts[1][1]), pts[0][0].max(pts[1][0]), pts[0][1].max(pts[1][1])];
-        WebPartDto { etype: "LINE".to_owned(), layer: "0".to_owned(), bbox, points: pts.to_vec(), closed: false }
+        let bbox = [
+            pts[0][0].min(pts[1][0]),
+            pts[0][1].min(pts[1][1]),
+            pts[0][0].max(pts[1][0]),
+            pts[0][1].max(pts[1][1]),
+        ];
+        WebPartDto {
+            etype: "LINE".to_owned(),
+            layer: "0".to_owned(),
+            bbox,
+            points: pts.to_vec(),
+            closed: false,
+        }
     }
 
     fn entity_of(etype: &str, parts: Vec<WebPartDto>) -> WebEntityDto {
         let mut bbox = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
         for p in &parts {
-            bbox = [bbox[0].min(p.bbox[0]), bbox[1].min(p.bbox[1]), bbox[2].max(p.bbox[2]), bbox[3].max(p.bbox[3])];
+            bbox = [
+                bbox[0].min(p.bbox[0]),
+                bbox[1].min(p.bbox[1]),
+                bbox[2].max(p.bbox[2]),
+                bbox[3].max(p.bbox[3]),
+            ];
         }
         WebEntityDto {
-            handle_hex: "1".to_owned(), space: None, etype: etype.to_owned(), layer: "0".to_owned(), bbox,
-            text: None, length: 0.0, area: 0.0, block: None, parts,
+            handle_hex: "1".to_owned(),
+            space: None,
+            etype: etype.to_owned(),
+            layer: "0".to_owned(),
+            bbox,
+            text: None,
+            length: 0.0,
+            area: 0.0,
+            block: None,
+            parts,
         }
     }
 
     #[test]
     fn window_pick_requires_every_part_inside_bbox() {
         let units = crate::scene_ir::drawing_units_from_code(0);
-        let block = entity_of("INSERT", vec![line_part([[5.0, 5.0], [15.0, 15.0]]), line_part([[900.0, 900.0], [1000.0, 1000.0]])]);
+        let block = entity_of(
+            "INSERT",
+            vec![
+                line_part([[5.0, 5.0], [15.0, 15.0]]),
+                line_part([[900.0, 900.0], [1000.0, 1000.0]]),
+            ],
+        );
         let small = entity_of("LINE", vec![line_part([[5.0, 10.0], [15.0, 10.0]])]);
         let buf = encode_pick_binary_v1(&units, &[block, small]).unwrap();
         let win = [0.0, 0.0, 20.0, 20.0];
