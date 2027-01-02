@@ -5,7 +5,7 @@
 use super::heap::{Heap, HeapId, HeapNode, JsNumber, VmValue};
 use super::js_value::{
     integer_or_infinity, is_js_whitespace, number_to_string, relative_position, strict_equal,
-    string_to_number, to_number, to_string,
+    string_to_number, to_number, to_string, to_string_within,
 };
 use anyhow::{Result, bail, ensure};
 use std::collections::BTreeSet;
